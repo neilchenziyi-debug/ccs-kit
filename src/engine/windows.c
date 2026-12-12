@@ -1,0 +1,1163 @@
+/* windows.c — engine 的 Windows 实现（设计文档 §5）。
+ *
+ * 整个文件以 #ifdef _WIN32 包裹：非 Windows 平台编译为空 TU
+ * （只有一条 typedef，不定义任何 eng_* 符号，避免与 posix.c 冲突），
+ * Windows 构建（MSVC/mingw/cosmocc APE）时才提供 engine 实现。
+ *
+ * 实现要点（§5）：
+ * - eng_shell 走 powershell.exe -NoProfile -Command，前置
+ *   [Console]::OutputEncoding UTF-8 统一输出编码；
+ * - eng_shell_argv 经 CreateProcess 执行：argv → lpCommandLine 的
+ *   引号/转义责任收归本层（winutil.c 的 win_build_cmdline），
+ *   out/err 双管道分离捕获（PeekNamedPipe 轮询双管，避免写满死锁，
+ *   与 posix.c 的 poll 三路同一纪律）；
+ * - eng 层不暴露 PID：PROCESS_INFORMATION 的进程/线程句柄与 ID
+ *   全部封死在本文件内，等待/回收在本层完成；
+ * - 注入防护：Windows 无 execve，检查项优先 argv 直传原生 exe；
+ *   确需 PowerShell 脚本语义且含动态值时走 -EncodedCommand
+ *   （win_ps_encoded_command），不拼 -Command 字符串（见 eng_service
+ *   的 DISABLE 实现）。
+ * - P1-6（2026-12-05）：子进程 stdout/stderr 各 4 MiB 硬上限（与
+ *   posix.c 的 CCS_ENG_MAX_CAPTURE_BYTES 同口径），超限截断并在 err
+ *   追加 "ccs-audit: output truncated" 标记；eng_read 另有 64 MiB
+ *   文件上限（CCS_ENG_MAX_READ_BYTES，与 posix.c 相同）。
+ *
+ * 未做真机验证（本机无 Windows）：CreateProcess/PowerShell 的实际
+ * 行为与编码是设计文档验证项 5，留待 M2 Windows VM 验收。
+ * P1-6 的 Windows 改动（捕获上限、config.c 的 handle-based 信任检查）
+ * 同样未验证：无 MinGW 工具链、未编译、未真机验证；不要解除
+ * --experimental-windows-fix 门。
+ * D4（2026-12-06 deep4 审查，本文件改动均未在真机验证）：
+ * - P1-8：子进程不再继承完整父环境——run_process 传显式净化环境块
+ *   （固定 PATH、清 PSModulePath 等），见 win_build_sanitized_env；
+ * - P1-9：超时杀进程树——Job Object（KILL_ON_JOB_CLOSE），
+ *   CREATE_SUSPENDED 起进程后 AssignProcessToJobObject 再恢复；
+ * - P2-30：eng_realpath 改 GetFinalPathNameByHandleA 真实解析重解析点；
+ * - P2-31：Ctrl-C/Ctrl-Break 经 SetConsoleCtrlHandler（main.c）置
+ *   eng_interrupted，run_process 轮询中杀子进程、fix 在动作边界回滚；
+ * - P2-32：含非 ASCII 字节或 >= MAX_PATH 的路径直接拒绝（-1），
+ *   不走 ANSI API 静默 mangling（W 版迁移是后续工作）；
+ * - P2-34：eng_listdir 拒绝含通配符（[ ] * ?）的路径；
+ *   ENGSVC_KILL 成功时 diag 注明降级（与 MASK/RELOAD 同口径）；
+ * - P2-36：裸 exe 名在 run_process 内解析为经校验的系统根
+ *   \System32 全路径（D5-P1-7：系统根不再取自进程环境变量），
+ *   powershell.exe 例外：...\WindowsPowerShell\v1.0\ 下，
+ *   并调 SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)；
+ * - P2-37：不再 TerminateThread——stdin 写线程靠 broken pipe 自行
+ *   退出，Join 超时只关句柄、不释放其 job（防 use-after-free）。
+ */
+#ifdef _WIN32
+
+#include <windows.h>
+
+#include "engine.h"
+#include "winutil.h"
+#include "../util.h"
+
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* PowerShell 命令统一前置（输出编码 UTF-8，设计 §5） */
+#define PS_UTF8_PREFIX "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+
+void eng_result_free(EngResult *r)
+{
+    if (!r) return;
+    free(r->out);
+    free(r->err);
+    r->out = r->err = NULL;
+    /* 注意：本函数会把 rc 清零——调用方须在调用 free 之前先保存退出码 */
+    r->rc = 0;
+}
+
+static EngResult result_error(const char *msg)
+{
+    EngResult r;
+    r.rc = -1;
+    r.out = xstrdup("");
+    r.err = xstrdup(msg ? msg : "engine error");
+    return r;
+}
+
+/* 子进程执行超时（秒）：默认 60；main 在读配置后经 eng_set_cmd_timeout
+ * 注入 [core] cmd_timeout_secs。<=0 一律回落 60——不允许无上限（高-2）。
+ * 与 posix.c 对称实现；未做真机验证，留待 M2 Windows VM 验收。 */
+static long g_cmd_timeout_secs = 60;
+
+static volatile int g_interrupted = 0;
+int eng_interrupted(void) { return g_interrupted != 0; }
+void eng_interrupt_reset(void) { g_interrupted = 0; }
+void eng_interrupt_raise(void) { g_interrupted = 1; }
+
+void eng_set_cmd_timeout(long secs)
+{
+    g_cmd_timeout_secs = secs > 0 ? secs : 60;
+}
+
+/* 子进程 stdout/stderr 单流捕获硬上限（P1-6，2026-12-05 Devin 审查）：
+ * 与 posix.c 的 CCS_ENG_MAX_CAPTURE_BYTES（4 MiB/流）同口径对齐——
+ * 此前 Windows 侧 run_process 经 sb_addn 无界追加，只靠 sbuf 自身
+ * 256 MiB 总上限兜底（Medium-2 曾记此为纵深防御而非硬上限）。
+ * 超限只保留前 4 MiB，继续排空管道（子进程不因写满而阻塞），截断事实
+ * 以定值 token "ccs-audit: output truncated" 追加到 err（与 posix.c
+ * 同一 token、同一措辞，调用方 strstr 查询口径一致）；out 本身不掺
+ * 标记行（调用方常逐行解析 out）。
+ * 未验证：本机无 MinGW、无真实 Windows 11 靶机，本段未编译、未真机
+ * 验证（见文件头与分片汇报）；--experimental-windows-fix 门不动。 */
+#define CCS_WIN_MAX_CAPTURE_BYTES (4u * 1024u * 1024u)
+
+static void win_capture_add(struct sbuf *sb, const char *data, size_t n, int *truncated)
+{
+    if (*truncated) return;
+    if (sb->len >= CCS_WIN_MAX_CAPTURE_BYTES) { *truncated = 1; return; }
+    if (n > CCS_WIN_MAX_CAPTURE_BYTES - sb->len) {
+        size_t keep = CCS_WIN_MAX_CAPTURE_BYTES - sb->len;
+        if (keep > 0 && sb_addn(sb, data, keep) != 0) { *truncated = 1; return; }
+        *truncated = 1;
+        return;
+    }
+    if (sb_addn(sb, data, n) != 0) *truncated = 1;
+}
+
+static void win_append_trunc_note(struct sbuf *errb, int out_trunc, int err_trunc)
+{
+    if (!out_trunc && !err_trunc) return;
+    if (errb->len) sb_add(errb, "\n");
+    sb_addf(errb, "ccs-audit: output truncated: %s%s%s exceeded %u bytes; retained first %u bytes of each truncated stream",
+            out_trunc ? "stdout" : "",
+            (out_trunc && err_trunc) ? " and " : "",
+            err_trunc ? "stderr" : "",
+            CCS_WIN_MAX_CAPTURE_BYTES, CCS_WIN_MAX_CAPTURE_BYTES);
+}
+struct stdin_job { HANDLE h; const char *p; size_t left; };
+
+/* ---- D4-P2-32：ANSI API + MAX_PATH 260 守卫 ----
+ * A 版 API 按系统代码页解释路径：非 ASCII 字节会被 mangling，超 260
+ * 字符路径直接失败。W 版迁移（全树 UTF-8↔UTF-16）是后续工作；本轮
+ * 诚实 fail-closed：含非 ASCII 字节（>=0x80，含 UTF-8 多字节）或
+ * 长度 >= MAX_PATH 的路径直接拒绝，调用方按 -1/不存在处理，不静默
+ * 读写错误文件。未在真机验证。 */
+static int win_path_usable(const char *path)
+{
+    size_t n, i;
+    if (!path || !*path) return 0;
+    n = strlen(path);
+    if (n >= MAX_PATH) return 0;
+    for (i = 0; i < n; i++)
+        if ((unsigned char)path[i] >= 0x80) return 0;
+    return 1;
+}
+
+/* ASCII 大小写不敏感比较（不依赖 strcasecmp：-std=c11 下 MinGW 的
+ * string.h 可能不声明它；exe 名比较只含 ASCII，用本地实现最稳）。 */
+static int win_streq_ci(const char *a, const char *b)
+{
+    while (*a && *b) {
+        char ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+/* ---- D5-P1-7：经校验的系统根目录（读系统配置，非进程环境变量） ----
+ * 旧实现直接取 GetEnvironmentVariableA("SystemRoot")，失败才回落
+ * C:\Windows：攻击者只要能影响启动环境（如以非提权进程/脚本/计划任务
+ * 拉起本工具，set SystemRoot=D:\evil 后运行）即可把全部 13 个白名单
+ * exe、固定 PATH、COMSPEC 一并重定向到自控目录；提权运行后即以管理员
+ * 身份执行攻击者 exe。D4-P1-8 的净化环境块与 D4-P2-36 的白名单全路径
+ * 均由此派生，一并被釜底抽薪。
+ * 新实现以 GetWindowsDirectoryW（读系统配置，非进程 env）为准，并做
+ * 三重校验，任一失败即返回 -1（调用方全部 fail-closed，不回落、不猜）：
+ *  1. 形式校验：非空、长度 < MAX_PATH、全 ASCII（与本文件 D4-P2-32
+ *     的 ANSI 口径一致，非 ASCII 直接拒绝，不走代码页 mangling）、
+ *     盘符绝对路径 X:\... 形、去尾部反斜杠；
+ *  2. 系统目录交叉校验：GetSystemDirectoryW 的父目录须与 Windows 目录
+ *     一致（32 位进程在 64 位系统上返回 SysWOW64，同样通过父目录比对；
+ *     只比父目录，不硬编码 System32）；
+ *  3. 环境交叉校验：进程环境里的 SystemRoot 若存在且与系统值大小写不
+ *     敏感不一致，说明启动环境已被污染，拒绝；环境缺失不视为失败
+ *     （系统值本身权威）。
+ * 本函数同时以 win_verified_system_root 之名导出（engine.h），供 vendor
+ * 的 Windows 检查（如 checks_server.c 的服务路径/ACL 面）取经校验的
+ * 系统根，不再各自 getenv("SystemRoot")。
+ * 未在真机/MinGW 下验证，仅代码层与 _WIN32 语法检查。 */
+
+/* WCHAR → UTF-8（本文件只处理 ASCII 系统路径；转换失败或含非 ASCII
+ * 字节时返回 -1，调用方 fail-closed）。 */
+static int win_wide_to_ascii(const WCHAR *w, char *out, size_t n)
+{
+    int got;
+    size_t i;
+    if (!w || !*w || !out || n == 0 || n > (size_t)INT_MAX) return -1;
+    got = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)n, NULL, NULL);
+    if (got <= 0) return -1;
+    for (i = 0; out[i]; i++)
+        if ((unsigned char)out[i] >= 0x80) return -1;
+    return 0;
+}
+
+int win_verified_system_root(char *out, size_t n)
+{
+    WCHAR wdir[MAX_PATH];
+    WCHAR wsdir[MAX_PATH];
+    char sysdir[MAX_PATH];
+    char envb[MAX_PATH];
+    DWORD got;
+    size_t len, i;
+    UINT wlen;
+
+    if (!out || n == 0 || n > (size_t)INT_MAX) return -1;
+    wlen = GetWindowsDirectoryW(wdir, MAX_PATH);
+    if (wlen == 0 || wlen >= MAX_PATH) return -1;
+    if (win_wide_to_ascii(wdir, out, n) != 0) return -1;
+    len = strlen(out);
+    if (len < 3 || len >= MAX_PATH) return -1;
+    if (!((out[0] >= 'A' && out[0] <= 'Z') || (out[0] >= 'a' && out[0] <= 'z')) ||
+        out[1] != ':' || out[2] != '\\')
+        return -1;
+    while (len > 3 && out[len - 1] == '\\') out[--len] = '\0';
+
+    /* 系统目录交叉校验：其父目录须等于 Windows 目录。 */
+    if (GetSystemDirectoryW(wsdir, MAX_PATH) == 0) return -1;
+    if (win_wide_to_ascii(wsdir, sysdir, sizeof(sysdir)) != 0) return -1;
+    for (i = strlen(sysdir); i > 0; i--) {
+        if (sysdir[i - 1] == '\\') { sysdir[i - 1] = '\0'; break; }
+    }
+    if (i == 0 || !win_streq_ci(sysdir, out)) return -1;
+
+    /* 环境交叉校验：环境里的 SystemRoot 若存在且与系统值不一致，拒绝。 */
+    got = GetEnvironmentVariableA("SystemRoot", envb, (DWORD)sizeof(envb));
+    if (got != 0) {
+        size_t elen;
+        if (got >= (DWORD)sizeof(envb)) return -1;
+        elen = strlen(envb);
+        while (elen > 3 && envb[elen - 1] == '\\') envb[--elen] = '\0';
+        if (!win_streq_ci(envb, out)) return -1;
+    }
+    return 0;
+}
+
+/* ---- D4-P2-36 + deep9 P1-3：裸 exe 名 → 经校验的系统全路径 ----
+ * 白名单本体在 winutil.c（win_system_exe_relpath，纯函数可自检）：
+ * powershell.exe 在 System32\WindowsPowerShell\v1.0\ 下，winrm 是
+ * System32\winrm.cmd，其余拼 System32\<exe>。deep9 P1-3 前：白名单
+ * 外裸名（winget/winrm/zip/zipinfo/cp）原样进 CreateProcessA(NULL,
+ * cmdline)，其搜索顺序把 CWD 放在 PATH 之前，CWD 预置的同名
+ * .exe/.bat/.cmd（PATHEXT 含 .BAT/.CMD）会以提权身份先被执行。
+ * 现 run_process fail-closed：裸名不在白名单、或相对路径 argv[0]
+ * 一律拒绝执行；winget 等非系统工具须由调用方先解析为经校验的
+ * 绝对路径（如 where.exe 输出过 win_winget_path_is_trusted）再传入。
+ * .cmd/.bat 目标 CreateProcess 不能直启，run_process 经系统
+ * cmd.exe /c 包装（cmd.exe 本身走白名单全路径）。未真机验证。 */
+static char *win_resolve_system_exe(const char *name)
+{
+    char sysroot[MAX_PATH];
+    const char *rel = win_system_exe_relpath(name);
+    if (!rel) return NULL;
+    if (win_verified_system_root(sysroot, sizeof(sysroot)) != 0) return NULL;
+    return str_fmt("%s\\%s", sysroot, rel);
+}
+
+static int win_argv0_is_absolute(const char *name)
+{
+    if (!name || !name[0]) return 0;
+    if (((name[0] >= 'A' && name[0] <= 'Z') ||
+         (name[0] >= 'a' && name[0] <= 'z')) &&
+        name[1] == ':' && (name[2] == '\\' || name[2] == '/'))
+        return 1;
+    if (name[0] == '\\' && name[1] == '\\') return 1; /* UNC */
+    return 0;
+}
+
+static int win_path_has_batch_ext(const char *path)
+{
+    size_t n = path ? strlen(path) : 0;
+    if (n < 4) return 0;
+    return win_streq_ci(path + n - 4, ".cmd") ||
+           win_streq_ci(path + n - 4, ".bat");
+}
+
+/* ---- D4-P1-8：净化环境块（CreateProcess lpEnvironment） ----
+ * 只传以下变量（双 NUL 结尾 ANSI 块；失败返回 NULL，调用方 fail-closed，
+ * 不以完整父环境回落执行）：
+ * - SystemRoot/windir：经校验的系统根（D5-P1-7，见 win_verified_system_root；
+ *   校验失败则整块构建失败，不回落 C:\Windows）；
+ * - PATH（固定值）：%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\Wbem；
+ * - PATHEXT/COMSPEC（固定值）；
+ * - TEMP/TMP：GetTempPathA 的每用户临时目录（子进程自身临时文件仍需它；
+ *   工具自身的备份文件已不再用 %TEMP%，见 D4-P1-7；GetTempPathA 失败
+ *   时省略，子进程需临时目录会显式失败，不继承可能被污染的 TEMP）；
+ * - USERPROFILE/COMPUTERNAME：父进程原值透传（身份类变量，非代码执行
+ *   向量；vendor PS 脚本用 $env:USERPROFILE/$env:COMPUTERNAME 定位用户
+ *   目录与本机名，缺失会坏现有检查）。
+ * 明确不传：PSModulePath（PowerShell 回落内置默认模块路径，不继承可能
+ * 被污染的模块搜索路径）、其余全部变量（含可能影响加载的
+ * APPDATA/ProgramFiles 等——vendor 脚本不依赖它们，见 grep 核对）。
+ * 未在真机验证。 */
+static int win_env_put(struct sbuf *b, const char *name, const char *value)
+{
+    if (!name || !value) return -1;
+    if (sb_addn(b, name, strlen(name)) != 0) return -1;
+    if (sb_addn(b, "=", 1) != 0) return -1;
+    if (sb_addn(b, value, strlen(value)) != 0) return -1;
+    if (sb_addn(b, "\0", 1) != 0) return -1;
+    return 0;
+}
+
+static char *win_build_sanitized_env(void)
+{
+    char sysroot[MAX_PATH];
+    char tmpdir[MAX_PATH];
+    char buf[MAX_PATH];
+    char *pathv;
+    struct sbuf b;
+    sb_init(&b);
+    if (win_verified_system_root(sysroot, sizeof(sysroot)) != 0) goto fail;
+    if (win_env_put(&b, "SystemRoot", sysroot) != 0) goto fail;
+    if (win_env_put(&b, "windir", sysroot) != 0) goto fail;
+    pathv = str_fmt("%s\\System32;%s;%s\\System32\\Wbem", sysroot, sysroot, sysroot);
+    if (!pathv) goto fail;
+    if (win_env_put(&b, "PATH", pathv) != 0) { free(pathv); goto fail; }
+    free(pathv);
+    if (win_env_put(&b, "PATHEXT", ".COM;.EXE;.CMD") /* deep9 P1-3：去掉 .BAT/.VBS/.JS 等脚本扩展，缩小 CWD 同名劫持面 */ != 0) goto fail;
+    pathv = str_fmt("%s\\System32\\cmd.exe", sysroot);
+    if (!pathv) goto fail;
+    if (win_env_put(&b, "COMSPEC", pathv) != 0) { free(pathv); goto fail; }
+    free(pathv);
+    if (GetTempPathA((DWORD)sizeof(tmpdir), tmpdir) != 0) {
+        if (win_env_put(&b, "TEMP", tmpdir) != 0) goto fail;
+        if (win_env_put(&b, "TMP", tmpdir) != 0) goto fail;
+    }
+    if (GetEnvironmentVariableA("USERPROFILE", buf, (DWORD)sizeof(buf)) != 0)
+        if (win_env_put(&b, "USERPROFILE", buf) != 0) goto fail;
+    if (GetEnvironmentVariableA("COMPUTERNAME", buf, (DWORD)sizeof(buf)) != 0)
+        if (win_env_put(&b, "COMPUTERNAME", buf) != 0) goto fail;
+    if (sb_addn(&b, "\0", 1) != 0) goto fail; /* 双 NUL 终止 */
+    return b.buf ? b.buf : xstrdup("");
+fail:
+    sb_free(&b);
+    return NULL;
+}
+
+static DWORD WINAPI stdin_writer(LPVOID arg)
+{
+    struct stdin_job *j = (struct stdin_job *)arg;
+    while (j->left > 0) {
+        DWORD chunk = j->left > 65536 ? 65536 : (DWORD)j->left;
+        DWORD wrote = 0;
+        if (!WriteFile(j->h, j->p, chunk, &wrote, NULL) || wrote == 0) break;
+        j->p += wrote;
+        j->left -= wrote;
+    }
+    CloseHandle(j->h); /* 关闭写端 → 子进程读到 EOF */
+    return 0;
+}
+
+static EngResult run_process(const char *const *argv, const char *stdin_data)
+{
+    /* D4-P2-36：argv[0] 裸系统 exe 名解析为全路径（run_process 是唯一
+     * 子进程入口，engine/vendor/forensics/facts 的全部 argv 调用都经此
+     * 收敛；解析失败保持原名，不编造）。 */
+    size_t argc = 0;
+    const char **rargv;
+    char *resolved0;
+    char *cmd_exe = NULL;
+    char *cmdline;
+    char *envblock;
+    while (argv[argc]) argc++;
+    /* deep9 P1-3 fail-closed：裸名必须命中系统白名单并解析为全
+     * 路径；相对路径 argv[0] 同样拒绝（CWD 相对执行即劫持面）。
+     * 绝对路径由调用方负责校验来源（如 winget 的
+     * win_winget_path_is_trusted），此处只放行形式。 */
+    resolved0 = win_resolve_system_exe(argv[0]);
+    if (!resolved0 && !win_argv0_is_absolute(argv[0]))
+        return result_error("refusing bare/relative command name not in "
+                            "system exe whitelist (deep9 P1-3)");
+    if (win_path_has_batch_ext(resolved0 ? resolved0 : argv[0])) {
+        /* .cmd/.bat 须经系统 cmd.exe /c 启动（winrm.cmd）：argv 变为
+         * [cmd.exe 全路径, /c, 目标全路径, 原参数...]，各元素仍经
+         * win_build_cmdline 逐个引号转义，不拼 shell 字符串。 */
+        cmd_exe = win_resolve_system_exe("cmd.exe");
+        if (!cmd_exe) {
+            free(resolved0);
+            return result_error("cannot resolve system cmd.exe for batch target");
+        }
+        rargv = xmalloc((argc + 3) * sizeof(char *));
+        rargv[0] = cmd_exe;
+        rargv[1] = "/c";
+        rargv[2] = resolved0 ? resolved0 : argv[0];
+        for (size_t i = 1; i < argc; i++) rargv[i + 2] = argv[i];
+        rargv[argc + 2] = NULL;
+    } else {
+        rargv = xmalloc((argc + 1) * sizeof(char *));
+        for (size_t i = 0; i < argc; i++) rargv[i] = argv[i];
+        rargv[argc] = NULL;
+        if (resolved0) rargv[0] = resolved0;
+    }
+    cmdline = win_build_cmdline(rargv);
+    free(rargv);
+    if (!cmdline) { free(resolved0); free(cmd_exe); return result_error("win_build_cmdline: out of memory"); }
+    /* D4-P1-8：净化环境块；构建失败 fail-closed，不以完整父环境执行。 */
+    envblock = win_build_sanitized_env();
+    if (!envblock) {
+        free(cmdline);
+        free(resolved0);
+        free(cmd_exe);
+        return result_error("sanitized environment: out of memory");
+    }
+    /* D4-P2-36：DLL 搜索限定 System32（进程级，只影响本进程后续
+     * LoadLibrary；失败忽略，不阻塞执行）。未在真机验证。 */
+    {
+        static int dll_dirs_set = 0;
+        if (!dll_dirs_set) {
+            SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+            dll_dirs_set = 1;
+        }
+    }
+
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE out_r = NULL, out_w = NULL, err_r = NULL, err_w = NULL;
+    HANDLE in_r = NULL, in_w = NULL;
+    if (!CreatePipe(&out_r, &out_w, &sa, 0) ||
+        !CreatePipe(&err_r, &err_w, &sa, 0) ||
+        !CreatePipe(&in_r, &in_w, &sa, 0)) {
+        free(cmdline);
+        return result_error("CreatePipe failed");
+    }
+    /* 父进程持有端不可被子进程继承 */
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_r;
+    si.hStdOutput = out_w;
+    si.hStdError = err_w;
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    /* D4-P1-9：Job Object 杀进程树。建 job（KILL_ON_JOB_CLOSE）→
+     * CREATE_SUSPENDED 起子进程 → AssignProcessToJobObject → ResumeThread。
+     * job 建立失败降级为无 job 运行（超时仍只杀直接子进程，行为与修前
+     * 一致）；assign 失败（如本进程已在 job 内、嵌套 job 不被允许）同样
+     * 降级。未在真机验证。 */
+    HANDLE hjob = CreateJobObjectA(NULL, NULL);
+    if (hjob) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
+        memset(&li, 0, sizeof(li));
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(hjob, JobObjectExtendedLimitInformation,
+                                     &li, sizeof(li))) {
+            CloseHandle(hjob);
+            hjob = NULL;
+        }
+    }
+    DWORD cflags = CREATE_NO_WINDOW | (hjob ? CREATE_SUSPENDED : 0);
+    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE,
+                             cflags, envblock, NULL, &si, &pi);
+    free(cmdline);
+    free(resolved0);
+    free(cmd_exe);
+    free(envblock);
+    CloseHandle(out_w);
+    CloseHandle(err_w);
+    CloseHandle(in_r);
+    if (!ok) {
+        if (hjob) CloseHandle(hjob);
+        CloseHandle(out_r);
+        CloseHandle(err_r);
+        CloseHandle(in_w);
+        return result_error("CreateProcess failed");
+    }
+    if (hjob && !AssignProcessToJobObject(hjob, pi.hProcess)) {
+        CloseHandle(hjob);
+        hjob = NULL; /* 降级为无 job 运行（见上注释） */
+    }
+    if (cflags & CREATE_SUSPENDED) ResumeThread(pi.hThread);
+    /* pi.dwProcessId 等 PID 语义封死在本层（§5），不外泄 */
+
+    /* stdin 由独立线程并发写入：若子进程一边大量输出、一边等 stdin 读完，
+     * 同步先写会让父子互相等管道（父写满 stdin 管道阻塞、子写满 stdout 管道阻塞）。
+     * 与 posix.c 的三路 poll 纪律等价：写 stdin 与排空 out/err 同时进行。 */
+    HANDLE stdin_thread = NULL;
+    struct stdin_job *job = NULL;
+    if (stdin_data && *stdin_data) {
+        job = (struct stdin_job *)xmalloc(sizeof(*job));
+        job->h = in_w;
+        job->p = stdin_data;
+        job->left = strlen(stdin_data);
+        stdin_thread = CreateThread(NULL, 0, stdin_writer, job, 0, NULL);
+        if (!stdin_thread) {          /* 线程创建失败：退回同步写（小载荷可接受） */
+            stdin_writer(job);        /* 内部会 CloseHandle(in_w) */
+            free(job);
+            job = NULL;
+        }
+    } else {
+        CloseHandle(in_w);            /* 无 stdin：子进程立即读到 EOF */
+    }
+
+    /* 轮询排空 out/err 双管，直到进程退出且双管读尽 */
+    struct sbuf outb, errb;
+    sb_init(&outb);
+    sb_init(&errb);
+    int out_open = 1, err_open = 1, exited = 0;
+    /* P1-6：每流截断旗标（win_capture_add 置位，收尾时写入 err 标记行）。 */
+    int trunc[2] = {0, 0};
+    /* 执行超时（高-2）：轮询中复查截止，过期 TerminateProcess 并置
+     * exited，让双管排空至 EOF 后按 timeout 收尾（rc=-1）。 */
+    ULONGLONG t_start = GetTickCount64();
+    int timed_out = 0;
+    int interrupted = 0; /* D4-P2-31：Ctrl-C/Ctrl-Break 置 eng_interrupted */
+    while (out_open || err_open || !exited) {
+        int progressed = 0;
+        HANDLE pipes[2];
+        struct sbuf *bufs[2];
+        int *opens[2];
+        pipes[0] = out_r; bufs[0] = &outb; opens[0] = &out_open;
+        pipes[1] = err_r; bufs[1] = &errb; opens[1] = &err_open;
+        for (int k = 0; k < 2; k++) {
+            if (!*opens[k]) continue;
+            DWORD avail = 0;
+            if (!PeekNamedPipe(pipes[k], NULL, 0, NULL, &avail, NULL)) {
+                *opens[k] = 0; /* 对端已关闭/管道破裂 → EOF */
+                continue;
+            }
+            if (avail == 0) {
+                if (exited) *opens[k] = 0;
+                continue;
+            }
+            char chunk[4096];
+            DWORD want = avail < (DWORD)sizeof(chunk) ? avail : (DWORD)sizeof(chunk);
+            DWORD got = 0;
+            if (ReadFile(pipes[k], chunk, want, &got, NULL) && got > 0) {
+                win_capture_add(bufs[k], chunk, got, &trunc[k]);
+                progressed = 1;
+            } else {
+                *opens[k] = 0;
+            }
+        }
+        if (!exited &&
+            WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0)
+            exited = 1;
+        if (!exited && !timed_out &&
+            GetTickCount64() - t_start >= (ULONGLONG)g_cmd_timeout_secs * 1000ULL) {
+            TerminateProcess(pi.hProcess, 1);
+            timed_out = 1;
+            exited = 1;
+            /* D4-P1-9：关 job 句柄即由 KILL_ON_JOB_CLOSE 杀净孙进程 */
+            if (hjob) { CloseHandle(hjob); hjob = NULL; }
+        }
+        if (!exited && !interrupted && eng_interrupted()) {
+            /* D4-P2-31：中断不悬挂等子进程自然结束——杀直接子进程 +
+             * 关 job 杀净进程树，fix 在动作边界消费中断旗标做回滚 */
+            TerminateProcess(pi.hProcess, 1);
+            interrupted = 1;
+            exited = 1;
+            if (hjob) { CloseHandle(hjob); hjob = NULL; }
+        }
+        if (!progressed && (out_open || err_open || !exited)) Sleep(10);
+    }
+    CloseHandle(out_r);
+    CloseHandle(err_r);
+    if (stdin_thread) {
+        /* D4-P2-37：不再 TerminateThread（线程可能在持有堆锁/关键段时被
+         * 杀，导致后续分配死锁）。进程已退出/被终止 → 写端必然 broken
+         * pipe，写线程自行退出；限时 Join 等它。超时仍未退出时只关线程
+         * 句柄、不释放 job（线程仍持有它，释放是 use-after-free），
+         * 句柄与 job 泄漏给进程退出时回收——线程终会因 broken pipe
+         * 自行退出，不悬挂。未在真机验证。 */
+        if (WaitForSingleObject(stdin_thread, 10000) != WAIT_OBJECT_0) {
+            CloseHandle(stdin_thread);
+            /* job 泄漏：stdin_writer 仍可能访问它，此处不 free(job) */
+        } else {
+            CloseHandle(stdin_thread);
+            free(job);
+        }
+    }
+    /* 正常退出也关 job 句柄：KILL_ON_JOB_CLOSE 杀净残留孙进程 */
+    if (hjob) CloseHandle(hjob);
+
+    DWORD code = 0;
+    if (!GetExitCodeProcess(pi.hProcess, &code)) code = 0xFFFFFFFFUL;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    EngResult r;
+    if (interrupted) {
+        /* D4-P2-31：中断收尾与超时同顺序（截断标记在前），rc=-1；
+         * fix 在动作边界消费 eng_interrupted() 做回滚。 */
+        win_append_trunc_note(&errb, trunc[0], trunc[1]);
+        if (errb.len) sb_add(&errb, "\n");
+        sb_add(&errb, "ccs-audit: interrupted: Ctrl-C/Ctrl-Break received; child process terminated");
+        r.rc = -1;
+        r.out = outb.buf ? outb.buf : xstrdup("");
+        r.err = errb.buf ? errb.buf : xstrdup("");
+        return r;
+    }
+    if (timed_out) {
+        /* P1-6：截断标记在超时注记之前（与 posix.c 同顺序），两行并存互不覆盖。 */
+        win_append_trunc_note(&errb, trunc[0], trunc[1]);
+        if (errb.len) sb_add(&errb, "\n");
+        char note[128];
+        snprintf(note, sizeof(note),
+                 "ccs-audit: timeout: command exceeded %ld seconds; process terminated",
+                 g_cmd_timeout_secs);
+        sb_add(&errb, note);
+        r.rc = -1;
+        r.out = outb.buf ? outb.buf : xstrdup("");
+        r.err = errb.buf ? errb.buf : xstrdup("");
+        return r;
+    }
+    /* P1-6：正常退出也须带截断标记（否则超限输出被静默截断、无从察觉）。 */
+    win_append_trunc_note(&errb, trunc[0], trunc[1]);
+    r.rc = (code == STILL_ACTIVE) ? -1 : (int)code;
+    r.out = outb.buf ? outb.buf : xstrdup("");
+    r.err = errb.buf ? errb.buf : xstrdup("");
+    return r;
+}
+
+EngResult eng_shell_argv_stdin(const char *argv[], const char *stdin_data)
+{
+    if (!argv || !argv[0]) return result_error("eng_shell_argv: empty argv");
+    return run_process((const char *const *)argv, stdin_data);
+}
+
+EngResult eng_shell_argv(const char *argv[])
+{
+    return eng_shell_argv_stdin(argv, NULL);
+}
+
+EngResult eng_shell(const char *cmd)
+{
+    if (!cmd) return result_error("eng_shell: NULL cmd");
+    /* D5-P1-3：与 posix.c 同口径——PowerShell -Command 同样以换行分隔语句，
+     * 含换行的命令串一律拒绝执行（txn 层 static_payload_check 已在入队时
+     * 拒，此处是执行入口的最后一道防线）。未在 Windows 真机验证。 */
+    if (strchr(cmd, '\n') || strchr(cmd, '\r'))
+        return result_error("eng_shell: 拒绝含换行符的命令串");
+    /* 仅限全静态载荷（§3 纪律）；-Command 是字符串入口，动态值禁止走此路 */
+    char *full = str_fmt(PS_UTF8_PREFIX "%s", cmd);
+    const char *argv[6];
+    argv[0] = "powershell.exe";
+    argv[1] = "-NoProfile";
+    argv[2] = "-NonInteractive";
+    argv[3] = "-Command";
+    argv[4] = full;
+    argv[5] = NULL;
+    EngResult r = eng_shell_argv(argv);
+    free(full);
+    return r;
+}
+
+/* ---- 文件原语（C stdio 实现，与 posix.c 同语义） ---- */
+int eng_read(const char *path, char **buf, size_t *len)
+{
+    /* D4-P2-32：不可用路径（非 ASCII / 超 MAX_PATH）直接拒绝 */
+    if (!win_path_usable(path)) return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    struct sbuf sb;
+    sb_init(&sb);
+    char chunk[8192];
+    size_t rd;
+    int bad = 0;
+    while ((rd = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        /* 资源上限：与 posix.c 同口径（M6）。 */
+        if (sb.len + rd > CCS_ENG_MAX_READ_BYTES) { bad = 1; break; }
+        sb_addn(&sb, chunk, rd);
+    }
+    if (ferror(f)) bad = 1;
+    fclose(f);
+    if (bad) { sb_free(&sb); return -1; }
+    if (!sb.buf) { sb.buf = xstrdup(""); sb.cap = 1; }
+    *buf = sb.buf;
+    if (len) *len = sb.len;
+    return 0;
+}
+
+int eng_write(const char *path, const char *buf, size_t len)
+{
+    /* D4-S8（Windows best-effort）：重解析点（符号链接/junction）拒绝
+     * 跟随写；只读目标明确失败（与 posix.c 的无写位语义对齐）。残余：
+     * 仍是 check-then-open（Windows 无 O_NOFOLLOW 等价物），检查与
+     * fopen 之间存在换链窗口；生产代码零调用点（仅自检调用）。 */
+    /* D4-P2-32：不可用路径（非 ASCII / 超 MAX_PATH）直接拒绝 */
+    if (!win_path_usable(path)) return -1;
+    DWORD attr = GetFileAttributesA(path);
+    if (attr != INVALID_FILE_ATTRIBUTES) {
+        if (attr & FILE_ATTRIBUTE_REPARSE_POINT) return -1;
+        if (attr & FILE_ATTRIBUTE_READONLY) return -1;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int bad = 0;
+    if (len > 0 && fwrite(buf, 1, len, f) != len) bad = 1;
+    if (fclose(f) != 0) bad = 1;
+    return bad ? -1 : 0;
+}
+
+int eng_realpath(const char *p, char *out, size_t n)
+{
+    /* D4-P2-30/D4-P2-32：GetFinalPathNameByHandleA 真实解析重解析点
+     * （符号链接/联接 junction），不再是纯词法规范化；句柄打开失败
+     * 回落 GetFullPathNameA（词法，行为与修前一致）。返回路径去
+     * "\\?\" 前缀（调用方比较路径时不希望带前缀）。不可用路径
+     * （非 ASCII / 超 MAX_PATH）直接 -1。未在真机验证。 */
+    HANDLE h;
+    DWORD need;
+    if (!win_path_usable(p) || !out || n == 0) return -1;
+    h = CreateFileA(p, 0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        need = GetFinalPathNameByHandleA(h, out, (DWORD)n, FILE_NAME_NORMALIZED);
+        CloseHandle(h);
+        if (need != 0 && need < (DWORD)n) {
+            if (strncmp(out, "\\\\?\\", 4) == 0) {
+                size_t rest = strlen(out + 4);
+                memmove(out, out + 4, rest + 1);
+            }
+            return 0;
+        }
+        /* 句柄解析失败：回落词法规范化 */
+    }
+    need = GetFullPathNameA(p, (DWORD)n, out, NULL);
+    if (need == 0 || need >= (DWORD)n) return -1;
+    return 0;
+}
+
+int eng_exists(const char *path)
+{
+    if (!path) return 0;
+    /* D4-P2-32：不可用路径报“不存在”（ANSI mangling 可能把路径
+     * 指向另一个文件，报存在是更坏的假阳性）。 */
+    if (!win_path_usable(path)) return 0;
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+int eng_is_regular_file(const char *path)
+{
+    if (!path || !win_path_usable(path)) return 0;
+    DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+int eng_is_executable_file(const char *path)
+{
+    /* Windows 无 X 位语义：普通文件即视为可执行体候选（扩展名由调用方语境决定）。 */
+    return eng_is_regular_file(path);
+}
+
+int eng_is_directory(const char *path)
+{
+    if (!path || !win_path_usable(path)) return 0;
+    DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+int eng_lexists(const char *path)
+{
+    return eng_exists(path); /* Windows 无 lstat 等价物，属性存在即算 */
+}
+
+static int cmp_str(const void *a, const void *b)
+{
+    const char *const *sa = a, *const *sb = b;
+    return strcmp(*sa, *sb);
+}
+
+int eng_listdir(const char *path, char ***names, size_t *n)
+{
+    /* D4-P2-32：不可用路径直接拒绝。D4-P2-34：FindFirstFileA 把路径
+     * 中的 [ ] 当通配符字符类解析（含 [ ] * ? 的目录名会被误展开），
+     * 且无转义机制，诚实拒绝（-1），不静默枚举错误集合。 */
+    if (!win_path_usable(path)) return -1;
+    if (strpbrk(path, "*?[]")) return -1;
+    size_t plen = strlen(path);
+    int has_sep = plen > 0 && (path[plen - 1] == '\\' || path[plen - 1] == '/');
+    char *pattern = str_fmt("%s%s*", path, has_sep ? "" : "\\");
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    free(pattern);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    struct strvec sv = {0};
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0)
+            continue;
+        sv_push_dup(&sv, fd.cFileName);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    if (sv.n > 1) qsort(sv.v, sv.n, sizeof(char *), cmp_str);
+    /* 空目录也返回非 NULL 数组：调用方常直接 qsort(names, n)，NULL 基址
+     * 会触发 UBSan nonnull 检查（与 POSIX 侧同款加固）。 */
+    if (!sv.v) sv.v = xmalloc(sizeof(char *));
+    *names = sv.v;
+    *n = sv.n;
+    return 0;
+}
+
+void eng_listdir_free(char **names, size_t n)
+{
+    if (!names) return;
+    for (size_t i = 0; i < n; i++) free(names[i]);
+    free(names);
+}
+
+void eng_set_argv0(const char *a0)
+{
+    (void)a0; /* Windows eng_self_dir 走 GetModuleFileNameA，无需 argv[0]+PATH 回退 */
+}
+
+int eng_self_dir(char *out, size_t n)
+{
+    char tmp[MAX_PATH];
+    DWORD got = GetModuleFileNameA(NULL, tmp, (DWORD)sizeof(tmp));
+    if (got == 0 || got >= (DWORD)sizeof(tmp)) return -1;
+    char *slash = strrchr(tmp, '\\');
+    char *slash2 = strrchr(tmp, '/');
+    if (slash2 && (!slash || slash2 > slash)) slash = slash2;
+    if (!slash) return -1;
+    *slash = '\0';
+    if (strlen(tmp) + 1 > n) return -1;
+    strcpy(out, tmp);
+    return 0;
+}
+
+/* ---- 平台探测 ---- */
+static struct eng_platform g_platform;
+static int g_probed = 0;
+
+void eng_probe_refresh(void) { g_probed = 0; }
+
+#ifdef CCS_SELFTEST_BUILD
+/* 仅测试构建可见的平台注入点（见 engine.h 注释；与 posix.c 同口径）。
+ * Windows 构建此前缺这组定义，platform 自检组调用即链接失败；
+ * deep9 P1-18 补齐（svc 注入供 fake systemctl 桩组使用）。 */
+static int g_probe_override_os = -1;
+static int g_probe_override_win_noeng = 0;
+static int g_probe_override_svc = -1;
+void eng_probe_inject_os(OsKind os) { g_probe_override_os = (int)os; g_probe_override_win_noeng = 0; g_probed = 0; }
+void eng_probe_inject_windows_host_no_engine(void) { g_probe_override_os = (int)OS_OTHER; g_probe_override_win_noeng = 1; g_probed = 0; }
+void eng_probe_inject_svc(ServiceMgrKind svc) { g_probe_override_svc = (int)svc; g_probed = 0; }
+void eng_probe_inject_clear(void) { g_probe_override_os = -1; g_probe_override_win_noeng = 0; g_probe_override_svc = -1; g_probed = 0; }
+#endif
+
+const struct eng_platform *eng_probe(void)
+{
+#ifdef CCS_SELFTEST_BUILD
+    if (g_probe_override_os >= 0) {
+        memset(&g_platform, 0, sizeof(g_platform));
+        g_platform.os = (OsKind)g_probe_override_os;
+        g_platform.host_windows_no_engine = g_probe_override_win_noeng;
+        snprintf(g_platform.shell, sizeof(g_platform.shell), "powershell.exe");
+        g_platform.pkg = PKG_NONE;
+        g_platform.fw = FW_NONE;
+        g_platform.svc = g_probe_override_svc >= 0
+                             ? (ServiceMgrKind)g_probe_override_svc : SVC_NONE;
+        g_probed = 1;
+        return &g_platform;
+    }
+#endif
+    if (g_probed) return &g_platform;
+    memset(&g_platform, 0, sizeof(g_platform));
+    g_platform.os = OS_WINDOWS;
+    /* distro/version 在 Windows 无对应语义，留空；
+     * pkg 无统一包管理器（见 eng_pkg_install），fw/svc 恒 NONE：
+     * 防火墙由 vendor 直调 netsh（§5），服务经 eng_service 的
+     * sc.exe/Set-Service 语义实现而不依赖 SVC_* 探测分派——
+     * SVC_NONE 在此表示「无 posix 式服务管理器」，eng_service 的
+     * Windows 实现不以 svc 字段为前置条件，与 posix.c 语义自洽。 */
+    g_platform.pkg = PKG_NONE;
+    g_platform.fw = FW_NONE;
+    g_platform.svc = SVC_NONE;
+#ifdef CCS_SELFTEST_BUILD
+    if (g_probe_override_svc >= 0)
+        g_platform.svc = (ServiceMgrKind)g_probe_override_svc;
+#endif
+    snprintf(g_platform.shell, sizeof(g_platform.shell), "powershell.exe");
+    g_probed = 1;
+    return &g_platform;
+}
+
+const char *eng_os_name(OsKind os)
+{
+    switch (os) {
+    case OS_LINUX: return "Linux";
+    case OS_WINDOWS: return "Windows";
+    case OS_FREEBSD: return "FreeBSD";
+    case OS_OPENBSD: return "OpenBSD";
+    case OS_NETBSD: return "NetBSD";
+    default: return "Other";
+    }
+}
+
+/* P0-4：Windows 构建恒为支持平台（eng_probe 恒返 OS_WINDOWS）。 */
+int eng_platform_supported(void)
+{
+    return eng_probe()->os != OS_OTHER;
+}
+
+/* A5（deep8）：_WIN32 原生构建含 Windows 引擎；见 engine.h。 */
+int eng_has_windows_engine(void)
+{
+    return 1;
+}
+
+/* ---- 服务语义（sc.exe 查询/停止 + Set-Service 禁用） ---- */
+static void fill_diag(EngResult *diag, EngResult *r)
+{
+    if (!diag) { eng_result_free(r); return; }
+    diag->rc = r->rc;
+    diag->out = r->out;
+    diag->err = r->err;
+    r->out = r->err = NULL;
+}
+
+/* 在输出中找 sc.exe 错误码（如 1060=服务未安装，1062=服务未启动） */
+static int sc_output_has(const EngResult *r, const char *needle)
+{
+    return (r->out && strstr(r->out, needle)) ||
+           (r->err && strstr(r->err, needle));
+}
+
+/* 禁用服务：Set-Service 是 PowerShell 语义且含动态值（服务名），
+ * 按 §5 定死规则走 -EncodedCommand：脚本内服务名以单引号包裹并
+ * 把单引号加倍转义（PowerShell 单引号字符串规则），整体再经
+ * UTF-16LE+base64 编码，命令行上不出现任何未转义的动态值。 */
+/* Set-Service -StartupType <type>（PowerShell 编码命令，避免 shell 注入）。
+ * DISABLE 与 ENABLE/UNMASK 共用：type 为 "Disabled" / "Automatic"。 */
+static EngResult svc_startup_type(const char *unit, const char *type)
+{
+    struct sbuf esc;
+    sb_init(&esc);
+    for (const char *p = unit; *p; p++) {
+        if (*p == '\'') sb_add(&esc, "''");
+        else sb_addn(&esc, p, 1);
+    }
+    char *script = str_fmt("Set-Service -Name '%s' -StartupType %s",
+                           esc.buf ? esc.buf : "", type);
+    sb_free(&esc);
+    char *enc = win_ps_encoded_command(script);
+    free(script);
+    if (!enc) return result_error("win_ps_encoded_command: out of memory");
+    const char *argv[6];
+    argv[0] = "powershell.exe";
+    argv[1] = "-NoProfile";
+    argv[2] = "-NonInteractive";
+    argv[3] = "-EncodedCommand";
+    argv[4] = enc;
+    argv[5] = NULL;
+    EngResult r = eng_shell_argv(argv);
+    free(enc);
+    return r;
+}
+
+static EngResult svc_disable(const char *unit)
+{
+    return svc_startup_type(unit, "Disabled");
+}
+
+static EngResult svc_sc(const char *verb, const char *unit)
+{
+    const char *argv[4];
+    argv[0] = "sc.exe";
+    argv[1] = verb;
+    argv[2] = unit;
+    argv[3] = NULL;
+    return eng_shell_argv(argv);
+}
+
+int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
+{
+    if (diag) { diag->rc = 0; diag->out = NULL; diag->err = NULL; }
+    if (!unit || !*unit) {
+        EngResult e = result_error("eng_service: empty unit");
+        fill_diag(diag, &e);
+        return -1;
+    }
+    switch (op) {
+    case ENGSVC_IS_ACTIVE: {
+        EngResult r = svc_sc("query", unit);
+        if (r.rc < 0) { fill_diag(diag, &r); return -1; }
+        if (r.rc == 0 && r.out && strstr(r.out, "RUNNING")) {
+            eng_result_free(&r);
+            return 0;
+        }
+        if (r.rc == 0 || sc_output_has(&r, "1060")) {
+            /* 已停止，或服务根本不存在（不可能处于运行状态）→ "假" */
+            eng_result_free(&r);
+            return 1;
+        }
+        fill_diag(diag, &r);
+        return -1;
+    }
+    case ENGSVC_IS_ENABLED: {
+        EngResult r = svc_sc("qc", unit);
+        if (r.rc < 0) { fill_diag(diag, &r); return -1; }
+        if (r.rc != 0) {
+            int missing = sc_output_has(&r, "1060");
+            eng_result_free(&r);
+            return missing ? 1 : -1;
+        }
+        /* sc qc 输出形如 "START_TYPE         : 2   AUTO_START"：
+         * 0 BOOT / 1 SYSTEM / 2 AUTO 视为已启用，3 DEMAND / 4 DISABLED 为未启用 */
+        const char *hit = r.out ? strstr(r.out, "START_TYPE") : NULL;
+        if (!hit) { fill_diag(diag, &r); return -1; }
+        const char *colon = strchr(hit, ':');
+        long st = colon ? strtol(colon + 1, NULL, 10) : -1;
+        eng_result_free(&r);
+        if (st == 0 || st == 1 || st == 2) return 0;
+        if (st == 3 || st == 4) return 1;
+        return -1;
+    }
+    case ENGSVC_STOP: {
+        EngResult r = svc_sc("stop", unit);
+        if (r.rc == 0 || sc_output_has(&r, "1062")) {
+            /* 1062=服务尚未启动：已停止即目标状态达成（幂等） */
+            eng_result_free(&r);
+            return 0;
+        }
+        fill_diag(diag, &r);
+        return -1;
+    }
+    case ENGSVC_DISABLE: {
+        EngResult r = svc_disable(unit);
+        if (r.rc == 0) { eng_result_free(&r); return 0; }
+        fill_diag(diag, &r);
+        return -1;
+    }
+    case ENGSVC_MASK: {
+        /* 定死语义（M2）：Windows 无 mask 概念（无「禁用且不可被依赖
+         * 拉起」的等价开关），MASK 降级映射为「禁用 + 停止」，并在
+         * diag 中注明降级——注意此处成功时也填 diag（err 为说明文本），
+         * 与 posix.c「成功置空」的约定不同，调用方以返回值为准判成败。 */
+        EngResult r = svc_disable(unit);
+        if (r.rc != 0) { fill_diag(diag, &r); return -1; }
+        eng_result_free(&r);
+        r = svc_sc("stop", unit);
+        if (r.rc != 0 && !sc_output_has(&r, "1062")) {
+            fill_diag(diag, &r);
+            return -1;
+        }
+        eng_result_free(&r);
+        if (diag) {
+            diag->rc = 0;
+            diag->out = NULL;
+            diag->err = xstrdup("ENGSVC_MASK: Windows 无 mask 语义，"
+                                "已降级为禁用+停止（Set-Service Disabled + sc stop）");
+        }
+        return 0;
+    }
+    case ENGSVC_RELOAD: {
+        /* Windows 无 reload 概念：降级为 sc stop + sc start，并在 diag 注明。
+         * stop 的 1062（尚未启动）可容忍，随后直接 start。 */
+        EngResult r = svc_sc("stop", unit);
+        if (r.rc != 0 && !sc_output_has(&r, "1062")) {
+            fill_diag(diag, &r);
+            return -1;
+        }
+        eng_result_free(&r);
+        r = svc_sc("start", unit);
+        if (r.rc != 0) { fill_diag(diag, &r); return -1; }
+        eng_result_free(&r);
+        if (diag) {
+            diag->rc = 0;
+            diag->out = NULL;
+            diag->err = xstrdup("ENGSVC_RELOAD: Windows 无 reload 语义，已降级为 sc stop + sc start");
+        }
+        return 0;
+    }
+    case ENGSVC_KILL: {
+        /* Windows 服务无 cgroup 范围 kill 语义：降级为 sc stop
+         * （强制终止服务进程会丢未保存状态且可能触发恢复策略）。
+         * D4-P2-34：成功时同样在 diag 注明降级（与 MASK/RELOAD 同口径，
+         * dry-run 明细另见 txn.c action_desc 的 Windows 降级标注）。 */
+        EngResult r = svc_sc("stop", unit);
+        if (r.rc == 0 || sc_output_has(&r, "1062")) {
+            eng_result_free(&r);
+            if (diag) {
+                diag->rc = 0;
+                diag->out = NULL;
+                diag->err = xstrdup("ENGSVC_KILL: Windows 无服务进程 kill 语义，"
+                                    "已降级为 sc stop（未强制终止进程）");
+            }
+            return 0;
+        }
+        fill_diag(diag, &r);
+        return -1;
+    }
+    case ENGSVC_START: { /* 仅供失败后逆向恢复服务状态 */
+        EngResult r = svc_sc("start", unit);
+        if (r.rc == 0 || sc_output_has(&r, "1056")) {
+            /* 1056=服务已在运行：已运行即目标状态达成（幂等） */
+            eng_result_free(&r);
+            return 0;
+        }
+        fill_diag(diag, &r);
+        return -1;
+    }
+    case ENGSVC_ENABLE: /* 仅供失败后逆向恢复服务状态 */
+    case ENGSVC_UNMASK: { /* 仅供失败后逆向恢复服务状态：MASK 降级为禁用+停止，
+                             * 其逆向 UNMASK 对应降级为启用（不拉起服务）。 */
+        EngResult r = svc_startup_type(unit, "Automatic");
+        if (r.rc != 0) { fill_diag(diag, &r); return -1; }
+        eng_result_free(&r);
+        if (diag) {
+            diag->rc = 0;
+            diag->out = NULL;
+            diag->err = xstrdup(op == ENGSVC_UNMASK
+                ? "ENGSVC_UNMASK: Windows 无 mask 语义，已按启用（Automatic）执行（未拉起服务；原始启动类型未记录）"
+                : "ENGSVC_ENABLE: 已按 Automatic 恢复（原始启动类型未记录，可能是 Manual）");
+        }
+        return 0;
+    }
+    default: {
+        EngResult e = result_error("eng_service: unknown op");
+        fill_diag(diag, &e);
+        return -1;
+    }
+    }
+}
+
+/* ---- 防火墙语义：Windows 不走本函数（设计 §5 定死） ----
+ * Windows 防火墙无平台分叉需求，vendor 直调 netsh advfirewall 的
+ * argv（见 vendor/windows/checks.c 的 win_firewall_profiles）；
+ * 本函数按 eng_probe 分派在 Windows 下恒无意义，恒返回负值。 */
+int eng_fw_rule(EngFwOp op, const char *rule)
+{
+    (void)op;
+    (void)rule;
+    return -1;
+}
+
+/* ---- 包安装：Windows 无统一包管理器路径，M2 不实现 ----
+ * winget/Chocolatey 均非系统必备组件，探测与分派留待后续批次；
+ * PKG_INSTALL 动词在 Windows 上会得到本函数的负值并按 RUN_REQ
+ * 语义中止本项（不盲目执行），与 FAIL-with-reason 纪律一致。 */
+int eng_pkg_install(const char *const *pkgs, int npkgs)
+{
+    (void)pkgs;
+    (void)npkgs;
+    return -1;
+}
+
+#else /* !_WIN32 */
+
+/* 非 Windows 构建：本文件为空 TU（不定义任何 eng_* 符号，
+ * engine 实现由 posix.c 提供）。保留一条 typedef 避免空 TU 警告。 */
+typedef int ccs_windows_engine_disabled_tu;
+
+#endif /* _WIN32 */

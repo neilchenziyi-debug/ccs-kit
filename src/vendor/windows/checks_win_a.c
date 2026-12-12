@@ -1,0 +1,1787 @@
+/* checks_win_a.c — Windows 宽度批 A 检查 8 项（v3 M4-A，设计 §3.7）。
+ *
+ *   win_forensics_files        取证入口/证据文件定位（Forensics Questions / base / audit-only / 只读）
+ *   win_media_files            违规媒体文件清点（Policy violations: files / base / cp-core）
+ *   win_group_membership       特权组成员基线（User Policy / base / cp-core）
+ *   win_account_password_state 账户密码状态（Password Policy / base / cp-core）
+ *   win_required_services      场景必需服务正向验证（Insecure services / base / cp-core）
+ *   win_startup_folder         Startup folder 持久化清点（Malware / base / cp-core）
+ *   win_screen_lock            屏幕保护锁屏策略（Login Policy / base / cp-core）
+ *   win_optional_features      可选功能基线（Insecure services / base / cp-core）
+ *
+ * 通则（与 vendor/windows/checks.c、checks_server.c 对齐）：
+ * - 本文件绝不 include windows.h，只用 engine/config/txn/facts 接口，
+ *   因此可在 Linux 上做语法检查；Windows 真机运行验证未做（M7 验收）。
+ * - scan 只读：优先 eng_shell_argv 直传原生 exe（reg.exe / sc.exe /
+ *   net.exe / dism.exe），PowerShell 只走 -EncodedCommand 静态脚本
+ *   （动态值不进 -Command 字符串；用户名等动态值进脚本前经单引号转义，
+ *   且脚本以 -EncodedCommand 编码传输）；fix 只向 txn 排队动作，
+ *   destructive 动作一律走 txn/确认/隔离，绝不直接删除任何东西。
+ * - 事实：本批 8 项不消费 windows.* 事实键（语义全部由直探决定），
+ *   故不调用 facts_collect；需要事实的检查仍须走
+ *   facts_collect_cached()（M3S-B），不得每项各调一次 facts_collect。
+ * - 非 Windows 宿主：各 scan 首行即 F_UNSUPPORTED，各 fix 返回 2，
+ *   不伪造 PASS/FAIL（Linux 宿主上不尝试执行任何 Windows 工具）。
+ * - PowerShell 输出考虑非英文系统：枚举一律按 SID/枚举名等语言无关
+ *   标识取值（组按 SID、功能 State 为 .NET 枚举名、布尔为 True/False，
+ *   均为文化无关）；脚本首行统一置 $OutputEncoding 与
+ *   [Console]::OutputEncoding 为 UTF-8，缓解重定向后控制台编码导致
+ *   的非 ASCII 路径/用户名乱码；另加 -ExecutionPolicy Bypass，
+ *   避免受限执行策略拦截 -EncodedCommand 载荷（组策略强制签名时仍
+ *   会失败，届时探测失败按 WARN/F_UNSUPPORTED 诚实降级，需 M7 真机
+ *   在非英文系统上复核）。reg.exe / net accounts 类英文标签解析
+ *   的本地化限制与 checks.c 相同。
+ * - 场景基线缺失时一律 INFO/TIP、不误判 FAIL（仿照
+ *   scenario_baseline / win_server_role_baseline）：期望清单一律
+ *   EV（checks.<id>.expected_values.<key>）优先、其次 [scenario]
+ *   同名键；[scenario] 键只按逗号切分（成员名/功能名可含空格，
+ *   不用 cfg_get_list 的空白切分）。
+ * - 8 项全部 BASE（check_difficulty.c 无需登记，缺省即 BASE），
+ *   无 deep 项。
+ *
+ * 本文件消费的配置/期望值：
+ *   EV win_media_files.allowed_paths（场景白名单路径子串，空=未声明）
+ *   EV win_group_membership.expected_remote_desktop_users /
+ *     .expected_backup_operators / .expected_power_users（空=未声明）
+ *   EV win_account_password_state.max_password_age_days（缺省 365，
+ *     其次 [windows.password] pass_max_age_days）
+ *   EV win_required_services.required_services（空=未声明）
+ *   EV win_screen_lock.max_timeout_seconds（缺省 900，
+ *     其次 [windows.screenlock] max_timeout_seconds）
+ *   EV win_optional_features.required_features / .prohibited_features
+ *     （空=未声明）
+ *   [windows.media]  allowlist（路径子串白名单）、extensions（后缀覆盖）
+ *   [windows.accounts] never_expire_allowlist（永不过期豁免账户）
+ *   [windows.groups] manage_membership（bool，缺省 0：组员增删确认门）
+ *   [windows.persistence] startup_allowlist（启动项白名单）、
+ *     quarantine_startup（bool，缺省 0：启动项隔离确认门）
+ *   [windows.features] disable_features（bool，缺省 0：功能禁用确认门）
+ *   [core] destructive（bool，组员增删/功能禁用的动作级 gate，
+ *     与 win_guest_admin_accounts 的移除门同语义）
+ */
+#include "checks_win_a.h"
+#include "../../config.h"
+#include "../../core/facts.h"
+#include "../../core/profile.h"
+#include "../../core/txn.h"
+#include "../../engine/engine.h"
+#include "../../engine/winutil.h"
+#include "../../util.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+/* ---------- 通用辅助（与 vendor/windows/checks.c、checks_server.c 同口径的小副本） ---------- */
+
+static char **split_lines(const char *content, int *n_out)
+{
+    struct strvec sv = {0};
+    const char *p = content;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        if (!nl) { sv_push_dup(&sv, p); break; }
+        size_t len = (size_t)(nl - p);
+        while (len > 0 && p[len - 1] == '\r') len--;
+        sv_push(&sv, xstrndup(p, len));
+        p = nl + 1;
+    }
+    *n_out = (int)sv.n;
+    return sv.v;
+}
+
+static void free_lines(char **v, int n)
+{
+    for (int i = 0; i < n; i++) free(v[i]);
+    free(v);
+}
+
+static const char *find_ci(const char *hay, const char *needle)
+{
+    if (!hay || !needle || !*needle) return NULL;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == nl) return p;
+    }
+    return NULL;
+}
+
+/* 逗号分隔的清单：拆成 trim 后的 token（空 token 跳过；条目本身可含空格）。 */
+static void csv_tokens(const char *csv, struct strvec *out)
+{
+    if (!csv) return;
+    const char *p = csv;
+    while (*p) {
+        while (*p == ',') p++;
+        if (!*p) break;
+        const char *e = strchr(p, ',');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+        while (len > 0 && (*p == ' ' || *p == '\t')) { p++; len--; }
+        if (len > 0) sv_push(out, xstrndup(p, len));
+        p = e ? e + 1 : p + len;
+    }
+}
+
+/* 逗号清单是否含某项（大小写不敏感，精确匹配）。 */
+static int csv_has(const char *csv, const char *name)
+{
+    if (!csv || !name) return 0;
+    struct strvec tv = {0};
+    csv_tokens(csv, &tv);
+    int found = 0;
+    for (size_t i = 0; i < tv.n; i++)
+        if (strcasecmp(tv.v[i], name) == 0) found = 1;
+    sv_free(&tv);
+    return found;
+}
+
+static int cfg_list_has(char **list, int n, const char *s)
+{
+    for (int i = 0; i < n; i++) if (strcasecmp(list[i], s) == 0) return 1;
+    return 0;
+}
+
+/* 白名单子串匹配（路径/名含任一白名单子串即豁免，大小写不敏感）。 */
+static int allowlist_has_substr(char **list, int n, const char *s)
+{
+    for (int i = 0; i < n; i++)
+        if (list[i][0] && find_ci(s, list[i])) return 1;
+    return 0;
+}
+
+static EngResult run_av(const char *const *argv)
+{
+    return eng_shell_argv((const char **)argv);
+}
+
+/* 运行静态 PowerShell 脚本（-EncodedCommand + -ExecutionPolicy Bypass，
+ * 无 profile；动态值不得直接拼进 script，须先经 ps_sq_escape 转义）。 */
+static EngResult run_ps_static(const char *script)
+{
+    char *enc = win_ps_encoded_command(script);
+    if (!enc) {
+        EngResult r;
+        r.rc = -1; r.out = xstrdup(""); r.err = xstrdup("encoded command failed");
+        return r;
+    }
+    const char *av[8];
+    av[0] = "powershell.exe";
+    av[1] = "-NoProfile";
+    av[2] = "-NonInteractive";
+    av[3] = "-ExecutionPolicy";
+    av[4] = "Bypass";
+    av[5] = "-EncodedCommand";
+    av[6] = enc;
+    av[7] = NULL;
+    EngResult r = eng_shell_argv(av);
+    free(enc);
+    return r;
+}
+
+/* ---- fix 排队辅助（txn_queue_run_steps 深拷贝 argv，排队后可释放） ---- */
+static void q_argv(struct txn *t, const char *const *argv, int required, int onfail)
+{
+    struct txn_step st;
+    memset(&st, 0, sizeof(st));
+    st.argv = (const char **)argv;
+    st.onfail = (unsigned char)onfail;
+    txn_queue_run_steps(t, &st, 1, required);
+}
+
+static void q_ps(struct txn *t, const char *script, int required)
+{
+    char *enc = win_ps_encoded_command(script);
+    if (!enc) return;
+    const char *av[8];
+    av[0] = "powershell.exe";
+    av[1] = "-NoProfile";
+    av[2] = "-NonInteractive";
+    av[3] = "-ExecutionPolicy";
+    av[4] = "Bypass";
+    av[5] = "-EncodedCommand";
+    av[6] = enc;
+    av[7] = NULL;
+    q_argv(t, av, required, ONFAIL_ABORT);
+    free(enc);
+}
+
+/* 排队 reg.exe add 写 DWORD（键/值名/数据均为独立 argv 元素） */
+static void q_reg_dword(struct txn *t, const char *key, const char *name, long data)
+{
+    char *dstr = str_fmt("%ld", data);
+    const char *av[11];
+    av[0] = "reg.exe"; av[1] = "add"; av[2] = key; av[3] = "/v"; av[4] = name;
+    av[5] = "/t"; av[6] = "REG_DWORD"; av[7] = "/d"; av[8] = dstr;
+    av[9] = "/f"; av[10] = NULL;
+    q_argv(t, av, 1, ONFAIL_ABORT);
+    free(dstr);
+}
+
+/* 排队 reg.exe add 写 REG_SZ（屏幕保护类值是 REG_SZ，非 DWORD） */
+static void q_reg_sz(struct txn *t, const char *key, const char *name, const char *data)
+{
+    const char *av[11];
+    av[0] = "reg.exe"; av[1] = "add"; av[2] = key; av[3] = "/v"; av[4] = name;
+    av[5] = "/t"; av[6] = "REG_SZ"; av[7] = "/d"; av[8] = data;
+    av[9] = "/f"; av[10] = NULL;
+    q_argv(t, av, 1, ONFAIL_ABORT);
+}
+
+/* PowerShell 单引号字符串转义（' → ''），返回 malloc'd */
+static char *ps_sq_escape(const char *s)
+{
+    struct sbuf sb;
+    sb_init(&sb);
+    for (const char *p = s; *p; p++) {
+        if (*p == '\'') sb_add(&sb, "''");
+        else sb_addn(&sb, p, 1);
+    }
+    return sb.buf ? sb.buf : xstrdup("");
+}
+
+/* ---- scan 探测辅助 ---- */
+/* 非 Windows 宿主诚实降级：本批各 scan 首行调用，fix 首行返回 2。 */
+static int win_a_is_windows(void)
+{
+    return eng_probe()->os == OS_WINDOWS;
+}
+
+static void win_a_unsupported(struct findings *out, const char *what)
+{
+    findings_add(out, F_UNSUPPORTED,
+                 "非 Windows 宿主（%s 只在 Windows 上采集），本项不适用", what);
+}
+
+/* reg query 单值：解析 "名 / 类型 / 数据"。成功返回 0 并填 type/data。 */
+static int reg_query_value(const char *key, const char *name,
+                           char *type_out, size_t tsz,
+                           char *data_out, size_t dsz)
+{
+    const char *av[7];
+    av[0] = "reg.exe"; av[1] = "query"; av[2] = key; av[3] = "/v";
+    av[4] = name; av[5] = NULL;
+    EngResult r = run_av(av);
+    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    int n = 0, found = -1;
+    char **lines = split_lines(r.out, &n);
+    for (int i = 0; i < n && found != 0; i++) {
+        const char *p = lines[i];
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) continue;
+        char t0[256], t1[64];
+        const char *q = p;
+        size_t tl = 0;
+        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t0) - 1) t0[tl++] = *q++;
+        t0[tl] = '\0';
+        while (*q == ' ' || *q == '\t') q++;
+        tl = 0;
+        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t1) - 1) t1[tl++] = *q++;
+        t1[tl] = '\0';
+        while (*q == ' ' || *q == '\t') q++;
+        if (strcasecmp(t0, name) != 0 || t1[0] == '\0') continue;
+        if (type_out) snprintf(type_out, tsz, "%s", t1);
+        if (data_out) snprintf(data_out, dsz, "%s", q);
+        found = 0;
+    }
+    free_lines(lines, n);
+    eng_result_free(&r);
+    return found;
+}
+
+static int reg_query_dword(const char *key, const char *name, long *out)
+{
+    char type[64], data[256];
+    if (reg_query_value(key, name, type, sizeof(type), data, sizeof(data)) != 0)
+        return -1;
+    if (strcasecmp(type, "REG_DWORD") != 0) return -1;
+    char *end = NULL;
+    long v = strtol(data, &end, 0); /* reg 输出为 0x 十六进制 */
+    if (end == data) return -1;
+    *out = v;
+    return 0;
+}
+
+/* ---------- 纯文本解析器（无系统接触；供 scan 与自检共用） ---------- */
+
+int win_a_parse_kv_lines(const char *text, const char *key, char ***vals_out)
+{
+    if (vals_out) *vals_out = NULL;
+    if (!text || !key) return 0;
+    char pfx[64];
+    snprintf(pfx, sizeof(pfx), "%s=", key);
+    size_t plen = strlen(pfx);
+    struct strvec sv = {0};
+    int n = 0;
+    char **lines = split_lines(text, &n);
+    for (int i = 0; i < n; i++) {
+        char *t = trim(lines[i]);
+        if (strncasecmp(t, pfx, plen) != 0) continue;
+        const char *v = t + plen;
+        size_t len = strlen(v);
+        while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
+        if (len == 0) continue;
+        sv_push(&sv, xstrndup(v, len));
+    }
+    free_lines(lines, n);
+    int count = (int)sv.n;
+    if (vals_out) *vals_out = sv.v;
+    else sv_free(&sv);
+    return count;
+}
+
+int win_a_parse_group_members(const char *text, const char *group_sid,
+                              char ***members_out)
+{
+    if (members_out) *members_out = NULL;
+    if (!text || !group_sid) return -1;
+    struct strvec sv = {0};
+    int n = 0;
+    char **lines = split_lines(text, &n);
+    for (int i = 0; i < n; i++) {
+        char *t = trim(lines[i]);
+        if (strncasecmp(t, "GROUP=", 6) != 0) continue;
+        const char *bar = strchr(t + 6, '|');
+        if (!bar) continue;
+        size_t slen = (size_t)(bar - (t + 6));
+        if (slen != strlen(group_sid) ||
+            strncasecmp(t + 6, group_sid, slen) != 0)
+            continue;
+        const char *mem = bar + 1;
+        if (strncasecmp(mem, "MEMBER=", 7) != 0) continue;
+        const char *v = mem + 7;
+        size_t len = strlen(v);
+        while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
+        if (len == 0) continue;
+        sv_push(&sv, xstrndup(v, len));
+    }
+    free_lines(lines, n);
+    int count = (int)sv.n;
+    if (members_out) *members_out = sv.v;
+    else sv_free(&sv);
+    return count;
+}
+
+/* "K=V" 字段取值：seg 为 "A=1|B=2" 形式的行内段，key 不含 '='。 */
+static int field_value(const char *seg, const char *key, char *out, size_t sz)
+{
+    if (out && sz) out[0] = '\0';
+    if (!seg || !key) return -1;
+    size_t klen = strlen(key);
+    const char *p = seg;
+    while (*p) {
+        if (strncasecmp(p, key, klen) == 0 && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            const char *bar = strchr(v, '|');
+            size_t len = bar ? (size_t)(bar - v) : strlen(v);
+            while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
+            if (len >= sz) len = sz - 1;
+            if (out && sz) {
+                memcpy(out, v, len);
+                out[len] = '\0';
+            }
+            return 0;
+        }
+        const char *bar = strchr(p, '|');
+        if (!bar) break;
+        p = bar + 1;
+    }
+    return -1;
+}
+
+static int field_bool(const char *seg, const char *key)
+{
+    char buf[16];
+    if (field_value(seg, key, buf, sizeof(buf)) != 0) return -1;
+    if (strcasecmp(buf, "True") == 0) return 1;
+    if (strcasecmp(buf, "False") == 0) return 0;
+    return -1;
+}
+
+int win_a_parse_local_users(const char *text, struct win_a_user **users_out,
+                            int *n_out)
+{
+    if (users_out) *users_out = NULL;
+    if (n_out) *n_out = 0;
+    if (!text) return 0;
+    struct win_a_user *arr = NULL;
+    int n = 0, cap = 0;
+    int nl = 0;
+    char **lines = split_lines(text, &nl);
+    for (int i = 0; i < nl; i++) {
+        char *t = trim(lines[i]);
+        if (strncasecmp(t, "USER=", 5) != 0) continue;
+        const char *seg = t + 5;
+        /* 首字段即 USER= 本身的值：取 '|' 之前整段 */
+        char name[256];
+        {
+            const char *bar = strchr(seg, '|');
+            size_t len = bar ? (size_t)(bar - seg) : strlen(seg);
+            if (len >= sizeof(name)) len = sizeof(name) - 1;
+            memcpy(name, seg, len);
+            name[len] = '\0';
+        }
+        if (!name[0]) continue;
+        int en = field_bool(seg, "ENABLED");
+        int pr = field_bool(seg, "PASSREQ");
+        int pe = field_bool(seg, "PASSEXP");
+        int ne = field_bool(seg, "NEVEREXP");
+        char days[32];
+        long d = -1;
+        if (field_value(seg, "LASTSETDAYS", days, sizeof(days)) == 0) {
+            char *end = NULL;
+            long v = strtol(days, &end, 10);
+            if (end != days) d = v;
+        }
+        if (n == cap) {
+            cap = cap ? cap * 2 : 8;
+            arr = xrealloc(arr, (size_t)cap * sizeof(struct win_a_user));
+        }
+        arr[n].name = xstrdup(name);
+        arr[n].enabled = en < 0 ? 0 : en;
+        arr[n].password_required = pr < 0 ? 1 : pr;
+        arr[n].password_expires = pe < 0 ? 1 : pe;
+        arr[n].never_expires = ne < 0 ? 0 : ne;
+        arr[n].last_set_days = d;
+        n++;
+    }
+    free_lines(lines, nl);
+    if (users_out) *users_out = arr;
+    else win_a_free_users(arr, n);
+    if (n_out) *n_out = n;
+    return n;
+}
+
+void win_a_free_users(struct win_a_user *v, int n)
+{
+    if (!v) return;
+    for (int i = 0; i < n; i++) free(v[i].name);
+    free(v);
+}
+
+int win_a_parse_features(const char *text, struct win_a_feature **feats_out,
+                         int *n_out)
+{
+    if (feats_out) *feats_out = NULL;
+    if (n_out) *n_out = 0;
+    if (!text) return 0;
+    struct win_a_feature *arr = NULL;
+    int n = 0, cap = 0;
+    int nl = 0;
+    char **lines = split_lines(text, &nl);
+    for (int i = 0; i < nl; i++) {
+        char *t = trim(lines[i]);
+        if (strncasecmp(t, "FEATURE=", 8) != 0) continue;
+        const char *seg = t + 8;
+        /* 首字段即 FEATURE= 本身的值：取 '|' 之前整段 */
+        char name[256];
+        {
+            const char *bar = strchr(seg, '|');
+            size_t len = bar ? (size_t)(bar - seg) : strlen(seg);
+            if (len >= sizeof(name)) len = sizeof(name) - 1;
+            memcpy(name, seg, len);
+            name[len] = '\0';
+        }
+        if (!name[0]) continue;
+        char state[32];
+        int st = -1;
+        if (field_value(seg, "STATE", state, sizeof(state)) == 0) {
+            if (strcasecmp(state, "Enabled") == 0) st = 1;
+            else if (strcasecmp(state, "Disabled") == 0) st = 0;
+            else st = -1;
+        }
+        if (n == cap) {
+            cap = cap ? cap * 2 : 16;
+            arr = xrealloc(arr, (size_t)cap * sizeof(struct win_a_feature));
+        }
+        arr[n].name = xstrdup(name);
+        arr[n].state = st;
+        n++;
+    }
+    free_lines(lines, nl);
+    if (feats_out) *feats_out = arr;
+    else win_a_free_features(arr, n);
+    if (n_out) *n_out = n;
+    return n;
+}
+
+void win_a_free_features(struct win_a_feature *v, int n)
+{
+    if (!v) return;
+    for (int i = 0; i < n; i++) free(v[i].name);
+    free(v);
+}
+
+int win_a_parse_reg_dword(const char *text, const char *name, long *out)
+{
+    if (out) *out = 0;
+    if (!text || !name) return -1;
+    int n = 0, found = -1;
+    char **lines = split_lines(text, &n);
+    for (int i = 0; i < n && found != 0; i++) {
+        const char *p = lines[i];
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) continue;
+        char t0[256], t1[64];
+        const char *q = p;
+        size_t tl = 0;
+        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t0) - 1) t0[tl++] = *q++;
+        t0[tl] = '\0';
+        while (*q == ' ' || *q == '\t') q++;
+        tl = 0;
+        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t1) - 1) t1[tl++] = *q++;
+        t1[tl] = '\0';
+        while (*q == ' ' || *q == '\t') q++;
+        if (strcasecmp(t0, name) != 0) continue;
+        if (strcasecmp(t1, "REG_DWORD") != 0) continue;
+        char *end = NULL;
+        long v = strtol(q, &end, 0);
+        if (end == q) continue;
+        if (out) *out = v;
+        found = 0;
+    }
+    free_lines(lines, n);
+    return found;
+}
+
+/* ---------- 纯判定辅助（数据表驱动，无系统接触） ---------- */
+
+static const char *const WIN_A_MEDIA_EXTS[] = {
+    ".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".wma",
+    ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm",
+    ".mpg", ".mpeg", ".3gp",
+    ".torrent", ".iso",
+    NULL
+};
+
+int win_a_is_media_ext(const char *path)
+{
+    if (!path) return 0;
+    const char *dot = strrchr(path, '.');
+    if (!dot) return 0;
+    for (int i = 0; WIN_A_MEDIA_EXTS[i]; i++)
+        if (strcasecmp(dot, WIN_A_MEDIA_EXTS[i]) == 0) return 1;
+    return 0;
+}
+
+/* 默认禁用可选功能表（公开知识；启用即 FAIL，与场景声明无关）：
+ * Telnet 客户端、TFTP 客户端、SMB1 协议家族、PowerShell v2 引擎。 */
+static const char *const WIN_A_DENIED_FEATURES[] = {
+    "TelnetClient",
+    "TFTP",
+    "SMB1Protocol",
+    "SMB1Protocol-Client",
+    "SMB1Protocol-Server",
+    "MicrosoftWindowsPowerShellV2",
+    "MicrosoftWindowsPowerShellV2Root",
+    NULL
+};
+
+int win_a_feature_denied(const char *name)
+{
+    if (!name) return 0;
+    for (int i = 0; WIN_A_DENIED_FEATURES[i]; i++)
+        if (strcasecmp(name, WIN_A_DENIED_FEATURES[i]) == 0) return 1;
+    return 0;
+}
+
+/* IIS/FTP 观察表：启用且未声明为场景必需时 WARN，人工确认
+ *（IIS/FTP 可能是场景必需服务，不得直接判 FAIL）。 */
+static const char *const WIN_A_WATCH_FEATURES[] = {
+    "IIS-WebServerRole",
+    "IIS-WebServer",
+    "IIS-FTPServer",
+    "IIS-FTPSvc",
+    NULL
+};
+
+int win_a_feature_watch(const char *name)
+{
+    if (!name) return 0;
+    for (int i = 0; WIN_A_WATCH_FEATURES[i]; i++)
+        if (strcasecmp(name, WIN_A_WATCH_FEATURES[i]) == 0) return 1;
+    return 0;
+}
+
+struct win_a_group_sid_map {
+    const char *group;
+    const char *sid;
+};
+
+static const struct win_a_group_sid_map WIN_A_GROUP_SIDS[] = {
+    { "Remote Desktop Users", "S-1-5-32-555" },
+    { "Backup Operators",     "S-1-5-32-551" },
+    { "Power Users",          "S-1-5-32-547" },
+};
+
+const char *win_a_group_sid(const char *group)
+{
+    if (!group) return NULL;
+    for (size_t i = 0; i < sizeof(WIN_A_GROUP_SIDS) / sizeof(WIN_A_GROUP_SIDS[0]); i++)
+        if (strcasecmp(WIN_A_GROUP_SIDS[i].group, group) == 0)
+            return WIN_A_GROUP_SIDS[i].sid;
+    return NULL;
+}
+
+/* 场景期望清单：EV checks.<check_id>.expected_values.<key> 优先，
+ * 其次 [scenario] <key>。与 win_server_scenario_roles 不同：
+ * [scenario] 键只按逗号切分（成员名/功能名可含空格，不用
+ * cfg_get_list 的空白切分）。返回 malloc'd 逗号串（调用方释放），
+ * 未声明时返回 NULL。 */
+char *win_a_scenario_list(const char *check_id, const char *key)
+{
+    if (!check_id || !*check_id || !key || !*key) return NULL;
+    const char *ev = profile_expected_value(check_id, key);
+    if (ev && *ev) return xstrdup(ev);
+    const char *raw = cfg_get("scenario", key);
+    if (!raw || !*raw) return NULL;
+    struct strvec tv = {0};
+    csv_tokens(raw, &tv);
+    if (tv.n == 0) { sv_free(&tv); return NULL; }
+    struct sbuf sb;
+    sb_init(&sb);
+    for (size_t i = 0; i < tv.n; i++) {
+        if (i) sb_add(&sb, ",");
+        sb_add(&sb, tv.v[i]);
+    }
+    sv_free(&tv);
+    return sb.buf ? sb.buf : NULL;
+}
+
+/* 期望整数：EV checks.<check_id>.expected_values.<key> 优先，
+ * 其次 cfg_get_int(section, cfg_key, def)。EV 非数值时回落 cfg。 */
+static long win_a_expected_int(const char *check_id, const char *key,
+                               const char *section, const char *cfg_key,
+                               long def)
+{
+    const char *ev = profile_expected_value(check_id, key);
+    if (ev && *ev) {
+        char *end = NULL;
+        long v = strtol(ev, &end, 10);
+        if (end != ev && v > 0) return v;
+    }
+    return cfg_get_int(section, cfg_key, def);
+}
+
+/* 可疑持久化标记（与 vendor/windows/checks.c 的 WIN_SUSPICIOUS_MARKERS
+ * 同源；启动项路径/名命中任一即判可疑）。 */
+static const char *const WIN_A_SUSPICIOUS_MARKERS[] = {
+    "\\Temp\\", "AppData", "%TEMP%", "Users\\Public", "\\ProgramData\\",
+    "powershell", "-enc", "http://", "https://", "mshta", "bitsadmin",
+    "certutil -urlcache", "curl", "wget", "rundll32", "regsvr32 /s http",
+    "wscript", "cscript", NULL
+};
+
+static int content_suspicious_win_a(const char *s)
+{
+    if (!s) return 0;
+    for (int i = 0; WIN_A_SUSPICIOUS_MARKERS[i]; i++)
+        if (find_ci(s, WIN_A_SUSPICIOUS_MARKERS[i])) return 1;
+    return 0;
+}
+
+/* PowerShell 脚本公共首行：统一 UTF-8 输出编码，缓解非英文系统
+ * 重定向后控制台编码导致的非 ASCII 路径/用户名乱码。 */
+#define WIN_A_PS_PREAMBLE \
+    "$OutputEncoding=[System.Text.Encoding]::UTF8;" \
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+
+/* ================= 1. win_forensics_files 取证入口/证据文件定位 =================
+ * 设计 §3.7/§3.12：定位 README/Forensics/Scored Questions/可疑 pcap/
+ * 编码文本，修复前给证据保护提示。只读定位器：找到是好事（PASS 展示），
+ * 未找到只 WARN（入口位置因人而异，不误判 FAIL）；pcap 类抓包文件
+ * 单独 WARN 提醒备份。audit-only：fix 恒返回 2，绝不自动改答案。 */
+static int scan_win_forensics_files(struct findings *out)
+{
+    if (!win_a_is_windows()) {
+        win_a_unsupported(out, "取证文件枚举");
+        return 0;
+    }
+    EngResult r = run_ps_static(
+        WIN_A_PS_PREAMBLE
+        "$roots=@([Environment]::GetFolderPath('Desktop'),"
+        "[Environment]::GetFolderPath('MyDocuments'),"
+        "\"$env:USERPROFILE\\Downloads\",'C:\\Users\\Public\\Desktop','C:\\');"
+        "$pats=@('README*','*Forensics*','*Scored Questions*','*Scoring Report*',"
+        "'*.pcap','*.pcapng','*.evtx','*.b64','*.base64');"
+        "foreach($r in $roots){if(Test-Path $r){"
+        "Get-ChildItem -Path $r -File -ErrorAction SilentlyContinue|"
+        "Where-Object{$n=$_.Name;foreach($p in $pats){if($n -like $p){return $true}}return $false}|"
+        "ForEach-Object{'FOUND='+$_.FullName};"
+        "Get-ChildItem -Path $r -Directory -ErrorAction SilentlyContinue|"
+        "Where-Object{$_.Name -like '*Forensics*' -or $_.Name -like '*Scored Questions*'}|"
+        "ForEach-Object{'FOUND_DIR='+$_.FullName;"
+        "Get-ChildItem -Path $_.FullName -File -ErrorAction SilentlyContinue|"
+        "ForEach-Object{'FOUND='+$_.FullName}}"
+        "}}");
+    if (r.rc != 0 || !r.out) {
+        findings_add(out, F_UNSUPPORTED,
+                     "无法枚举取证入口文件（PowerShell 查询失败：执行策略、"
+                     "编码或权限问题），请人工确认桌面/文档中的 README 与 "
+                     "Forensics Questions 位置");
+        eng_result_free(&r);
+        return 0;
+    }
+    char **dirs = NULL;
+    int ndirs = win_a_parse_kv_lines(r.out, "FOUND_DIR", &dirs);
+    char **files = NULL;
+    int nfiles = win_a_parse_kv_lines(r.out, "FOUND", &files);
+    eng_result_free(&r);
+    for (int i = 0; i < ndirs; i++)
+        findings_add(out, F_PASS, "取证问题目录：%s", dirs[i]);
+    int shown = 0;
+    for (int i = 0; i < nfiles; i++) {
+        if (shown >= 20) break;
+        /* pcap 类抓包文件单独 WARN：取证线索，修复前备份，勿删 */
+        if (find_ci(files[i], ".pcap"))
+            findings_add(out, F_WARN,
+                         "可疑抓包文件（取证线索）：%s——修复前请先备份，勿删勿改",
+                         files[i]);
+        else
+            findings_add(out, F_PASS, "取证入口/证据文件：%s", files[i]);
+        shown++;
+    }
+    if (nfiles > shown)
+        findings_add(out, F_PASS, "…另有 %d 个取证入口文件未逐条展示", nfiles - shown);
+    if (ndirs == 0 && nfiles == 0)
+        findings_add(out, F_WARN,
+                     "未在桌面/文档/下载/公共桌面/C:\\ 根目录发现 README / "
+                     "Forensics / Scored Questions / pcap 类文件，请人工确认"
+                     "场景说明与取证入口位置（可能位于其他目录）");
+    else
+        findings_add(out, F_PASS,
+                     "TIP：修复前请先备份上述取证文件与答案底稿；本项只读，"
+                     "绝不自动修改答案文件（见设计 §3.12）");
+    for (int i = 0; i < ndirs; i++) free(dirs[i]);
+    free(dirs);
+    for (int i = 0; i < nfiles; i++) free(files[i]);
+    free(files);
+    return 0;
+}
+
+static int fix_win_forensics_files(struct txn *t)
+{
+    (void)t;
+    /* audit-only：取证定位器无自动修复语义，返回 2 人工研判 */
+    return 2;
+}
+
+/* ================= 2. win_media_files 违规媒体文件清点 =================
+ * 设计 §3.7：按后缀在用户目录/Desktop/Downloads/Public 等清点音视频/
+ * 游戏/种子，排除系统与场景白名单。默认隔离（quarantine），不直接删除；
+ * 位于取证目录（路径含 Forensics）的文件只列出、不隔离（取证优先，
+ * 隔离前人工确认）。 */
+static const char *const WIN_A_MEDIA_ROOTS_PS =
+    "$roots=@([Environment]::GetFolderPath('Desktop'),"
+    "[Environment]::GetFolderPath('MyDocuments'),"
+    "\"$env:USERPROFILE\\Downloads\","
+    "[Environment]::GetFolderPath('MyMusic'),"
+    "[Environment]::GetFolderPath('MyVideos'),"
+    "[Environment]::GetFolderPath('MyPictures'),'C:\\Users\\Public');";
+
+/* 媒体后缀（配置 [windows.media] extensions 覆盖时只接受纯字母数字后缀，
+ * 其余丢弃，避免配置值拼进脚本造成 PowerShell 注入）。 */
+static char *win_a_media_script(void)
+{
+    struct sbuf sb;
+    sb_init(&sb);
+    sb_add(&sb, WIN_A_PS_PREAMBLE);
+    sb_add(&sb, WIN_A_MEDIA_ROOTS_PS);
+    sb_add(&sb, "$pats=@(");
+    int n = 0;
+    char **exts = cfg_get_list("windows.media", "extensions", &n);
+    int first = 1;
+    if (exts && n > 0) {
+        for (int i = 0; i < n; i++) {
+            const char *e = exts[i];
+            if (*e == '.') e++;
+            int ok = e[0] != '\0';
+            for (const char *p = e; *p; p++)
+                if (!isalnum((unsigned char)*p)) ok = 0;
+            if (!ok || strlen(e) > 10) continue;
+            if (!first) sb_add(&sb, ",");
+            sb_addf(&sb, "'*.%s'", e);
+            first = 0;
+        }
+    }
+    if (first) {
+        for (int i = 0; WIN_A_MEDIA_EXTS[i]; i++) {
+            if (!first) sb_add(&sb, ",");
+            sb_addf(&sb, "'*%s'", WIN_A_MEDIA_EXTS[i]);
+            first = 0;
+        }
+    }
+    cfg_free_list(exts, n);
+    sb_add(&sb, ");");
+    sb_add(&sb,
+        "foreach($r in $roots){if(Test-Path $r){"
+        "Get-ChildItem -Path $r -Recurse -File -Include $pats "
+        "-ErrorAction SilentlyContinue|ForEach-Object{'MEDIA='+$_.FullName}}}");
+    return sb.buf ? sb.buf : xstrdup("");
+}
+
+/* 媒体枚举：成功返回 0 并填 paths（malloc'd 数组，调用方逐项 free 后
+ * free 数组）；探测失败返回 -1。系统路径（\Windows\、\Program Files*）
+ * 与场景白名单在 C 侧过滤。 */
+static int collect_media_files(char ***paths_out, int *n_out)
+{
+    if (paths_out) *paths_out = NULL;
+    if (n_out) *n_out = 0;
+    char *script = win_a_media_script();
+    EngResult r = run_ps_static(script);
+    free(script);
+    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    char **all = NULL;
+    int nall = win_a_parse_kv_lines(r.out, "MEDIA", &all);
+    eng_result_free(&r);
+    int na = 0;
+    char **allow = NULL;
+    const char *ev = profile_expected_value("win_media_files", "allowed_paths");
+    if (ev && *ev) {
+        struct strvec tv = {0};
+        csv_tokens(ev, &tv);
+        na = (int)tv.n;
+        allow = tv.v;
+    } else {
+        allow = cfg_get_list("windows.media", "allowlist", &na);
+    }
+    struct strvec sv = {0};
+    for (int i = 0; i < nall; i++) {
+        /* 系统路径排除（根目录解析异常时的兜底） */
+        if (find_ci(all[i], "\\Windows\\") || find_ci(all[i], "\\Program Files\\") ||
+            find_ci(all[i], "\\Program Files (x86)\\"))
+            continue;
+        if (allow && allowlist_has_substr(allow, na, all[i])) continue;
+        sv_push_dup(&sv, all[i]);
+    }
+    for (int i = 0; i < nall; i++) free(all[i]);
+    free(all);
+    if (allow) {
+        /* EV 分支的 allow 来自 strvec（元素须逐项 free）；cfg 分支同理 */
+        for (int i = 0; i < na; i++) free(allow[i]);
+        free(allow);
+    }
+    int count = (int)sv.n;
+    if (paths_out) *paths_out = sv.v;
+    else sv_free(&sv);
+    if (n_out) *n_out = count;
+    return 0;
+}
+
+static int scan_win_media_files(struct findings *out)
+{
+    if (!win_a_is_windows()) {
+        win_a_unsupported(out, "媒体文件枚举");
+        return 0;
+    }
+    char **paths = NULL;
+    int n = 0;
+    if (collect_media_files(&paths, &n) != 0) {
+        findings_add(out, F_UNSUPPORTED,
+                     "无法枚举媒体文件（PowerShell 查询失败：执行策略、"
+                     "编码或权限问题），请人工确认用户目录中的音视频文件");
+        return 0;
+    }
+    if (n == 0) {
+        findings_add(out, F_PASS, "用户目录/Desktop/Downloads/Public 未发现违规媒体文件");
+    } else {
+        int shown = 0;
+        for (int i = 0; i < n && shown < 20; i++, shown++)
+            findings_add(out, F_FAIL, "违规媒体文件：%s", paths[i]);
+        if (n > shown)
+            findings_add(out, F_FAIL, "…另有 %d 个违规媒体文件未逐条展示", n - shown);
+        findings_add(out, F_WARN,
+                     "TIP：共 %d 个违规媒体文件（已排除系统路径与场景白名单）；"
+                     "默认隔离处理（quarantine），不直接删除；位于取证目录的"
+                     "文件隔离前请人工确认是否为取证证据", n);
+    }
+    for (int i = 0; i < n; i++) free(paths[i]);
+    free(paths);
+    return 0;
+}
+
+static int fix_win_media_files(struct txn *t)
+{
+    if (!win_a_is_windows()) return 2;
+    char **paths = NULL;
+    int n = 0;
+    if (collect_media_files(&paths, &n) != 0) return 1;
+    int queued = 0;
+    for (int i = 0; i < n; i++) {
+        /* 取证优先：路径含 Forensics 的文件只报告、不隔离 */
+        if (find_ci(paths[i], "Forensics")) continue;
+        if (txn_queue_quarantine(t, paths[i]) == 0) queued = 1;
+    }
+    for (int i = 0; i < n; i++) free(paths[i]);
+    free(paths);
+    return queued ? 0 : 2;
+}
+
+/* ================= 3. win_group_membership 特权组成员基线 =================
+ * 设计 §3.7：Administrators 之外的 Remote Desktop Users、Backup
+ * Operators、Power Users 等组与场景基线比对。组按 SID 枚举（本地化无关，
+ * 不依赖组名）；Administrators 由 win_guest_admin_accounts 负责，
+ * 本项不重复。基线未声明时只 INFO，不误判 FAIL。 */
+static const char *const WIN_A_GROUPS[] = {
+    "Remote Desktop Users", "Backup Operators", "Power Users", NULL
+};
+
+/* 组期望成员键：EV/场景键与组名一一对应 */
+static const char *win_a_group_baseline_key(const char *group)
+{
+    if (strcasecmp(group, "Remote Desktop Users") == 0)
+        return "expected_remote_desktop_users";
+    if (strcasecmp(group, "Backup Operators") == 0)
+        return "expected_backup_operators";
+    if (strcasecmp(group, "Power Users") == 0)
+        return "expected_power_users";
+    return NULL;
+}
+
+/* 组员枚举：成功返回 0 并填 members（指定 SID 的成员）；组不存在或
+ * 枚举失败返回 -1。 */
+static int collect_group_members(const char *sid, char ***members_out, int *n_out)
+{
+    if (members_out) *members_out = NULL;
+    if (n_out) *n_out = 0;
+    char *script = str_fmt(
+        WIN_A_PS_PREAMBLE
+        "try{$g=Get-LocalGroup -SID '%s' -ErrorAction Stop;"
+        "Get-LocalGroupMember -SID '%s'|ForEach-Object{"
+        "$m=$_.Name -replace ('^'+[regex]::Escape($env:COMPUTERNAME)+'\\\\'),'');"
+        "'GROUP=%s|MEMBER='+$m}}"
+        "catch{'GROUP=%s|ERROR=1'}",
+        sid, sid, sid, sid);
+    EngResult r = run_ps_static(script);
+    free(script);
+    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (find_ci(r.out, "|ERROR=1")) { eng_result_free(&r); return -1; }
+    char **members = NULL;
+    int n = win_a_parse_group_members(r.out, sid, &members);
+    eng_result_free(&r);
+    if (members_out) *members_out = members;
+    else {
+        for (int i = 0; i < n; i++) free(members[i]);
+        free(members);
+    }
+    if (n_out) *n_out = n;
+    return 0;
+}
+
+/* SID → 本地组名（net localgroup 需本地化组名；SID 翻译与
+ * checks.c 的 win_admin_group_name 同源）。成功返回 0。 */
+static int win_a_group_name_by_sid(const char *sid, char *out, size_t sz)
+{
+    out[0] = '\0';
+    char *script = str_fmt(
+        "(New-Object System.Security.Principal.SecurityIdentifier '%s')"
+        ".Translate([System.Security.Principal.NTAccount]).Value.Split('\\\\')[1]",
+        sid);
+    EngResult r = run_ps_static(script);
+    free(script);
+    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    char *tr = trim(r.out);
+    if (!*tr) { eng_result_free(&r); return -1; }
+    snprintf(out, sz, "%s", tr);
+    eng_result_free(&r);
+    return 0;
+}
+
+static int scan_win_group_membership(struct findings *out)
+{
+    if (!win_a_is_windows()) {
+        win_a_unsupported(out, "特权组成员枚举");
+        return 0;
+    }
+    for (int g = 0; WIN_A_GROUPS[g]; g++) {
+        const char *group = WIN_A_GROUPS[g];
+        const char *sid = win_a_group_sid(group);
+        char **members = NULL;
+        int n = 0;
+        if (collect_group_members(sid, &members, &n) != 0) {
+            findings_add(out, F_WARN,
+                         "无法枚举组 %s 的成员（组不存在或查询失败），请人工确认",
+                         group);
+            continue;
+        }
+        const char *key = win_a_group_baseline_key(group);
+        char *expected = win_a_scenario_list("win_group_membership", key);
+        if (!expected) {
+            findings_add(out, F_PASS,
+                         "INFO：组 %s 共 %d 名成员（未声明场景基线 %s，仅提示）",
+                         group, n, key);
+            for (int i = 0; i < n; i++)
+                findings_add(out, F_PASS, "  组 %s 成员：%s", group, members[i]);
+        } else {
+            for (int i = 0; i < n; i++)
+                if (!csv_has(expected, members[i]))
+                    findings_add(out, F_FAIL, "基线外组成员：组 %s 有 %s", group, members[i]);
+            struct strvec tv = {0};
+            csv_tokens(expected, &tv);
+            for (size_t i = 0; i < tv.n; i++) {
+                int found = 0;
+                for (int j = 0; j < n; j++)
+                    if (strcasecmp(tv.v[i], members[j]) == 0) found = 1;
+                if (!found)
+                    findings_add(out, F_FAIL, "期望成员不在组内：组 %s 缺 %s", group, tv.v[i]);
+            }
+            sv_free(&tv);
+        }
+        free(expected);
+        for (int i = 0; i < n; i++) free(members[i]);
+        free(members);
+    }
+    return 0;
+}
+
+static int fix_win_group_membership(struct txn *t)
+{
+    if (!win_a_is_windows()) return 2;
+    /* 组员增删是动作级 gate：须 [windows.groups] manage_membership
+     * 与 [core] destructive 双开（与 win_guest_admin_accounts 的
+     * 移除门同语义），否则返回 2 由人工确认。 */
+    if (!cfg_get_bool("windows.groups", "manage_membership", 0) ||
+        !cfg_get_bool("core", "destructive", 0))
+        return 2;
+    int queued = 0;
+    for (int g = 0; WIN_A_GROUPS[g]; g++) {
+        const char *group = WIN_A_GROUPS[g];
+        const char *sid = win_a_group_sid(group);
+        const char *key = win_a_group_baseline_key(group);
+        char *expected = win_a_scenario_list("win_group_membership", key);
+        if (!expected) continue;
+        char **members = NULL;
+        int n = 0;
+        if (collect_group_members(sid, &members, &n) != 0) {
+            free(expected);
+            continue;
+        }
+        char gname[128];
+        if (win_a_group_name_by_sid(sid, gname, sizeof(gname)) != 0) {
+            free(expected);
+            for (int i = 0; i < n; i++) free(members[i]);
+            free(members);
+            continue;
+        }
+        for (int i = 0; i < n; i++) {
+            if (csv_has(expected, members[i])) continue;
+            const char *av[6];
+            av[0] = "net.exe"; av[1] = "localgroup"; av[2] = gname;
+            av[3] = members[i]; av[4] = "/delete"; av[5] = NULL;
+            q_argv(t, av, 1, ONFAIL_ABORT);
+            queued = 1;
+        }
+        struct strvec tv = {0};
+        csv_tokens(expected, &tv);
+        for (size_t i = 0; i < tv.n; i++) {
+            int found = 0;
+            for (int j = 0; j < n; j++)
+                if (strcasecmp(tv.v[i], members[j]) == 0) found = 1;
+            if (found) continue;
+            const char *av[6];
+            av[0] = "net.exe"; av[1] = "localgroup"; av[2] = gname;
+            av[3] = tv.v[i]; av[4] = "/add"; av[5] = NULL;
+            q_argv(t, av, 1, ONFAIL_ABORT);
+            queued = 1;
+        }
+        sv_free(&tv);
+        free(expected);
+        for (int i = 0; i < n; i++) free(members[i]);
+        free(members);
+    }
+    return queued ? 0 : 2;
+}
+
+/* ================= 4. win_account_password_state 账户密码状态 =================
+ * 设计 §3.7：检查空密码可登录迹象、PasswordRequired、PasswordExpires、
+ * 密码年龄；无法验证真实强度（哈希不可逆，强度面以 win_password_policy
+ * 为准）。fix 只做：要求密码（net user /passwordreq:yes）、取消永不过期、
+ * 强制下次登录改密（WinNT PasswordExpired）；绝不自动写入统一密码，
+ * 批量改密请人工操作。 */
+static int collect_local_users(struct win_a_user **users_out, int *n_out)
+{
+    if (users_out) *users_out = NULL;
+    if (n_out) *n_out = 0;
+    EngResult r = run_ps_static(
+        WIN_A_PS_PREAMBLE
+        "Get-LocalUser|ForEach-Object{$d=-1;"
+        "if($_.PasswordLastSet){$d=(New-TimeSpan -Start $_.PasswordLastSet -End (Get-Date)).Days};"
+        "'USER='+$_.Name+'|ENABLED='+$_.Enabled+'|PASSREQ='+$_.PasswordRequired+"
+        "'|PASSEXP='+$_.PasswordExpires+'|NEVEREXP='+$_.PasswordNeverExpires+"
+        "'|LASTSETDAYS='+$d}");
+    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    struct win_a_user *users = NULL;
+    int n = 0;
+    win_a_parse_local_users(r.out, &users, &n);
+    eng_result_free(&r);
+    if (users_out) *users_out = users;
+    else win_a_free_users(users, n);
+    if (n_out) *n_out = n;
+    return 0;
+}
+
+static int scan_win_account_password_state(struct findings *out)
+{
+    if (!win_a_is_windows()) {
+        win_a_unsupported(out, "本地账户密码状态枚举");
+        return 0;
+    }
+    /* 空密码可远程登录迹象：LimitBlankPasswordUse=0 允许空密码账户
+     * 网络登录（默认 1 仅限控制台登录）。 */
+    long v;
+    if (reg_query_dword("HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa",
+                        "LimitBlankPasswordUse", &v) == 0) {
+        if (v == 0)
+            findings_add(out, F_FAIL,
+                         "空密码可登录迹象：LimitBlankPasswordUse=0（空密码账户"
+                         "可网络登录）");
+        else
+            findings_add(out, F_PASS,
+                         "空密码登录已限制（LimitBlankPasswordUse=%ld）", v);
+    } else {
+        findings_add(out, F_WARN,
+                     "LimitBlankPasswordUse 未设置（默认 1 仅限控制台登录，"
+                     "建议显式设为 1）");
+    }
+    struct win_a_user *users = NULL;
+    int n = 0;
+    if (collect_local_users(&users, &n) != 0) {
+        findings_add(out, F_UNSUPPORTED,
+                     "无法枚举本地账户（Get-LocalUser 执行失败），"
+                     "无法判定账户密码状态");
+        return 0;
+    }
+    long max_age = win_a_expected_int("win_account_password_state",
+                                      "max_password_age_days",
+                                      "windows.password", "pass_max_age_days",
+                                      365);
+    int nallow = 0;
+    char **allow = cfg_get_list("windows.accounts", "never_expire_allowlist", &nallow);
+    int ndisabled = 0;
+    for (int i = 0; i < n; i++) {
+        if (!users[i].enabled) { ndisabled++; continue; }
+        int bad = 0;
+        if (!users[i].password_required) {
+            findings_add(out, F_FAIL,
+                         "账户 %s 未要求密码（PasswordRequired=False，可空密码登录）",
+                         users[i].name);
+            bad = 1;
+        }
+        if (!users[i].password_expires) {
+            if (allow && cfg_list_has(allow, nallow, users[i].name))
+                findings_add(out, F_PASS,
+                             "账户 %s 密码永不过期（在 never_expire_allowlist 内，豁免）",
+                             users[i].name);
+            else {
+                findings_add(out, F_FAIL,
+                             "账户 %s 密码永不过期（PasswordExpires=False）",
+                             users[i].name);
+                bad = 1;
+            }
+        }
+        if (users[i].last_set_days < 0) {
+            findings_add(out, F_FAIL,
+                         "账户 %s 密码从未设置或年龄未知（PasswordLastSet 为空）",
+                         users[i].name);
+            bad = 1;
+        } else if (users[i].last_set_days > max_age) {
+            findings_add(out, F_FAIL,
+                         "账户 %s 密码年龄 %ld 天，超过上限 %ld 天",
+                         users[i].name, users[i].last_set_days, max_age);
+            bad = 1;
+        }
+        if (!bad)
+            findings_add(out, F_PASS,
+                         "账户 %s 密码状态正常（要求密码、会过期、年龄 %ld 天 ≤ %ld 天）",
+                         users[i].name, users[i].last_set_days, max_age);
+    }
+    if (ndisabled > 0)
+        findings_add(out, F_PASS, "INFO：%d 个已禁用账户跳过密码状态判定", ndisabled);
+    findings_add(out, F_PASS,
+                 "INFO：无法验证密码真实强度（哈希不可逆）；强度面以 "
+                 "win_password_policy 为准");
+    cfg_free_list(allow, nallow);
+    win_a_free_users(users, n);
+    return 0;
+}
+
+static int fix_win_account_password_state(struct txn *t)
+{
+    if (!win_a_is_windows()) return 2;
+    struct win_a_user *users = NULL;
+    int n = 0;
+    if (collect_local_users(&users, &n) != 0) return 1;
+    int queued = 0;
+    long v;
+    if (reg_query_dword("HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa",
+                        "LimitBlankPasswordUse", &v) == 0 && v == 0) {
+        q_reg_dword(t, "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa",
+                    "LimitBlankPasswordUse", 1);
+        queued = 1;
+    }
+    int nallow = 0;
+    char **allow = cfg_get_list("windows.accounts", "never_expire_allowlist", &nallow);
+    long max_age = win_a_expected_int("win_account_password_state",
+                                      "max_password_age_days",
+                                      "windows.password", "pass_max_age_days",
+                                      365);
+    for (int i = 0; i < n; i++) {
+        if (!users[i].enabled) continue;
+        if (!users[i].password_required) {
+            const char *av[5];
+            av[0] = "net.exe"; av[1] = "user"; av[2] = users[i].name;
+            av[3] = "/passwordreq:yes"; av[4] = NULL;
+            q_argv(t, av, 1, ONFAIL_ABORT);
+            queued = 1;
+        }
+        if (!users[i].password_expires &&
+            !(allow && cfg_list_has(allow, nallow, users[i].name))) {
+            char *esc = ps_sq_escape(users[i].name);
+            char *script = str_fmt("Set-LocalUser -Name '%s' -PasswordNeverExpires $false",
+                                   esc);
+            free(esc);
+            q_ps(t, script, 1);
+            free(script);
+            queued = 1;
+        }
+        /* 密码超期/从未设置：强制下次登录改密（WinNT PasswordExpired），
+         * 不自动写入统一密码；批量改密请人工操作。 */
+        if (users[i].last_set_days < 0 || users[i].last_set_days > max_age) {
+            char *esc = ps_sq_escape(users[i].name);
+            char *script = str_fmt(
+                "$u=[ADSI]('WinNT://./'+'%s');$u.PasswordExpired=1;$u.SetInfo()",
+                esc);
+            free(esc);
+            q_ps(t, script, 1);
+            free(script);
+            queued = 1;
+        }
+    }
+    cfg_free_list(allow, nallow);
+    win_a_free_users(users, n);
+    return queued ? 0 : 2;
+}
+
+/* ================= 5. win_required_services 场景必需服务正向验证 =================
+ * 设计 §3.7：对场景声明服务做 installed/enabled/running 正向验证，
+ * 修复后复扫。语义与 win_server_role_services 的三态判定一致
+ *（eng_service IS_ENABLED/IS_ACTIVE：0=真、1=假、-1=不可判定）；
+ * 场景未声明时只 INFO，不误判 FAIL。fix 只排队 ENABLE/START，
+ * 绝不默认重启关键服务；未安装的服务不排队（sc query 探活）。 */
+static int scan_win_required_services(struct findings *out)
+{
+    if (!win_a_is_windows()) {
+        win_a_unsupported(out, "场景必需服务验证");
+        return 0;
+    }
+    char *required = win_a_scenario_list("win_required_services", "required_services");
+    if (!required) {
+        findings_add(out, F_PASS,
+                     "INFO：未声明场景必需服务（[scenario] required_services / "
+                     "EV checks.win_required_services.expected_values.required_services），"
+                     "仅提示，不误判");
+        return 0;
+    }
+    struct strvec tv = {0};
+    csv_tokens(required, &tv);
+    for (size_t i = 0; i < tv.n; i++) {
+        const char *svc = tv.v[i];
+        int en = eng_service(ENGSVC_IS_ENABLED, svc, NULL);
+        int ac = eng_service(ENGSVC_IS_ACTIVE, svc, NULL);
+        if (en == 0 && ac == 0) {
+            findings_add(out, F_PASS, "场景必需服务 %s：已启用、正在运行", svc);
+        } else if (en == 1) {
+            findings_add(out, F_FAIL, "场景必需服务 %s 未启用或未安装（IS_ENABLED 假）", svc);
+        } else if (en < 0 && ac < 0) {
+            findings_add(out, F_WARN,
+                         "场景必需服务 %s 启用与运行状态均无法判定"
+                         "（enabled rc=%d, active rc=%d），请人工确认", svc, en, ac);
+        } else if (en < 0) {
+            findings_add(out, F_WARN,
+                         "场景必需服务 %s 启用状态无法判定（rc=%d），请人工确认", svc, en);
+            if (ac == 1)
+                findings_add(out, F_FAIL, "场景必需服务 %s 未运行", svc);
+        } else { /* en == 0 */
+            if (ac == 1)
+                findings_add(out, F_FAIL, "场景必需服务 %s 已启用但未运行", svc);
+            else
+                findings_add(out, F_WARN,
+                             "场景必需服务 %s 运行状态无法判定（rc=%d），请人工确认",
+                             svc, ac);
+        }
+    }
+    sv_free(&tv);
+    free(required);
+    return 0;
+}
+
+/* sc.exe query 探活：rc==0 为已安装；其余为未安装/未知。
+ * fix 只对已安装服务排队 ENABLE/START，避免对不存在的服务提交失败动作。 */
+static int win_a_svc_installed(const char *svc)
+{
+    const char *av[4];
+    av[0] = "sc.exe"; av[1] = "query"; av[2] = svc; av[3] = NULL;
+    EngResult r = run_av(av);
+    int ok = (r.rc == 0);
+    eng_result_free(&r);
+    return ok;
+}
+
+static int fix_win_required_services(struct txn *t)
+{
+    if (!win_a_is_windows()) return 2;
+    char *required = win_a_scenario_list("win_required_services", "required_services");
+    if (!required) return 2;
+    int queued = 0;
+    struct strvec tv = {0};
+    csv_tokens(required, &tv);
+    for (size_t i = 0; i < tv.n; i++) {
+        const char *svc = tv.v[i];
+        if (!win_a_svc_installed(svc)) continue;
+        int en = eng_service(ENGSVC_IS_ENABLED, svc, NULL);
+        int ac = eng_service(ENGSVC_IS_ACTIVE, svc, NULL);
+        if (en == 1) {
+            txn_queue_svc(t, ENGSVC_ENABLE, svc);
+            queued = 1;
+        }
+        /* 只拉起已启用（或刚排队启用）的服务；绝不 restart。 */
+        if (ac == 1 && en != -1) {
+            txn_queue_svc(t, ENGSVC_START, svc);
+            queued = 1;
+        }
+    }
+    sv_free(&tv);
+    free(required);
+    return queued ? 0 : 2;
+}
+
+/* ================= 6. win_startup_folder Startup folder 持久化清点 =================
+ * 设计 §3.7：用户/公共 Startup folder 持久化清点，补 Run keys 盲区。
+ * 不在 [windows.persistence] startup_allowlist 内的条目一律 FAIL
+ *（Startup folder 条目本身就是持久化，未知项必须人工研判；可疑路径
+ * 另标“可疑”）。fix 为隔离（quarantine，可经 txn undo 还原），
+ * 须 [windows.persistence] quarantine_startup 显式确认，默认不隔离。 */
+static int collect_startup_files(char ***paths_out, int *n_out)
+{
+    if (paths_out) *paths_out = NULL;
+    if (n_out) *n_out = 0;
+    EngResult r = run_ps_static(
+        WIN_A_PS_PREAMBLE
+        "$roots=@([Environment]::GetFolderPath('ApplicationData')+"
+        "'\\Microsoft\\Windows\\Start Menu\\Programs\\Startup',"
+        "'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup');"
+        "foreach($r in $roots){if(Test-Path $r){"
+        "Get-ChildItem -Path $r -File -ErrorAction SilentlyContinue|"
+        "ForEach-Object{'STARTUP='+$_.FullName}}}");
+    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    char **paths = NULL;
+    int n = win_a_parse_kv_lines(r.out, "STARTUP", &paths);
+    eng_result_free(&r);
+    if (paths_out) *paths_out = paths;
+    else {
+        for (int i = 0; i < n; i++) free(paths[i]);
+        free(paths);
+    }
+    if (n_out) *n_out = n;
+    return 0;
+}
+
+static int scan_win_startup_folder(struct findings *out)
+{
+    if (!win_a_is_windows()) {
+        win_a_unsupported(out, "Startup folder 枚举");
+        return 0;
+    }
+    char **paths = NULL;
+    int n = 0;
+    if (collect_startup_files(&paths, &n) != 0) {
+        findings_add(out, F_UNSUPPORTED,
+                     "无法枚举 Startup folder（PowerShell 查询失败），"
+                     "无法判定启动项持久化");
+        return 0;
+    }
+    int na = 0;
+    char **allow = cfg_get_list("windows.persistence", "startup_allowlist", &na);
+    int bad = 0;
+    for (int i = 0; i < n; i++) {
+        if (allow && allowlist_has_substr(allow, na, paths[i])) {
+            findings_add(out, F_PASS, "已列入白名单的启动项：%s", paths[i]);
+            continue;
+        }
+        bad++;
+        if (content_suspicious_win_a(paths[i]))
+            findings_add(out, F_FAIL, "可疑启动项：%s", paths[i]);
+        else
+            findings_add(out, F_FAIL,
+                         "未列入白名单的启动项：%s（请人工研判是否为场景必需）",
+                         paths[i]);
+    }
+    if (n == 0)
+        findings_add(out, F_PASS, "用户/公共 Startup folder 均为空，无启动项持久化");
+    else if (bad == 0)
+        findings_add(out, F_PASS, "Startup folder 共 %d 个条目，均已列入白名单", n);
+    cfg_free_list(allow, na);
+    for (int i = 0; i < n; i++) free(paths[i]);
+    free(paths);
+    return 0;
+}
+
+static int fix_win_startup_folder(struct txn *t)
+{
+    if (!win_a_is_windows()) return 2;
+    /* 隔离需确认：须 [windows.persistence] quarantine_startup 显式开启，
+     * 否则返回 2 由人工确认（quarantine 可经 txn undo 还原，仍不默认执行）。 */
+    if (!cfg_get_bool("windows.persistence", "quarantine_startup", 0))
+        return 2;
+    char **paths = NULL;
+    int n = 0;
+    if (collect_startup_files(&paths, &n) != 0) return 1;
+    int na = 0;
+    char **allow = cfg_get_list("windows.persistence", "startup_allowlist", &na);
+    int queued = 0;
+    for (int i = 0; i < n; i++) {
+        if (allow && allowlist_has_substr(allow, na, paths[i])) continue;
+        if (txn_queue_quarantine(t, paths[i]) == 0) queued = 1;
+    }
+    cfg_free_list(allow, na);
+    for (int i = 0; i < n; i++) free(paths[i]);
+    free(paths);
+    return queued ? 0 : 2;
+}
+
+/* ================= 7. win_screen_lock 屏幕保护锁屏策略 =================
+ * 设计 §3.7：屏幕保护锁屏、超时、机器锁、交互锁策略；修策略键。
+ * 屏幕保护三值是 REG_SZ（非 DWORD）：HKCU\Control Panel\Desktop 下
+ * ScreenSaveActive / ScreenSaverIsSecure / ScreenSaveTimeOut（秒）；
+ * 组策略 HKLM\SOFTWARE\Policies\Microsoft\Windows\Control Panel\Desktop
+ * 下的同名值优先于 HKCU。机器锁为
+ * HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System 下
+ * InactivityTimeoutSecs（REG_DWORD 秒，0=未强制）。
+ * 缺失值按 WARN（取系统默认，需人工确认），显式关闭/超期按 FAIL。
+ * 注意：HKCU 反映的是运行扫描的账户，CP 场景的计分账户可能不同，
+ * 需 M7 真机复核。 */
+#define WIN_A_REG_DESKTOP "HKCU\\Control Panel\\Desktop"
+#define WIN_A_REG_DESKTOP_POLICY "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop"
+#define WIN_A_REG_MACHINE_LOCK "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+
+/* 读 REG_SZ 值：成功返回 0 并填 data；缺失/类型不符返回 -1。 */
+static int reg_query_sz(const char *key, const char *name, char *data_out, size_t dsz)
+{
+    char type[64];
+    if (reg_query_value(key, name, type, sizeof(type), data_out, dsz) != 0)
+        return -1;
+    if (strcasecmp(type, "REG_SZ") != 0 && strcasecmp(type, "REG_EXPAND_SZ") != 0)
+        return -1;
+    return 0;
+}
+
+/* 解析 "1"/"0" 标志：1=开，0=关，-1=缺失/无法解析 */
+static int parse_flag_01(const char *s)
+{
+    if (!s) return -1;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s) return -1;
+    if (v == 1) return 1;
+    if (v == 0) return 0;
+    return -1;
+}
+
+/* 解析超时秒数：>=0 有效，-1=缺失/无法解析 */
+static long parse_timeout_secs(const char *s)
+{
+    if (!s) return -1;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || v < 0) return -1;
+    return v;
+}
+
+static int scan_win_screen_lock(struct findings *out)
+{
+    if (!win_a_is_windows()) {
+        win_a_unsupported(out, "屏幕保护锁屏策略读取");
+        return 0;
+    }
+    long max_timeout = win_a_expected_int("win_screen_lock",
+                                          "max_timeout_seconds",
+                                          "windows.screenlock", "max_timeout_seconds",
+                                          900);
+    char buf[64];
+    /* 锁屏开关：组策略无此值，只看 HKCU */
+    int active = -1;
+    if (reg_query_sz(WIN_A_REG_DESKTOP, "ScreenSaveActive", buf, sizeof(buf)) == 0)
+        active = parse_flag_01(buf);
+    if (active == 1)
+        findings_add(out, F_PASS, "屏幕保护已启用（ScreenSaveActive=1）");
+    else if (active == 0)
+        findings_add(out, F_FAIL, "屏幕保护未启用（ScreenSaveActive=0）");
+    else
+        findings_add(out, F_WARN,
+                     "ScreenSaveActive 未显式设置（取系统默认），请人工确认屏幕保护是否启用");
+    /* 锁屏密码：组策略值优先于 HKCU */
+    int secure = -1;
+    int from_policy = 0;
+    if (reg_query_sz(WIN_A_REG_DESKTOP_POLICY, "ScreenSaverIsSecure", buf, sizeof(buf)) == 0) {
+        secure = parse_flag_01(buf);
+        from_policy = 1;
+    } else if (reg_query_sz(WIN_A_REG_DESKTOP, "ScreenSaverIsSecure", buf, sizeof(buf)) == 0) {
+        secure = parse_flag_01(buf);
+    }
+    if (secure == 1)
+        findings_add(out, F_PASS, "屏幕保护恢复时需密码（ScreenSaverIsSecure=1%s）",
+                     from_policy ? "，组策略" : "");
+    else if (secure == 0)
+        findings_add(out, F_FAIL, "屏幕保护恢复时不需密码（ScreenSaverIsSecure=0%s）",
+                     from_policy ? "，组策略" : "");
+    else
+        findings_add(out, F_WARN,
+                     "ScreenSaverIsSecure 未显式设置（取系统默认），请人工确认恢复时是否需密码");
+    /* 超时：组策略值优先于 HKCU */
+    long timeout = -1;
+    int timeout_policy = 0;
+    if (reg_query_sz(WIN_A_REG_DESKTOP_POLICY, "ScreenSaveTimeOut", buf, sizeof(buf)) == 0) {
+        timeout = parse_timeout_secs(buf);
+        timeout_policy = 1;
+    } else if (reg_query_sz(WIN_A_REG_DESKTOP, "ScreenSaveTimeOut", buf, sizeof(buf)) == 0) {
+        timeout = parse_timeout_secs(buf);
+    }
+    if (timeout < 0)
+        findings_add(out, F_WARN,
+                     "ScreenSaveTimeOut 未显式设置（取系统默认），请人工确认锁屏超时");
+    else if (timeout <= max_timeout)
+        findings_add(out, F_PASS, "屏幕保护超时 %ld 秒 ≤ 上限 %ld 秒%s",
+                     timeout, max_timeout, timeout_policy ? "（组策略）" : "");
+    else
+        findings_add(out, F_FAIL, "屏幕保护超时 %ld 秒超过上限 %ld 秒%s",
+                     timeout, max_timeout, timeout_policy ? "（组策略）" : "");
+    /* 机器锁（交互登录非活动上限）：缺失只 INFO，以屏幕保护锁为准 */
+    long inact;
+    if (reg_query_dword(WIN_A_REG_MACHINE_LOCK, "InactivityTimeoutSecs", &inact) != 0) {
+        findings_add(out, F_PASS,
+                     "INFO：未设置机器锁（InactivityTimeoutSecs 缺失），以屏幕保护锁为准");
+    } else if (inact == 0) {
+        findings_add(out, F_WARN, "机器锁未强制（InactivityTimeoutSecs=0）");
+    } else if (inact <= max_timeout) {
+        findings_add(out, F_PASS, "机器锁超时 %ld 秒 ≤ 上限 %ld 秒", inact, max_timeout);
+    } else {
+        findings_add(out, F_FAIL, "机器锁超时 %ld 秒超过上限 %ld 秒", inact, max_timeout);
+    }
+    return 0;
+}
+
+static int fix_win_screen_lock(struct txn *t)
+{
+    if (!win_a_is_windows()) return 2;
+    long max_timeout = win_a_expected_int("win_screen_lock",
+                                          "max_timeout_seconds",
+                                          "windows.screenlock", "max_timeout_seconds",
+                                          900);
+    int queued = 0;
+    char buf[64];
+    /* 锁屏开关：缺失或关闭时写 HKCU */
+    int active = -1;
+    if (reg_query_sz(WIN_A_REG_DESKTOP, "ScreenSaveActive", buf, sizeof(buf)) == 0)
+        active = parse_flag_01(buf);
+    if (active != 1) {
+        q_reg_sz(t, WIN_A_REG_DESKTOP, "ScreenSaveActive", "1");
+        queued = 1;
+    }
+    /* 锁屏密码：组策略值存在且错误时修策略键，否则修 HKCU */
+    int secure = -1;
+    int policy_has = 0;
+    if (reg_query_sz(WIN_A_REG_DESKTOP_POLICY, "ScreenSaverIsSecure", buf, sizeof(buf)) == 0) {
+        secure = parse_flag_01(buf);
+        policy_has = 1;
+    } else if (reg_query_sz(WIN_A_REG_DESKTOP, "ScreenSaverIsSecure", buf, sizeof(buf)) == 0) {
+        secure = parse_flag_01(buf);
+    }
+    if (secure != 1) {
+        q_reg_sz(t, policy_has ? WIN_A_REG_DESKTOP_POLICY : WIN_A_REG_DESKTOP,
+                 "ScreenSaverIsSecure", "1");
+        queued = 1;
+    }
+    /* 超时：组策略值存在且超期时修策略键，否则修 HKCU */
+    long timeout = -1;
+    int timeout_policy = 0;
+    if (reg_query_sz(WIN_A_REG_DESKTOP_POLICY, "ScreenSaveTimeOut", buf, sizeof(buf)) == 0) {
+        timeout = parse_timeout_secs(buf);
+        timeout_policy = 1;
+    } else if (reg_query_sz(WIN_A_REG_DESKTOP, "ScreenSaveTimeOut", buf, sizeof(buf)) == 0) {
+        timeout = parse_timeout_secs(buf);
+    }
+    if (timeout < 0 || timeout > max_timeout) {
+        char *dstr = str_fmt("%ld", max_timeout);
+        q_reg_sz(t, timeout_policy ? WIN_A_REG_DESKTOP_POLICY : WIN_A_REG_DESKTOP,
+                 "ScreenSaveTimeOut", dstr);
+        free(dstr);
+        queued = 1;
+    }
+    /* 机器锁：缺失/0/超期时写上限值 */
+    long inact;
+    if (reg_query_dword(WIN_A_REG_MACHINE_LOCK, "InactivityTimeoutSecs", &inact) != 0 ||
+        inact == 0 || inact > max_timeout) {
+        q_reg_dword(t, WIN_A_REG_MACHINE_LOCK, "InactivityTimeoutSecs", max_timeout);
+        queued = 1;
+    }
+    return queued ? 0 : 2;
+}
+
+/* ================= 8. win_optional_features 可选功能基线 =================
+ * 设计 §3.7：Telnet Client、SMB1 残留、PowerShell ISE/旧组件、IIS/FTP
+ * 等 optional features 与场景比对；禁用需确认。
+ * 默认禁用表（Telnet/TFTP/SMB1/PowerShell v2）启用即 FAIL；
+ * 场景 prohibited_features 启用即 FAIL；required_features 未启用即 FAIL；
+ * IIS/FTP 启用但未声明为场景必需时 WARN（可能是场景必需服务，
+ * 不得直接判 FAIL）。fix 只做禁用（DISM /NoRestart），须
+ * [windows.features] disable_features 与 [core] destructive 双开。 */
+static int collect_optional_features(struct win_a_feature **feats_out, int *n_out)
+{
+    if (feats_out) *feats_out = NULL;
+    if (n_out) *n_out = 0;
+    EngResult r = run_ps_static(
+        WIN_A_PS_PREAMBLE
+        "Get-WindowsOptionalFeature -Online|"
+        "ForEach-Object{'FEATURE='+$_.FeatureName+'|STATE='+$_.State}");
+    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    struct win_a_feature *feats = NULL;
+    int n = 0;
+    win_a_parse_features(r.out, &feats, &n);
+    eng_result_free(&r);
+    if (feats_out) *feats_out = feats;
+    else win_a_free_features(feats, n);
+    if (n_out) *n_out = n;
+    return 0;
+}
+
+static int scan_win_optional_features(struct findings *out)
+{
+    if (!win_a_is_windows()) {
+        win_a_unsupported(out, "可选功能枚举");
+        return 0;
+    }
+    struct win_a_feature *feats = NULL;
+    int n = 0;
+    if (collect_optional_features(&feats, &n) != 0) {
+        findings_add(out, F_UNSUPPORTED,
+                     "无法枚举可选功能（Get-WindowsOptionalFeature 执行失败："
+                     "DISM 不可用或权限不足），请人工确认 Telnet/SMB1/"
+                     "PowerShell v2 等残留功能");
+        return 0;
+    }
+    char *required = win_a_scenario_list("win_optional_features", "required_features");
+    char *prohibited = win_a_scenario_list("win_optional_features", "prohibited_features");
+    if (!required && !prohibited)
+        findings_add(out, F_PASS,
+                     "INFO：未声明场景功能基线（required_features/prohibited_features），"
+                     "仅按默认禁用表与 IIS/FTP 观察表判定");
+    int ndenied_off = 0, ndenied = 0;
+    for (int i = 0; i < n; i++) {
+        const char *name = feats[i].name;
+        int st = feats[i].state;
+        if (win_a_feature_denied(name)) {
+            ndenied++;
+            if (st == 1)
+                findings_add(out, F_FAIL, "默认禁用功能仍启用：%s", name);
+            else if (st == 0)
+                ndenied_off++;
+            else
+                findings_add(out, F_WARN, "默认禁用功能 %s 状态待定（%d），请人工确认", name, st);
+            continue;
+        }
+        if (prohibited && csv_has(prohibited, name)) {
+            if (st == 1)
+                findings_add(out, F_FAIL, "场景禁止功能已启用：%s", name);
+            else if (st == -1)
+                findings_add(out, F_WARN, "场景禁止功能 %s 状态待定，请人工确认", name);
+            continue;
+        }
+        if (required && csv_has(required, name)) {
+            if (st == 0)
+                findings_add(out, F_FAIL, "场景必需功能未启用：%s", name);
+            else if (st == 1)
+                findings_add(out, F_PASS, "场景必需功能已启用：%s", name);
+            else
+                findings_add(out, F_WARN, "场景必需功能 %s 状态待定，请人工确认", name);
+            continue;
+        }
+        if (win_a_feature_watch(name) && st == 1)
+            findings_add(out, F_WARN,
+                         "IIS/FTP 功能已启用：%s（未声明为场景必需，请人工确认是否为场景必需服务）",
+                         name);
+        else if (st == -1)
+            findings_add(out, F_WARN, "可选功能 %s 状态待定，请人工确认", name);
+    }
+    if (required) {
+        struct strvec tv = {0};
+        csv_tokens(required, &tv);
+        for (size_t i = 0; i < tv.n; i++) {
+            int found = 0;
+            for (int j = 0; j < n; j++)
+                if (strcasecmp(tv.v[i], feats[j].name) == 0) found = 1;
+            if (!found)
+                findings_add(out, F_FAIL,
+                             "场景必需功能未启用（本版本无此功能或未安装）：%s", tv.v[i]);
+        }
+        sv_free(&tv);
+    }
+    if (ndenied > 0 && ndenied_off == ndenied)
+        findings_add(out, F_PASS,
+                     "默认禁用功能 %d 项均已禁用（Telnet/TFTP/SMB1/PowerShell v2）",
+                     ndenied);
+    free(required);
+    free(prohibited);
+    win_a_free_features(feats, n);
+    return 0;
+}
+
+static int fix_win_optional_features(struct txn *t)
+{
+    if (!win_a_is_windows()) return 2;
+    /* 禁用需确认：须 [windows.features] disable_features 与
+     * [core] destructive 双开，否则返回 2 由人工确认。 */
+    if (!cfg_get_bool("windows.features", "disable_features", 0) ||
+        !cfg_get_bool("core", "destructive", 0))
+        return 2;
+    struct win_a_feature *feats = NULL;
+    int n = 0;
+    if (collect_optional_features(&feats, &n) != 0) return 1;
+    char *prohibited = win_a_scenario_list("win_optional_features", "prohibited_features");
+    int queued = 0;
+    for (int i = 0; i < n; i++) {
+        if (feats[i].state != 1) continue;
+        int deny = win_a_feature_denied(feats[i].name);
+        int proh = prohibited && csv_has(prohibited, feats[i].name);
+        if (!deny && !proh) continue;
+        /* DISM 禁用功能：/NoRestart，不默认重启 */
+        char *fname = str_fmt("/FeatureName:%s", feats[i].name);
+        const char *av2[7];
+        av2[0] = "dism.exe"; av2[1] = "/Online"; av2[2] = "/Disable-Feature";
+        av2[3] = fname; av2[4] = "/NoRestart"; av2[5] = NULL;
+        q_argv(t, av2, 1, ONFAIL_ABORT);
+        free(fname);
+        queued = 1;
+    }
+    free(prohibited);
+    win_a_free_features(feats, n);
+    return queued ? 0 : 2;
+}
+
+/* ================= 注册表 ================= */
+const struct check_item windows_win_a_checks[] = {
+    {"win_forensics_files",        "取证入口文件定位",     "files",       RISK_MED,  scan_win_forensics_files,        fix_win_forensics_files},
+    {"win_media_files",            "违规媒体文件清点",     "files",       RISK_MED,  scan_win_media_files,            fix_win_media_files},
+    {"win_group_membership",       "特权组成员基线",       "accounts",    RISK_MED,  scan_win_group_membership,       fix_win_group_membership},
+    {"win_account_password_state", "账户密码状态",         "accounts",    RISK_MED,  scan_win_account_password_state, fix_win_account_password_state},
+    {"win_required_services",      "场景必需服务验证",     "services",    RISK_HIGH, scan_win_required_services,      fix_win_required_services},
+    {"win_startup_folder",         "Startup folder 持久化", "persistence", RISK_MED,  scan_win_startup_folder,         fix_win_startup_folder},
+    {"win_screen_lock",            "屏幕保护锁屏策略",     "desktop",     RISK_LOW,  scan_win_screen_lock,            fix_win_screen_lock},
+    {"win_optional_features",      "可选功能基线",         "services",    RISK_MED,  scan_win_optional_features,      fix_win_optional_features},
+};
+const int windows_win_a_checks_count = (int)(sizeof(windows_win_a_checks) / sizeof(windows_win_a_checks[0]));
