@@ -104,17 +104,19 @@ jobs:
           make gcc CFLAGS="-std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Wall -Wextra -Wpedantic -Werror -O2 -g -Isrc -Isrc/core -Isrc/engine -Isrc/vendor/linux -Isrc/vendor/windows -Isrc/vendor/bsd"
       - name: selftest
         run: |
-          ./ccs-audit selftest > "${RUNNER_TEMP:-/tmp}/ccs-selftest.log" 2>&1
-          rc=$?
+          # bash -e 下 selftest 非零会直接终止、吞掉日志（CI run #1
+          # linux FAIL 明细不可见）；用 || 捕获 rc 后再 cat。
+          rc=0
+          ./ccs-audit selftest > "${RUNNER_TEMP:-/tmp}/ccs-selftest.log" 2>&1 || rc=$?
           cat "${RUNNER_TEMP:-/tmp}/ccs-selftest.log"
           [ "$rc" -eq 0 ] || exit "$rc"
-          tests/cli-smoke.sh ./ccs-audit
+          bash tests/cli-smoke.sh ./ccs-audit
       # P0-1：不再断言精确总数（曾为 linux 99 / windows 20 / bsd 10，
       # 注册表现为 118 / 61 / 10，精确断言必红）。改为关键 id 集合 +
       # 表内无重复 id（tests/ci-list-checks.sh）；数量下限与字段完备由
       # 内置自检组 tests/selftest_fix20251205c_p01.c 锁定。
       - name: list-checks 断言（关键 id 集合 + 注册表唯一性）
-        run: tests/ci-list-checks.sh ./ccs-audit
+        run: bash tests/ci-list-checks.sh ./ccs-audit
       # D4-P1-10：树内原生跑 SKIP-GROUP 行数须为 0（总行报“SKIP-GROUP 0 组”）。
       # 若某组被跳过，说明源码树/平台门禁出了问题，0 FAIL 也不能算通过。
       - name: 自检跳过组断言（D4-P1-10：SKIP-GROUP 行数为 0）
@@ -128,7 +130,7 @@ jobs:
       # 使 Makefile 的 check-cosmocc 认同一份锁定安装；未固定版本的
       # cosmo.zip 直链与 $HOME/cosmocc 散装解压已删除。
       - name: 获取 cosmocc 工具链（锁定 4.0.2，校验大小 + sha256）
-        run: tool/bootstrap-cosmocc.sh --install-dir "$HOME/cosmocc"
+        run: bash tool/bootstrap-cosmocc.sh --install-dir "$HOME/cosmocc"
       - name: APE 构建 + selftest
         run: |
           export PATH="$COSMOCC_HOME/bin:$PATH"
@@ -145,17 +147,17 @@ jobs:
         run: |
           make clean
           make gcc CFLAGS="-std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Wall -Wextra -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Isrc/core -Isrc/engine -Isrc/vendor/linux -Isrc/vendor/windows -Isrc/vendor/bsd" LDFLAGS="-fsanitize=address,undefined -lcrypt"
-          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./ccs-audit selftest > "${RUNNER_TEMP:-/tmp}/ccs-selftest-asan.log" 2>&1
-          rc=$?
+          rc=0
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./ccs-audit selftest > "${RUNNER_TEMP:-/tmp}/ccs-selftest-asan.log" 2>&1 || rc=$?
           cat "${RUNNER_TEMP:-/tmp}/ccs-selftest-asan.log"
           [ "$rc" -eq 0 ] || exit "$rc"
       # D4-P2-41：sanitizers job 也跑 list-checks 与 cli-smoke（此前只跑 selftest）。
       - name: list-checks 断言（ASan 构建）
         run: |
-          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 tests/ci-list-checks.sh ./ccs-audit
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 bash tests/ci-list-checks.sh ./ccs-audit
       - name: CLI 冒烟（ASan 构建）
         run: |
-          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 tests/cli-smoke.sh ./ccs-audit
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 bash tests/cli-smoke.sh ./ccs-audit
       # D4-P2-41：scan 端到端 ASan（此前只覆盖 selftest）：全量 scan 跑在
       # ASan/UBSan 下，stdout 须为单个纯净 JSON 数组。scan 有 FAIL 发现
       # 时退出 2（非崩溃），故只接受 0/2，其余退出码（段错误、ASan 报错
@@ -215,10 +217,10 @@ jobs:
       # ln -s 是否真建了符号链接再修脚本，不要直接删用例。
       - name: CLI 冒烟（D4-P2-41）
         shell: msys2 {0}
-        run: tests/cli-smoke.sh ./ccs-audit
+        run: bash tests/cli-smoke.sh ./ccs-audit
       - name: Windows 检查项清单断言（关键 id 集合 + 注册表唯一性，P0-1）
         shell: msys2 {0}
-        run: tests/ci-list-checks.sh ./ccs-audit
+        run: bash tests/ci-list-checks.sh ./ccs-audit
 
   # D4-P2-41：Windows sanitizer job（此前 sanitizers 只覆盖 Linux 原生
   # selftest，无 Windows sanitizer）。MinGW ASan：libasan DLL 由 MSYS2
@@ -254,11 +256,11 @@ jobs:
       - name: CLI 冒烟（ASan 构建）
         shell: msys2 {0}
         run: |
-          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 tests/cli-smoke.sh ./ccs-audit
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 bash tests/cli-smoke.sh ./ccs-audit
       - name: Windows 检查项清单断言（ASan 构建）
         shell: msys2 {0}
         run: |
-          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 tests/ci-list-checks.sh ./ccs-audit
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 bash tests/ci-list-checks.sh ./ccs-audit
       - name: scan 端到端（ASan/UBSan 下全量 scan）
         shell: msys2 {0}
         run: |
@@ -276,7 +278,10 @@ jobs:
   # fail-fast，见 docs/macos-build.md），故本 job 不跑原生构建与原生
   # selftest。本 job 与其他 job 一样从未在 runner 上跑过（D4-P1-13）。
   macos:
-    runs-on: macos-14
+    # CI run #1（2026-12-11）：macos-14 标签报 "The configuration
+    # 'macos-14-arm64-us-default' is not supported" 被 cancelled，改用
+    # macos-latest（arm64）重试；APE 交叉构建与架构无关。
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -291,7 +296,7 @@ jobs:
       # tool/bootstrap-cosmocc.sh 按 tools/cosmocc/VERSION 锁定的
       # 4.0.2 官方 release 安装并校验，COSMOCC_HOME 指向安装目录。
       - name: 获取 cosmocc 工具链（锁定 4.0.2，校验大小 + sha256）
-        run: tool/bootstrap-cosmocc.sh --install-dir "$HOME/cosmocc"
+        run: bash tool/bootstrap-cosmocc.sh --install-dir "$HOME/cosmocc"
       # APE 交叉构建：cosmo 目标不受 Darwin fail-fast 检查影响（见
       # Makefile 注释与 docs/macos-build.md）；原生 make gcc 在此处
       # 必失败，故不跑。
@@ -326,7 +331,7 @@ jobs:
           gcc --version | head -n 1
           dpkg-query -W -f='${Package} ${Version}\n' gcc make zip unzip libcrypt-dev
       - name: 获取 cosmocc 工具链（锁定 4.0.2，校验大小 + sha256）
-        run: tool/bootstrap-cosmocc.sh --install-dir "$HOME/cosmocc"
+        run: bash tool/bootstrap-cosmocc.sh --install-dir "$HOME/cosmocc"
       # make cp-artifact：selftest 门禁 → APE build → schema validate →
       # pack/bake → 隔离空目录回读/show-config smoke → sha256/manifest。
       # 任一步失败即停，不产出半成品 manifest。
