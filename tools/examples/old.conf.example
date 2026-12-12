@@ -1,0 +1,11 @@
+# 旧 mint-audit.conf 示例（key=value 语法）
+destructive = false
+service_allowlist_mode = yes
+local_deb_dir = /opt/debs
+expected_users = alice bob carol
+std_sys_users = root daemon bin sys
+pass_max_days = 60
+pass_min_len = 12
+deny_services = telnet rsh
+firewall_rules = allow 22/tcp, deny 23/tcp
+some_unknown_key = whatever

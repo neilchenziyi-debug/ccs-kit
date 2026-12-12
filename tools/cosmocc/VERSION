@@ -1,0 +1,33 @@
+# cosmocc 版本锁定记录（M6-A）
+# 本文件是工作树内唯一的工具链版本记录；工具链本体不在工作树内。
+version: 4.0.2
+release: Cosmopolitan v4.0.2
+release_date: 2025-01-06
+release_page: https://github.com/jart/cosmopolitan/releases/tag/4.0.2
+download_url: https://github.com/jart/cosmopolitan/releases/download/4.0.2/cosmocc-4.0.2.zip
+asset_size_bytes: 441763966
+# sha256：上游未发布官方校验和文件（release notes 与 cosmo.zip 均无 .sha256；
+# cosmo.zip 镜像在本机不可达）。以下为 2026-12-02 从 GitHub 官方 release
+# 下载后实测值，并与 release asset 大小逐字节核对一致；zip 完整性 unzip -t 通过。
+# 校验命令：sha256sum ~/workspace/ccs-kit-v3/tools/cosmocc-4.0.2.zip
+sha256: 85b8c37a406d862e656ad4ec14be9f6ce474c1b436b9615e91a55208aced3f44
+install_path: /home/hatch/workspace/ccs-kit-v3/tools/cosmocc
+archive_path: /home/hatch/workspace/ccs-kit-v3/tools/cosmocc-4.0.2.zip
+installed: 2026-12-02
+# L3（2026-12-06）：下载溯源补记——只写已知事实，不知道的写“未知”，不编造。
+# 下载时间：2026-12-02（具体时刻未知；本文件原有 installed: 2026-12-02
+# 与“2026-12-02 从 GitHub 官方 release 下载后实测值”一致，日期可信、
+# 时刻无记录）。
+downloaded_at: 2026-12-02（具体时刻未知）
+# 下载者：未知（无记录，不编造人名）。
+downloaded_by: 未知
+# 独立复核：无。除本文件已记的核对（实测 sha256 与 release asset 大小
+# 逐字节一致、unzip -t 通过）外，没有第二人/第二机器的独立复核记录；
+# 上游未发布官方校验和或签名，故本哈希仍是“自测哈希”，不是上游信任根。
+# 补救见 docs/release-signing.md（release 签名/attestation 步骤）与
+# docs/release-checklist.md（本项列为已知残余风险）。
+independent_verification: 无（未做独立复核）
+# 注意：cosmocc --version 只报告内嵌 GCC 版本（14.1.0），不报告 Cosmopolitan
+# 发布版本；Makefile 的版本一致判定是“同一份锁定安装”（见 check-cosmocc）。
+# PATH 上的 cosmocc 只有与锁定路径指向同一文件时才接受，否则报错。
+gcc_version: 14.1.0

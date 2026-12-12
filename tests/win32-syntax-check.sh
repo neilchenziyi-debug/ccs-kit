@@ -1,0 +1,93 @@
+#!/bin/sh
+# win32-syntax-check.sh — _WIN32 形态语法检查（Linux 本机桩头）。
+#
+# 本脚本只验语法/类型：gcc -fsyntax-only
+# -D_WIN32 -DCCS_WIN32STUB -DCCS_SELFTEST_BUILD -Werror 配最小
+# Win32 桩头（tests/win32stub/）。它不链接、不运行、绝不代表
+# MinGW 编译验证通过，也绝不代表 Windows 真机验证通过。桩头用
+# Linux 系统头冒充 MinGW 环境：通过可能只是桩头比真实 MinGW
+# 宽松（如 glibc 才有的符号被当成可用），失败也可能只是桩头
+# 缺口。真实 MinGW 编译与 Windows 真机运行均未验证（deep9
+# P0-1 最大残余）；在此之前任何“Windows 构建通过”的说法都是
+# 错的。本脚本只是目前唯一的 Windows 门禁，不要删掉它，也
+# 不要把它当成构建验证。
+#
+# 覆盖范围（deep9 P2-44 扩围）：文件表不再手写，而是从 Makefile
+# 解析 SRC 字面量 + M1_TEST_SRC 全量（当前 45 + 63 = 108 个唯一
+#.c 文件），逐个以 -Werror 跑桩头语法检查。口径澄清：
+# - CI windows job 在 MSYS2/MinGW 下 MINGW=1，M1_TEST_SRC 被
+# Makefile 条件排除，实际编译 SRC 的 45 个文件；
+# - Linux/APE 构建 MINGW 为空，编译全部（当前 108 个）文件。
+# deep8 提交 5ba3a34 的“45/45 PASS”只覆盖 SRC 字面量 45 个，
+# 未覆盖 M1_TEST_SRC 的 62 个，且树内无复核脚本/日志留存——
+# 该口径自 deep9 起更正为本脚本的全量文件复核（超集，
+# 同时覆盖 windows job 的 45 与 Linux 构建的全部文件）。deep9 全量
+# 复核为 105/107：FAIL 为 src/vendor/linux/checks.c（桩头缺口，
+# 见下）与 tests/selftest_fix20261209j_win.c:53（struct stat
+# include 缺失，疑似真实 MinGW 同样报错，deep9 已修）。
+#
+# INFO 集（只报告、不计入 exit 码）：仅 src/vendor/linux/checks.c
+# ——局部变量 unix 与宿主 gcc 预定义宏 unix 冲突（真实 MinGW 不
+# 预定义 unix，生产代码合法）；勿为“全绿”改生产代码。其余全部
+# 文件均为 GATED：任一 FAIL 脚本 exit 1。新增.c 文件只要进
+# Makefile 的 SRC/M1_TEST_SRC 即自动进门禁，无须改本脚本；
+# 若新文件因桩头缺口过不了，先补桩头，确属桩头问题才可加 INFO
+# 并在此注明原因。
+#
+# 用法：sh tests/win32-syntax-check.sh（仓库根目录执行）；
+# 或 make win32-syntax-check。
+set -eu
+cd "$(dirname "$0")/.."
+
+CC="${CC:-gcc}"
+INCLUDES="-Itests/win32stub -Isrc -Isrc/core -Isrc/engine -Isrc/vendor/linux -Isrc/vendor/windows -Isrc/vendor/bsd"
+
+# 从 Makefile 解析 SRC + M1_TEST_SRC（唯一事实源，防文件表漂移）。
+FILES=$(awk '
+/^M1_TEST_SRC =/ { flag=1 }
+/^SRC =/ { flag=1 }
+flag {
+  for (i=1; i<=NF; i++) if ($i ~ /\.c$/) print $i
+  if ($0 !~ /\\$/) flag=0
+}' Makefile | sort -u)
+SRC_N=$(awk '/^SRC =/ {flag=1} flag {for(i=1;i<=NF;i++) if($i ~ /\.c$/) n++; if($0 !~ /\\$/) flag=0} END {print n+0}' Makefile)
+M1_N=$(awk '/^M1_TEST_SRC =/ {flag=1} flag {for(i=1;i<=NF;i++) if($i ~ /\.c$/) n++; if($0 !~ /\\$/) flag=0} END {print n+0}' Makefile)
+TOTAL_N=$(echo "$FILES" | grep -c '\.c$')
+echo "win32-syntax-check: Makefile SRC=$SRC_N M1_TEST_SRC=$M1_N unique=$TOTAL_N"
+
+INFO="src/vendor/linux/checks.c"
+
+fail=0
+gated_total=0
+gated_pass=0
+info_total=0
+# shellcheck disable=SC2086
+for f in $FILES; do
+case " $INFO " in
+*" $f "*)
+info_total=$((info_total + 1))
+if $CC -fsyntax-only -D_WIN32 -DCCS_WIN32STUB -DCCS_SELFTEST_BUILD -Wall -Wextra -Wpedantic -Werror $INCLUDES "$f" > /dev/null 2>&1; then
+echo "PASS $f (informational)"
+else
+echo "FAIL $f (informational; known stub gap, see script header)"
+fi
+;;
+*)
+gated_total=$((gated_total + 1))
+if $CC -fsyntax-only -D_WIN32 -DCCS_WIN32STUB -DCCS_SELFTEST_BUILD -Wall -Wextra -Wpedantic -Werror $INCLUDES "$f" 2>&1; then
+echo "PASS $f"
+gated_pass=$((gated_pass + 1))
+else
+echo "FAIL $f"
+fail=1
+fi
+;;
+esac
+done
+echo "win32-syntax-check: gated $gated_pass/$gated_total PASS, informational $info_total file(s) reported only"
+echo "win32-syntax-check: NOTE stub syntax check only; NOT a MinGW build, NOT Windows runtime verification (deep9 P0-1)"
+if [ "$fail" -ne 0 ]; then
+echo "win32-syntax-check: FAILED (gated file failed)"
+exit 1
+fi
+echo "win32-syntax-check: OK (all gated files passed)"
