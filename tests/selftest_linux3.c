@@ -307,6 +307,8 @@ static void test_group_members(void)
     CHECK(it != NULL);
     if (!it) return;
     set_cfg("[linux.accounts]\nrequired_group_members = alice:devs bob:devs carol:ops\n");
+    { char *pw = str_fmt("%s%s", PASSWD_V1, "carol:x:1003:1003:C:/home/carol:/bin/bash\n");
+      vwfile("/etc/passwd", pw); free(pw); }
     CHECK(scan_has_status(it, F_FAIL, "关键组成员缺失"));
     CHECK(scan_has_status(it, F_FAIL, "关键组 ops 不存在"));
     dry_fix_ok(it);
@@ -993,7 +995,10 @@ static void test_sshd(void)
     CHECK(scan_has_status(it, F_FAIL, "AuthorizedKeysCommand"));
     CHECK(scan_has_status(it, F_FAIL, "弱算法"));
     real_fix_ok(it); /* 沙箱内跳过 validate/reload；AKC 目标 rm -f 不存在文件无副作用 */
-    CHECK(scan_status(it) == F_PASS);
+    /* deep10 B-P1-2：fix 不再注释他人 dropin 参数，00- 首值生效，
+     * 覆盖冲突只 WARN——无 FAIL，但状态为 WARN 而非 PASS */
+    CHECK(!scan_has_status(it, F_FAIL, ""));
+    CHECK(scan_has_status(it, F_WARN, "drop-in"));
     set_cfg("[core]\ndestructive = false\n");
 }
 
@@ -1380,7 +1385,10 @@ static void test_pam_unix_hardening(void)
     if (!it) return;
     vwfile("/etc/pam.d/common-auth",
            "auth\t[success=1 default=ignore]\tpam_unix.so nullok\nauth\trequisite\tpam_deny.so\n");
+    /* deep12 A-P2-6：use_authtok 只在前置 pwquality 等模块已设
+     * authtok 时才要求；无 setter 的 unix-only 栈不假 FAIL。 */
     vwfile("/etc/pam.d/common-password",
+           "password\trequisite\tpam_pwquality.so retry=3\n"
            "password\t[success=1 default=ignore]\tpam_unix.so obscure yescrypt\n");
     CHECK(scan_has_status(it, F_FAIL, "common-auth：pam_unix.so 带 nullok"));
     CHECK(scan_has_status(it, F_FAIL, "common-password：pam_unix.so 缺 use_authtok"));

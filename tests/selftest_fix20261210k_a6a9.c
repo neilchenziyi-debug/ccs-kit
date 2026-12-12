@@ -376,7 +376,9 @@ static void test_a9_diff_strict_json(void)
     /* 合法转义仍接受：\" \\ \/ \n \t \b \f \uXXXX 与代理对。 */
     wfile(b, "[{\"id\": \"sysctl\", \"sev\": \"FAIL\", \"msg\": \"a\\\"b\\\\c\\/d\\ne\\tf\\bg\\fh\\u4e2d\\ud83d\\ude00\"}, "
              "{\"id\": \"users\", \"sev\": \"PASS\", \"msg\": \"ok\"}]\n");
-    CHECK(diff_scan_files(a, b, nul) == 0);
+    /* deep11 建议 5：同 id 同状态但 msg 明细变化计差异（rc=1），
+     * 合法转义本身仍被解析接受（不是损坏 JSON 的 rc=2）。 */
+    CHECK(diff_scan_files(a, b, nul) == 1);
     if (nul) fclose(nul);
     spath_release(a); spath_release(b);
 }

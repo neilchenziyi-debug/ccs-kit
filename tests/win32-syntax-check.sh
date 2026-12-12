@@ -84,6 +84,27 @@ fi
 ;;
 esac
 done
+# 第二遍（2026-12-12m，CI run #1 教训）：-fsyntax-only 不报
+# -Wunused-function，真实 MinGW -Werror 构建在 txn.c 三个
+# Windows 未用 static 函数上停住。对 SRC 文件（windows job 实际
+# 编译集）加 -c -O2 -Werror 真编译一遍（桩头、只编不链），
+# 抓 unused 类；INFO 文件除外。仍非 MinGW/真机验证。
+SRC_FILES=$(awk '/^SRC =/ {flag=1} flag {for(i=1;i<=NF;i++) if($i ~ /\.c$/) print $i; if($0 !~ /\\$/) flag=0}' Makefile | sort -u)
+obj_total=0
+obj_pass=0
+for f in $SRC_FILES; do
+case " $INFO " in
+*" $f "*) continue ;;
+esac
+obj_total=$((obj_total + 1))
+if $CC -c -O2 -D_WIN32 -DCCS_WIN32STUB -DCCS_SELFTEST_BUILD -Wall -Wextra -Wpedantic -Werror $INCLUDES "$f" -o /tmp/ccs-win32stub-check.o 2>&1; then
+obj_pass=$((obj_pass + 1))
+else
+echo "FAIL $f (object compile pass)"
+fail=1
+fi
+done
+echo "win32-syntax-check: object-compile $obj_pass/$obj_total PASS (SRC set, stub headers)"
 echo "win32-syntax-check: gated $gated_pass/$gated_total PASS, informational $info_total file(s) reported only"
 echo "win32-syntax-check: NOTE stub syntax check only; NOT a MinGW build, NOT Windows runtime verification (deep9 P0-1)"
 if [ "$fail" -ne 0 ]; then

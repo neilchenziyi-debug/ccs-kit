@@ -398,7 +398,7 @@ static void test_a2_disabled_security(void)
            "Enabled: no\n");
     CHECK(!scan_has_status(it, F_FAIL, "含套件 bullseye"));
     CHECK(!scan_has_status(it, F_FAIL, "含过期 CD-ROM 条目"));
-    CHECK(fix_returns(it, 2)); /* 无明确错误段，无动作 */
+    CHECK(fix_returns(it, 0)); /* deep12 A-P1-5：缺安全源 fix 补官方行 */
 }
 
 /* ================= A3：第三方供应商源只提示、不禁用 ================= */

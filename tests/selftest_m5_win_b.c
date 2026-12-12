@@ -391,20 +391,17 @@ static void test_templates(void)
     CHECK(srv->fix_tier && strcmp(srv->fix_tier, "base") == 0);
 
     /* 启用集：Windows 合并表 62 项；win11 = 共享 20 + 批 A 8 + 批 B 8 + 全补 23 = 59 项，
-     * windows-server = 共享 20 + 角色 3 + win_required_software = 24 项（deep9 P2-41）；cp-win11 不改启用集。 */
+     * windows-server = 全集 62 项（deep12 B-P1-2）；cp-win11 不改启用集。 */
     int n = 0;
     CHECK(registry_platform_all("windows", &n) != NULL);
     CHECK(n == 62);
     CHECK(w11->n_enabled == 59);
-    CHECK(srv->n_enabled == 24);
+    CHECK(srv->n_enabled == 62); /* deep12 B-P1-2 全集 */
     /* 批 B 8 项进 win11/cp-win11；win_required_software 自 deep9
      * P2-41 起也进 windows-server，其余 7 项不进。 */
     for (int i = 0; i < 8; i++) {
         CHECK(profile_has_enabled(w11, WIN_B_IDS[i]));
-        if (strcmp(WIN_B_IDS[i], "win_required_software") == 0)
-            CHECK(profile_has_enabled(srv, WIN_B_IDS[i]));
-        else
-            CHECK(!profile_has_enabled(srv, WIN_B_IDS[i]));
+        CHECK(profile_has_enabled(srv, WIN_B_IDS[i])); /* deep12 B-P1-2 全集 */
         CHECK(profile_has_enabled(cp, WIN_B_IDS[i]));
     }
 

@@ -21,7 +21,7 @@
  *   事件日志列出、icacls 过宽授权——正例与反例互换即翻转 verdict）；
  * - 难度与 CP 类别（hardening DEEP、其余 BASE；baseline Miscellaneous、
  *   services Insecure services、hardening Malware）；
- * - 真实模板：windows-server 启用集 24 项（共享 20 + 角色 3 + win_required_software）、win11 为
+ * - 真实模板：windows-server 启用全集 62 项（deep12 B-P1-2）、win11 为
  *   共享 20 项 + M4-A 批 A 8 项 + M5-A 批 B 8 项 + 全补 23 项 = 59 项（不含角色项）、cp-winsrv EV 4 条与 override 3 条、
  *   注册表唯一守卫与 fix 序。
  *
@@ -258,12 +258,14 @@ static void test_role_mapping(void)
           strcmp(svcs[1], "WAS") == 0);
     svcs = win_server_role_services("FS-FileServer", &n);
     CHECK(svcs != NULL && n == 1 && strcmp(svcs[0], "LanmanServer") == 0);
+    /* deep10 D-42：AD 不假设 DNS 必装；Print-Server 已有映射 */
     svcs = win_server_role_services("AD-Domain-Services", &n);
     CHECK(svcs != NULL && n == 4 && strcmp(svcs[0], "NTDS") == 0 &&
           strcmp(svcs[1], "KDC") == 0 && strcmp(svcs[2], "Netlogon") == 0 &&
-          strcmp(svcs[3], "DNS") == 0);
-    /* 未知角色与 NULL：无映射 */
+          strcmp(svcs[3], "DFSR") == 0); /* deep12 B-P1-8 补 DFSR */
     svcs = win_server_role_services("Print-Server", &n);
+    CHECK(svcs != NULL && n == 1 && strcmp(svcs[0], "Spooler") == 0);
+    svcs = win_server_role_services("No-Such-Role", &n);
     CHECK(svcs == NULL && n == 0);
     svcs = win_server_role_services(NULL, &n);
     CHECK(svcs == NULL && n == 0);
@@ -432,12 +434,13 @@ static void test_role_services(void)
                   "LanmanServer enabled active\n"
                   "NTDS enabled active\n"
                   "KDC enabled active\n"
-                  "Netlogon enabled active\n");
+                  "Netlogon enabled active\n"
+                  "DFSR enabled active\n");
     CHECK(scan_status(it) == F_PASS);
     CHECK(scan_has_status(it, F_PASS, "角色 DNS 必需服务 DNS：已启用、正在运行"));
     CHECK(scan_has_status(it, F_PASS, "角色 Web-Server 必需服务 W3SVC：已启用、正在运行"));
     CHECK(scan_has_status(it, F_PASS, "角色 AD-Domain-Services 必需服务 NTDS：已启用、正在运行"));
-    CHECK(scan_count_status(it, F_PASS) == 8); /* 8 个去重后服务各一条 PASS */
+    CHECK(scan_count_status(it, F_PASS) == 9); /* 9 个去重后服务各一条 PASS（deep12 B-P1-8 补 DFSR） */
     {
         struct txn_round *rd = NULL;
         struct txn *t = mk_txn(it->id, 1, &rd);
@@ -458,7 +461,8 @@ static void test_role_services(void)
                   "LanmanServer enabled active\n"
                   "NTDS enabled active\n"
                   "KDC enabled active\n"
-                  "Netlogon enabled active\n");
+                  "Netlogon enabled active\n"
+                  "DFSR enabled active\n");
     CHECK(scan_status(it) == F_FAIL);
     CHECK(scan_has_status(it, F_FAIL, "角色 DNS 必需服务 DNS 未启用或未安装"));
     CHECK(scan_has_status(it, F_PASS, "角色 DHCP 必需服务 DHCPServer：已启用、正在运行"));
@@ -483,7 +487,8 @@ static void test_role_services(void)
                   "LanmanServer enabled active\n"
                   "NTDS enabled active\n"
                   "KDC enabled active\n"
-                  "Netlogon enabled active\n");
+                  "Netlogon enabled active\n"
+                  "DFSR enabled active\n");
     CHECK(scan_status(it) == F_FAIL);
     CHECK(scan_has_status(it, F_FAIL, "角色 DNS 必需服务 DNS 已启用但未运行"));
     {
@@ -505,12 +510,13 @@ static void test_role_services(void)
     set_svc_state("DNS enabled active\n");
     CHECK(scan_has_status(it, F_WARN, "无法判定"));
 
-    /* 无映射角色 INFO 跳过，不影响总体 */
-    inject_roles("DNS,Print-Server", "DNS,Print-Server");
+    /* 无映射角色 INFO 跳过，不影响总体（Print-Server 自 deep10 D-42
+     * 起已有 Spooler 映射，改用无映射角色名） */
+    inject_roles("DNS,No-Such-Role", "DNS,No-Such-Role");
     set_svc_state("DNS enabled active\n");
     CHECK(scan_status(it) == F_PASS);
     CHECK(scan_has_status(it, F_PASS, "无内置服务映射"));
-    CHECK(scan_has_status(it, F_PASS, "Print-Server"));
+    CHECK(scan_has_status(it, F_PASS, "No-Such-Role"));
 
     remove_fakes();
     release_facts();
@@ -815,8 +821,7 @@ static void test_templates(void)
     CHECK(registry_builtin_id_exists("win_server_role_hardening") == 1);
     CHECK(registry_check_unique_ids() == 0);
 
-    /* windows-server：启用集 24 项（共享 20 + 角色 3 + win_required_software，
-     * 不含 M4-A 批 A 8 项、M5-A 批 B 7 项与全补 23 项；deep9 P2-41） */
+    /* windows-server：启用全集 62 项（deep12 B-P1-2，含批 A/B/全补） */
     static const char *const win_a_only[] = {
         "win_forensics_files", "win_media_files", "win_group_membership",
         "win_account_password_state", "win_required_services",
@@ -838,7 +843,7 @@ static void test_templates(void)
         "bitlocker_status", "user_rights", "winrm_hardening",
         "defender_hardening", "win_wmi_persistence", "win_ifeo_hijack",
     };
-    CHECK(base->n_enabled == n - 38);
+    CHECK(base->n_enabled == n);
     for (int i = 0; i < n; i++) {
         int is_win_a = 0, is_win_b = 0, is_full = 0;
         for (size_t j = 0; j < sizeof(win_a_only) / sizeof(win_a_only[0]); j++)
@@ -848,7 +853,7 @@ static void test_templates(void)
         for (size_t j = 0; j < sizeof(win_full_only) / sizeof(win_full_only[0]); j++)
             if (strcmp(all[i].id, win_full_only[j]) == 0) is_full = 1;
         if (is_win_a || is_win_b || is_full)
-            CHECK(!profile_has_enabled(base, all[i].id));
+            CHECK(profile_has_enabled(base, all[i].id));
         else
             CHECK(profile_has_enabled(base, all[i].id));
     }
@@ -871,11 +876,12 @@ static void test_templates(void)
             CHECK(profile_has_enabled(w11, all[i].id));
     }
 
-    /* cp-winsrv：启用集与底座一致；EV 4 条；override 3 条 */
+    /* cp-winsrv：启用集与底座一致；EV 11 条（角色 4 + scenario 七槽）；
+     * override 17 条（角色 3 + deep12 B-P1-2 镜像 cp-win11 的 14 条） */
     CHECK(cp->n_enabled == base->n_enabled);
     for (int i = 0; i < base->n_enabled; i++)
         CHECK(profile_has_enabled(cp, base->enabled[i]));
-    CHECK(cp->n_ev == 4);
+    CHECK(cp->n_ev == 11);
     CHECK(profile_ev(cp, "win_server_role_baseline", "required_roles") != NULL);
     CHECK(profile_ev(cp, "win_server_role_baseline", "prohibited_roles") != NULL);
     /* 模板出厂值留空 = 未声明（空值与未设置等价） */
@@ -885,7 +891,7 @@ static void test_templates(void)
     const char *pools = profile_ev(cp, "win_server_role_hardening", "allowed_app_pools");
     CHECK(sites && strcmp(sites, "Default Web Site") == 0);
     CHECK(pools && strcmp(pools, "DefaultAppPool") == 0);
-    CHECK(cp->n_ov == 3);
+    CHECK(cp->n_ov == 17);
     CHECK(profile_ov(cp, "win_server_role_baseline") &&
           strcmp(profile_ov(cp, "win_server_role_baseline"), "audit-only") == 0);
     CHECK(profile_ov(cp, "win_server_role_services") &&

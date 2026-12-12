@@ -824,8 +824,10 @@ static void test_p207_expect_exit_range(void)
     CHECK(load_profile_with_expect_exit("2147483648") != 0);
     /* 99999999999999999999（strtol 饱和）：拒绝。 */
     CHECK(load_profile_with_expect_exit("99999999999999999999") != 0);
-    /* 边界对照：INT_MAX 与 0 均可加载。 */
-    CHECK(load_profile_with_expect_exit("2147483647") == 0);
+    /* deep11 A-P2-2：expect_exit 收窄为退出码域 0..255，
+     * INT_MAX 拒绝、255 可加载。 */
+    CHECK(load_profile_with_expect_exit("2147483647") != 0);
+    CHECK(load_profile_with_expect_exit("255") == 0);
     CHECK(load_profile_with_expect_exit("0") == 0);
     /* 非数字仍拒绝（旧行为回归）。 */
     CHECK(load_profile_with_expect_exit("abc") != 0);

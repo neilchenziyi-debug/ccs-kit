@@ -259,14 +259,14 @@ static void test_templates(void)
     CHECK(srv->fix_tier && strcmp(srv->fix_tier, "base") == 0);
 
     /* 启用集：Windows 合并表 62 项；win11 = 共享 20 + 批 A 8 + 批 B 8 + 全补 23 = 59 项，
-     * windows-server = 共享 20 + 角色 3 + win_required_software = 24 项（deep9 P2-41）；cp-win11 不改启用集。 */
+     * windows-server = 全集 62 项（deep12 B-P1-2）；cp-win11 不改启用集。 */
     int n = 0;
     const struct check_item *all = registry_platform_all("windows", &n);
     CHECK(n == 62);
     CHECK(w11->n_enabled == n - 3);
     CHECK(w11->n_enabled == 59);
-    CHECK(srv->n_enabled == n - 38);
-    CHECK(srv->n_enabled == 24);
+    CHECK(srv->n_enabled == n); /* deep12 B-P1-2 全集 */
+    CHECK(srv->n_enabled == 62); /* deep12 B-P1-2 全集 */
     CHECK(cp->n_enabled == w11->n_enabled);
     static const char *const server_only[] = {
         "win_server_role_baseline", "win_server_role_services",
@@ -304,7 +304,7 @@ static void test_templates(void)
             CHECK(profile_has_enabled(srv, all[i].id));
         } else if (is_win_a || is_win_b || is_full) {
             CHECK(profile_has_enabled(w11, all[i].id));
-            CHECK(!profile_has_enabled(srv, all[i].id));
+            CHECK(profile_has_enabled(srv, all[i].id)); /* deep12 B-P1-2 */
             CHECK(profile_has_enabled(cp, all[i].id));
         } else {
             CHECK(profile_has_enabled(w11, all[i].id));
@@ -490,11 +490,11 @@ static void test_parser_group_members(void)
 static void test_parser_local_users(void)
 {
     const char *text =
-        "USER=alice|ENABLED=True|PASSREQ=False|PASSEXP=True|NEVEREXP=False|LASTSETDAYS=10\n"
-        "USER=bob|ENABLED=True|PASSREQ=True|PASSEXP=False|NEVEREXP=True|LASTSETDAYS=30\n"
-        "USER=carol|ENABLED=True|PASSREQ=True|PASSEXP=True|NEVEREXP=False|LASTSETDAYS=400\n"
-        "USER=dave|ENABLED=True|PASSREQ=True|PASSEXP=True|NEVEREXP=False|LASTSETDAYS=-1\n"
-        "USER=erin|ENABLED=False|PASSREQ=False|PASSEXP=False|NEVEREXP=True|LASTSETDAYS=999\n"
+        "USER=alice|ENABLED=True|PASSREQ=False|PASSEXP=12/20/2026 10:00:00 AM|NEVEREXP=False|LASTSETDAYS=10\n"
+        "USER=bob|ENABLED=True|PASSREQ=True|PASSEXP=|NEVEREXP=True|LASTSETDAYS=30\n"
+        "USER=carol|ENABLED=True|PASSREQ=True|PASSEXP=12/20/2026 10:00:00 AM|NEVEREXP=False|LASTSETDAYS=400\n"
+        "USER=dave|ENABLED=True|PASSREQ=True|PASSEXP=12/20/2026 10:00:00 AM|NEVEREXP=False|LASTSETDAYS=-1\n"
+        "USER=erin|ENABLED=False|PASSREQ=False|PASSEXP=|NEVEREXP=True|LASTSETDAYS=999\n"
         "USER=frank\n"
         "USER=\n";
     struct win_a_user *users = NULL;
@@ -813,11 +813,11 @@ static void test_behavior_group_password(void)
 
     /* password_state：fake 用户枚举，4 类 FAIL 条件各一例 + 1 例禁用跳过。 */
     const char *utext =
-        "USER=alice|ENABLED=True|PASSREQ=False|PASSEXP=True|NEVEREXP=False|LASTSETDAYS=10\n"
-        "USER=bob|ENABLED=True|PASSREQ=True|PASSEXP=False|NEVEREXP=True|LASTSETDAYS=30\n"
-        "USER=carol|ENABLED=True|PASSREQ=True|PASSEXP=True|NEVEREXP=False|LASTSETDAYS=400\n"
-        "USER=dave|ENABLED=True|PASSREQ=True|PASSEXP=True|NEVEREXP=False|LASTSETDAYS=-1\n"
-        "USER=erin|ENABLED=False|PASSREQ=False|PASSEXP=False|NEVEREXP=True|LASTSETDAYS=999\n";
+        "USER=alice|ENABLED=True|PASSREQ=False|PASSEXP=12/20/2026 10:00:00 AM|NEVEREXP=False|LASTSETDAYS=10\n"
+        "USER=bob|ENABLED=True|PASSREQ=True|PASSEXP=|NEVEREXP=True|LASTSETDAYS=30\n"
+        "USER=carol|ENABLED=True|PASSREQ=True|PASSEXP=12/20/2026 10:00:00 AM|NEVEREXP=False|LASTSETDAYS=400\n"
+        "USER=dave|ENABLED=True|PASSREQ=True|PASSEXP=12/20/2026 10:00:00 AM|NEVEREXP=False|LASTSETDAYS=-1\n"
+        "USER=erin|ENABLED=False|PASSREQ=False|PASSEXP=|NEVEREXP=True|LASTSETDAYS=999\n";
     struct win_a_user *users = NULL;
     int nu = 0;
     CHECK(win_a_parse_local_users(utext, &users, &nu) == 5 && nu == 5);

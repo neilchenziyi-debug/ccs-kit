@@ -437,13 +437,13 @@ static void test_debian_security_sources(void)
     CHECK(scan_has_status(it, F_PASS, "Debian 主源存在（代号 bookworm）"));
     CHECK(scan_has_status(it, F_PASS, "Debian 安全源存在（bookworm-security，security.debian.org）"));
 
-    /* 反：缺失安全源 → FAIL；缺失源不自动修（fix 返回 2） */
+    /* 反：缺失安全源 → FAIL；fix 补官方源（deep12 A-P1-5） */
     reset_env();
     write_debian12();
     vwfile("/etc/apt/sources.list",
            "deb http://deb.debian.org/debian bookworm main\n");
     CHECK(scan_has_status(it, F_FAIL, "缺少 Debian 安全源"));
-    CHECK(fix_returns(it, 2));
+    CHECK(fix_returns(it, 0));
 
     /* 反：缺失主源 → FAIL */
     reset_env();
@@ -572,8 +572,8 @@ static void test_debian_security_sources(void)
            "Components: main\n");
     CHECK(scan_has_status(it, F_FAIL, "含过期 CD-ROM 条目"));
     real_fix_ok(it);
-    /* 唯一一段被整段注释后无任何源：复扫应报缺失主源/安全源，而不再报 cdrom。 */
-    CHECK(scan_has_status(it, F_FAIL, "缺少 Debian 主源"));
+    /* 坏段注释 + fix 补官方三源（deep12 A-P1-5）：复扫不再缺源、不再报 cdrom。 */
+    CHECK(!scan_has_status(it, F_FAIL, "缺少 Debian 主源"));
     CHECK(!scan_has_status(it, F_FAIL, "含过期 CD-ROM 条目"));
     {
         char *c = vread("/etc/apt/sources.list.d/debian.sources");
@@ -588,7 +588,7 @@ static void test_debian_security_sources(void)
     CHECK(scan_status(it) == F_WARN);
     CHECK(scan_has_status(it, F_WARN, "未发现 apt 源配置文件"));
 
-    /* 边界：官方安全源被注释禁用 → WARN + 缺失 FAIL；不自动恢复（fix 返回 2） */
+    /* 边界：官方安全源被注释禁用 → WARN + 缺失 FAIL；fix 补官方源行 */
     reset_env();
     write_debian12();
     vwfile("/etc/apt/sources.list",
@@ -596,7 +596,7 @@ static void test_debian_security_sources(void)
            "# deb http://security.debian.org/debian-security bookworm-security main\n");
     CHECK(scan_has_status(it, F_WARN, "官方安全源被注释禁用"));
     CHECK(scan_has_status(it, F_FAIL, "缺少 Debian 安全源"));
-    CHECK(fix_returns(it, 2));
+    CHECK(fix_returns(it, 0));
 
     /* 边界：安全源走自定义镜像提供 → PASS（经自定义镜像提供，已保留） */
     reset_env();
@@ -1199,6 +1199,15 @@ static void write_cp19_debian12_root(void)
            "root:*:19000:0:99999:7:::\n"
            "alice:$6$xyzabc:19000:0:99999:7:::\n");
     vchmod("/etc/shadow", 0640);
+    /* A-P2-3：permissions 基线缺失即 FAIL，Debian 全量根补齐
+     * gshadow/crontab/sudoers（passwd/group/shadow/sshd 已有，
+     * sshd 0600 严于基线 0644 按不宽于口径 PASS）。 */
+    vwfile("/etc/gshadow", "root:*::\n");
+    vchmod("/etc/gshadow", 0640);
+    vwfile("/etc/crontab", "# crontab\n");
+    vchmod("/etc/crontab", 0644);
+    vwfile("/etc/sudoers", "root ALL=(ALL) ALL\n");
+    vchmod("/etc/sudoers", 0440);
     vwfile("/etc/login.defs", "PASS_MAX_DAYS 90\nPASS_MIN_DAYS 7\nPASS_WARN_AGE 7\n");
     vwfile("/etc/security/pwquality.conf",
            "minlen = 12\n"
@@ -1220,7 +1229,7 @@ static void write_cp19_debian12_root(void)
            "auth [default=die] pam_faillock.so authfail deny=5 unlock_time=900\n"
            "auth sufficient pam_faillock.so authsucc\n"
            "auth requisite pam_deny.so\n");
-    vwfile("/etc/pam.d/common-account", "account required pam_unix.so\n");
+    vwfile("/etc/pam.d/common-account", "account required pam_faillock.so\naccount required pam_unix.so\n");
     vwfile("/etc/apt/apt.conf.d/20auto-upgrades",
            "APT::Periodic::Update-Package-Lists \"1\";\n"
            "APT::Periodic::Unattended-Upgrade \"1\";\n");
@@ -1338,8 +1347,17 @@ static void test_cp19_debian12_fixture(void)
         it = find_item("permissions");
         CHECK(it != NULL);
         if (it) {
-            CHECK(scan_status(it) == F_PASS);
-            CHECK(scan_has_status(it, F_PASS, "权限基线"));
+            if (geteuid() == 0) {
+                CHECK(scan_status(it) == F_PASS);
+                CHECK(scan_has_status(it, F_PASS, "权限基线"));
+            } else {
+                /* 非 root 夹具属主为运行用户：模式/缺失面须全合规
+                 *（无宽于基线、无缺失），仅属主如实 FAIL。 */
+                CHECK(scan_status(it) == F_FAIL);
+                CHECK(scan_has_status(it, F_FAIL, "属主"));
+                CHECK(!scan_has_status(it, F_FAIL, "宽于基线"));
+                CHECK(!scan_has_status(it, F_FAIL, "缺失"));
+            }
         }
     }
 

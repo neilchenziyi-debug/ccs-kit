@@ -44,19 +44,94 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def embedded_entries(artifact):
+class ManifestError(Exception):
+    pass
+
+
+def _normalize_entry(name):
+    """C-P2-6：zip 条目名归一化（./x、x/../y 别名）。.. 逃逸根
+    保留 ../ 前缀，不与内嵌类混同。"""
+    parts = []
+    escape = 0
+    for seg in name.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if parts:
+                parts.pop()
+            else:
+                escape += 1
+            continue
+        parts.append(seg)
+    return "../" * escape + "/".join(parts)
+
+def _looks_embedded(name):
+    """形似内嵌配置却不在 EMBEDDED_RE 内的条目（deep11 A-P1-4）：
+    profiles/ 下任意层级、根级 *.conf、ccs-audit.*、fix_tier*。
+    APE 本体的其余条目（zipos 运行时文件）不属此类，只计数。"""
+    name = _normalize_entry(name)
+    base = name.rsplit("/", 1)[-1]
+    return (name.startswith("profiles/")
+            or ("/" not in name and name.endswith(".conf"))
+            or base.startswith("ccs-audit.")
+            or base.startswith("fix_tier"))
+
+
+def embedded_entries(artifact, baked_config_sha256):
+    """内嵌条目清单 + 完整性交叉核对（deep11 A-P1-4）：
+    - 任一条目名重复即失败（zip 重复条目下 z.open(name) 只取末条，
+      首条内容在清单中不可见，溯源可被绕过）；哈希按 ZipInfo 逐条
+      计算，不按名字取；
+    - 内嵌 ccs-audit.conf 必须恰一条且哈希等于声称的 baked 配置
+      哈希（声称配置 != 实际内嵌即失败）；
+    - 形似内嵌配置但不在清单正则内的条目（profiles/sub/deep.conf
+      等）失败，不静默漏列；其余 APE 本体条目计数返回。
+    返回 (entries, non_embedded_count)。"""
     entries = []
+    seen = set()
+    non_embedded = 0
+    embedded_conf = []
     with zipfile.ZipFile(artifact) as z:
-        for name in z.namelist():
-            if not EMBEDDED_RE.match(name):
+        for info in z.infolist():
+            name = info.filename
+            norm = _normalize_entry(name)
+            # C-P2-6：重复判定按归一化名；归一化属内嵌类但原名
+            # 为别名路径即拒绝（zipos 归一化行为未实证，fail-closed）。
+            if norm in seen:
+                raise ManifestError(
+                    "artifact 含重复 zip 条目：%s（归一化 %s，重复条目"
+                    "哈希不可信，拒绝生成 manifest）" % (name, norm))
+            seen.add(norm)
+            if EMBEDDED_RE.match(norm) and norm != name:
+                raise ManifestError(
+                    "artifact 含别名路径内嵌条目：%s（归一化 %s，"
+                    "拒绝生成 manifest）" % (name, norm))
+            if not EMBEDDED_RE.match(norm):
+                if _looks_embedded(name):
+                    raise ManifestError(
+                        "artifact 含清单外内嵌类条目：%s（不在内嵌清单"
+                        "正则内，拒绝生成 manifest）" % name)
+                non_embedded += 1
                 continue
             h = hashlib.sha256()
-            with z.open(name) as f:
+            with z.open(info) as f:
                 for chunk in iter(lambda: f.read(1 << 20), b""):
                     h.update(chunk)
+            digest = h.hexdigest()
+            if norm == "ccs-audit.conf":
+                embedded_conf.append(digest)
             entries.append({"zip_path": "/zip/" + name,
-                            "sha256": h.hexdigest()})
-    return entries
+                            "sha256": digest})
+    if len(embedded_conf) != 1:
+        raise ManifestError(
+            "artifact 内嵌 ccs-audit.conf 条目数 = %d（期望恰 1 条），"
+            "拒绝生成 manifest" % len(embedded_conf))
+    if embedded_conf[0] != baked_config_sha256:
+        raise ManifestError(
+            "内嵌 ccs-audit.conf 哈希（%s）与声称 baked 配置哈希（%s）"
+            "不一致，拒绝生成 manifest"
+            % (embedded_conf[0], baked_config_sha256))
+    return entries, non_embedded
 
 
 def main():
@@ -108,9 +183,19 @@ def main():
         manifest["compiler_version"] = env["CP_MF_COMPILER_VERSION"]
         manifest["built_at_utc"] = env["CP_MF_BUILT_AT_UTC"]
         manifest["ci_run_id"] = env["CP_MF_CI_RUN_ID"]
-        manifest["embedded_entries"] = embedded_entries(artifact)
+        entries, non_embedded = embedded_entries(
+            artifact, manifest["baked_config_sha256"])
+        manifest["embedded_entries"] = entries
+        manifest["non_embedded_entry_count"] = non_embedded
         manifest["selftest"] = env["CP_MF_SELFTEST_SUMMARY"]
-    except (OSError, zipfile.BadZipFile) as exc:
+        # deep11 A-P2-8：自检摘要来自原生 BIN 而非 artifact 本体，
+        # 明示来源，勿把摘要误读为产物自检结果（产物本体门禁为
+        # Makefile cp-artifact/cp-artifact-win 的 selftest-runtime）。
+        manifest["selftest_source"] = (
+            "native BIN selftest summary (not run on the artifact "
+            "itself; artifact runtime gate is the Makefile "
+            "selftest-runtime step)")
+    except (OSError, zipfile.BadZipFile, ManifestError) as exc:
         print("cp-manifest-json: %s" % exc, file=sys.stderr)
         return 1
     json.dump(manifest, sys.stdout, ensure_ascii=False, indent=2)

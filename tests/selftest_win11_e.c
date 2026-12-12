@@ -389,12 +389,13 @@ static void test_templates(void)
     CHECK(cp->fix_tier && strcmp(cp->fix_tier, "cp-core") == 0);
     CHECK(srv->fix_tier && strcmp(srv->fix_tier, "base") == 0);
 
-    /* 启用集：批 D 8 项只进 win11/cp-win11，不进 windows-server
+    /* 启用集：批 D 8 项进 win11/cp-win11 与 windows-server 全集
+     *（deep12 B-P1-2）
      *（条件断言：未接线时 SKIP，接线后 CHECK；不写总数常量）。 */
     for (int i = 0; i < 8; i++) {
         if (profile_has_enabled(w11, WIN_E_IDS[i])) {
             CHECK(profile_has_enabled(cp, WIN_E_IDS[i]));
-            CHECK(!profile_has_enabled(srv, WIN_E_IDS[i]));
+            CHECK(profile_has_enabled(srv, WIN_E_IDS[i]));
         } else {
             SKIP("模板接线待协调员（win11.conf/cp-win11.conf）");
         }
@@ -770,17 +771,18 @@ static void test_verdict_smb(void)
     CHECK(win_e_smb_signing_verdict(1, 1, 1, 1) == 0);
     CHECK(win_e_smb_signing_verdict(0, 1, 1, 1) == 1);
     CHECK(win_e_smb_signing_verdict(1, 1, 0, 1) == 1);
-    CHECK(win_e_smb_signing_verdict(-1, 1, 1, 1) == 1);
-    CHECK(win_e_smb_signing_verdict(1, 1, -1, 1) == 1);
+    /* deep10 D-41：Require 缺失（新版默认可能已强制）→ WARN 非 FAIL */
+    CHECK(win_e_smb_signing_verdict(-1, 1, 1, 1) == 2);
+    CHECK(win_e_smb_signing_verdict(1, 1, -1, 1) == 2);
     CHECK(win_e_smb_signing_verdict(1, 0, 1, 1) == 2);
     CHECK(win_e_smb_signing_verdict(1, 1, 1, 0) == 2);
     CHECK(win_e_smb_signing_verdict(1, -1, 1, 1) == 2);
     CHECK(win_e_smb_signing_verdict(1, 1, 1, -1) == 2);
-    /* Require=2（非 1 的非常值）→ FAIL：判定是“==1”而非“!=0”。 */
-    CHECK(win_e_smb_signing_verdict(2, 1, 1, 1) == 1);
-    CHECK(win_e_smb_signing_verdict(1, 1, 2, 1) == 1);
-    /* 全缺失 → FAIL（Require 缺失即未强制）。 */
-    CHECK(win_e_smb_signing_verdict(-1, -1, -1, -1) == 1);
+    /* Require=2（非常值）→ WARN；显式 0 才 FAIL。 */
+    CHECK(win_e_smb_signing_verdict(2, 1, 1, 1) == 2);
+    CHECK(win_e_smb_signing_verdict(1, 1, 2, 1) == 2);
+    /* 全缺失 → WARN（默认可能已强制，需人工确认）。 */
+    CHECK(win_e_smb_signing_verdict(-1, -1, -1, -1) == 2);
 }
 
 static void test_verdict_lsa(void)

@@ -224,8 +224,10 @@ static void test_search_oversize_file(void)
     int rc = 0;
     char *out = capture(forensics_run_search, &o, &rc);
     CHECK(rc == 6);
-    /* 超大文件不计入已扫，计入"跳过超大 3"。 */
-    CHECK(contains(out, "共 6 处匹配；已扫文件 6，跳过超大 3、二进制 0"));
+    /* D11-P1-4 语义变更：超大文件部分扫描（前段）计入已扫，
+     * 仍计"跳过超大 3"并在覆盖说明中明示部分扫描。 */
+    CHECK(contains(out, "共 6 处匹配；已扫文件 9，跳过超大 3、二进制 0"));
+    CHECK(contains(out, "部分扫描"));
     for (int i = 0; i < 6; i++) {
         char want[64];
         snprintf(want, sizeof(want), "g%d.txt:1:", i);

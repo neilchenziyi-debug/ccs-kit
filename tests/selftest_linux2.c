@@ -238,7 +238,9 @@ static void test_password_files(void)
 static void test_shell_and_su(void)
 {
     full_cycle("shell_timeout_tmout");
-    vwfile("/etc/pam.d/su", "auth sufficient pam_rootok.so\n#auth required pam_wheel.so use_uid\n");
+    /* deep10 B-P1-9：wheel 组须存在且有成员、pam_wheel 须插在
+     * common-auth include 之前，夹具按正确布局给组与 include */
+    vwfile("/etc/pam.d/su", "auth sufficient pam_rootok.so\n#auth required pam_wheel.so use_uid\n@include common-auth\n");
     full_cycle("su_wheel_restriction");
 }
 
@@ -387,9 +389,11 @@ static void test_auditd(void)
            "admin_space_left_action = ignore\nmax_log_file_action = ignore\n");
     CHECK(scan_status(it) == F_FAIL);
     dry_cycle("auditd_config"); /* 含 systemctl enable，只 dry */
+    /* B-P2-7：admin_space_left_action=halt 磁盘满整机 halt，已判
+     * FAIL；合格夹具改 syslog（旧夹具把 halt 当达标，期望过期）。 */
     vwfile("/etc/audit/auditd.conf",
            "space_left_action = email\naction_mail_acct = root\n"
-           "admin_space_left_action = halt\nmax_log_file_action = keep_logs\n");
+           "admin_space_left_action = syslog\nmax_log_file_action = keep_logs\n");
     vwfile("/etc/audit/rules.d/10-base.rules", "-w /etc/passwd -p wa -k identity\n");
     vwfile("/etc/systemd/system/multi-user.target.wants/auditd.service", "");
     CHECK(scan_status(it) == F_PASS);

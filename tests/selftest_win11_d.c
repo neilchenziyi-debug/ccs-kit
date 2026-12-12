@@ -397,11 +397,13 @@ static void test_eval_print_fw_eventlog(void)
     CHECK(win_d_fw_log_eval(&e, 4096) == 0);
     /* eventlog：达标 PASS；尺寸小/Retention 0/过短 FAIL；缺失 WARN；
      * 0xFFFFFFFF 视为无限 PASS。 */
-    CHECK(win_d_eventlog_eval(32768L * 1024, 1, 0xFFFFFFFFL, 1, 32768, 2592000) == 0);
+    /* deep10 D-29：0xffffffff 永不覆盖 → FAIL；Retention=0 随满覆盖 → PASS */
+    CHECK(win_d_eventlog_eval(32768L * 1024, 1, 0xFFFFFFFFL, 1, 32768, 2592000) == 1);
+    CHECK(win_d_eventlog_eval(32768L * 1024, 1, -1, 1, 32768, 2592000) == 1);
     CHECK(win_d_eventlog_eval(65536L * 1024, 1, 2592000, 1, 32768, 2592000) == 0);
     CHECK(win_d_eventlog_eval(32768L * 1024, 1, 2592001, 1, 32768, 2592000) == 0);
     CHECK(win_d_eventlog_eval(20480L * 1024, 1, 0xFFFFFFFFL, 1, 32768, 2592000) == 1);
-    CHECK(win_d_eventlog_eval(32768L * 1024, 1, 0, 1, 32768, 2592000) == 1);
+    CHECK(win_d_eventlog_eval(32768L * 1024, 1, 0, 1, 32768, 2592000) == 0);
     CHECK(win_d_eventlog_eval(32768L * 1024, 1, 86400, 1, 32768, 2592000) == 1);
     CHECK(win_d_eventlog_eval(32768L * 1024, 0, 0xFFFFFFFFL, 1, 32768, 2592000) == 2);
     CHECK(win_d_eventlog_eval(32768L * 1024, 1, 0xFFFFFFFFL, 0, 32768, 2592000) == 2);
@@ -419,7 +421,8 @@ static void test_eval_legal_notice(void)
     CHECK(win_d_legal_notice_eval("Cap", "Text", 1, NULL, NULL) == 0);
     CHECK(win_d_legal_notice_eval("", "Text", 1, NULL, NULL) == 1);
     CHECK(win_d_legal_notice_eval("Cap", "", 1, NULL, NULL) == 1);
-    CHECK(win_d_legal_notice_eval("", "", 1, NULL, NULL) == 1);
+    /* deep10 D-30：要求声明但无期望文本且未配置 → WARN 不永久 FAIL */
+    CHECK(win_d_legal_notice_eval("", "", 1, NULL, NULL) == 2);
     CHECK(win_d_legal_notice_eval(NULL, "Text", 1, NULL, NULL) == 1);
     CHECK(win_d_legal_notice_eval("Cap", NULL, 1, NULL, NULL) == 1);
     /* EV 精确文本：相符 PASS，不符 FAIL；EV 空串=只要求非空。 */

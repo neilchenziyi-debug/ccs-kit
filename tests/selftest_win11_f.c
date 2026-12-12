@@ -355,13 +355,17 @@ static void test_parser_wmi_formatlist(void)
     }
     win_f_free_wmi_subs(subs, n);
 
-    /* 空模板 consumer：CommandLineTemplate 为空行时不收 consumer，
-     * 后随 ScriptText 可补上；全空则只剩 filter 孤儿。 */
+    /* 空模板 consumer（deep12 B-P2-1）：载荷全空也入表为孤儿
+     * consumer（binding 可完整、走空载荷 WARN），不再消失。 */
     const char *empty_tpl =
         "Name : EmptyConsumer\n"
         "Class : CommandLineEventConsumer\n"
         "CommandLineTemplate : \n";
-    CHECK(win_f_parse_wmi(empty_tpl, &subs, &n) == 0 && n == 0);
+    CHECK(win_f_parse_wmi(empty_tpl, &subs, &n) == 1 && n == 1);
+    CHECK(n == 1 && subs[0].consumer &&
+          strcmp(subs[0].consumer, "EmptyConsumer") == 0 &&
+          subs[0].complete == 0);
+    win_f_free_wmi_subs(subs, n);
 }
 
 /* ---- 4. WMI 系统白名单谓词 ---- */
@@ -372,7 +376,8 @@ static void test_wmi_system_predicate(void)
     CHECK(win_f_wmi_is_system_sub("BVTFilter", "BVTConsumer",
                                   "CommandLineEventConsumer",
                                   "C:\\Windows\\System32\\wbem\\wmiprvse.exe") == 1);
-    CHECK(win_f_wmi_is_system_sub("bvtfilter", "bvtconsumer", "", "") == 1);
+    /* deep12 B-P2-1：按名豁免删除——BVT 名对但 class/cmd 不符不豁免 */
+    CHECK(win_f_wmi_is_system_sub("bvtfilter", "bvtconsumer", "", "") == 0);
     CHECK(win_f_wmi_is_system_sub("SCMFilter", "SCM Event Log Consumer",
                                   "NTEventLogEventConsumer", "") == 1);
     CHECK(win_f_wmi_is_system_sub("AnyFilter", "AnyConsumer",
@@ -400,7 +405,10 @@ static void test_wmi_system_predicate(void)
     CHECK(win_f_wmi_sub_is_suspicious(&s) == 0); /* 空模板不可疑（scan 另行 WARN） */
     s.cmd = "powershell.exe -enc AAA";
     s.filter = "BVTFilter"; s.consumer = "BVTConsumer";
-    CHECK(win_f_wmi_sub_is_suspicious(&s) == 0); /* 系统订阅不可疑 */
+    /* deep12 B-P2-1：冒名 BVT + powershell 载荷可疑（验身份） */
+    CHECK(win_f_wmi_sub_is_suspicious(&s) == 1);
+    s.cmd = "C:\\Windows\\System32\\wbem\\wmiprvse.exe";
+    CHECK(win_f_wmi_sub_is_suspicious(&s) == 0); /* 真 BVT 不可疑 */
     s.filter = "F"; s.consumer = "C";
     CHECK(win_f_wmi_sub_is_suspicious(NULL) == 0);
 }
@@ -425,7 +433,8 @@ static void test_parser_ifeo(void)
 {
     struct win_f_ifeo *ents = NULL;
     int n = 0;
-    CHECK(win_f_parse_ifeo(WIN_F_IFEO_REG, &ents, &n) == 3 && n == 3);
+    /* deep10 D-17：GlobalFlag-only 子键（clean.exe）也产生条目 */
+    CHECK(win_f_parse_ifeo(WIN_F_IFEO_REG, &ents, &n) == 4 && n == 4);
     const struct win_f_ifeo *notepad = NULL, *calc = NULL, *regedit = NULL;
     for (int i = 0; i < n; i++) {
         if (strcmp(ents[i].image, "notepad.exe") == 0) notepad = &ents[i];
@@ -484,7 +493,8 @@ static void test_ifeo_predicates(void)
     CHECK(win_f_debugger_is_system("C:\\Windows\\System32\\vsjitdebugger.exe") == 1);
     CHECK(win_f_debugger_is_system("c:\\windows\\syswow64\\ntsd.exe -p %1") == 1);
     CHECK(win_f_debugger_is_system("%SystemRoot%\\System32\\windbg.exe") == 1);
-    CHECK(win_f_debugger_is_system("System32\\cdb.exe") == 1);
+    /* deep12 B-P1-5：相对 system32\\ 不豁免（解析目录不确定） */
+    CHECK(win_f_debugger_is_system("System32\\cdb.exe") == 0);
     CHECK(win_f_debugger_is_system("vsjitdebugger.exe") == 1);
     CHECK(win_f_debugger_is_system("windbg.exe -p %ld -e %ld") == 1);
     CHECK(win_f_debugger_is_system(NULL) == 1);
@@ -742,7 +752,7 @@ static void test_source_locks(void)
     CHECK(src_body_has("static int fix_win_wmi_persistence", "return 2") == 1);
     /* scan 通道锁：WMI 读 root/subscription，IFEO 读 /s 全树。 */
     CHECK(src_body_has("static int scan_win_wmi_persistence", "root/subscription") == 1);
-    CHECK(src_body_has("static int scan_win_ifeo_hijack", "Image File Execution Options") == 1);
+    CHECK(src_body_has("static int scan_win_ifeo_hijack", "WIN_F_IFEO_KEY_WOW") == 1);
     CHECK(src_body_has("static int scan_win_ifeo_hijack", "AppInit_DLLs") == 1);
 }
 

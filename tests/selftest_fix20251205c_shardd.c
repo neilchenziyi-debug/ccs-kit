@@ -355,7 +355,10 @@ static void test_artifact_probes(void)
     CHECK(zip_entry_count(k_artifact, "profiles/generic.conf") == 1);
     /* B2：allowed_profiles 白名单 ⊆ 实际嵌入画像。 */
     test_artifact_allowlist_consistent();
-    /* B3：零匹配动态——fake uname 报 Darwin，真实 artifact 应回落 generic。
+    /* B3：画像回落动态——fake uname 报 Darwin + 空 debian_version，
+     * 真实 artifact 应回落 general-linux（2026-12-12m V1：
+     * general-linux 走 os.name fact，不依赖外部 uname；零匹配
+     * generic 回落由 selftest_m1_profile 单测覆盖）。
      * P1-18：先探针 unshare+mount 是否真可行（有 unshare 命令但用户
      * 命名空间/mount 被拒的容器里旧写法直接 FAIL）；探针在一次性
      * 命名空间内做与正式用例相同的 bind mount，失败即环境前提缺失
@@ -366,9 +369,9 @@ static void test_artifact_probes(void)
     }
     {
         char *zdir = spath("zero");
-        char *cmd = str_fmt("mkdir -p '%s' && cp -p '%s' '%s/art.com' && "
+        char *cmd = str_fmt("mkdir -p '%s' && cp '%s' '%s/art.com' && chmod +x '%s/art.com' && "
                             "printf '#!/bin/sh\\necho Darwin\\n' > '%s/fake-uname' && chmod +x '%s/fake-uname'",
-                            zdir, k_artifact, zdir, zdir, zdir);
+                            zdir, k_artifact, zdir, zdir, zdir, zdir);
         CHECK(run_shell(cmd) == 0);
         free(cmd);
         cmd = str_fmt("(cd '%s' && unshare -rm sh -c 'mount --bind ./fake-uname /usr/bin/uname')",
@@ -384,7 +387,7 @@ static void test_artifact_probes(void)
                       zdir);
         CHECK(run_shell(cmd) == 0);
         free(cmd);
-        CHECK(file_contains(spath("zero/zero.out"), "selected_profile: generic"));
+        CHECK(file_contains(spath("zero/zero.out"), "selected_profile: general-linux"));
     }
 }
 #endif /* _WIN32 */

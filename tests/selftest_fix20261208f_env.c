@@ -489,14 +489,16 @@ static void test_p1_2_scan_runtimes_polluted_env(void)
      * 本用例只守功能不退化，安全证明在 whitelist 用例。 */
     char *env1 = str_fmt("PYTHONPATH=%s", emptyd);
     char *argv[] = { self, "scan", "--only", "runtimes", NULL };
-    CHECK(run_child_capture(argv, NULL, 0, env1, &out, &rc) == 0);
+    /* cwd=沙箱：隔离子进程 scan 的 ./ccs-audit-out，不依赖
+     * 调用方 cwd 既有输出目录属主（root 跑过的树非 root 复跑）。 */
+    CHECK(run_child_capture(argv, g_sandbox, 0, env1, &out, &rc) == 0);
     CHECK(rc == 0);
     CHECK(out && strstr(out, "python3: Python") != NULL);
     free(out); out = NULL;
     /* PYTHONHOME 指向空目录：修前 python3 启动即失败、清点里无
      * python3 行；修后变量到不了子进程，python3 正常检出。 */
     char *env2 = str_fmt("PYTHONHOME=%s", emptyd);
-    CHECK(run_child_capture(argv, NULL, 0, env2, &out, &rc) == 0);
+    CHECK(run_child_capture(argv, g_sandbox, 0, env2, &out, &rc) == 0);
     CHECK(rc == 0);
     CHECK(out && strstr(out, "python3: Python") != NULL);
     free(out);

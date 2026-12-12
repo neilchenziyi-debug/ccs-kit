@@ -197,9 +197,8 @@ static void test_m1_enabled_sets(void)
      * + 新立 2）；win11 启用共享 20 项 + 批 A 8 项 + 批 B 8 项 + 全补 23 项
      * = 59 项
      * （n-3，角色检查不进 workstation 模板，设计 §3.7），windows-server
-     * 启用共享 20 项 + 角色 3 项 + win_required_software = 24 项
-     * （n-38，批 A/B 其余与全补是 workstation 面，不进 windows-server；
-     * win_required_software 自 deep9 P2-41 起进 Server 启用集）。 */
+     * 启用全集 62 项（deep12 B-P1-2：win11 59 + 角色 3；旧 24 项
+     * 使 38 项在 Server 静默缺席）。 */
     static const char *const server_only[] = {
         "win_server_role_baseline", "win_server_role_services",
         "win_server_role_hardening",
@@ -227,7 +226,7 @@ static void test_m1_enabled_sets(void)
         "defender_hardening", "win_wmi_persistence", "win_ifeo_hijack",
     };
     M1_CHECK(m1_list_count("profiles.win11", "enabled_checks") == n - 3);
-    M1_CHECK(m1_list_count("profiles.windows-server", "enabled_checks") == n - 38);
+    M1_CHECK(m1_list_count("profiles.windows-server", "enabled_checks") == n);
     for (i = 0; i < n; i++) {
         int is_role = 0, is_win_a = 0, is_win_b = 0, is_full = 0;
         size_t j;
@@ -244,7 +243,7 @@ static void test_m1_enabled_sets(void)
             M1_CHECK(m1_list_has("profiles.windows-server", "enabled_checks", all[i].id));
         } else if (is_win_a || is_win_b || is_full) {
             M1_CHECK(m1_list_has("profiles.win11", "enabled_checks", all[i].id));
-            M1_CHECK(!m1_list_has("profiles.windows-server", "enabled_checks", all[i].id));
+            M1_CHECK(m1_list_has("profiles.windows-server", "enabled_checks", all[i].id));
         } else {
             M1_CHECK(m1_list_has("profiles.win11", "enabled_checks", all[i].id));
             M1_CHECK(m1_list_has("profiles.windows-server", "enabled_checks", all[i].id));
@@ -254,14 +253,24 @@ static void test_m1_enabled_sets(void)
 
 static void test_m1_detect(void)
 {
-    M1_CHECK(m1_str_is("profiles.general-linux", "detect.0.on_command", "uname -s"));
+    /* V1 同类全扫（2026-12-12）：general-linux 不再依赖外部 uname 命令，
+     * 改用 eng_probe/uname(2) 派生的 os.name 事实（与 windows-server 同键）。 */
+    M1_CHECK(m1_str_is("profiles.general-linux", "detect.0.fact", "os.name"));
     M1_CHECK(m1_str_is("profiles.general-linux", "detect.0.expect", "Linux"));
+    M1_CHECK(cfg_get("profiles.general-linux", "detect.0.on_command") == NULL);
 
     M1_CHECK(m1_str_is("profiles.debian12", "detect.0.on_file", "/etc/debian_version"));
     M1_CHECK(m1_str_is("profiles.debian12", "detect.0.expect_regex", "^12\\."));
 
     M1_CHECK(m1_str_is("profiles.mint21", "detect.0.on_file", "/etc/linuxmint/info"));
     M1_CHECK(m1_str_is("profiles.mint21", "detect.0.exists", "true"));
+    /* V1（2026-12-12 复审 §2.1）：mint21 须以同目标谓词覆写继承自
+     * debian12 的 ^12\. 正则（真实 Mint 21 的 debian_version 为
+     * bookworm/sid），只要求文件存在；删此覆写即 Mint 自动识别失效。
+     * 行为级回归见 selftest_fix20261212m_a。 */
+    M1_CHECK(m1_str_is("profiles.mint21", "detect.1.on_file", "/etc/debian_version"));
+    M1_CHECK(m1_str_is("profiles.mint21", "detect.1.exists", "true"));
+    M1_CHECK(cfg_get("profiles.mint21", "detect.1.expect_regex") == NULL);
 
     M1_CHECK(m1_str_is("profiles.win11", "detect.0.on_command", "cmd /c ver"));
     M1_CHECK(m1_str_is("profiles.win11", "detect.0.expect_contains", "10.0.2"));

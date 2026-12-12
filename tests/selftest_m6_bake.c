@@ -257,8 +257,12 @@ static void test_schema_accepts(void)
     SCHEMA_ACCEPT("[core]\nfix_tier = cp-core\n[scenario]\nanything_goes = yes\n");
     SCHEMA_ACCEPT("[linux.ssh]\nsshd_PermitRootLogin = no\n");
     SCHEMA_ACCEPT("[linux.system]\numask = 027\n");
-    /* 独立 token 判定：xxxx 不是 xxx token，不触发 placeholder。 */
-    SCHEMA_ACCEPT("[linux.accounts]\nexpected_users = xxxx\n");
+    /* deep11 A-P2-7：xxxx（x>=3 独立 token）触发 placeholder；
+     * 数据键 known_passwords 豁免（合法弱口令数据）。 */
+    SCHEMA_REJECT("[linux.accounts]\nexpected_users = xxxx\n");
+    SCHEMA_ACCEPT("[linux.accounts]\nknown_passwords = xxxx TODO123 changeme\n");
+    SCHEMA_REJECT("[core]\noutput_dir = todo\n");
+    SCHEMA_REJECT("[linux.accounts]\nexpected_users = <password>\n");
     SCHEMA_ACCEPT("[linux.accounts]\nremove_unexpected_users = true\n[core]\ndestructive = true\nquarantine_enabled = true\n");
     SCHEMA_ACCEPT("[linux.files]\nmedia_action = delete\n[core]\ndestructive = true\nquarantine_enabled = true\n");
     /* destructive 开但无自动删除动作：不构成危险组合。 */
@@ -272,7 +276,7 @@ static void test_schema_accepts(void)
     /* fix_tier_defaults.conf 内已书面注明的前瞻声明（Windows 项待对齐）。 */
     SCHEMA_ACCEPT("[fix_tier_defaults.full]\nincludes = cp-aggressive\nchecks.lsass_ppl.fix_enabled = 1\nchecks.vbs_credguard.fix_enabled = 1\nchecks.asr_rules.fix_enabled = 1\n");
     SCHEMA_ACCEPT("[checks.users]\nfix_tier_override = audit-only\n");
-    SCHEMA_ACCEPT("[checks.users]\ndifficulty = deep\n");
+    SCHEMA_REJECT("[checks.users]\ndifficulty = deep\n"); /* deep11 A-P2-4：顶层 difficulty 无消费方 */
     SCHEMA_ACCEPT("[overrides]\ndismissed = users\n");
     SCHEMA_ACCEPT("[core]\ncmd_timeout_secs = 3600\n");
     SCHEMA_ACCEPT("[core]\ncmd_timeout_secs = 1\n");

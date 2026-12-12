@@ -208,12 +208,54 @@ int fix20261211l_b_selftest_skips(void);
 void run_fix20261210k_a6a9_selftests(void);
 int fix20261210k_a6a9_selftest_failures(void);
 int fix20261210k_a6a9_selftest_skips(void);
+void run_fix20261212n_e_selftests(void);
+int fix20261212n_e_selftest_failures(void);
+int fix20261212n_e_selftest_skips(void);
+void run_fix20261212o_e_selftests(void);
+int fix20261212o_e_selftest_failures(void);
+int fix20261212o_e_selftest_skips(void);
+void run_fix20261212p_a_selftests(void);
+int fix20261212p_a_selftest_failures(void);
+int fix20261212p_a_selftest_skips(void);
+void run_fix20261212o_c_selftests(void);
+int fix20261212o_c_selftest_failures(void);
+int fix20261212o_c_selftest_skips(void);
 void run_fix20261211l_a_selftests(void);
 int fix20261211l_a_selftest_failures(void);
 int fix20261211l_a_selftest_skips(void);
 void run_fix20261211l_shardc_selftests(void);
 int fix20261211l_shardc_selftest_failures(void);
 int fix20261211l_shardc_selftest_skips(void);
+void run_fix20261212m_a_selftests(void);
+int fix20261212m_a_selftest_failures(void);
+int fix20261212m_a_selftest_skips(void);
+void run_fix20261212m_b_selftests(void);
+int fix20261212m_b_selftest_failures(void);
+int fix20261212m_b_selftest_skips(void);
+void run_fix20261212n_a_selftests(void);
+int fix20261212n_a_selftest_failures(void);
+int fix20261212n_a_selftest_skips(void);
+void run_fix20261212n_b_selftests(void);
+int fix20261212n_b_selftest_failures(void);
+int fix20261212n_b_selftest_skips(void);
+void run_fix20261212o_b_selftests(void);
+int fix20261212o_b_selftest_failures(void);
+int fix20261212o_b_selftest_skips(void);
+void run_fix20261212n_c_selftests(void);
+int fix20261212n_c_selftest_failures(void);
+int fix20261212n_c_selftest_skips(void);
+void run_fix20261212n_d_selftests(void);
+int fix20261212n_d_selftest_failures(void);
+int fix20261212n_d_selftest_skips(void);
+void run_fix20261212o_d_selftests(void);
+int fix20261212o_d_selftest_failures(void);
+int fix20261212o_d_selftest_skips(void);
+void run_fix20261212p_b_selftests(void);
+int fix20261212p_b_selftest_failures(void);
+int fix20261212p_b_selftest_skips(void);
+void run_fix20261212p_d_selftests(void);
+int fix20261212p_d_selftest_failures(void);
+int fix20261212p_d_selftest_skips(void);
 void run_win11_c_selftests(void);
 int win11_c_selftest_failures(void);
 int win11_c_selftest_skips(void);
@@ -226,6 +268,12 @@ int win11_e_selftest_skips(void);
 void run_win11_f_selftests(void);
 int win11_f_selftest_failures(void);
 int win11_f_selftest_skips(void);
+void run_fix20261212o_a_selftests(void);
+int fix20261212o_a_selftest_failures(void);
+int fix20261212o_a_selftest_skips(void);
+void run_fix20261212p_c_selftests(void);
+int fix20261212p_c_selftest_failures(void);
+int fix20261212p_c_selftest_skips(void);
 /* M4：compat 为 int 返回型组（无 failures 取数器），skip 取数器单列。 */
 int run_compat_selftest_skips(void);
 
@@ -587,7 +635,8 @@ static void test_txn_fs(void)
     CHECK(occ2 == 1);
     free(c);
 
-    /* FS_BUMP_SUCCESS 只动命中行 */
+    /* FS_BUMP_SUCCESS 只动命中行（txn 原语层：非 EV 布局 success=2
+     * 正确；EV/authsucc 布局不得调用 bump，见 deep10 B-P0-1） */
     t = mk_txn("bk9", "item", 0, NULL, &rd);
     txn_queue_fs_bump_success(t, pf, "pam_unix\\.so", 1);
     CHECK(txn_commit(t) == 0);
@@ -1054,7 +1103,10 @@ static void write_log_script(const char *path, const char *logpath)
 /* ================= 单实例锁 ================= */
 /* RUN 步骤快照防线（C1 兜底）：mv/sed -i/chmod 的文件副作用在执行前
  * 登记快照，本项后续失败回滚时必须被撤销；单独提交时正常生效。 */
-static void test_run_guard(void)
+/* 本文件 22 个 test_* 带 attribute unused：其调用点在非 Windows
+ * 自检主体内，Windows 构建下未用，免 -Werror=unused-function
+ * （CI run #1 MinGW 实测同类全扫，2026-12-12m）。 */
+static __attribute__((unused)) void test_run_guard(void)
 {
     struct txn_round *rd = NULL;
     struct txn *t = NULL;
@@ -1253,6 +1305,15 @@ static void test_vendor(void)
     wfile(p, "root:x:0:\n"); free(p);
     p = str_fmt("%s/etc/sudoers", vroot);
     wfile(p, "root ALL=(ALL) ALL\nbad ALL=(ALL) NOPASSWD: ALL\n"); free(p);
+    /* A-P2-3 新口径：permissions 基线文件缺失即 FAIL（不可用=PASS 类），
+     * 夹具须补齐基线全表（gshadow/crontab/sshd_config），否则 fix 后
+     * 复扫因缺失永不收敛——是夹具不全，非放宽判定。 */
+    p = str_fmt("%s/etc/gshadow", vroot);
+    wfile(p, "root:*::\n"); chmod(p, 0640); free(p);
+    p = str_fmt("%s/etc/crontab", vroot);
+    wfile(p, "# crontab\n"); chmod(p, 0644); free(p);
+    p = str_fmt("%s/etc/ssh/sshd_config", vroot);
+    wfile(p, "PermitRootLogin no\n"); chmod(p, 0644); free(p);
     setenv("CCS_AUDIT_ROOT", vroot, 1);
 
     struct txn_round *rd = NULL;
@@ -1303,15 +1364,26 @@ static void test_vendor(void)
     end_txn(t, rd);
     struct findings f6 = {0};
     it->scan(&f6);
-    CHECK(findings_status(&f6) == F_PASS);
+    if (geteuid() == 0) {
+        CHECK(findings_status(&f6) == F_PASS);
+    } else {
+        /* 非 root 夹具属主为运行用户、fix 无权 chown 到 root：模式
+         * 须已收敛（无宽于基线），属主仍如实 FAIL（不降级掩盖）。 */
+        int owner_fail = 0, mode_fail = 0;
+        for (int i = 0; i < f6.n; i++) {
+            if (f6.v[i].status == F_FAIL && strstr(f6.v[i].detail, "属主")) owner_fail = 1;
+            if (f6.v[i].status == F_FAIL && strstr(f6.v[i].detail, "宽于基线")) mode_fail = 1;
+        }
+        CHECK(findings_status(&f6) == F_FAIL);
+        CHECK(owner_fail && !mode_fail);
+    }
     findings_free(&f6);
 
     unsetenv("CCS_AUDIT_ROOT");
     spath_release(vroot);
 }
 
-/* ================= vendor 三段补齐（其余 13 项） =================
- * 沿用 test_vendor 的沙箱根模式，但每项用独立子根隔离 passwd 等共享文件。
+/* ================= vendor 三段补齐（其余 13 项） ========== * 沿用 test_vendor 的沙箱根模式，但每项用独立子根隔离 passwd 等共享文件。
  * 完整三段（scan 断言 → 沙箱内 fix 提交 → 复扫断言）：pam_lockout、
  * persistence_cron、authorized_keys、svc_config、setuid，以及（宿主为
  * systemd 时）persistence_systemd、services_deny、services_strict、
@@ -1446,7 +1518,13 @@ static void test_vendor_extended(void)
     findings_free(&fp2);
     p = str_fmt("%s/etc/pam.d/common-auth", vr);
     c = rfile(p);
-    CHECK(c && strstr(c, "pam_faillock.so preauth") && strstr(c, "[success=2"));
+    /* 非 EV 语境（无 authsucc、无 pam_deny/pam_permit 尾）：fix 插入
+     * preauth+authfail 后 success=1 恰跳 authfail 落栈尾，正确；
+     * 旧期望 success=2 是 B-P0-1 锁死布局的残留（有 deny 尾时落
+     * pam_deny 全机锁死），A 片漏改此处。断言不 bump。 */
+    CHECK(c && strstr(c, "pam_faillock.so preauth") &&
+          strstr(c, "[success=1 default=ignore] pam_unix.so") &&
+          !strstr(c, "success=2"));
     free(c); free(p);
     spath_release(vr);
 
@@ -1667,9 +1745,15 @@ static void test_vendor_extended(void)
         sb_init(&sb);
         sb_add(&sb, "#!/bin/sh\nd=\"");
         sb_add(&sb, stub);
+        /* B-P1-1 后 scan 还要求关键服务端口已放行（allow 22/tcp），
+         * fix 先排 FW ADD 再 ENABLE；桩须记录 allow/deny 规则并在
+         * status 输出规则行，否则复扫假 FAIL（桩不全，非代码错）。 */
         sb_add(&sb, "\"\nif [ \"$1\" = \"status\" ]; then if [ -f \"$d/active\" ]; then "
-                    "echo \"Status: active\"; else echo \"Status: inactive\"; fi; exit 0; fi\n"
+                    "echo \"Status: active\"; else echo \"Status: inactive\"; fi; "
+                    "[ -f \"$d/rules\" ] && cat \"$d/rules\"; exit 0; fi\n"
                     "if [ \"$1\" = \"--force\" ] && [ \"$2\" = \"enable\" ]; then : > \"$d/active\"; exit 0; fi\n"
+                    "if [ \"$1\" = \"allow\" ]; then echo \"$2 ALLOW IN Anywhere\" >> \"$d/rules\"; exit 0; fi\n"
+                    "if [ \"$1\" = \"deny\" ]; then echo \"$2 DENY IN Anywhere\" >> \"$d/rules\"; exit 0; fi\n"
                     "exit 0\n");
         p = str_fmt("%s/ufw", stub);
         write_script(p, sb.buf);
@@ -1698,7 +1782,9 @@ static void test_vendor_extended(void)
             spath_release(fwc);
             struct findings ffc = {0};
             it->scan(&ffc);
-            CHECK(findings_detail_contains(&ffc, "缺少防火墙规则：allow 22/tcp"));
+            /* allow 22/tcp 已由 fix 经桩记录（上段），整条命中即证明
+             * 逗号切分未拆散多词规则；deny 53/udp 未放行仍报缺失。 */
+            CHECK(findings_detail_contains(&ffc, "防火墙规则已存在：allow 22/tcp"));
             CHECK(findings_detail_contains(&ffc, "缺少防火墙规则：deny 53/udp"));
             findings_free(&ffc);
         }
@@ -2251,7 +2337,7 @@ static void test_custom_v1(void)
 
 
 /* ================= 终修回归（2026-11-28） ================= */
-static void test_run_guard_ln_tee(void)
+static __attribute__((unused)) void test_run_guard_ln_tee(void)
 {
     char *dir = spath("guard2");
     mkdir_p(dir, 0755);
@@ -2286,7 +2372,7 @@ static void test_run_guard_ln_tee(void)
     free(unit); free(log); spath_release(dir); spath_release(bk);
 }
 
-static void test_custom_trust(void)
+static __attribute__((unused)) void test_custom_trust(void)
 {
     char *f = spath("custom-trust.txt");
     wfile(f, "ok1|file_absent|path=/tmp/x|quarantine\n");
@@ -2322,7 +2408,7 @@ static void test_custom_trust(void)
 
 
 /* H1：子进程关闭 stdout/stderr 后继续运行，超时仍必须生效（旧实现会永久阻塞在 waitpid） */
-static void test_timeout_closed_pipes(void)
+static __attribute__((unused)) void test_timeout_closed_pipes(void)
 {
 #ifndef _WIN32
     eng_set_cmd_timeout(2);
@@ -2341,7 +2427,7 @@ static void test_timeout_closed_pipes(void)
 
 /* H3：跨文件系统 quarantine 保真 mode/owner/mtime，原文件在复制+元数据成功后才删除；
  * 无独立第二个文件系统（/dev/shm 与沙箱同设备）时跳过。 */
-static void test_quarantine_cross_fs(void)
+static __attribute__((unused)) void test_quarantine_cross_fs(void)
 {
 #ifndef _WIN32
     char *sb = spath("xfs");
@@ -2386,7 +2472,7 @@ static void test_quarantine_cross_fs(void)
 #endif
 }
 
-static void test_path_safe(void)
+static __attribute__((unused)) void test_path_safe(void)
 {
     CHECK(txn_path_safe("/etc/ssh/sshd_config"));
     CHECK(txn_path_safe("/"));
@@ -2399,7 +2485,7 @@ static void test_path_safe(void)
     CHECK(txn_path_safe("/home/u/..hidden"));   /* '..' 只在整分量时才是遍历 */
 }
 
-static void test_findings_long(void)
+static __attribute__((unused)) void test_findings_long(void)
 {
     struct findings f = {0};
     char big[3000];
@@ -2410,7 +2496,7 @@ static void test_findings_long(void)
     findings_free(&f);
 }
 
-static void test_diff_parse_strict(void)
+static __attribute__((unused)) void test_diff_parse_strict(void)
 {
     char *a = spath("diff-a.json"), *b = spath("diff-b.json"), *c = spath("diff-c.json");
     wfile(a, "[\n {\"id\": \"sysctl\", \"sev\": \"FAIL\", \"msg\": \"含 \\\"id\\\": \\\"x\\\" 的字符串\"},\n"
@@ -2428,7 +2514,7 @@ static void test_diff_parse_strict(void)
     spath_release(a); spath_release(b); spath_release(c);
 }
 
-static void test_mask_spaces(void)
+static __attribute__((unused)) void test_mask_spaces(void)
 {
     char *m = mask_secrets("password=correct horse battery staple\nnote=ok");
     CHECK(m && !strstr(m, "horse") && !strstr(m, "staple") && strstr(m, "note=ok"));
@@ -2439,7 +2525,7 @@ static void test_mask_spaces(void)
 }
 
 /* FS_WRITE 目标目录不存在时就地创建（drop-in 目录场景） */
-static void test_fs_write_creates_parent(void)
+static __attribute__((unused)) void test_fs_write_creates_parent(void)
 {
     char *base = spath("fswrite-parent");
     char *f = str_fmt("%s/a/b/c.conf", base);
@@ -2461,7 +2547,7 @@ static void test_fs_write_creates_parent(void)
 
 /* 子进程环境净化：PATH 固定、LC_ALL=C、注入类变量清掉（selftest 模式本为 PATH 注入桩保留
  * PATH，这里临时关掉 selftest 模式验证生产行为） */
-static void test_child_env_sanitized(void)
+static __attribute__((unused)) void test_child_env_sanitized(void)
 {
 #ifndef _WIN32
     setenv("PATH", "/tmp/evil:/usr/bin:/bin", 1);
@@ -2483,7 +2569,7 @@ static void test_child_env_sanitized(void)
 }
 
 /* atomic_write 重写不得丢属主/权限/xattr（含 setgid 位） */
-static void test_atomic_write_metadata(void)
+static __attribute__((unused)) void test_atomic_write_metadata(void)
 {
 #if !defined(_WIN32) && defined(__linux__)
     if (geteuid() != 0) return;
@@ -2517,13 +2603,12 @@ static void test_atomic_write_metadata(void)
 #endif
 }
 
-static void test_registry_unique(void)
+static __attribute__((unused)) void test_registry_unique(void)
 {
     CHECK(registry_check_unique_ids() == 0);
 }
 
-/* ================= custom 加载校验（高-5 回归，2026-11-20） =================
- * 旧实现下三条坏行都会被照常加载（custom_load_file == 0）：
+/* ================= custom 加载校验（高-5 回归，2026-11-20） ========== * 旧实现下三条坏行都会被照常加载（custom_load_file == 0）：
  * cmd 里的 ';' 被 param_get 静默截断、file_mode_max 的垃圾 mode
  * 经未校验 strtoul 得 0。本用例在旧代码上必 FAIL。 */
 static void test_custom_bad(void)
@@ -2659,8 +2744,7 @@ static void test_users_shadowfp(void)
     free(sh); free(fpf); spath_release(outdir); spath_release(root);
 }
 
-/* ================= known_passwords 消费（2026-11-18 补齐） =================
- * passwd_policy 对 [linux.accounts] known_passwords 的比对：命中账户
+/* ================= known_passwords 消费（2026-11-18 补齐） ========== * passwd_policy 对 [linux.accounts] known_passwords 的比对：命中账户
  * scan FAIL（未命中账户不误报）；fix 在配置了 default_new_password 时
  * 把命中账户一并纳入 chpasswd 重置链（dry-run 断言排队，不真执行
  * chpasswd——它作用于真实账户库，同 users/sysctl 的降级理由）；
@@ -2744,11 +2828,10 @@ static void test_known_passwords(void)
 #endif /* CCS_TEST_HAVE_CRYPT */
 }
 
-/* ================= 2026-12-01 安全修复回归测试 =================
- * 覆盖审计复现的关键场景：空 GECOS passwd 解析、authorized_keys
+/* ================= 2026-12-01 安全修复回归测试 ========== * 覆盖审计复现的关键场景：空 GECOS passwd 解析、authorized_keys
  * symlink 写目标、白名单注释绕过、rollback setuid 位、原 symlink
  * target 恢复、nofollow 写、.shadowfp 符号链接。 */
-static void test_split_colon_empty_fields(void)
+static __attribute__((unused)) void test_split_colon_empty_fields(void)
 {
     /* P0：ccs_split_colon 保留空字段，passwd 空 GECOS 不再被折叠 */
     char line[] = "att:x:1000:1000::/home/att:/bin/bash";
@@ -2766,7 +2849,7 @@ static void test_split_colon_empty_fields(void)
     CHECK(ccs_split_colon(extra, f, 7) == 7 && strchr(f[6], ':') != NULL);
 }
 
-static void test_key_whitelist_comment(void)
+static __attribute__((unused)) void test_key_whitelist_comment(void)
 {
     /* P2：白名单只认完整 key blob 或 MD5 指纹，注释永不参与判定 */
     char *wl1[] = {"AAAAGOOD"};
@@ -2791,7 +2874,7 @@ static void test_key_whitelist_comment(void)
     CHECK(ccs_ssh_key_authorized("ssh-rsa AAAAGOOD goodkey@host", wl4, 1) == 0);
 }
 
-static void test_pw_empty_gecos(void)
+static __attribute__((unused)) void test_pw_empty_gecos(void)
 {
     /* P0：空 GECOS 用户不再被 pw_load 跳过（旧 strtok_r 会折叠 ::） */
     char *cf = spath("gecos.conf");
@@ -2833,7 +2916,7 @@ static void test_pw_empty_gecos(void)
     spath_release(vr);
 }
 
-static void test_ak_symlink(void)
+static __attribute__((unused)) void test_ak_symlink(void)
 {
     /* P0 复现（审计容器场景的 selftest 版）：authorized_keys 是指向
      * /etc/passwd 的符号链接时，fix 不得写目标、不得报“修复完成并复扫通过” */
@@ -2883,7 +2966,7 @@ static void test_ak_symlink(void)
     free(p); free(ak); spath_release(vr);
 }
 
-static void test_rollback_setuid(void)
+static __attribute__((unused)) void test_rollback_setuid(void)
 {
     /* P1：回滚先 chown 后 chmod，setuid 位不再丢失（旧顺序 chown 会清掉它） */
     struct txn_round *rd = NULL;
@@ -2908,7 +2991,7 @@ static void test_rollback_setuid(void)
     spath_release(f);
 }
 
-static void test_rollback_symlink_target(void)
+static __attribute__((unused)) void test_rollback_symlink_target(void)
 {
     /* P1：原状态是 symlink 时，回滚必须比较并恢复 link target 本身，
      * 不只写回 target 文件内容 */
@@ -2945,7 +3028,7 @@ static void test_rollback_symlink_target(void)
     spath_release(orig); spath_release(evil); spath_release(link);
 }
 
-static void test_atomic_write_nofollow(void)
+static __attribute__((unused)) void test_atomic_write_nofollow(void)
 {
     /* P0：nofollow 写在符号链接上必须失败，且目标内容与链接本身都不动 */
     struct txn_round *rd = NULL;
@@ -2969,7 +3052,7 @@ static void test_atomic_write_nofollow(void)
     spath_release(target); spath_release(link);
 }
 
-static void test_atomic_write_nofollow_mode(void)
+static __attribute__((unused)) void test_atomic_write_nofollow_mode(void)
 {
     /* P1（弱密码记录）：不跟随 + 强制模式写——新建文件直接 0600
      *（无 0644 窗口），预置的 0644 常规文件也被收紧到 0600，符号
@@ -3008,7 +3091,7 @@ static void test_atomic_write_nofollow_mode(void)
     spath_release(p1); spath_release(p2); spath_release(target); spath_release(link);
 }
 
-static void test_shadowfp_symlink(void)
+static __attribute__((unused)) void test_shadowfp_symlink(void)
 {
     /* P2：[core] output_dir 下的 .shadowfp 是符号链接时不得跟随写
      *（D4-P2-14 后落点不再走 CCS_AUDIT_OUT_DIR 环境钩子）。 */
@@ -3079,13 +3162,13 @@ static void test_win11_upgrades_a(void)
     /* 2. autologin：删除前记录只含存在性，不含凭据值 */
     char *rec = win_autologin_record_text(1, 1, 1);
     CHECK(test_win11a_has_sub(rec, "AutoAdminLogon=1"));
-    CHECK(test_win11a_has_sub(rec, "DefaultUser present=yes"));
+    CHECK(test_win11a_has_sub(rec, "DefaultUserName present=yes"));
     CHECK(test_win11a_has_sub(rec, "DefaultPassword present=yes"));
     CHECK(test_win11a_has_sub(rec, "action=delete DefaultPassword"));
     free(rec);
     rec = win_autologin_record_text(0, 0, 0);
     CHECK(test_win11a_has_sub(rec, "AutoAdminLogon=0"));
-    CHECK(test_win11a_has_sub(rec, "DefaultUser present=no"));
+    CHECK(test_win11a_has_sub(rec, "DefaultUserName present=no"));
     CHECK(test_win11a_has_sub(rec, "DefaultPassword present=no"));
     free(rec);
     rec = win_autologin_record_text(-1, 0, 1);
@@ -3255,6 +3338,18 @@ static const char *const k_linux_only_groups[] = {
     "fix20261210k_a6a9",
     "fix20261211l_a",
     "fix20261211l_fixture",
+    "fix20261212m_a",
+    "fix20261212m_b",
+    "fix20261212n_a",
+    "fix20261212n_b",
+    "fix20261212o_b",
+    "fix20261212n_c",
+    "fix20261212n_d",
+    "fix20261212o_e", \
+    "fix20261212o_d",
+    "fix20261212p_a",
+    "fix20261212p_b",
+    "fix20261212p_d",
     NULL
 };
 
@@ -3746,11 +3841,62 @@ int run_selftests_mode(int mode)
      * P2-6/P2-9/P2-10/P2-21/P2-22/P2-34/P2-36/P2-37/疑似2/疑似3
      *（Linux-only，沙箱夹具 + 子进程探针）。runtime 组。 */
     ST_RUN(1, 0, run_fix20261211l_b_selftests(), fix20261211l_b_selftest_failures(), fix20261211l_b_selftest_skips(), "fix20261211l_b");
+    /* 2026-12-12n（分片 E）：deep10 Windows win_a–f + server 回归组
+     *（纯解析器/判定 + 真实样本 fixture，跨平台）。 */
+    ST_RUN(0, 0, run_fix20261212n_e_selftests(), fix20261212n_e_selftest_failures(), fix20261212n_e_selftest_skips(), "fix20261212n_e");
+    /* 2026-12-12o 分片 C：deep11 BSD 回归组（假根 + PATH 桩 +
+     * 平台注入，POSIX-generic runtime 组）。 */
+    ST_RUN(2, 0, run_fix20261212o_c_selftests(), fix20261212o_c_selftest_failures(), fix20261212o_c_selftest_skips(), "fix20261212o_c");
     ST_RUN(1, 0, run_fix20261211l_shardc_selftests(), fix20261211l_shardc_selftest_failures(), fix20261211l_shardc_selftest_skips(), "fix20261211l_shardc");
+    /* 2026-12-12m 分片 A：V1 Mint21 画像自动识别回归（Linux-only +
+     * source 组：出厂模板经 CWD 自家树回落 + CCS_AUDIT_ROOT 假根）。 */
+    ST_RUN(1, 1, run_fix20261212m_a_selftests(), fix20261212m_a_selftest_failures(), fix20261212m_a_selftest_skips(), "fix20261212m_a");
+    /* 2026-12-12m（分片 B）：软件源解析 V2-V5 回归组——Enabled/Trusted
+     * 布尔取值补全 apt 集 + 无法识别 fail-closed、CRLF 不误判且
+     * fix+undo 逐字节还原、deb822 字段名大小写不敏感、后缀仿冒
+     * 官方域名 WARN 不自动修改（Linux-only，沙箱夹具）。runtime 组。 */
+    ST_RUN(1, 0, run_fix20261212m_b_selftests(), fix20261212m_b_selftest_failures(), fix20261212m_b_selftest_skips(), "fix20261212m_b");
+    /* 2026-12-12n 分片 A：deep10 pam_lockout P0/faillock 语义/minlen
+     * 口径/sshd cp scope/firewall 关键端口/su_wheel 布局回归组。 */
+    ST_RUN(1, 0, run_fix20261212n_a_selftests(), fix20261212n_a_selftest_failures(), fix20261212n_a_selftest_skips(), "fix20261212n_a");
+    ST_RUN(1, 1, run_fix20261212n_b_selftests(), fix20261212n_b_selftest_failures(), fix20261212n_b_selftest_skips(), "fix20261212n_b");
+    /* 2026-12-12o（deep11 分片 B）：CLI 语义与输出回归组——空/重复
+     * 作用域、跳过 FAIL 退出码、forensics/guesser JSON 与子解析器、
+     * 终端净化、diff msg、ops 语义（Linux-only，沙箱夹具）。runtime 组。 */
+    ST_RUN(1, 0, run_fix20261212o_b_selftests(), fix20261212o_b_selftest_failures(), fix20261212o_b_selftest_skips(), "fix20261212o_b");
+    /* 2026-12-12n（deep10 分片 C）：undo 路径规范化/L dest 门/
+     * eng_read FIFO/NUL 截断/二次复杂度/预算/mtime 还原/weight
+     * NaN/sqlite URI/FS_SET 全改/MASK 逆向（Linux-only，沙箱
+     * manifest 夹具）。runtime 组。 */
+    ST_RUN(1, 0, run_fix20261212n_c_selftests(), fix20261212n_c_selftest_failures(), fix20261212n_c_selftest_skips(), "fix20261212n_c");
+    /* 2026-12-12n 分片 D：Windows 主检查 deep10 回归组（纯解析器
+     * 真实样本 fixture，平台无关 runtime 组）。 */
+    ST_RUN(0, 0, run_fix20261212n_d_selftests(), fix20261212n_d_selftest_failures(), fix20261212n_d_selftest_skips(), "fix20261212n_d");
+    /* 2026-12-12o 分片 D：deep11 forensics/guesser 回归组
+     *（Linux-only，假根沙箱夹具）。runtime 组。 */
+    ST_RUN(1, 0, run_fix20261212o_d_selftests(), fix20261212o_d_selftest_failures(), fix20261212o_d_selftest_skips(), "fix20261212o_d");
+    /* 2026-12-12p 分片 B：deep12 Windows 回归组（纯函数+夹具+
+     * source-lock）。runtime 组。 */
+    ST_RUN(1, 0, run_fix20261212p_b_selftests(), fix20261212p_b_selftest_failures(), fix20261212p_b_selftest_skips(), "fix20261212p_b");
+    /* 2026-12-12p 分片 D：deep12 forensics/guesser/ops 回归组
+     *（Linux-only，假根沙箱夹具）。runtime 组。 */
+    ST_RUN(1, 0, run_fix20261212p_d_selftests(), fix20261212p_d_selftest_failures(), fix20261212p_d_selftest_skips(), "fix20261212p_d");
     ST_RUN(0, 0, run_win11_c_selftests(), win11_c_selftest_failures(), win11_c_selftest_skips(), "win11_c");
     ST_RUN(0, 0, run_win11_d_selftests(), win11_d_selftest_failures(), win11_d_selftest_skips(), "win11_d");
     ST_RUN(0, 1, run_win11_e_selftests(), win11_e_selftest_failures(), win11_e_selftest_skips(), "win11_e");
     ST_RUN(0, 0, run_win11_f_selftests(), win11_f_selftest_failures(), win11_f_selftest_skips(), "win11_f");
+    /* 2026-12-12o 分片 E：deep11 pam_lockout 注释行 P0/控制字段/顺序/
+     * 重复行、firewall 端口收集与方向、required masked/并集、sshd
+     * cp scope 与生效源、minlen max、Windows RID500/secedit/feature
+     * 回归组（Linux-only，沙箱夹具 + PATH 桩）。runtime 组。 */
+    ST_RUN(1, 0, run_fix20261212o_e_selftests(), fix20261212o_e_selftest_failures(), fix20261212o_e_selftest_skips(), "fix20261212o_e");
+    /* 2026-12-12p 分片 A：deep12 pam 语义簇（续行/返回码/include/
+     * su_wheel/pwhistory/生效参数/AK/profile/account）回归组。 */
+    ST_RUN(1, 0, run_fix20261212p_a_selftests(), fix20261212p_a_selftest_failures(), fix20261212p_a_selftest_skips(), "fix20261212p_a");
+    /* deep11 分片 A：config/schema/profile/pack 信任边界（Linux-only，
+     * source 组：pack/manifest/migrate 子进程探针用树内路径）。 */
+    ST_RUN(1, 1, run_fix20261212o_a_selftests(), fix20261212o_a_selftest_failures(), fix20261212o_a_selftest_skips(), "fix20261212o_a");
+    ST_RUN(2, 0, run_fix20261212p_c_selftests(), fix20261212p_c_selftest_failures(), fix20261212p_c_selftest_skips(), "fix20261212p_c");
 #endif
     /* M4：总行 SKIP = 主组 g_skip + 全部子组 *_selftest_skips() 之和
      * （无 skip 计数器的组恒 0；compat 整组 SKIP 计 1，见

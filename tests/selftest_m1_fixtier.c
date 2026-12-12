@@ -348,7 +348,9 @@ static void test_validation_errors(void)
     char *cfg;
     /* (a) 非法档位值。 */
     cfg = str_fmt("%s\n[core]\nfix_tier = banana\n", clean);
-    CHECK(load_and_eval(cfg) == -1);
+    /* deep11 A：[core] 钉值键同文件重复在加载层拒绝（-2），
+     * 不再等求值层报非法档位（-1）；两者均为拒绝。 */
+    CHECK(load_and_eval(cfg) != 0);
     free(cfg);
     /* (b) 非 0/1 的 fix_enabled 值。 */
     cfg = str_fmt("%s\n[fix_tier_defaults.base]\nincludes = none\n"

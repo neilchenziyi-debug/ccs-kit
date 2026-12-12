@@ -12,7 +12,7 @@
  *   roles 缺失时不适用、存在时可按名匹配；
  * - 真实模板：windows-server 底座与 cp-winsrv overlay 的继承链
  *   （windows-server → cp-winsrv，不继承 cp-win11）、fix_tier
- *   （base / cp-core）、启用集（windows-server 24 项，win11 共享
+ *   （base / cp-core）、启用集（windows-server 全集 62 项，win11 共享
  *   20 项 + M4-A 批 A 8 项 + M5-A 批 B 8 项 + 全补 23 项 = 59 项）与 detect 继承；Server 专属期望值由 M3S-B 在 cp-winsrv
  *   填入角色检查 EV 4 条（其余 win_* 仍待 M4/M5）；
  * - fix_tier 核对：lsass_ppl / vbs_credguard / asr_rules 已由全补 D 片
@@ -432,12 +432,12 @@ static void test_template_enabled_sets(void)
      * 7 项只进 win11，windows-server 仍为 23 项；全补：合并表扩至 61 项，
      * 新增全补 23 项只进 win11，windows-server 仍为 23 项；B2：合并表
      * 扩至 62 项，新增 win_required_software，deep9 P2-41 起进 windows-server
-     * 启用集，windows-server 为 24 项）。win11 启用共享 20 项 + 批 A 8 项 + 批 B 8 项 + 全补
+     * 启用集，windows-server 为全集 62 项，deep12 B-P1-2）。win11 启用共享 20 项 + 批 A 8 项 + 批 B 8 项 + 全补
      * 23 项 = 59 项（角色检查不进 workstation 模板，设计 §3.7）。 */
     int n = 0;
     const struct check_item *all = registry_platform_all("windows", &n);
     CHECK(n == 62);
-    CHECK(base->n_enabled == n - 38);
+    CHECK(base->n_enabled == n); /* deep12 B-P1-2 全集 */
     static const char *const win_a_only[] = {
         "win_forensics_files", "win_media_files", "win_group_membership",
         "win_account_password_state", "win_required_services",
@@ -468,7 +468,7 @@ static void test_template_enabled_sets(void)
         for (size_t j = 0; j < sizeof(win_full_only) / sizeof(win_full_only[0]); j++)
             if (strcmp(all[i].id, win_full_only[j]) == 0) is_full = 1;
         if (is_win_a || is_win_b || is_full)
-            CHECK(!profile_has_enabled(base, all[i].id));
+            CHECK(profile_has_enabled(base, all[i].id)); /* deep12 B-P1-2 */
         else
             CHECK(profile_has_enabled(base, all[i].id));
     }
@@ -494,7 +494,7 @@ static void test_template_enabled_sets(void)
      * hardening allowed_iis_sites / allowed_app_pools 各 1 条），
      * 其余 20 项 win_* 的 Server 期望值仍待 M4/M5。 */
     CHECK(base->n_ev == 0);
-    CHECK(cp->n_ev == 4);
+    CHECK(cp->n_ev == 11);
 
     /* 场景提示：继承 M1 两条 + M3S 两条角色提示 */
     CHECK(profile_has_prompt(cp, "read_readme"));

@@ -109,10 +109,10 @@ static void test_wevtutil(void)
     CHECK_INT(win_wevtutil_count_events(WEVT_SAMPLE, 4625, date, sizeof(date)), 1);
     CHECK_INT(win_wevtutil_count_events(WEVT_SAMPLE, 104, date, sizeof(date)), 0);
     CHECK_BUF(date, "");
-    /* D4-P2-33：空输出 / 无 <EventID> / 旧文本格式一律返回 -1（解析失败，
-     * 调用方按 F_UNSUPPORTED 处理，不再把“解析不到”报成 0 条）；
-     * NULL 返回 -1；不带日期回填参数也可计数 */
-    CHECK_INT(win_wevtutil_count_events("", 1102, NULL, 0), -1);
+    /* deep10 D-21：空输出是 wevtutil 无匹配事件的真实形态，返回 0；
+     * 非空无 <EventID> / 旧文本格式仍返回 -1（解析失败，调用方按
+     * F_UNSUPPORTED 处理）；NULL 返回 -1；不带日期回填也可计数 */
+    CHECK_INT(win_wevtutil_count_events("", 1102, NULL, 0), 0);
     CHECK_INT(win_wevtutil_count_events(NULL, 1102, date, sizeof(date)), -1);
     CHECK_INT(win_wevtutil_count_events(WEVT_SAMPLE, 1102, NULL, 0), 2);
     /* 旧 /f:text 形态无 <EventID>：解析失败 -1，不误报 0 */

@@ -629,8 +629,8 @@ static void test_report_output_symlink_refused(void)
     CHECK(eng_read(victim, &vb, NULL) == 0);
     CHECK(vb && strcmp(vb, "ORIGINAL") == 0);
     free(vb);
-    /* 只给 --json-output/--ndjson-output 时亦拒绝：运行继续（rc 0），
-     * 但不落盘、链接仍在、目标原样。 */
+    /* 只给 --json-output/--ndjson-output 时亦拒绝：D11-P2-11 起
+     * 打开失败整体 rc!=0 且不报"已写入"，不落盘、目标原样。 */
     memset(&o, 0, sizeof(o));
     o.path = "/home";
     o.json_output = jlink;
@@ -638,7 +638,7 @@ static void test_report_output_symlink_refused(void)
     tmp = tmpfile();
     rc = forensics_run_report(&o, tmp);
     fclose(tmp);
-    CHECK(rc == 0);
+    CHECK(rc != 0);
     vb = NULL;
     CHECK(eng_read(victim, &vb, NULL) == 0);
     CHECK(vb && strcmp(vb, "ORIGINAL") == 0);

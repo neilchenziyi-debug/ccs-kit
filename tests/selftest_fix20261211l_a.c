@@ -289,12 +289,13 @@ static void test_dry_run_plan(void)
         spath_release(od);
     }
 
-    /* auto --all-safe：med 风险 custom 项被跳过并注明（不再全量修） */
+    /* auto --all-safe：med 风险 custom 项被跳过并注明（不再全量修）；
+     * B-P1-3（deep11）：FAIL 被跳过计未完成，退出 2（旧期望 0）。 */
     args = str_fmt("auto --custom-checks '%s' --only zz_banner --dry-run --yes --all-safe",
                    custom);
     rc = run_cli(self, args, out, err);
     free(args);
-    CHECK(rc == 0);
+    CHECK(rc == 2);
     CHECK(file_contains(out, "--all-safe 仅低风险项"));
     /* auto 无 --all-safe 对照：计划段带 [id] 标题 */
     args = str_fmt("auto --custom-checks '%s' --only zz_banner --dry-run --yes",

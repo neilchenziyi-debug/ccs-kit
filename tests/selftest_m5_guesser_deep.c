@@ -333,22 +333,24 @@ static void test_backdoor_cross_evidence(void)
     int rc = 0;
     char *out = capture_guesser(6, argv, &rc);
     CHECK(rc == 0);
-    /* 第一候选：EvilRun 行，含 evil.exe，置信度 0.95
-     *（0.30 基础 + 0.40 可疑命令 + 0.25 四类跨证据）。 */
+    /* 第一候选：EvilRun 行，含 evil.exe，置信度 0.85
+     *（0.30 基础 + 0.40 可疑命令 + 0.15 三类已知用户跨证据；
+     * deep12 D-P2-5，startup 一类 user=unknown 不计入类数，
+     * 旧通配口径四类 +0.25 已取消）。 */
     char cand[512];
     CHECK(first_candidate(out, "backdoor_persistence", cand, sizeof(cand)));
     CHECK(contains(cand, "evil.exe"));
     double conf = -1.0;
     CHECK(first_confidence(out, "backdoor_persistence", &conf));
-    CHECK(conf >= 0.94 && conf <= 0.96);
+    CHECK(conf >= 0.84 && conf <= 0.86);
     /* 跨证据证据行存在（四类与三类各一）。 */
-    CHECK(contains(out, "cross-evidence classes=4"));
+    CHECK(contains(out, "cross-evidence classes=3 (+unknown-user not counted)"));
     CHECK(contains(out, "timeline+startup+procs+find-media"));
-    CHECK(contains(out, "cross-evidence classes=3: timeline+startup+procs"));
-    /* 三类对照 AgentRun：0.85（0.30 + 0.40 + 0.15）。 */
+    CHECK(contains(out, "cross-evidence classes=2+1-unknown-user"));
+    /* 三类对照 AgentRun：0.75（0.30 + 0.40 + 0.05 降档）。 */
     double aconf = -1.0;
     CHECK(candidate_conf(out, "backdoor_persistence", "AgentRun", &aconf));
-    CHECK(aconf >= 0.84 && aconf <= 0.86);
+    CHECK(aconf >= 0.74 && aconf <= 0.76);
     /* WMI/fileless 条目（无路径 token）：0.70。 */
     double wconf = -1.0;
     CHECK(candidate_conf(out, "backdoor_persistence", "powershell.exe -enc", &wconf));

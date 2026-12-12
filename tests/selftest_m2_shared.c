@@ -8,7 +8,7 @@
  * not-applicable（未安装/未声明时 INFO 或跳过，不误报）三种夹具；
  * 服务类 fix 用 dry 周期验证排队，FS 类 fix 用真实 commit + 复扫验证。
  * 用例：
- *  required_services：N/A（未声明→PASS/INFO）、positive（缺 unit→FAIL；
+ *  required_services：N/A（未声明→WARN 未验证）、positive（缺 unit→FAIL；
  *    disabled+inactive→FAIL 未启用/未运行）、negative（unit+fake
  *    systemctl enabled+active→PASS）、fix dry（disabled→排队 ENABLE/START，
  *    dry commit 成功；干净时 fix 返回 2）；
@@ -284,10 +284,14 @@ static void test_required_services(void)
     CHECK(it->risk == RISK_MED);
     CHECK(it->scan != NULL && it->fix != NULL);
 
-    /* N/A：未声明 → PASS/INFO，fix 返回 2。 */
-    set_cfg("[scenario]\nrequired_services =\n");
-    CHECK(scan_status(it) == F_PASS);
-    CHECK(scan_has_status(it, F_PASS, "INFO：未声明 [scenario] required_services"));
+    /* N/A：scenario 与 profile EV 均未声明 → WARN 未验证（A-P1-5：
+     * 旧 PASS/INFO 会让关键服务停用时全绿；cp 画像已预声明 EV，
+     * 此处显式清 EV 覆盖 generic 未声明路径），fix 返回 2。 */
+    set_cfg("[scenario]\nrequired_services =\n"
+            "[profile.effective]\n"
+            "checks.required_services.expected_values.required_services =\n");
+    CHECK(scan_status(it) == F_WARN);
+    CHECK(scan_has_status(it, F_WARN, "未声明 required_services（scenario 与 profile EV 均无）"));
     CHECK(it->fix(NULL) == 2);
 
     /* Positive：缺 unit → FAIL 未安装。 */
@@ -301,7 +305,7 @@ static void test_required_services(void)
     set_cfg("[scenario]\nrequired_services = ssh\n");
     CHECK(scan_status(it) == F_FAIL);
     CHECK(scan_has_status(it, F_FAIL, "必需服务 ssh 已安装但未启用"));
-    CHECK(scan_has_status(it, F_FAIL, "必需服务 ssh 已启用但未运行"));
+    CHECK(scan_has_status(it, F_FAIL, "必需服务 ssh 未运行（启用状态：未启用）")); /* deep11 建议16：按实际启用状态措辞 */
     dry_fix_ok(it);   /* 排队 ENABLE+START，dry commit 成功 */
 
     /* Negative：enabled+active → PASS；fix 无事可做返回 2。 */

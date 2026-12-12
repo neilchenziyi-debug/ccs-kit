@@ -414,7 +414,10 @@ static void test_p1_3_newline_filename(void)
     char *argv[] = { self, "scan", "--config", conf, "--only", "world_writable_files", NULL };
     char *out = NULL;
     int rc = -1;
-    CHECK(run_child_capture(argv, NULL, 0, NULL, &out, &rc) == 0);
+    /* cwd=沙箱：子进程 scan 的 ./ccs-audit-out 落沙箱内，不依赖
+     * 调用方 cwd 里既有输出目录的属主（root 跑过的树非 root 复跑
+     * 会被输出目录信任门禁挡下，与本用例无关）。 */
+    CHECK(run_child_capture(argv, g_sandbox, 0, NULL, &out, &rc) == 0);
     CHECK(out != NULL);
     /* 转义后：文件名内的 \n 以字面量 "\\n" 出现（同一行内）；伪造行
      * 永不在行首出现。 */
@@ -588,9 +591,10 @@ static void test_p2_11_show_config_ansi(void)
     int rc = -1;
     CHECK(run_child_capture(argv, NULL, 0, env, &out, &rc) == 0);
     if (!trust_is_baked()) {
-        CHECK(rc == 0);
+        /* deep11 A-P2-6：画像名限 [A-Za-z0-9_-]，含 ESC 的段名在
+         * 加载层拒绝；报错输出同样不得含裸 ESC。 */
+        CHECK(rc != 0);
         CHECK(out && strchr(out, '\x1b') == NULL);
-        CHECK(out && strstr(out, "selected_profile: evilX") != NULL);
     } else {
         /* D5-P1-9：baked 形态拒绝 env 画像目录，画像根本未被加载；断言
          * 通道被拒（rc!=0），且报错输出同样不含裸 ESC 字节（ANSI 净化
@@ -766,7 +770,8 @@ static void test_p2_17_watch_runtimes(void)
     char *argv[] = { self, "scan", "--config", conf, "--only", "runtimes", NULL };
     char *out = NULL;
     int rc = -1;
-    CHECK(run_child_capture(argv, NULL, 0, NULL, &out, &rc) == 0);
+    /* cwd=沙箱：同 p1_3，隔离子进程 scan 的输出目录。 */
+    CHECK(run_child_capture(argv, g_sandbox, 0, NULL, &out, &rc) == 0);
     CHECK(out && strstr(out, "watch_runtimes 条目无效") != NULL);
     CHECK(out && strstr(out, "已跳过") != NULL);
     CHECK(out && strstr(out, "/bin/evil") != NULL);

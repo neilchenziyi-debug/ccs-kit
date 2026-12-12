@@ -3,6 +3,8 @@
 # 映射依据：docs/config-key-mapping.md（设计文档 §7；语义继承，语法重写）。
 # 用法：migrate-conf.py <旧conf> [-o 输出文件]（缺省输出到 stdout）
 # 未知键：不丢弃——在输出中以注释形式保留并在 stderr 列出，提醒人工处理。
+import os
+import re
 import sys
 
 # 旧键 -> (新段, 新键, 类型)
@@ -36,7 +38,7 @@ MAPPING = {
 }
 
 BOOL_TRUE = {"1", "true", "yes", "on", "y", "t"}
-BOOL_FALSE = {"0", "false", "no", "off", "n", "f", ""}
+BOOL_FALSE = {"0", "false", "no", "off", "n", "f"}  # deep11 A-P2-10：空 bool 不再归一为 false，属解析错误
 
 
 def norm_bool(v):
@@ -55,8 +57,13 @@ def main(argv):
         return 0 if len(argv) >= 2 else 2
     src = argv[1]
     out_path = None
+    force = "--force" in argv
     if "-o" in argv:
-        out_path = argv[argv.index("-o") + 1]
+        oi = argv.index("-o")
+        if oi + 1 >= len(argv):
+            print("用法: migrate-conf.py <旧conf> [-o 输出文件] [--force]", file=sys.stderr)
+            return 2
+        out_path = argv[oi + 1]
 
     sections = {}   # section -> [(key, value, lineno)]
     unknown = []    # (lineno, raw line)
@@ -75,17 +82,20 @@ def main(argv):
                 unknown.append((lineno, line))
                 continue
             sec, nkey, typ = MAPPING[key]
+            if any(k == nkey for k, _, _ in sections.get(sec, [])):
+                errors.append(f"{src}:{lineno}: 键 {key} 重复出现，拒绝迁移（后写覆写不得静默）")
+                continue
             if typ == "bool":
                 nv = norm_bool(val)
                 if nv is None:
-                    errors.append(f"{src}:{lineno}: 键 {key} 期望 bool，得到 '{val}'，原样保留")
-                    nv = val
+                    errors.append(f"{src}:{lineno}: 键 {key} 期望 bool，得到 '{val}'")
+                    continue
                 val = nv
             elif typ == "int":
-                try:
-                    val = str(int(val))
-                except ValueError:
-                    errors.append(f"{src}:{lineno}: 键 {key} 期望 int，得到 '{val}'，原样保留")
+                if not re.fullmatch(r"-?[0-9]+", val):
+                    errors.append(f"{src}:{lineno}: 键 {key} 期望 int，得到 '{val}'")
+                    continue
+                val = str(int(val))
             sections.setdefault(sec, []).append((nkey, val, lineno))
 
     out = ["# 由 migrate-conf.py 从旧 mint-audit.conf 迁移生成",
@@ -101,15 +111,31 @@ def main(argv):
             out.append(f"# L{lineno}: {line}")
         out.append("")
     text = "\n".join(out)
-    if out_path:
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(text)
-    else:
-        sys.stdout.write(text)
     for e in errors:
         print(e, file=sys.stderr)
     for lineno, line in unknown:
         print(f"{src}:{lineno}: 未知键未迁移: {line}", file=sys.stderr)
+    # deep11 A-P2-10：解析错误非零退出且不产出输出（旧实现 rc=0 且把
+    # 非法值原样写入，脚本无法察觉迁移失败）。
+    if errors:
+        print(f"migrate-conf: {len(errors)} 个解析错误，未产出输出", file=sys.stderr)
+        return 1
+    if out_path:
+        # 独占创建且不跟随符号链接；--force 才允许覆盖既有普通文件
+        # （仍 O_NOFOLLOW，链接目标绝不截断）。
+        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        flags |= os.O_TRUNC if force else os.O_EXCL
+        try:
+            fd = os.open(out_path, flags, 0o644)
+        except OSError as exc:
+            print(f"migrate-conf: 无法创建输出 {out_path}: {exc}"
+                  "（已存在时加 --force 覆盖普通文件；符号链接一律拒绝）",
+                  file=sys.stderr)
+            return 1
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+    else:
+        sys.stdout.write(text)
     return 0
 
 

@@ -468,7 +468,10 @@ static void test_e_p2_svc_inverse(void)
     CHECK(txn_test_svc_inverse_ops(ENGSVC_ENABLE, -1, 0, &o0, &o1) == 0);
     CHECK(txn_test_svc_inverse_ops(ENGSVC_START, 1, -1, &o0, &o1) == 1 && o0 == ENGSVC_STOP);
     CHECK(txn_test_svc_inverse_ops(ENGSVC_START, 0, -1, &o0, &o1) == 0);
-    CHECK(txn_test_svc_inverse_ops(ENGSVC_UNMASK, -1, 1, &o0, &o1) == 1 && o0 == ENGSVC_MASK);
+    /* B-P2-4（deep10）：prev_masked 未知时 UNMASK 不凭空 MASK
+     *（原 disabled 服务不得被回滚 mask）；原 masked 的情形见
+     * selftest_fix20261212n_c 的 masked 钩子断言。 */
+    CHECK(txn_test_svc_inverse_ops(ENGSVC_UNMASK, -1, 1, &o0, &o1) == 0);
     CHECK(txn_test_svc_inverse_ops(ENGSVC_UNMASK, -1, 0, &o0, &o1) == 0);
     /* 未知位不恢复。 */
     CHECK(txn_test_svc_inverse_ops(ENGSVC_ENABLE, -1, -1, &o0, &o1) == 0);

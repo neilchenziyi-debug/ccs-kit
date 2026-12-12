@@ -291,6 +291,7 @@ static void test_debian_sources_u1u2(void)
     CHECK(!scan_has_status(it, F_FAIL, "stable"));
     CHECK(!scan_has_status(it, F_FAIL, "错误发行版"));
     CHECK(scan_has_status(it, F_WARN, "未归类"));
+    CHECK(scan_has_status(it, F_WARN, "仿冒")); /* V5 */
     CHECK(fix_returns(it, 2));
     {
         char *before = vread("/etc/apt/sources.list.d/evil.list");
@@ -411,14 +412,16 @@ static void test_mint_sources(void)
         CHECK(c && strstr(c, "#Suites: jammy\n#Components: main\n"));
         free(c);
     }
-    /* P2-12/U2 第三方含 ubuntu 路径、伪造域名：不判错、不修 */
+    /* P2-12/U2 第三方含 ubuntu 路径、伪造域名：不判错、不修；
+     * 2026-12-12m V5 起伪造域名另给 WARN（此前 PASS 无告警） */
     reset_env(); write_mint21();
     vwfile("/etc/apt/sources.list.d/official-package-repositories.list", MINT_CLEAN);
     vwfile("/etc/apt/sources.list.d/docker.list",
            "deb https://download.docker.com/linux/ubuntu jammy stable\n"
            "deb https://packages.linuxmint.com.evil.example victoria main\n"
            "deb https://security.ubuntu.com.evil.example/ubuntu focal-security main\n");
-    CHECK(scan_status(it) == F_PASS);
+    CHECK(scan_status(it) == F_WARN);
+    CHECK(scan_has_status(it, F_WARN, "仿冒"));
     CHECK(fix_returns(it, 2));
     /* U1 同类：jammy+ 只注释该行 */
     reset_env(); write_mint21();
@@ -597,6 +600,13 @@ static void write_sysctl_baseline(const char *rfc)
     vwfile("/proc/sys/kernel/kptr_restrict", "2\n");
     vwfile("/proc/sys/net/ipv4/tcp_syncookies", "1\n");
     vwfile("/proc/sys/net/ipv4/tcp_rfc1337", rfc);
+    /* A-P2-1：EV 键 + ASLR 加落盘核对，未落盘 WARN（scan 总状态
+     * 不再 PASS）；夹具补正确落盘值。ip_forward 不写：Debian 子例
+     * 用 params 覆盖其期望为 1，落盘 0 会与覆盖值冲突报 FAIL。 */
+    vwfile("/etc/sysctl.d/99-ccs-audit.conf",
+           "kernel.randomize_va_space = 2\n"
+           "net.ipv4.tcp_syncookies = 1\n"
+           "net.ipv4.tcp_rfc1337 = 1\n");
 }
 static void test_sysctl_permissions(void)
 {

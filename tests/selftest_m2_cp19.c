@@ -595,7 +595,12 @@ static void test_cp19_q07_pass_min_days(void)
     free(c);
     vwfile("/etc/login.defs", "PASS_MAX_DAYS 90\nPASS_MIN_DAYS 7\nPASS_WARN_AGE 7\n");
     /* minlen 末行生效（审查 P1，E 变异缺口）：pwquality.conf 重复定义时
-     * 以后行覆盖为准，首匹配会把“先强后弱”误判为强。 */
+     * 以后行覆盖为准，首匹配会把“先强后弱”误判为强。先把
+     * common-password 定为无 token 的 pwquality 行，使 conf 为唯一
+     * 来源（deep11 E-P2-3 跨模块 max 语义下，遗留的强 token 会
+     * 掩盖 conf 弱值——那是正确语义，不是 conf 判定失效）。 */
+    vwfile("/etc/pam.d/common-password",
+           "password requisite pam_pwquality.so retry=3\n");
     vwfile("/etc/security/pwquality.conf", "minlen = 8\nminlen = 12\n");
     CHECK(scan_has_status(it, F_PASS, "pwquality minlen=12"));
     vwfile("/etc/security/pwquality.conf", "minlen = 12\nminlen = 8\n");
@@ -613,11 +618,19 @@ static void test_cp19_q07_pass_min_days(void)
            "password requisite pam_pwquality.so retry=3 minlen=8\n"
            "password requisite pam_pwquality.so minlen=12\n");
     CHECK(scan_has_status(it, F_PASS, "pwquality minlen=12"));
+    /* deep11 E-P2-3：重复模块行各自校验、生效值取 max——
+     * 12+8 的生效下限是 12（旧 last-wins 报 8 假 FAIL）。
+     * 弱值面用 8+9 验证 max=9 仍 FAIL，注释行不计。 */
     vwfile("/etc/pam.d/common-password",
            "# password requisite pam_pwquality.so minlen=14\n"
            "password requisite pam_pwquality.so minlen=12\n"
            "password requisite pam_pwquality.so minlen=8\n");
-    CHECK(scan_has_status(it, F_FAIL, "pwquality minlen=8"));
+    CHECK(scan_has_status(it, F_PASS, "pwquality minlen=12"));
+    vwfile("/etc/pam.d/common-password",
+           "# password requisite pam_pwquality.so minlen=14\n"
+           "password requisite pam_pwquality.so minlen=8\n"
+           "password requisite pam_pwquality.so minlen=9\n");
+    CHECK(scan_has_status(it, F_FAIL, "pwquality minlen=9"));
     set_cfg("[profile.effective]\n"
             "checks.passwd_policy.expected_values.PASS_MIN_DAYS =\n"
             "checks.passwd_policy.expected_values.minlen =\n"
@@ -631,6 +644,10 @@ static void test_cp19_q08_pwquality(void)
     CHECK(it != NULL);
     if (!it) return;
     set_cfg("[profile.effective]\nchecks.pwquality_config.expected_values.minlen = 12\n");
+    /* deep10 A-P1-3：minlen 生效值 PAM token 优先，Q7 遗留的
+     * common-password minlen=8 须重置，否则 conf=12 也判 FAIL */
+    vwfile("/etc/pam.d/common-password",
+           "password requisite pam_pwquality.so retry=3\n");
     vwfile("/etc/security/pwquality.conf",
            "minlen = 12\ndcredit = -1\nucredit = -1\nlcredit = -1\nocredit = -1\nmaxrepeat = 3\n");
     CHECK(scan_status(it) == F_PASS);
@@ -652,7 +669,7 @@ static void test_cp19_q08_pwquality(void)
         struct txn *t = mk_txn3(it->id, 1, &rd);
         CHECK(t != NULL);
         if (t) {
-            CHECK(it->fix(t) == 0);
+            CHECK(it->fix(t) == 2); /* 无动作计跳过（deep12 C-P2-5 口径） */
             CHECK(txn_action_count(t) == 0);
             txn_free(t);
         }
@@ -679,7 +696,7 @@ static void test_cp19_q09_pam_lockout(void)
            "auth [default=die] pam_faillock.so authfail deny=5 unlock_time=900\n"
            "auth sufficient pam_faillock.so authsucc\n"
            "auth requisite pam_deny.so\n");
-    vwfile("/etc/pam.d/common-account", "account required pam_unix.so\n");
+    vwfile("/etc/pam.d/common-account", "account required pam_faillock.so\naccount required pam_unix.so\n");
     CHECK(scan_status(it) == F_PASS);
     /* 缺一行 → FAIL，指名缺失的 EV 键 */
     vwfile("/etc/pam.d/common-auth",
@@ -718,7 +735,9 @@ static void test_cp19_q09_pam_lockout(void)
            "auth requisite pam_deny.so\n");
     CHECK(scan_has_status(it, F_FAIL, "顺序错误"));
     CHECK(fix_returns(it, 1));
-    /* 完整 fix 周期：FAIL → fix+commit → PASS；三行落位且 success 升 2 */
+    /* 完整 fix 周期：FAIL → fix+commit → PASS；三行落位且 success
+     * 保持 1（deep10 B-P0-1：EV 含 authsucc 时 success=1 跳 authfail
+     * 落 authsucc；升 2 落 pam_deny 全机锁死，旧断言把 bug 钉成规格） */
     vwfile("/etc/pam.d/common-auth",
            "auth required pam_env.so\n"
            "auth [success=1 default=ignore] pam_unix.so nullok\n"
@@ -730,7 +749,7 @@ static void test_cp19_q09_pam_lockout(void)
     CHECK(c && strstr(c, "pam_faillock.so preauth silent deny=5 unlock_time=900"));
     CHECK(c && strstr(c, "[default=die] pam_faillock.so authfail deny=5 unlock_time=900"));
     CHECK(c && strstr(c, "auth sufficient pam_faillock.so authsucc"));
-    CHECK(c && strstr(c, "[success=2 default=ignore] pam_unix.so"));
+    CHECK(c && strstr(c, "[success=1 default=ignore] pam_unix.so") && !strstr(c, "success=2"));
     free(c);
     set_cfg("[profile.effective]\n"
             "checks.pam_lockout.expected_values.faillock_preauth =\n"
@@ -756,14 +775,16 @@ static void test_cp19_q10_pam_unix(void)
     char *c = vread("/etc/pam.d/common-auth");
     CHECK(c && !strstr(c, "nullok") && strstr(c, "pam_deny.so"));
     free(c);
-    /* pam-auth-update 来源告警：profile 仍含 nullok 时 WARN（不改判定） */
+    /* deep12 A-P1-4：profile 仍含 nullok 判 FAIL，fix 同步剥除 */
     vmkdir("/usr/share/pam-configs", 0755);
     vwfile("/usr/share/pam-configs/unix",
            "Name: Unix authentication\n"
            "Default: yes\n"
            "Auth:\n"
-           "\tauth [success=1 default=ignore] pam_unix.so nullok\n");
-    CHECK(scan_has_status(it, F_WARN, "pam-auth-update"));
+           "\t[success=end default=ignore]\tpam_unix.so nullok\n");
+    CHECK(scan_has_status(it, F_FAIL, "pam-auth-update"));
+    real_fix_ok(it);
+    CHECK(scan_status(it) == F_PASS);
     set_cfg("[profile.effective]\nchecks.pam_unix_hardening.expected_values.nullok =\n");
 }
 
@@ -855,10 +876,26 @@ static void test_cp19_q14_permissions(void)
     CHECK(it != NULL);
     if (!it) return;
     set_cfg("[profile.effective]\nchecks.permissions.expected_values./etc/shadow = 640\n");
+    /* A-P2-3：基线文件缺失即 FAIL，夹具补齐全表（passwd/group 已在
+     * 共享根），只留 shadow 0644 为靶；否则 fix 后因缺失不收敛。 */
+    vwfile("/etc/gshadow", "root:*::\n"); vchmod("/etc/gshadow", 0640);
+    vwfile("/etc/crontab", "# crontab\n"); vchmod("/etc/crontab", 0644);
+    vwfile("/etc/ssh/sshd_config", "PermitRootLogin no\n");
+    vchmod("/etc/ssh/sshd_config", 0644);
+    vwfile("/etc/sudoers", "root ALL=(ALL) ALL\n"); vchmod("/etc/sudoers", 0440);
+    vchmod("/etc/passwd", 0644); vchmod("/etc/group", 0644);
     vchmod("/etc/shadow", 0644);
     CHECK(scan_has_status(it, F_FAIL, "/etc/shadow 权限 0644"));
     real_fix_ok(it);
-    CHECK(scan_status(it) == F_PASS);
+    if (geteuid() == 0) {
+        CHECK(scan_status(it) == F_PASS);
+    } else {
+        /* 非 root：chmod 须收敛（下行模式断言），属主无权 chown
+         * 仍如实 FAIL，不降级掩盖。 */
+        CHECK(scan_status(it) == F_FAIL);
+        CHECK(scan_has_status(it, F_FAIL, "属主"));
+        CHECK(!scan_has_status(it, F_FAIL, "宽于基线"));
+    }
     char *p = vpath("/etc/shadow");
     struct stat st;
     CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0640);
@@ -1247,7 +1284,7 @@ static void test_cp19_q22_svc_config(void)
 
 /* ================= B2：required_software 必需软件正向验证 =================
  * 注册表新增项（M7 步骤 09 的 Linux 正向验证第三项；此前 --only
- * required_software 直接退出 1）。覆盖：未声明 INFO、不误报；dpkg 已装
+ * required_software 直接退出 1）。覆盖：未声明 WARN 未验证、不误报 FAIL；dpkg 已装
  * PASS；/usr/bin 同名可执行体回退 PASS；缺失 FAIL；fix 恒返回 2
  * （不自动 apt 安装）；Debian 12 Answer Key Penalties 1“Chromium 已删”
  * 此前无正向检查可验，现由本项覆盖。 */
@@ -1256,10 +1293,14 @@ static void test_cp19_required_software(void)
     const struct check_item *it = find_item("required_software");
     CHECK(it != NULL);
     if (!it) return;
-    /* 未声明：INFO PASS，不误报 */
-    set_cfg("[scenario]\nrequired_software =\n");
-    CHECK(scan_status(it) == F_PASS);
-    CHECK(scan_has(it, "未声明 [scenario] required_software"));
+    /* 未声明（scenario 与 profile EV 均无，显式清 EV 隔离 generic
+     * 路径）：WARN 未验证（A-P1-5，旧 INFO PASS 过期；cp-debian
+     * 已预声明 chromium EV），不误报 FAIL。 */
+    set_cfg("[scenario]\nrequired_software =\n"
+            "[profile.effective]\n"
+            "checks.required_software.expected_values.required_software =\n");
+    CHECK(scan_status(it) == F_WARN);
+    CHECK(scan_has_status(it, F_WARN, "未声明 required_software（scenario 与 profile EV 均无）"));
     /* U4：handtool 只有同名可执行体、dpkg 未登记 → WARN 区分证据，
      * 不得报“包已安装”；且须为可执行普通文件。 */
     vwfile("/usr/bin/handtool", "#!/bin/sh\n");

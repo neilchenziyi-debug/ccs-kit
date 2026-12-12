@@ -467,16 +467,16 @@ static void test_depth_auto_upgrades_exact(void)
         free(p);
     }
     CHECK(scan_has_status(it, F_FAIL, "Update-Package-Lists 未设置精确值"));
-    /* 无引号值 → 解析器不认，判缺失 */
+    /* 无引号值 → apt 本身接受，deep12 A-P2-5 后解析认，PASS */
     vwfile("/etc/apt/apt.conf.d/20auto-upgrades",
            "APT::Periodic::Update-Package-Lists 1;\n"
            "APT::Periodic::Unattended-Upgrade 1;\n");
-    CHECK(scan_has_status(it, F_FAIL, "Update-Package-Lists 未设置精确值"));
-    /* 有引号无分号 → 解析器不认，判缺失 */
+    CHECK(scan_status(it) == F_PASS);
+    /* 有引号无分号 → 同上，PASS */
     vwfile("/etc/apt/apt.conf.d/20auto-upgrades",
            "APT::Periodic::Update-Package-Lists \"1\"\n"
            "APT::Periodic::Unattended-Upgrade \"1\"\n");
-    CHECK(scan_has_status(it, F_FAIL, "Update-Package-Lists 未设置精确值"));
+    CHECK(scan_status(it) == F_PASS);
     /* 尾部 // 注释容忍 → PASS */
     vwfile("/etc/apt/apt.conf.d/20auto-upgrades",
            "APT::Periodic::Update-Package-Lists \"1\"; // auto\n"
