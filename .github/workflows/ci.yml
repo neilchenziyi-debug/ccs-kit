@@ -1,0 +1,366 @@
+# ccs-audit CI（设计文档 §9）
+#
+# - linux job：原生 gcc 构建（-Wall -Wextra -Wpedantic，警告即失败）
+#   + 内置 selftest + list-checks 断言（P0-1：不再断言精确总数，改为
+#   关键 id 集合与注册表唯一性，见 tests/ci-list-checks.sh 与
+#   tests/selftest_fix20251205c_p01.c；精确总数曾为 99/20/10，注册表
+#   长到 118/61/10 后断言必红）；另有 cosmocc APE 构建步骤（P0-2：
+#   工具链由 tool/bootstrap-cosmocc.sh 按 tools/cosmocc/VERSION 锁定
+#   的 4.0.2 官方 release 安装并校验，COSMOCC_HOME 指向安装目录，
+#   与 Makefile 的 check-cosmocc 锁定判定同一口径）。
+# - windows job（M2 起，设计 §9 要求）：windows-2022 runner 上以
+#   MSYS2/MinGW 构建原生二进制并跑 selftest——覆盖范围：txn 文件
+#   动词 + winutil 纯函数 + compat 差分（沙箱/纯函数组），以及
+#   winengine 组真实执行引擎命令/服务只读查询与 Windows 检查的
+#   scan（只读系统查询，不改宿主状态；中-10 补齐）；清单断言见
+#   tests/ci-list-checks.sh（P0-1：关键 id 集合，无精确总数断言）；
+#   fix 的真机执行不在 CI 内（设计 §9：fix 部分手动）。
+#   APE 形态在 Windows 的实际加载与 Defender 行为【不在】CI 覆盖内，
+#   留 M2 VM 验收（构建期验证项 5），本文件不冒充覆盖。
+# - macos job（2026-12-09 新增）：macos-14 runner 上以 Homebrew gmake +
+#   cosmocc 交叉构建 APE（gmake cosmo），并验证产物 --version 与
+#   check-cosmocc 门禁。覆盖范围仅限 APE 交叉构建；macOS 原生构建
+#   （make gcc / make selftest）按设计不受支持（Makefile 在 Darwin 上
+#   fail-fast，见 docs/macos-build.md：O_NOFOLLOW/flock、
+#   st_atim/st_mtim、ops.c 的 Linux utmp 结构均不兼容），故本 job 不跑
+#   原生构建与原生 selftest。macOS 自带 make 是 3.81，解析不了
+#   Makefile，须先 brew install make（gmake 4.4.1）。依据：第七轮独立
+#   审查在 macOS Apple Silicon + gmake 4.4.1 上首次构建 APE 成功
+#   （6,220,133B，check-cosmocc 门禁通过），预构建 APE --version 正常。
+#   本 job 与其他 job 一样从未在 runner 上跑过（D4-P1-13）。
+# - BSD 无 GitHub 托管 runner，保持手工 VM 验证（设计 §9 原文），
+#   故无 BSD job；bsd-native 构建见 Makefile（须在 BSD 主机执行）。
+# - L2（2026-12-06）：顶层最小权限 permissions: contents: read；
+#   全部第三方 action 已 pin 到 commit SHA（行尾保留 # vN 注释）：
+#   actions/checkout@v4 → 11d5960a326750d5838078e36cf38b85af677262
+#   （2026-12-06 查 api.github.com git ref refs/tags/v4，type=commit；
+#   2026-12-07 worker E 再查 API 复核一致）；
+#   msys2/setup-msys2@v2 → 3c51bf698df1e37b2261f53cb67797b97761185c
+#   （v2.34.0；D4-P2-48：2026-12-07 worker E 经 api.github.com
+#   git ref refs/tags/v2.34.0 直查核实，type=commit，与本 pin 一致——
+#   此前 git ls-remote 两次挂起、API 直查 403 均未能核实，现已证实；
+#   同日 git ls-remote 再试一次仍挂起（25 秒超时未返回），以 API
+#   结果为准）；
+#   actions/attest-build-provenance@v2 →
+#   e8998f949152b193b063cb0ec769d69d929409be
+#   （2026-12-07 worker E 查 API：v2 为 annotated tag 96b4a1ef…，
+#   其 object 即本 commit）。
+#   更新 action 时以 Dependabot 或重新查询为准）。
+# - D4-P1-13（2026-12-07）：CI 从未在 GitHub Actions 上实际运行过，
+#   仓库也没有 remote（git remote -v 为空）；本文件所有改动只做过
+#   YAML 语法校验，未跑过。运行状态与已知缺口见 docs/ci-status.md，
+#   不要声称 CI 跑过。
+# - D4-P2-42：cp-artifact 进 CI（artifact job）：pack/bake/manifest/
+#   smoke + manifest 字段校验 + attestation；manifest 生成逻辑改坏了
+#   CI 会发现。attestation 只在 artifact job 上有 id-token: write，
+#   其余 job 仍只有 contents: read。
+# - D4-P2-43：工具链版本锁定口径——runner 镜像 pin 到 ubuntu-24.04 /
+#   windows-2022（不再用滚动的 ubuntu-latest / windows-latest）；
+#   apt 不硬 pin 具体版本号（24.04 点版本修订会改包版本号，硬 pin 易
+#   断），改为安装后把 gcc/make/zip/unzip/libcrypt-dev 的精确版本记入
+#   日志；MSYS2 同理：不硬 pin 滚动仓库的包版本，安装后校验
+#   gcc --version 并用 pacman -Q 记录已装包版本（update: true 保留，
+#   否则全新 runner 上包数据库过旧装不上包）。
+# - D4-P2-44：顶层 concurrency（同分支只跑一份，新的 push 取消旧的）
+#   与各 job timeout-minutes（selftest 挂起时 job 不会无限跑）。
+# - D4-P1-10：linux/sanitizers job 断言树内原生 selftest 的 SKIP-GROUP
+#   行数为 0（总行须报“SKIP-GROUP 0 组”）；artifact job 另校验
+#   manifest 的 selftest 字段含“SKIP-GROUP 0 组”。
+# - D4-P2-47：artifact job 生成 GitHub artifact attestation（见
+#   docs/release-signing.md）；本地构建仍未签名（无密钥、无 cosign），
+#   不要伪造签名。
+# - L3（2026-12-06）：GITHUB_RUN_ID 是 GitHub Actions 默认环境变量，
+#   无需 workflow 显式传参——make cp-artifact 的 manifest 直接读它
+#   （CI 环境取真实 run id，本地构建填 local）；本 CI 不跑 cp-artifact，
+#   故此处只作核实记录，不另加 env。
+name: ci
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: 安装构建依赖
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc make zip unzip libcrypt-dev
+      - name: 记录工具链版本（D4-P2-43）
+        run: |
+          gcc --version | head -n 1
+          dpkg-query -W -f='${Package} ${Version}\n' gcc make zip unzip libcrypt-dev
+      - name: 原生构建（警告即失败）
+        run: |
+          make clean
+          make gcc CFLAGS="-std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Wall -Wextra -Wpedantic -Werror -O2 -g -Isrc -Isrc/core -Isrc/engine -Isrc/vendor/linux -Isrc/vendor/windows -Isrc/vendor/bsd"
+      - name: selftest
+        run: |
+          ./ccs-audit selftest > "${RUNNER_TEMP:-/tmp}/ccs-selftest.log" 2>&1
+          rc=$?
+          cat "${RUNNER_TEMP:-/tmp}/ccs-selftest.log"
+          [ "$rc" -eq 0 ] || exit "$rc"
+          tests/cli-smoke.sh ./ccs-audit
+      # P0-1：不再断言精确总数（曾为 linux 99 / windows 20 / bsd 10，
+      # 注册表现为 118 / 61 / 10，精确断言必红）。改为关键 id 集合 +
+      # 表内无重复 id（tests/ci-list-checks.sh）；数量下限与字段完备由
+      # 内置自检组 tests/selftest_fix20251205c_p01.c 锁定。
+      - name: list-checks 断言（关键 id 集合 + 注册表唯一性）
+        run: tests/ci-list-checks.sh ./ccs-audit
+      # D4-P1-10：树内原生跑 SKIP-GROUP 行数须为 0（总行报“SKIP-GROUP 0 组”）。
+      # 若某组被跳过，说明源码树/平台门禁出了问题，0 FAIL 也不能算通过。
+      - name: 自检跳过组断言（D4-P1-10：SKIP-GROUP 行数为 0）
+        run: |
+          log="${RUNNER_TEMP:-/tmp}/ccs-selftest.log"
+          grep -q 'SKIP-GROUP 0 组' "$log" || { echo "总行未报 SKIP-GROUP 0 组："; grep 'selftest 总计' "$log"; exit 1; }
+          if grep -q '^SKIP-GROUP' "$log"; then echo "树内原生 selftest 不应有 SKIP-GROUP 行："; grep '^SKIP-GROUP' "$log"; exit 1; fi
+      # P0-2：工具链 bootstrap（失败即红，不再 continue-on-error）。
+      # 版本/URL/sha256/大小的唯一事实源是 tools/cosmocc/VERSION；
+      # 脚本安装到 $HOME/cosmocc 并把 COSMOCC_HOME 写入 $GITHUB_ENV，
+      # 使 Makefile 的 check-cosmocc 认同一份锁定安装；未固定版本的
+      # cosmo.zip 直链与 $HOME/cosmocc 散装解压已删除。
+      - name: 获取 cosmocc 工具链（锁定 4.0.2，校验大小 + sha256）
+        run: tool/bootstrap-cosmocc.sh --install-dir "$HOME/cosmocc"
+      - name: APE 构建 + selftest
+        run: |
+          export PATH="$COSMOCC_HOME/bin:$PATH"
+          make cosmo && ./ccs-audit.com selftest
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: ASan/UBSan 构建并跑 selftest
+        # 小规模已知泄漏（fix 排队辅助刻意不释放 argv）不应阻断：detect_leaks=0；
+        # 越界/use-after-free/未定义行为必须为零。
+        run: |
+          make clean
+          make gcc CFLAGS="-std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Wall -Wextra -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Isrc/core -Isrc/engine -Isrc/vendor/linux -Isrc/vendor/windows -Isrc/vendor/bsd" LDFLAGS="-fsanitize=address,undefined -lcrypt"
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./ccs-audit selftest > "${RUNNER_TEMP:-/tmp}/ccs-selftest-asan.log" 2>&1
+          rc=$?
+          cat "${RUNNER_TEMP:-/tmp}/ccs-selftest-asan.log"
+          [ "$rc" -eq 0 ] || exit "$rc"
+      # D4-P2-41：sanitizers job 也跑 list-checks 与 cli-smoke（此前只跑 selftest）。
+      - name: list-checks 断言（ASan 构建）
+        run: |
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 tests/ci-list-checks.sh ./ccs-audit
+      - name: CLI 冒烟（ASan 构建）
+        run: |
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 tests/cli-smoke.sh ./ccs-audit
+      # D4-P2-41：scan 端到端 ASan（此前只覆盖 selftest）：全量 scan 跑在
+      # ASan/UBSan 下，stdout 须为单个纯净 JSON 数组。scan 有 FAIL 发现
+      # 时退出 2（非崩溃），故只接受 0/2，其余退出码（段错误、ASan 报错
+      # 等）即失败；stderr 留日志备查。
+      - name: scan 端到端（ASan/UBSan 下全量 scan）
+        run: |
+          set +e
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./ccs-audit scan --json --quiet > "${RUNNER_TEMP:-/tmp}/scan-asan.json" 2> "${RUNNER_TEMP:-/tmp}/scan-asan.err"
+          rc=$?
+          set -e
+          [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || { echo "scan 异常退出 rc=$rc："; cat "${RUNNER_TEMP:-/tmp}/scan-asan.err"; exit 1; }
+          python3 -c "import json; d=json.load(open('${RUNNER_TEMP:-/tmp}/scan-asan.json')); assert isinstance(d,list) and all(set(x)=={'id','sev','msg'} for x in d)"
+      # D4-P1-10：同 linux job，树内原生跑 SKIP-GROUP 行数须为 0。
+      - name: 自检跳过组断言（D4-P1-10：SKIP-GROUP 行数为 0）
+        run: |
+          log="${RUNNER_TEMP:-/tmp}/ccs-selftest-asan.log"
+          grep -q 'SKIP-GROUP 0 组' "$log" || { echo "总行未报 SKIP-GROUP 0 组："; grep 'selftest 总计' "$log"; exit 1; }
+          if grep -q '^SKIP-GROUP' "$log"; then echo "树内原生 selftest 不应有 SKIP-GROUP 行："; grep '^SKIP-GROUP' "$log"; exit 1; fi
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Defender 排除工作区（预案，设计 §9）
+        # APE 的 MZqFpD 魔数有 AV 误报先例；本 job 跑的是 MinGW 原生
+        # 二进制，排除工作区可避免 runner 上 Defender 隔离构建产物。
+        # 需管理员权限，失败不阻断（continue-on-error），结果留日志。
+        continue-on-error: true
+        shell: powershell
+        run: Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE"
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2 (v2.34.0)
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc make
+      # D4-P2-43：安装后校验并记录已装包版本（MSYS2 为滚动仓库，不硬
+      # pin 包版本，见文件头注释）。
+      - name: 记录工具链版本（D4-P2-43）
+        shell: msys2 {0}
+        run: |
+          gcc --version | head -n 1
+          pacman -Q mingw-w64-x86_64-gcc make
+      # D4-P2-40：windows job 同样加 -Werror（此前只跑 make gcc 默认
+      # CFLAGS，警告不会失败；与 linux job 同一套 CFLAGS）。
+      - name: 原生构建（MinGW gcc，同 Makefile，警告即失败）
+        shell: msys2 {0}
+        run: |
+          make clean
+          make gcc CFLAGS="-std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Wall -Wextra -Wpedantic -Werror -O2 -g -Isrc -Isrc/core -Isrc/engine -Isrc/vendor/linux -Isrc/vendor/windows -Isrc/vendor/bsd"
+      - name: selftest（txn/win 纯函数组 + winengine 引擎与检查端到端组 + compat 差分）
+        shell: msys2 {0}
+        run: ./ccs-audit selftest
+      # D4-P2-41：windows job 也跑 cli-smoke（此前只跑 selftest 与
+      # list-checks）。注意：cli-smoke 的符号链接劫持用例依赖 MSYS2
+      # 的 ln -s 行为，首次跑通前若该用例失败，先核对 runner 上
+      # ln -s 是否真建了符号链接再修脚本，不要直接删用例。
+      - name: CLI 冒烟（D4-P2-41）
+        shell: msys2 {0}
+        run: tests/cli-smoke.sh ./ccs-audit
+      - name: Windows 检查项清单断言（关键 id 集合 + 注册表唯一性，P0-1）
+        shell: msys2 {0}
+        run: tests/ci-list-checks.sh ./ccs-audit
+
+  # D4-P2-41：Windows sanitizer job（此前 sanitizers 只覆盖 Linux 原生
+  # selftest，无 Windows sanitizer）。MinGW ASan：libasan DLL 由 MSYS2
+  # 的 mingw64/bin 提供，msys2 shell 的 PATH 内含该目录；若首次运行
+  # 报缺 DLL，再改静态链接 -static-libasan。scan 端到端同 sanitizers
+  # job 口径（接受 rc 0/2，其余即失败）。本 job 为新增覆盖，未在
+  # runner 上验证过（D4-P1-13：CI 从未跑过）。
+  windows-sanitizers:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Defender 排除工作区（预案，设计 §9）
+        continue-on-error: true
+        shell: powershell
+        run: Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE"
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2 (v2.34.0)
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc make
+      - name: 记录工具链版本（D4-P2-43）
+        shell: msys2 {0}
+        run: |
+          gcc --version | head -n 1
+          pacman -Q mingw-w64-x86_64-gcc make
+      - name: ASan/UBSan 构建并跑 selftest（MinGW）
+        shell: msys2 {0}
+        run: |
+          make clean
+          make gcc CFLAGS="-std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Wall -Wextra -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Isrc/core -Isrc/engine -Isrc/vendor/linux -Isrc/vendor/windows -Isrc/vendor/bsd" LDFLAGS="-fsanitize=address,undefined"
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./ccs-audit selftest
+      - name: CLI 冒烟（ASan 构建）
+        shell: msys2 {0}
+        run: |
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 tests/cli-smoke.sh ./ccs-audit
+      - name: Windows 检查项清单断言（ASan 构建）
+        shell: msys2 {0}
+        run: |
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 tests/ci-list-checks.sh ./ccs-audit
+      - name: scan 端到端（ASan/UBSan 下全量 scan）
+        shell: msys2 {0}
+        run: |
+          set +e
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./ccs-audit scan --json --quiet > scan-asan.json 2> scan-asan.err
+          rc=$?
+          set -e
+          [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || { echo "scan 异常退出 rc=$rc："; cat scan-asan.err; exit 1; }
+          if command -v python3 >/dev/null 2>&1; then python3 -c "import json; d=json.load(open('scan-asan.json')); assert isinstance(d,list) and all(set(x)=={'id','sev','msg'} for x in d)"; else echo "python3 未装，JSON 结构校验跳过（只验退出码）"; fi
+
+  # macos job（2026-12-09 新增）：macos-14 runner 上以 Homebrew gmake +
+  # cosmocc 交叉构建 APE（gmake cosmo），并验证产物 --version 与
+  # check-cosmocc 门禁。覆盖范围仅限 APE 交叉构建；macOS 原生构建
+  # （make gcc / make selftest）按设计不受支持（Makefile 在 Darwin 上
+  # fail-fast，见 docs/macos-build.md），故本 job 不跑原生构建与原生
+  # selftest。本 job 与其他 job 一样从未在 runner 上跑过（D4-P1-13）。
+  macos:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # macOS 自带 /usr/bin/make 是 GNU Make 3.81，解析不了 Makefile
+      # （$(shell ...) 参数内含括号）；须用 Homebrew 的 gmake 4.4.1。
+      - name: 安装 GNU Make（Homebrew gmake）
+        run: brew install make
+      - name: 记录工具链版本
+        run: |
+          gmake --version | head -n 1
+      # P0-2：与 linux job 同一口径——工具链由
+      # tool/bootstrap-cosmocc.sh 按 tools/cosmocc/VERSION 锁定的
+      # 4.0.2 官方 release 安装并校验，COSMOCC_HOME 指向安装目录。
+      - name: 获取 cosmocc 工具链（锁定 4.0.2，校验大小 + sha256）
+        run: tool/bootstrap-cosmocc.sh --install-dir "$HOME/cosmocc"
+      # APE 交叉构建：cosmo 目标不受 Darwin fail-fast 检查影响（见
+      # Makefile 注释与 docs/macos-build.md）；原生 make gcc 在此处
+      # 必失败，故不跑。
+      - name: APE 交叉构建（gmake cosmo）
+        run: |
+          export PATH="$COSMOCC_HOME/bin:$PATH"
+          gmake cosmo
+      - name: 验证产物（--version + check-cosmocc 门禁）
+        run: |
+          export PATH="$COSMOCC_HOME/bin:$PATH"
+          ls -la ccs-audit.com
+          ./ccs-audit.com --version
+          gmake check-cosmocc
+
+  # D4-P2-42：cp-artifact 全程进 CI（此前完全不在 CI 内）。pack/bake/
+  # manifest/smoke 全部跑一遍；manifest 字段再单独校验一遍；随后生成
+  # GitHub artifact attestation（D4-P2-47）。本 job 需要 id-token: write
+  # （签发 OIDC token 用），故 job 级 permissions 另补该项，其余 job
+  # 仍只有顶层 contents: read。
+  artifact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: 安装构建依赖
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc make zip unzip libcrypt-dev python3
+      - name: 记录工具链版本（D4-P2-43）
+        run: |
+          gcc --version | head -n 1
+          dpkg-query -W -f='${Package} ${Version}\n' gcc make zip unzip libcrypt-dev
+      - name: 获取 cosmocc 工具链（锁定 4.0.2，校验大小 + sha256）
+        run: tool/bootstrap-cosmocc.sh --install-dir "$HOME/cosmocc"
+      # make cp-artifact：selftest 门禁 → APE build → schema validate →
+      # pack/bake → 隔离空目录回读/show-config smoke → sha256/manifest。
+      # 任一步失败即停，不产出半成品 manifest。
+      - name: cp-artifact（pack/bake/manifest/smoke）
+        run: |
+          export PATH="$COSMOCC_HOME/bin:$PATH"
+          make cp-artifact
+      # D4-P2-42/D4-P1-10：manifest 字段校验——产物哈希须与文件一致、
+      # 溯源字段齐全、门禁 selftest 字段须含“SKIP-GROUP 0 组”（树内跑
+      # 不应有整组跳过）且 FAIL 为 0、内嵌条目非空。
+      - name: 校验 manifest 与产物
+        run: |
+          python3 - <<'EOF'
+          import hashlib, json
+          m = json.load(open('dist/manifest.json'))
+          art = m['artifact']
+          h = hashlib.sha256(open(art, 'rb').read()).hexdigest()
+          assert h == m['artifact_sha256'], 'artifact_sha256 与产物文件不符'
+          for k in ('cosmocc_version', 'baked_config_sha256', 'schema_version',
+                    'source_commit', 'source_dirty', 'source_tree_sha256',
+                    'build_host', 'compiler_version', 'built_at_utc',
+                    'ci_run_id', 'embedded_entries', 'selftest'):
+              assert k in m and m[k] not in ('', None), f'manifest 缺字段：{k}'
+          assert m['embedded_entries'], 'embedded_entries 为空'
+          st = m['selftest']
+          assert 'SKIP-GROUP 0 组' in st, f"manifest selftest 字段未含 SKIP-GROUP 0 组：{st}"
+          assert '= 0，SKIP' in st, f"manifest selftest 字段 FAIL 非 0：{st}"
+          print('manifest 校验通过：', art, 'selftest：', st)
+          EOF
+          ls -la dist/
+      # D4-P2-47：GitHub artifact attestation（provenance）。注意：这只
+      # 是 YAML 接入——CI 从未跑过（D4-P1-13），attestation 是否真能生成
+      # 须等首次 CI 运行验证；本地构建仍未签名，见 docs/release-signing.md。
+      - name: 生成 artifact attestation（D4-P2-47）
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/ccs-audit-cp-debian.com, dist/manifest.json
