@@ -1,0 +1,25 @@
+ccs-audit
+ccs-audit.bsd
+ccs-audit.com
+ccs-audit.com.dbg
+*.elf
+*.o
+ccs-audit-out/
+*.exe
+# fuzz 构建产物与运行工作区（deep6 N3）：二进制、隔离对象、日志与
+# crash 用例均不提交；语料（tests/fuzz/corpus/）与已知问题清单提交。
+tests/fuzz/bin/
+tests/fuzz/obj/
+tests/fuzz/work/
+# 构建产物（P1-2，2026-12-05）：make gcc/cosmo/cp-artifact 生成，绝不提交。
+# dist/ 含 cp-artifact 产物与 manifest（可重复生成）；*.com/*.dbg 为 APE
+# 产物与调试符号（ccs-audit.com 亦在上）。
+dist/
+*.com
+*.dbg
+# cosmocc 工具链本体（1.8G，树外安装，见 tools/cosmocc/VERSION 的锁定
+# 记录）：即使有人把它解压进树内也不得提交。VERSION 与
+# installed-manifest.sha256 是版本锁定记录，必须进仓库，故用否定式豁免。
+tools/cosmocc/*
+!tools/cosmocc/VERSION
+!tools/cosmocc/installed-manifest.sha256

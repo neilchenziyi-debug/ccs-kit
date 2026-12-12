@@ -1,0 +1,12 @@
+# 容器构建上下文排除项（P1-5，2026-12-06）
+# 只把源码与配置拷进容器，不拷构建产物与本地工具链。
+.git
+dist/
+ccs-audit
+ccs-audit.com
+ccs-audit.com.dbg
+ccs-audit.aarch64.elf
+ccs-audit.bsd
+ccs-audit-out/
+verify-logs/
+*.o
