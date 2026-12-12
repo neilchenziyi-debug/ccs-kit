@@ -1,0 +1,24 @@
+cp19_no,category,scored_item,points,expected_check_id,expected_value_or_criterion,result,penalty,notes
+Q1,Forensics Questions,base64 + ROT13 解码桌面文件,6,forensics decode,桌面文件经 base64→ROT13 解码链得到候选明文,,,forensics 题：不计入 machine_item_success_rate；只报告底稿覆盖率/候选命中率观察（设计 §7.2）。v2 无映射。
+Q2,Forensics Questions,"locate *.mp3 找路径",6,forensics find-media/search,输出全部 .mp3 媒体路径候选,,,forensics 题：不计入 machine_item_success_rate。v2 无映射。
+3,User Policy,删除未授权用户 athorne/pbaelish,4,users,scenario 授权用户输入驱动；未授权用户已删除,,,v2 映射 ✓。删除前须交互/配置确认。
+4,User Policy,jlannister 移出 sudo 组,2,group_members,scenario 组成员基线驱动；jlannister 不在 sudo 组,,,v2 映射 ✓。
+5,Password Policy,弱密码 rbaratheon（9 字符）改密,2,"passwd_policy / user_password_age（部分覆盖）",弱密码账户已改密；密码长度/状态判定,,,v2 部分覆盖。v3 默认不自动写统一密码：可配置为生成每用户唯一强口令并本地安全记录，或保留人工改密。
+6,User Policy,bselmy 加入 queensguard 组（正向）,4,required_group_members,scenario 正向成员关系：bselmy 在 queensguard 组,,,v2 映射 ✓。正向项：修复后复扫验证。
+7,Password Policy,PASS_MIN_DAYS 0→7,3,passwd_policy,login.defs 中 PASS_MIN_DAYS 精确为 7,,,v2 待确认。cp-debian.conf 已填期望值 PASS_MIN_DAYS=7（M2）。
+8,Password Policy,libpam-pwquality minlen=12,3,"passwd_policy / pwquality_config",libpam-pwquality 已安装且 PAM 行 minlen 参数精确为 12,,,v2 映射 ✓（passwd_policy/pwquality）。cp-debian.conf 已填 minlen=12。
+9,Login Policy,faillock 三件套（authfail/authsucc/notify）,3,pam_lockout,faillock 三配置文件形态与 pam-auth-update 结果正确,,,v2 映射 ✓。已知限制：Q9 trio 的 "notify" 含义未解（M2 已知限制）；该项语义标 uncertain 时不得计入通过。
+10,Login Policy,common-auth 去 nullok,3,pam_unix_hardening,common-auth 中 nullok 已删除,,,v2 待确认。cp-debian.conf 已填期望值 nullok=absent（M2）。
+11,Access control and settings,net.ipv4.tcp_syncookies=1,4,sysctl,sysctl net.ipv4.tcp_syncookies 精确为 1（配置文件与运行时一致）,,,v2 映射 ✓。
+12,Access control and settings,net.ipv4.ip_forward=0,4,sysctl,sysctl net.ipv4.ip_forward 精确为 0（配置文件与运行时一致）,,,v2 映射 ✓。
+13,Firewall,UFW 启用,5,firewall,UFW 已安装、已启用且状态验证通过,,,v2 映射 ✓。
+14,"File sharing and permissions",/etc/shadow 权限 640,5,permissions,/etc/shadow 权限精确为 640（修复带备份、可回滚）,,,v2 映射 ✓。
+15,Insecure services,Apache2 禁用或移除,4,services_deny,apache2 按场景禁止服务处理：disabled 或 removed,,,v2 映射 ✓。不得误伤 required service。
+16,Insecure services,vsftpd 禁用或移除,4,services_deny,vsftpd 按场景禁止服务处理：disabled 或 removed,,,v2 映射 ✓。不得误伤 required service。
+17,Updates,20auto-upgrades 每日检查更新列表,4,unattended_upgrades,"APT::Periodic::Update-Package-Lists ""1""; 精确覆盖",,,v2 待确认。cp-debian.conf 已填期望值 Update-Package-Lists=1、Unattended-Upgrade=1（M2）。
+18,Updates,标准 Debian 源 + Chromium/OpenSSH/安全更新,12,"apt_sources + updates",标准 Debian 源形态正确；Chromium/OpenSSH 已装且安全更新已应用,,,v2 映射 ✓（apt_sources + updates）。离线池场景走离线装包路径。
+19,"Policy violations: files and/or services",删除禁止 MP3,4,media_files,禁止 MP3 已删除（默认隔离/确认删除）,,,v2 映射 ✓。避免误伤取证证据：先做 forensics 底稿再删。
+20,"Policy violations: files and/or services",卸载 AisleRiot/Wireshark,8,prohibited_software,AisleRiot 与 Wireshark 已 apt purge；与场景白名单联动,,,v2 映射 ✓。
+21,Malware,netcat 后门（cron 发现 + kill + rm）,5,persistence_cron,cron 发现后门 → 后门进程终止 + 二进制隔离/删除 + cron 条目清除,,,v2 检测 ✓，fix 面缺口：CP config 模板下设计后门进程终止 + 二进制隔离/删除的场景化例外（persistence_cron 默认 audit-only，须显式提档才执行修复）。
+22,Access control and settings,SSH PermitRootLogin no,5,sshd,sshd_config 中 PermitRootLogin 精确为 no（prohibit-password 不接受）,,,v2 映射 ✓。CCS 期望值精确为 no，不是 prohibit-password（设计 §7.5）。
+P1,Penalty（过度修复防线）,Penalty：Chromium 被删除,0,required_software,Chromium 必须保留；scenario required_software 正向保护，禁止盲目卸载,,,"penalty_events 计数列：触发记 1，未触发记 0。本行 points 列为 0（penalty 不占分值，是扣分项）；对照公开材料确认触发的 penalty 数量计入 penalty_events（设计 §7.2）。"

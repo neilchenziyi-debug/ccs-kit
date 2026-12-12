@@ -1,0 +1,4 @@
+[profiles.a]
+inherits = b
+[profiles.b]
+inherits = a

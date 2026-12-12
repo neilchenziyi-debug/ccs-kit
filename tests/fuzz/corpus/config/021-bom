@@ -1,0 +1,19 @@
+﻿# base valid config (general-linux + debian12 骨架)
+[core]
+schema_validation = strict
+allow_ambient_config = false
+
+[profiles.general-linux]
+inherits = none
+fix_tier = base
+detect.0.on_command = uname -s
+detect.0.expect = Linux
+
+[profiles.debian12]
+inherits = general-linux
+fix_tier = base
+detect.0.on_file = /etc/debian_version
+detect.0.expect_regex = ^12\.
+
+[checks.passwd_policy]
+expected_values.PASS_MIN_DAYS = 7

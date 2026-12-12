@@ -1,0 +1,4 @@
+[core]
+key = 中文值 🎉
+[profiles.中文]
+fix_tier = base

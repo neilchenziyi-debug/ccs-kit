@@ -1,0 +1,4 @@
+[profiles.p]
+fix_tier = base
+detect.0.on_file = /etc/passwd
+detect.0.expect_regex = ^(a+)+$

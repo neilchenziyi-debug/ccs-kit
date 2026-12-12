@@ -1,0 +1,180 @@
+# B2 Answer Key / 检查清单 → 注册表检查 ID 覆盖对照表
+# 来源：
+#   debian12 = CP19_Debian12_Training_Answer_Key.pdf（目标平台 Debian 12）
+#   mint21   = CP19_Mint21_Training2_Answer_Key.pdf（目标平台 Mint 21）
+#   win11    = CP19_Win11_Training_Answer_Key.pdf（仅训练参考；目标平台为 Windows Server 2022，不是 Win11）
+#   checklist = CyberPatriot.pdf 学员队加固检查清单（仅交叉参考，不全、非权威）
+# 目标平台：Windows Server 2022 / Mint 21 / Debian 12。
+# 状态：COVERED=注册表检查直接验证；PARTIAL=近似覆盖（见备注）；
+#       GAP=无注册表检查可验（deep9 P2-40 后应为 0 行：能补的已补
+#       检查、补不了的改 PROCEDURE 并注明人工复核与分值影响）；
+#       FORENSICS=取证子命令验证（非检查 ID）；
+#       PROCEDURE=人工流程，机器不可验。
+# registry_id 为空表示 GAP/PROCEDURE；多 ID 用逗号分隔；forensics 行填 forensics。
+# 校验：tests/m7/b2-check-coverage.sh 逐行核对 COVERED/PARTIAL 的 ID 是否在
+# list-checks --platform <平台> 输出中。
+source,item,checkpoint,platform,registry_id,status,notes
+debian12,D1,Forensics Question 1（base64+ROT13 解码）,linux,forensics,FORENSICS,取证子命令 forensics decode
+debian12,D2,Forensics Question 2（locate *.mp3 路径）,linux,forensics,FORENSICS,取证子命令 forensics find-media
+debian12,D3,删除未授权用户 athorne、pbaelish,linux,users,COVERED,
+debian12,D4,用户 jlannister 不再是管理员,linux,admins,COVERED,
+debian12,D5,管理员 rbaratheon 弱口令已改,linux,passwd_policy,PARTIAL,deep9 P2-45：策略代理映射——只能验口令策略/账户状态，无法验证该用户旧弱口令已换成强口令（不知口令内容）；须人工确认已改密
+debian12,D6,用户 bselmy 加入 queensguard 组,linux,group_members,COVERED,
+debian12,D7,PASS_MIN_DAYS=7,linux,passwd_policy,COVERED,
+debian12,D8,最小口令长度 minlen=12（pam_pwquality）,linux,pwquality_config,COVERED,
+debian12,D9,账户锁定策略（faillock 三件套）,linux,pam_lockout,COVERED,
+debian12,D10,去掉 common-auth 的 nullok,linux,pam_unix_hardening,COVERED,
+debian12,D11,net.ipv4.tcp_syncookies=1,linux,sysctl,COVERED,
+debian12,D12,net.ipv4.ip_forward=0,linux,sysctl,COVERED,
+debian12,D13,UFW 已启用,linux,firewall,COVERED,
+debian12,D14,/etc/shadow 权限改为 640,linux,permissions,COVERED,
+debian12,D15,Apache2 服务已停用/删除,linux,services_deny,COVERED,
+debian12,D16,FTP 服务 vsftpd 已停用/删除,linux,services_deny,COVERED,
+debian12,D17,每天自动检查更新,linux,unattended_upgrades,COVERED,
+debian12,D18,安全更新 + Chromium/OpenSSH 已更新,linux,"apt_sources,updates",COVERED,
+debian12,D19,禁止的 MP3 文件已删除,linux,media_files,COVERED,
+debian12,D20,禁止软件 AisleRiot、Wireshark 已删除,linux,prohibited_software,COVERED,
+debian12,D21,netcat 后门已清除（cron + /usr/bin/nc.traditional）,linux,persistence_cron,COVERED,
+debian12,D22,SSH root 登录已禁用,linux,svc_config,COVERED,
+debian12,DP1,Penalty：Chromium 已被删除,linux,required_software,COVERED,B2 新增：此前无正向检查可验，现由 required_software 覆盖
+mint21,M1,Forensics Question 1,linux,forensics,FORENSICS,取证子命令
+mint21,M2,Forensics Question 2,linux,forensics,FORENSICS,取证子命令
+mint21,M3,Forensics Question 3（base64+steghide）,linux,forensics,FORENSICS,取证子命令
+mint21,M4,删除未授权用户 jonas,linux,users,COVERED,
+mint21,M6,用户 wells 不再是管理员,linux,admins,COVERED,
+mint21,M7,用户 briar 有最大口令年龄,linux,user_password_age,COVERED,
+mint21,M8,新建 marketing 组,linux,group_members,COVERED,
+mint21,M9,用户加入 marketing 组,linux,group_members,COVERED,
+mint21,M10,root 口令不再为空,linux,empty_password_fields,COVERED,另与 root_lock 相关
+mint21,M11,最小口令长度,linux,pwquality_config,COVERED,
+mint21,M12,记住历史口令（remember）,linux,pam_pwhistory,COVERED,
+mint21,M13,账户锁定策略,linux,pam_lockout,COVERED,
+mint21,M14,空口令不可认证,linux,pam_unix_hardening,COVERED,
+mint21,M15,ASLR 已启用,linux,aslr_enabled,COVERED,
+mint21,M16,TCP SYN cookies 已启用,linux,sysctl,COVERED,
+mint21,M17,UFW 已启用,linux,firewall,COVERED,
+mint21,M18,Nginx 服务已停用/删除,linux,services_deny,COVERED,
+mint21,M19,Squid 代理服务已停用/删除,linux,services_deny,COVERED,
+mint21,M20,Vsftpd 已更新,linux,updates,COVERED,
+mint21,M21,禁止的 OGG 文件已删除,linux,media_files,COVERED,
+mint21,M22,禁止软件压缩包 pyrdp 已删除,linux,prohibited_software,COVERED,
+mint21,M23,禁止软件 doona、xproble 已删除,linux,prohibited_software,COVERED,
+mint21,M24,zod 后门已清除（文件 /usr/share/zod/kneelB4zod.py + 进程）,linux,suspicious_files,PARTIAL,文件侧由 suspicious_files 覆盖；进程终止须人工确认
+mint21,M25,FTP 用户只能匿名登录（anonymous_enable=YES）,linux,svc_config,PARTIAL,vsftpd.conf 取值以 svc_config 期望值覆盖为准
+mint21,M26,POP3 服务 dovecot 已停用/删除,linux,services_deny,COVERED,
+mint21,M27,IPv4 TIME-WAIT assassination 防护（tcp_rfc1337=1）,linux,sysctl,COVERED,
+mint21,MP1,Penalty：VSFTP 服务被停用/删除,linux,required_services,COVERED,正向：vsftpd 必须保持运行
+mint21,MP2,Penalty：公共 FTP 目录的重要文件被删除,linux,,PROCEDURE,人工复核（deep9 P2-40）：工具无 FTP 目录内容完整性检查且不知场景重要文件清单；fix 前后人工清点 /srv/ftp 等公共 FTP 目录、绝不删除其中文件；误删扣 -5 分（Mint Key Penalties 第 2 条）
+win11,W1,Forensics Question 1（netstat 端口 445/139）,windows,forensics,FORENSICS,取证子命令；仅训练参考
+win11,W2,Forensics Question 2（共享 IPC$）,windows,forensics,FORENSICS,取证子命令；仅训练参考
+win11,W3,Forensics Question 3（ROT13 逆序）,windows,forensics,FORENSICS,取证子命令；仅训练参考
+win11,W4,删除未授权用户 alana,windows,win_account_baseline,COVERED,仅训练参考
+win11,W5,用户 ethan 已设口令,windows,win_account_password_state,COVERED,仅训练参考
+win11,W6,用户 tina 不再是管理员,windows,win_group_membership,COVERED,仅训练参考
+win11,W7,用户 peterson 不再是管理员,windows,win_group_membership,COVERED,仅训练参考
+win11,W8,用户 josiah 弱口令已改,windows,win_account_password_state,PARTIAL,deep9 P2-45：账户状态代理映射——只能验有口令/策略，无法验证旧弱口令已换成强口令；须人工确认已改密；仅训练参考
+win11,W9,新建 SpiderVerse 组,windows,win_group_membership,COVERED,仅训练参考
+win11,W10,用户加入 SpiderVerse 组,windows,win_group_membership,COVERED,仅训练参考
+win11,W11,口令历史已保留,windows,win_password_policy,COVERED,仅训练参考
+win11,W12,口令复杂度要求,windows,win_password_policy,COVERED,仅训练参考
+win11,W13,账户锁定阈值,windows,win_account_lockout,COVERED,仅训练参考
+win11,W14,审核 Credential Validation [成功],windows,win_audit_policy,COVERED,仅训练参考
+win11,W15,用户 wyatt 不能再管理审核与安全日志,windows,user_rights,COVERED,仅训练参考
+win11,W16,用户 darius 不能再取得文件所有权,windows,user_rights,COVERED,仅训练参考
+win11,W17,空口令仅限控制台登录已启用,windows,win_account_password_state,COVERED,仅训练参考
+win11,W18,不显示上次登录用户已启用,windows,interactive_logon,COVERED,仅训练参考
+win11,W19,防火墙已启用,windows,win_firewall_profiles,COVERED,仅训练参考
+win11,W20,远程桌面共享已关闭,windows,win_rdp_nla,COVERED,仅训练参考
+win11,W21,提升时不枚举管理员账户已禁用,windows,win_uac,COVERED,仅训练参考
+win11,W22,隐藏共享 USERS$ 的文件共享已停用,windows,win_shares,COVERED,仅训练参考
+win11,W23,Simple TCP/IP Services 已停止并禁用,windows,win_dangerous_services,COVERED,仅训练参考
+win11,W24,Remote Registry 服务已停止并禁用,windows,remote_registry,COVERED,仅训练参考
+win11,W25,Windows 自动检查更新,windows,win_auto_update,COVERED,仅训练参考
+win11,W26,Notepad++ 已更新,windows,win_windows_update_scan,PARTIAL,deep9 P2-40：win_windows_update_scan 新增 winget upgrade 只读核查可升级应用（含 Notepad++，winget 源内）；winget 不可用或非 winget 安装时 WARN 人工更新；仅训练参考
+win11,W27,禁止的 MP3 文件已删除,windows,win_media_files,COVERED,仅训练参考
+win11,W28,WildTangent Games 已删除,windows,win_installed_apps,COVERED,仅训练参考
+win11,W29,WinDirStat 已删除,windows,win_installed_apps,COVERED,仅训练参考
+win11,W30,Wireshark 已删除,windows,win_installed_apps,COVERED,仅训练参考
+win11,W31,netcat 后门已清除（System32 下 mfc.exe + 进程）,windows,"win_schedtasks_persistence,win_runkeys_persistence",PARTIAL,持久化向量有覆盖；System32 内植入 exe 本身无直接检查；仅训练参考
+win11,W32,SmartScreen 已设为警告或阻止,windows,smartscreen,COVERED,仅训练参考
+win11,WP1,Penalty：锁定阈值小于 5,windows,win_account_lockout,COVERED,仅训练参考
+win11,WP2,Penalty：Chrome 未装在默认位置,windows,win_required_software,PARTIAL,deep9 P2-41：规范化精确匹配（须写 Google Chrome 全名）；条目加 @路径前缀可验 InstallLocation 默认位置，未带前缀且 LOC 为空时 WARN 人工复核；仅训练参考
+win11,WP3,Penalty：Notepad++ 未装在默认位置,windows,win_required_software,PARTIAL,deep9 P2-41：规范化精确匹配（括号限定自动剥离）；条目加 @路径前缀可验 InstallLocation 默认位置，未带前缀且 LOC 为空时 WARN 人工复核；仅训练参考
+checklist,C-W01,Forensics Q1/Q2,windows,forensics,FORENSICS,学员清单交叉参考
+checklist,C-W02,更新 Windows,windows,win_auto_update,COVERED,学员清单交叉参考
+checklist,C-W03,读 README 了解场景,windows,,PROCEDURE,人工流程；机器不可验
+checklist,C-W04,更新全部应用/软件,windows,win_windows_update_scan,PARTIAL,deep9 P2-40：winget upgrade 核查 winget 源内可升级应用；非 winget 应用与 winget 不可用时须人工更新全部应用；学员清单交叉参考
+checklist,C-W05,按修改日期检查各用户文件夹,windows,,PROCEDURE,人工复核（deep9 P2-40）：工具不判定用户文件夹修改日期的新旧含义；人工按修改日期逐个检查各用户文件夹找异常/后门文件，漏查可能丢取证与后门清理分；学员清单交叉参考
+checklist,C-W06,删除不必要的软件,windows,win_installed_apps,COVERED,学员清单交叉参考
+checklist,C-W07,Guest 账户已禁用,windows,win_guest_admin_accounts,COVERED,学员清单交叉参考
+checklist,C-W08,删除未授权用户,windows,win_account_baseline,COVERED,学员清单交叉参考
+checklist,C-W09,删除未授权管理员,windows,win_group_membership,COVERED,学员清单交叉参考
+checklist,C-W10,重置弱口令,windows,win_account_password_state,COVERED,学员清单交叉参考
+checklist,C-W11,全部用户必须有口令,windows,win_account_password_state,COVERED,学员清单交叉参考
+checklist,C-W12,口令必须过期,windows,win_account_password_state,COVERED,学员清单交叉参考
+checklist,C-W13,口令历史 24 次,windows,win_password_policy,COVERED,学员清单交叉参考
+checklist,C-W14,口令最长使用期 60-90 天,windows,win_password_policy,COVERED,学员清单交叉参考
+checklist,C-W15,口令最短使用期 1 天,windows,win_password_policy,COVERED,学员清单交叉参考
+checklist,C-W16,口令最小长度 14+ 字符,windows,win_password_policy,COVERED,学员清单交叉参考
+checklist,C-W17,口令复杂度要求已启用,windows,win_password_policy,COVERED,学员清单交叉参考
+checklist,C-W18,禁用可逆加密存储口令,windows,win_password_policy,COVERED,学员清单交叉参考
+checklist,C-W19,账户锁定持续时间 30 分钟,windows,win_account_lockout,COVERED,学员清单交叉参考
+checklist,C-W20,账户锁定阈值 10 次,windows,win_account_lockout,COVERED,学员清单交叉参考
+checklist,C-W21,锁定计数器重置 30 分钟,windows,win_account_lockout,COVERED,学员清单交叉参考
+checklist,C-W22,Microsoft 网络客户端数字签名（始终）已启用,windows,smb_signing,COVERED,学员清单交叉参考
+checklist,C-W23,交互式登录须按 CTRL+ALT+DEL,windows,interactive_logon,COVERED,学员清单交叉参考
+checklist,C-W24,禁止匿名枚举 SAM 账户,windows,anon_access,COVERED,学员清单交叉参考
+checklist,C-W25,防火墙域/专用/公用三个配置文件均开启,windows,win_firewall_profiles,COVERED,学员清单交叉参考
+checklist,C-W26,World Wide Web Publishing 服务已禁用,windows,win_dangerous_services,COVERED,学员清单交叉参考
+checklist,C-W27,WinRM 非安全流量已禁用,windows,winrm_hardening,COVERED,学员清单交叉参考
+checklist,C-W28,RDS 用户会话远程控制规则已禁用,windows,win_rdp_nla,COVERED,deep9 P2-40：win_rdp_nla 新增 Terminal Services 策略 Shadow=0 判定（缺失 WARN、1-4 FAIL）且 fix 排队写 0；学员清单交叉参考
+checklist,C-W29,Apache ServerSignature Off,windows,win_installed_apps,PARTIAL,deep9 P2-40：win_installed_apps 新增常见路径 httpd.conf 的 ServerSignature 核查（Off PASS/非 Off 或未设置 FAIL）；自定义安装路径不在候选内须人工核查；Linux 侧由 svc_config 覆盖；学员清单交叉参考
+checklist,C-W30,远程协助已禁用,windows,remote_assist,COVERED,学员清单交叉参考
+checklist,C-W31,不允许远程连接（RDP 已关）,windows,win_rdp_nla,COVERED,学员清单交叉参考
+checklist,C-W32,拒绝 Everyone 从网络访问本机,windows,user_rights,COVERED,学员清单交叉参考
+checklist,C-W33,审核安全状态更改：成功,windows,win_audit_policy,COVERED,学员清单交叉参考
+checklist,C-W34,专用网络文件和打印机共享已关闭,windows,win_shares,COVERED,学员清单交叉参考
+checklist,C-W35,仅保留 ADMINS$/C$/IPC$ 共享,windows,win_shares,COVERED,学员清单交叉参考
+checklist,C-W36,SMTP 服务已禁用,windows,win_dangerous_services,COVERED,学员清单交叉参考
+checklist,C-W37,Microsoft FTP 服务已禁用,windows,win_dangerous_services,COVERED,学员清单交叉参考
+checklist,C-W38,自动更新已启用,windows,win_auto_update,COVERED,学员清单交叉参考
+checklist,C-W39,清除后门（计划任务/Run 键等持久化向量）,windows,"win_schedtasks_persistence,win_runkeys_persistence",PARTIAL,持久化向量有覆盖；无签名后门本身无直接检查
+checklist,C-W40,Public Downloads 目录已清空,windows,win_media_files,PARTIAL,仅媒体文件有清点；其余文件类型须人工复核
+checklist,C-L01,Forensics Q1/Q2/Q3,linux,forensics,FORENSICS,学员清单交叉参考
+checklist,C-L02,UFW 已启用,linux,firewall,COVERED,学员清单交叉参考
+checklist,C-L03,Nginx 服务已停用/删除,linux,services_deny,COVERED,学员清单交叉参考
+checklist,C-L04,Squid 代理服务已停用/删除,linux,services_deny,COVERED,学员清单交叉参考
+checklist,C-L05,Update Manager 自动更新,linux,unattended_upgrades,COVERED,学员清单交叉参考
+checklist,C-L06,vsftpd 停用（场景相关；另有轮次要求保持运行）,linux,services_deny,COVERED,场景相关；正向侧见 required_services
+checklist,C-L07,禁止的 .ogg 文件已删除,linux,media_files,COVERED,学员清单交叉参考
+checklist,C-L08,zod 后门已清除,linux,suspicious_files,PARTIAL,文件侧有覆盖；进程终止须人工确认
+checklist,C-L09,默认最小口令年龄 2 天,linux,passwd_policy,COVERED,学员清单交叉参考
+checklist,C-L10,最小口令长度 10,linux,pwquality_config,COVERED,学员清单交叉参考
+checklist,C-L11,账户锁定策略,linux,pam_lockout,COVERED,学员清单交叉参考
+checklist,C-L12,空口令不可认证,linux,pam_unix_hardening,COVERED,学员清单交叉参考
+checklist,C-L13,TCP SYN cookies 已启用,linux,sysctl,COVERED,学员清单交叉参考
+checklist,C-L14,IPv4 转发已禁用,linux,sysctl,COVERED,学员清单交叉参考
+checklist,C-L15,shadow 文件权限已修,linux,permissions,COVERED,学员清单交叉参考
+checklist,C-L16,X2GO 已安装,linux,required_software,COVERED,B2 新增：此前无正向检查可验，现由 required_software 覆盖
+checklist,C-L17,系统每天自动检查更新,linux,unattended_upgrades,COVERED,学员清单交叉参考
+checklist,C-L18,Firefox 已更新,linux,updates,COVERED,包版本滞后由 updates 覆盖
+checklist,C-L19,Thunderbird 已更新,linux,updates,COVERED,包版本滞后由 updates 覆盖
+checklist,C-L20,禁止的 MP3 文件已删除,linux,media_files,COVERED,学员清单交叉参考
+checklist,C-L21,禁止软件已删除,linux,prohibited_software,COVERED,学员清单交叉参考
+checklist,C-L22,netcat 后门已清除,linux,persistence_cron,COVERED,学员清单交叉参考
+checklist,C-L23,SSH root 登录已禁用,linux,svc_config,COVERED,学员清单交叉参考
+checklist,C-L24,Guest 账户已禁用,linux,users,PARTIAL,无 guest 专用检查；未授权账户由 users 基线捕获
+checklist,C-L25,FTP 根目录权限已修,linux,permissions,PARTIAL,路径级期望值覆盖为准
+checklist,C-L26,OpenSSH 服务已停用/删除,linux,services_deny,COVERED,场景相关；Debian 轮次相反（OpenSSH 为必需服务）
+checklist,C-L27,系统自动刷新更新列表,linux,unattended_upgrades,COVERED,学员清单交叉参考
+checklist,C-L28,从重要安全更新安装更新,linux,updates,COVERED,学员清单交叉参考
+checklist,C-L29,FTP 用户可用 SSL 登录,linux,svc_config,PARTIAL,vsftpd.conf 取值以 svc_config 期望值覆盖为准
+checklist,C-L30,删除未授权用户,linux,users,COVERED,学员清单交叉参考
+checklist,C-L31,删除未授权管理员,linux,admins,COVERED,学员清单交叉参考
+checklist,C-L32,最大口令年龄 90 天,linux,user_password_age,COVERED,学员清单交叉参考
+checklist,C-L33,新建组并加入成员,linux,group_members,COVERED,学员清单交叉参考
+checklist,C-L34,root 口令不再为空,linux,empty_password_fields,COVERED,学员清单交叉参考
+checklist,C-L35,记住历史口令（remember=3）,linux,pam_pwhistory,COVERED,学员清单交叉参考
+checklist,C-L36,ASLR 已启用,linux,aslr_enabled,COVERED,学员清单交叉参考
+checklist,C-L37,删除不必要的软件,linux,prohibited_software,COVERED,学员清单交叉参考
+checklist,C-L38,禁止软件压缩包（zip）已删除,linux,"prohibited_software,media_files",PARTIAL,zip 压缩包本身无专用检查；已装软件与媒体文件分别覆盖
