@@ -51,6 +51,7 @@ struct forensics_opts {
      *   >0 = 本次显式预算；==0 = 未指定（走环境变量/默认值）；
      *   <0 = 不限（CLI/env 里 0 或负数同样表示不限）。 */
     long time_budget_ms;
+    unsigned seen_mask;      /* D11-P2-7：CLI 已设选项位（适用性校验） */
 };
 
 /* 子命令入口：argv[0] 为子命令名（timeline/users/.../report），其后为
@@ -117,6 +118,9 @@ struct forensic_entry {
 int forensics_collect_snapshot(struct forensic_entry **out);
 void forensics_collect_snapshot_free(struct forensic_entry *v, int n);
 void forensics_collect_reset(void);
+/* D11-P1-7：条目表上限丢弃计数与按节明细（JSON 对象文本）。 */
+long forensics_collect_dropped(void);
+char *forensics_collect_dropped_json(void);
 
 /* ---- 时间解析与安装时间（聚类/Guesser 共用） ---- */
 /* "YYYY-MM-DD[ HH:MM:SS]" → time_t；失败返回 (time_t)-1。 */
@@ -137,11 +141,16 @@ int forensics_windows_available(void);
  *   窗宽 FORENSICS_CLUSTER_WINDOW_SEC = 3600 秒（1 小时）；
  *   峰值最少文件数 FORENSICS_CLUSTER_MIN_FILES = 5；
  *   ctime 权重 1.0（难伪造），mtime 权重 0.5（易伪造）。
- * 判定：以 mtime 按窗宽分桶；某窗的加权分 =
- * mtime 桶内文件数×0.5 + 同窗内 ctime 亦落窗的文件数×1.0（ctime 难伪造，
- * 权重高于 mtime；ctime 退化为同一时刻时不单独成峰、不抬高中位数）；
- * 峰值须同时满足 mtime 桶内文件数 >= min_files 与加权分 >= 2 × 其余
- * mtime 桶加权分的下中位数（无其余桶时中位数为 0，直接成峰）。窗按
+ * 判定：mtime 与 ctime 双路分桶取并集（D-P1-5 deep12）。mtime 路：
+ * 加权分 = mtime 桶内文件数×0.5 + 同窗 ctime 亦落窗数×1.0。ctime 路：
+ * 加权分 = ctime 桶内文件数×1.0 + 同窗 mtime 亦落窗数×0.5，且须有
+ * >=min_files 个文件 mtime 在窗外（timestomp 形态：mtime 被摊开或
+ * 统一改旧、ctime 集中），并满足 mtime 跨度 >7 天或 >=min_files 个
+ * 文件 ctime-mtime >30 天——ctime 退化为同一时刻且 mtime 亦集中、
+ * 或过半文件 ctime 同窗（批量拷贝/安装退化）不单独成峰。峰值须同时满足主信号桶内文件数
+ * >= min_files 与（加权分 >= 2 × 其余同路桶加权分的下中位数，或
+ * 主信号文件数 >= 2×min_files——大量等高 decoy 桶抬高 median 时
+ * 大峰不被压掉）。窗按
  * 加权分倒序返回，最多 cap 个；无峰值返回 0。
  * 误报排除不在本纯函数内：由 forensics_run_timeline_cluster 按
  * 安装时间与包管理/更新日志交叉排除，排除后仍命中的才列为候选。
@@ -160,10 +169,12 @@ struct forensics_time_point {
 struct forensics_cluster_window {
     time_t start, end;   /* 窗 [start, end) */
     int n_files;         /* 窗内去重文件数（ctime 或 mtime 落窗） */
-    int n_mtime;         /* 窗内 mtime 落窗文件数（成峰门限用） */
+    int n_mtime;         /* 窗内 mtime 落窗文件数 */
+    int n_ctime;         /* 窗内 ctime 落窗文件数 */
+    int ctime_peak;      /* 1=ctime 路成峰（timestomp 形态） */
     double score;        /* 加权分 */
     int excluded;        /* 0=候选，1=已排除（仅 runner 填写） */
-    char reason[160];    /* excluded 时为排除说明，否则为空串 */
+    char reason[320];    /* excluded 时为排除说明，否则为空串 */
 };
 
 int forensics_cluster_find(const struct forensics_time_point *pts, int n,
@@ -331,6 +342,8 @@ int forensics_budget_expired(void);
 int forensics_budget_exceeded_flag(void);
 /* 本次生效预算秒；不限/未启用返回 -1。 */
 double forensics_budget_seconds(void);
+/* 剩余预算毫秒；不限/未启用 -1，已耗尽 0。 */
+long forensics_budget_remaining_ms(void);
 
 /* ---- config 接入（设计文档 §3.12 末段） ---- */
 /* forensics_autorun：读 [forensics] autorun 列表（cfg_get_list 口径）。

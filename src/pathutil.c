@@ -33,15 +33,15 @@ int path_components_nofollow_ok(const char *path)
     if (!path || !*path) return 0;
 #ifndef _WIN32
     /* 绝对化 + 词法规范化。 */
-    char abs[PATH_MAX];
+    char abs[4096]; /* 建议2（deep10）：长路径 4096 口径 */
     if (path[0] != '/') {
-        char cwd[PATH_MAX];
+        char cwd[4096];
         if (!getcwd(cwd, sizeof(cwd))) return 0;
         if (snprintf(abs, sizeof(abs), "%s/%s", cwd, path) >= (int)sizeof(abs)) return 0;
         path = abs;
     }
     /* 词法折叠：跳过空分量与 "."，".." 弹出上一分量（栈空时钳在根）。 */
-    char norm[PATH_MAX];
+    char norm[4096];
     size_t nlen = 0;
     norm[0] = '\0';
     const char *p = path;

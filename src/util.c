@@ -19,6 +19,14 @@
 #endif
 #include <sys/stat.h>
 
+/* B-P2-1（deep11）：fix/auto --dry-run 全局标记。dry-run 的初扫仍会
+ * 跑 users 检查，其影子指纹写回（.shadowfp）是 scan 的已知例外写；
+ * 预览不得刷新指纹（否则下次真扫不再报“影子变更”），故 main 在
+ * dry-run 入口置位，users_shadow_fingerprint 据此只比对不写回。 */
+static int g_ccs_dry_run = 0;
+void ccs_dry_run_set(int on) { g_ccs_dry_run = on ? 1 : 0; }
+int ccs_dry_run_active(void) { return g_ccs_dry_run; }
+
 void *xmalloc(size_t n)
 {
     void *p = malloc(n ? n : 1);
@@ -163,6 +171,59 @@ int ends_with(const char *s, const char *sfx)
     if (!s || !sfx) return 0;
     size_t a = strlen(s), b = strlen(sfx);
     return a >= b && strcmp(s + a - b, sfx) == 0;
+}
+
+/* ASCII 大小写不敏感全等（不依赖 locale；len 为 s 的有效长度）。 */
+static int ascii_eq_ci_n(const char *s, size_t len, const char *word)
+{
+    if (strlen(word) != len) return 0;
+    for (size_t i = 0; i < len; i++) {
+        int a = (unsigned char)s[i], b = (unsigned char)word[i];
+        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+        if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+int ccs_parse_bool(const char *v, int *out)
+{
+    static const char *const truthy[] = {
+        "true", "yes", "on", "1", "with", "enable", NULL };
+    static const char *const falsy[] = {
+        "false", "no", "off", "0", "without", "disable", NULL };
+    if (!v || !out) return 0;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') v++;
+    size_t len = strlen(v);
+    while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t' ||
+                       v[len - 1] == '\r' || v[len - 1] == '\n'))
+        len--;
+    if (len == 0) return 0;
+    for (int i = 0; truthy[i]; i++)
+        if (ascii_eq_ci_n(v, len, truthy[i])) { *out = 1; return 1; }
+    for (int i = 0; falsy[i]; i++)
+        if (ascii_eq_ci_n(v, len, falsy[i])) { *out = 0; return 1; }
+    return 0;
+}
+
+int ccs_host_lookalike_domain(const char *host, const char *domain)
+{
+    if (!host || !domain || !*host || !*domain) return 0;
+    size_t hl = strlen(host), dl = strlen(domain);
+    if (hl > 0 && host[hl - 1] == '.') hl--; /* FQDN 尾点 */
+    if (dl > 0 && domain[dl - 1] == '.') dl--;
+    if (hl <= dl) return 0; /* 相等=真官方；更短不可能嵌完整序列 */
+    /* 真官方（子）域名：host 以 .domain 结尾（域名边界）。 */
+    if (host[hl - dl - 1] == '.' && ascii_eq_ci_n(host + hl - dl, dl, domain))
+        return 0;
+    /* 在每个标签起点找完整标签序列 domain，且序列后还有标签
+     * （即不在后缀位置）：起点须为串首或 '.' 之后，序列后须为 '.'。 */
+    for (size_t i = 0; i + dl < hl; i++) {
+        if (i > 0 && host[i - 1] != '.') continue;
+        if (host[i + dl] != '.') continue;
+        if (ascii_eq_ci_n(host + i, dl, domain)) return 1;
+    }
+    return 0;
 }
 
 /* 单级建目录：POSIX mkdir(path, mode)；Windows _mkdir 无 mode 参数
@@ -762,6 +823,41 @@ char *sanitize_terminal(const char *text)
             p++; /* 其他控制字符与 DEL 丢弃 */
             continue;
         }
+        if (*p >= 0x80) {
+            /* B-P2-6（deep11）：多字节面净化。非法 UTF-8 逐字节替换
+             * U+FFFD（与 JSON 转义同策，不再原样透传 0xFF/0xFE 等）；
+             * 合法序列解码后剥离可视觉伪造的码点：C1 控制
+             * U+0080–009F、软连字符 U+00AD、零宽/方向标记
+             * U+200B–200F、行/段分隔 U+2028/2029、bidi 嵌入/覆写
+             * U+202A–202E、bidi 隔离 U+2066–2069、词连接符 U+2060、
+             * BOM U+FEFF。 */
+            size_t avail = strlen((const char *)p);
+            size_t len = utf8_valid_seq_len(p, avail);
+            if (len == 0) {
+                sb_add(&sb, "\xef\xbf\xbd"); /* U+FFFD */
+                p++;
+                continue;
+            }
+            unsigned cp = 0;
+            if (len == 2) cp = ((unsigned)(p[0] & 0x1f) << 6) | (p[1] & 0x3f);
+            else if (len == 3)
+                cp = ((unsigned)(p[0] & 0x0f) << 12) |
+                     ((unsigned)(p[1] & 0x3f) << 6) | (p[2] & 0x3f);
+            else if (len == 4)
+                cp = ((unsigned)(p[0] & 0x07) << 18) |
+                     ((unsigned)(p[1] & 0x3f) << 12) |
+                     ((unsigned)(p[2] & 0x3f) << 6) | (p[3] & 0x3f);
+            int strip = (cp >= 0x80 && cp <= 0x9f) || cp == 0xad ||
+                        (cp >= 0x200b && cp <= 0x200f) ||
+                        cp == 0x2028 || cp == 0x2029 ||
+                        (cp >= 0x202a && cp <= 0x202e) ||
+                        cp == 0x2060 ||
+                        (cp >= 0x2066 && cp <= 0x2069) ||
+                        cp == 0xfeff || cp == 0x061c;
+            if (!strip) sb_addn(&sb, (const char *)p, len);
+            p += len;
+            continue;
+        }
         sb_addn(&sb, (const char *)p, 1);
         p++;
     }
@@ -770,22 +866,143 @@ char *sanitize_terminal(const char *text)
 }
 
 /* ---- 终端安全打印统一出口（复审新发现 1） ---- */
+/* D11-P1-2/P2-8：格式感知净化。旧实现整串格式化后 sanitize，
+ * sanitize 保留 '\n'（工具自身多行格式需要），于是 %s 里的攻击者
+ * 可控文本（文件名/标题/命令）可断行伪造独立行（CLUSTER-WINDOW、
+ * LOG-CLEAR-TRIPLE、candidate/confidence 等机器可解析行）。
+ * 现按转换逐段渲染：格式字面段保留真实换行，%s/%c 参数段内的
+ * '\n'/'\r' 转义为字面 \\n/\\r，其余段照常 sanitize。
+ * 不认识的转换（%n/%ls 等，本出口调用点不用）回落整串旧路径。 */
+static int fr_term_piece(struct sbuf *sb, const char *piece, int escape_nl)
+{
+    char *safe = sanitize_terminal(piece);
+    if (!safe) return -1;
+    if (!escape_nl) {
+        sb_add(sb, safe);
+        free(safe);
+        return 0;
+    }
+    for (const char *q = safe; *q; q++) {
+        if (*q == '\n') sb_add(sb, "\\n");
+        else if (*q == '\r') sb_add(sb, "\\r");
+        else sb_addn(sb, q, 1);
+    }
+    free(safe);
+    return 0;
+}
+
 int vfprintf_term(FILE *out, const char *fmt, va_list ap)
 {
     if (!out || !fmt) return -1;
-    va_list ap2;
-    va_copy(ap2, ap);
-    int need = vsnprintf(NULL, 0, fmt, ap);
-    if (need < 0) { va_end(ap2); return -1; }
-    char *buf = xmalloc((size_t)need + 1);
-    vsnprintf(buf, (size_t)need + 1, fmt, ap2);
-    va_end(ap2);
-    char *safe = sanitize_terminal(buf);
-    free(buf);
-    if (!safe) return -1;
-    size_t len = strlen(safe);
-    size_t w = fwrite(safe, 1, len, out);
-    free(safe);
+    struct sbuf sb;
+    sb_init(&sb);
+    const char *p = fmt;
+    va_list aq;
+    va_copy(aq, ap);
+    int fallback = 0;
+    while (*p && !fallback) {
+        const char *pct = strchr(p, '%');
+        if (!pct) {
+            char *lit = xstrdup(p);
+            fr_term_piece(&sb, lit, 0);
+            free(lit);
+            break;
+        }
+        if (pct > p) {
+            char *lit = xstrndup(p, (size_t)(pct - p));
+            fr_term_piece(&sb, lit, 0);
+            free(lit);
+        }
+        const char *q = pct + 1;
+        if (*q == '%') {
+            sb_add(&sb, "%");
+            p = q + 1;
+            continue;
+        }
+        while (*q && strchr("-+ #0'", *q)) q++;
+        int stars = 0;
+        if (*q == '*') { stars++; q++; }
+        else while (*q >= '0' && *q <= '9') q++;
+        if (*q == '.') {
+            q++;
+            if (*q == '*') { stars++; q++; }
+            else while (*q >= '0' && *q <= '9') q++;
+        }
+        enum { LEN_NONE, LEN_HH, LEN_H, LEN_L, LEN_LL, LEN_Z, LEN_T, LEN_J, LEN_CAPL } len = LEN_NONE;
+        if (q[0] == 'h' && q[1] == 'h') { len = LEN_HH; q += 2; }
+        else if (*q == 'h') { len = LEN_H; q++; }
+        else if (q[0] == 'l' && q[1] == 'l') { len = LEN_LL; q += 2; }
+        else if (*q == 'l') { len = LEN_L; q++; }
+        else if (*q == 'z') { len = LEN_Z; q++; }
+        else if (*q == 't') { len = LEN_T; q++; }
+        else if (*q == 'j') { len = LEN_J; q++; }
+        else if (*q == 'L') { len = LEN_CAPL; q++; }
+        char conv = *q;
+        if (!conv || !strchr("diouxXeEfFgGaAcsp", conv) ||
+            ((conv == 's' || conv == 'c') && len == LEN_L)) {
+            fallback = 1;
+            break;
+        }
+        q++;
+        char *sub = xstrndup(pct, (size_t)(q - pct));
+        int w1 = 0, w2 = 0;
+        if (stars >= 1) w1 = va_arg(aq, int);
+        if (stars >= 2) w2 = va_arg(aq, int);
+        char *piece = NULL;
+        /* 按转换类型取参并渲染单段；宏只展开一次取参。 */
+#define RENDER(val) do { \
+            int need; \
+            if (stars == 0) need = snprintf(NULL, 0, sub, (val)); \
+            else if (stars == 1) need = snprintf(NULL, 0, sub, w1, (val)); \
+            else need = snprintf(NULL, 0, sub, w1, w2, (val)); \
+            if (need < 0) need = 0; \
+            piece = xmalloc((size_t)need + 1); \
+            if (stars == 0) snprintf(piece, (size_t)need + 1, sub, (val)); \
+            else if (stars == 1) snprintf(piece, (size_t)need + 1, sub, w1, (val)); \
+            else snprintf(piece, (size_t)need + 1, sub, w1, w2, (val)); \
+        } while (0)
+        if (conv == 's') { const char *v = va_arg(aq, const char *); RENDER(v ? v : "(null)"); }
+        else if (conv == 'c') { int v = va_arg(aq, int); RENDER(v); }
+        else if (conv == 'p') { void *v = va_arg(aq, void *); RENDER(v); }
+        else if (strchr("di", conv)) {
+            if (len == LEN_LL || len == LEN_J) { long long v = va_arg(aq, long long); RENDER(v); }
+            else if (len == LEN_L || len == LEN_Z || len == LEN_T) { long v = va_arg(aq, long); RENDER(v); }
+            else { int v = va_arg(aq, int); RENDER(v); }
+        } else if (strchr("ouxX", conv)) {
+            if (len == LEN_LL || len == LEN_J) { unsigned long long v = va_arg(aq, unsigned long long); RENDER(v); }
+            else if (len == LEN_L || len == LEN_Z || len == LEN_T) { unsigned long v = va_arg(aq, unsigned long); RENDER(v); }
+            else { unsigned int v = va_arg(aq, unsigned int); RENDER(v); }
+        } else { /* 浮点 */
+            if (len == LEN_CAPL) { long double v = va_arg(aq, long double); RENDER(v); }
+            else { double v = va_arg(aq, double); RENDER(v); }
+        }
+#undef RENDER
+        free(sub);
+        fr_term_piece(&sb, piece ? piece : "", conv == 's' || conv == 'c');
+        free(piece);
+        p = q;
+    }
+    va_end(aq);
+    if (fallback) {
+        sb_free(&sb);
+        va_list ap2;
+        va_copy(ap2, ap);
+        int need = vsnprintf(NULL, 0, fmt, ap);
+        if (need < 0) { va_end(ap2); return -1; }
+        char *buf = xmalloc((size_t)need + 1);
+        vsnprintf(buf, (size_t)need + 1, fmt, ap2);
+        va_end(ap2);
+        char *safe = sanitize_terminal(buf);
+        free(buf);
+        if (!safe) return -1;
+        size_t slen = strlen(safe);
+        size_t w = fwrite(safe, 1, slen, out);
+        free(safe);
+        return w == slen ? (int)slen : -1;
+    }
+    size_t len = sb.len;
+    size_t w = len ? fwrite(sb.buf, 1, len, out) : 0;
+    sb_free(&sb);
     return w == len ? (int)len : -1;
 }
 

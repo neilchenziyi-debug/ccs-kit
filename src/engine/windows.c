@@ -54,6 +54,7 @@
 #include "winutil.h"
 #include "../util.h"
 
+#include <ctype.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -296,9 +297,12 @@ static int win_path_has_batch_ext(const char *path)
  * - USERPROFILE/COMPUTERNAME：父进程原值透传（身份类变量，非代码执行
  *   向量；vendor PS 脚本用 $env:USERPROFILE/$env:COMPUTERNAME 定位用户
  *   目录与本机名，缺失会坏现有检查）。
+ * - SystemDrive/PUBLIC/ProgramData/ProgramFiles/ProgramFiles(x86)/
+ *   CommonProgramFiles/APPDATA/LOCALAPPDATA（deep12 B-P1-1）：
+ *   vendor 脚本定位公共目录/程序目录所必需，父值形态校验后透传
+ *   或由 sysroot 盘符派生（见 win_build_sanitized_env）。
  * 明确不传：PSModulePath（PowerShell 回落内置默认模块路径，不继承可能
- * 被污染的模块搜索路径）、其余全部变量（含可能影响加载的
- * APPDATA/ProgramFiles 等——vendor 脚本不依赖它们，见 grep 核对）。
+ * 被污染的模块搜索路径）及其余全部变量。
  * 未在真机验证。 */
 static int win_env_put(struct sbuf *b, const char *name, const char *value)
 {
@@ -334,8 +338,53 @@ static char *win_build_sanitized_env(void)
         if (win_env_put(&b, "TEMP", tmpdir) != 0) goto fail;
         if (win_env_put(&b, "TMP", tmpdir) != 0) goto fail;
     }
-    if (GetEnvironmentVariableA("USERPROFILE", buf, (DWORD)sizeof(buf)) != 0)
+    char userprofile[MAX_PATH] = "";
+    if (GetEnvironmentVariableA("USERPROFILE", buf, (DWORD)sizeof(buf)) != 0) {
         if (win_env_put(&b, "USERPROFILE", buf) != 0) goto fail;
+        snprintf(userprofile, sizeof(userprofile), "%s", buf);
+    }
+    /* deep12 B-P1-1：vendor 脚本依赖的目录变量必须显式传——旧净化
+     * 环境不传 PUBLIC/ProgramData/SystemDrive 等，$env:PUBLIC 为
+     * null 使媒体扫描漏 C:\\Users\\Public（AK #27 false PASS），
+     * 公共 Startup/ACL 根/Apache 路径同盲。取值：父环境值经形态
+     * 校验（盘符绝对路径、无 ;/引号/控制字符）后透传，否则由已
+     * 校验 sysroot 盘符派生系统默认位置。 */
+    {
+        char drive[3] = { sysroot[0], ':', '\0' };
+        if (win_env_put(&b, "SystemDrive", drive) != 0) goto fail;
+        static const struct { const char *name, *suffix; } DIRS[] = {
+            { "PUBLIC", "\\Users\\Public" },
+            { "ProgramData", "\\ProgramData" },
+            { "ProgramFiles", "\\Program Files" },
+            { "ProgramFiles(x86)", "\\Program Files (x86)" },
+            { "CommonProgramFiles", "\\Program Files\\Common Files" },
+            { NULL, NULL }
+        };
+        for (int i = 0; DIRS[i].name; i++) {
+            char val[MAX_PATH];
+            int ok = 0;
+            if (GetEnvironmentVariableA(DIRS[i].name, val,
+                                        (DWORD)sizeof(val)) != 0 &&
+                isalpha((unsigned char)val[0]) && val[1] == ':' &&
+                val[2] == '\\' && !strpbrk(val, ";\"\r\n")) {
+                ok = 1;
+            } else {
+                snprintf(val, sizeof(val), "%s%s", drive, DIRS[i].suffix);
+                ok = 1;
+            }
+            if (ok && win_env_put(&b, DIRS[i].name, val) != 0) goto fail;
+        }
+        if (userprofile[0]) {
+            char *appdata = str_fmt("%s\\AppData\\Roaming", userprofile);
+            char *local = str_fmt("%s\\AppData\\Local", userprofile);
+            if (!appdata || !local) { free(appdata); free(local); goto fail; }
+            int bad = win_env_put(&b, "APPDATA", appdata) != 0 ||
+                      win_env_put(&b, "LOCALAPPDATA", local) != 0;
+            free(appdata);
+            free(local);
+            if (bad) goto fail;
+        }
+    }
     if (GetEnvironmentVariableA("COMPUTERNAME", buf, (DWORD)sizeof(buf)) != 0)
         if (win_env_put(&b, "COMPUTERNAME", buf) != 0) goto fail;
     if (sb_addn(&b, "\0", 1) != 0) goto fail; /* 双 NUL 终止 */
@@ -359,7 +408,8 @@ static DWORD WINAPI stdin_writer(LPVOID arg)
     return 0;
 }
 
-static EngResult run_process(const char *const *argv, const char *stdin_data)
+static EngResult run_process_timeout(const char *const *argv,
+                                     const char *stdin_data, long timeout_ms)
 {
     /* D4-P2-36：argv[0] 裸系统 exe 名解析为全路径（run_process 是唯一
      * 子进程入口，engine/vendor/forensics/facts 的全部 argv 调用都经此
@@ -519,6 +569,11 @@ static EngResult run_process(const char *const *argv, const char *stdin_data)
     /* 执行超时（高-2）：轮询中复查截止，过期 TerminateProcess 并置
      * exited，让双管排空至 EOF 后按 timeout 收尾（rc=-1）。 */
     ULONGLONG t_start = GetTickCount64();
+    /* D11-P1-1：单次超时 = min(调用方预算, 全局上限)，毫秒精度
+     *（代码级，未真机验证）。 */
+    ULONGLONG eff_timeout_ms = (ULONGLONG)g_cmd_timeout_secs * 1000ULL;
+    if (timeout_ms > 0 && (ULONGLONG)timeout_ms < eff_timeout_ms)
+        eff_timeout_ms = (ULONGLONG)timeout_ms;
     int timed_out = 0;
     int interrupted = 0; /* D4-P2-31：Ctrl-C/Ctrl-Break 置 eng_interrupted */
     while (out_open || err_open || !exited) {
@@ -553,7 +608,7 @@ static EngResult run_process(const char *const *argv, const char *stdin_data)
             WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0)
             exited = 1;
         if (!exited && !timed_out &&
-            GetTickCount64() - t_start >= (ULONGLONG)g_cmd_timeout_secs * 1000ULL) {
+            GetTickCount64() - t_start >= eff_timeout_ms) {
             TerminateProcess(pi.hProcess, 1);
             timed_out = 1;
             exited = 1;
@@ -613,8 +668,8 @@ static EngResult run_process(const char *const *argv, const char *stdin_data)
         if (errb.len) sb_add(&errb, "\n");
         char note[128];
         snprintf(note, sizeof(note),
-                 "ccs-audit: timeout: command exceeded %ld seconds; process terminated",
-                 g_cmd_timeout_secs);
+                 "ccs-audit: timeout: command exceeded %llu ms; process terminated",
+                 (unsigned long long)eff_timeout_ms);
         sb_add(&errb, note);
         r.rc = -1;
         r.out = outb.buf ? outb.buf : xstrdup("");
@@ -629,10 +684,21 @@ static EngResult run_process(const char *const *argv, const char *stdin_data)
     return r;
 }
 
+static EngResult run_process(const char *const *argv, const char *stdin_data)
+{
+    return run_process_timeout(argv, stdin_data, 0);
+}
+
 EngResult eng_shell_argv_stdin(const char *argv[], const char *stdin_data)
 {
     if (!argv || !argv[0]) return result_error("eng_shell_argv: empty argv");
     return run_process((const char *const *)argv, stdin_data);
+}
+
+EngResult eng_shell_argv_timeout_ms(const char *argv[], long timeout_ms)
+{
+    if (!argv || !argv[0]) return result_error("eng_shell_argv: empty argv");
+    return run_process_timeout((const char *const *)argv, NULL, timeout_ms);
 }
 
 EngResult eng_shell_argv(const char *argv[])
@@ -667,6 +733,14 @@ int eng_read(const char *path, char **buf, size_t *len)
 {
     /* D4-P2-32：不可用路径（非 ASCII / 超 MAX_PATH）直接拒绝 */
     if (!win_path_usable(path)) return -1;
+    /* C-P1-3（deep10，代码级）：目录/设备类目标拒绝（Windows 无
+     * FIFO open 阻塞语义；与 posix 常规文件校验同口径）。 */
+    {
+        DWORD attr = GetFileAttributesA(path);
+        if (attr != INVALID_FILE_ATTRIBUTES &&
+            (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)))
+            return -1;
+    }
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     struct sbuf sb;
@@ -877,7 +951,7 @@ const struct eng_platform *eng_probe(void)
     /* distro/version 在 Windows 无对应语义，留空；
      * pkg 无统一包管理器（见 eng_pkg_install），fw/svc 恒 NONE：
      * 防火墙由 vendor 直调 netsh（§5），服务经 eng_service 的
-     * sc.exe/Set-Service 语义实现而不依赖 SVC_* 探测分派——
+     * sc.exe 语义实现而不依赖 SVC_* 探测分派——
      * SVC_NONE 在此表示「无 posix 式服务管理器」，eng_service 的
      * Windows 实现不以 svc 字段为前置条件，与 posix.c 语义自洽。 */
     g_platform.pkg = PKG_NONE;
@@ -916,7 +990,18 @@ int eng_has_windows_engine(void)
     return 1;
 }
 
-/* ---- 服务语义（sc.exe 查询/停止 + Set-Service 禁用） ---- */
+/* ---- 服务语义（sc.exe 查询/停止/改启动类型） ----
+ * deep10 D-12：禁用/启用一律 sc.exe config，不再 Set-Service——
+ * Get/Set-Service 不枚举驱动服务（mrxsmb10 等），对驱动服务必报
+ * 找不到服务并可能 abort 整批 txn；sc.exe config 对普通服务与
+ * 驱动服务同样有效（写 Services\<name>\Start）。同类全扫：
+ * DISABLE/MASK/ENABLE/UNMASK 四条路径共用 svc_startup_type。
+ * deep10 D-14：IS_ENABLED 语义 = "未被禁用"——START_TYPE
+ * 0/1/2/3（BOOT/SYSTEM/AUTO/DEMAND-Manual）均已启用，只有
+ * 4 DISABLED（或服务不存在）为未启用。Manual+触发启动是
+ * wuauserv/WAS 等系统服务的默认形态，不是禁用；危险服务面
+ * "必须 Disabled" 的更严判定由 vendor 用 win_sc_start_type
+ * 单独做（checks.c），不借用本语义。 */
 static void fill_diag(EngResult *diag, EngResult *r)
 {
     if (!diag) { eng_result_free(r); return; }
@@ -926,48 +1011,32 @@ static void fill_diag(EngResult *diag, EngResult *r)
     r->out = r->err = NULL;
 }
 
-/* 在输出中找 sc.exe 错误码（如 1060=服务未安装，1062=服务未启动） */
-static int sc_output_has(const EngResult *r, const char *needle)
+/* sc.exe 错误码判定（1060=未安装，1062=未启动，1056=已运行）：
+ * 按 "FAILED <code>" 词界匹配（winutil），不再裸子串。 */
+static int sc_output_has_code(const EngResult *r, int code)
 {
-    return (r->out && strstr(r->out, needle)) ||
-           (r->err && strstr(r->err, needle));
+    return (r->out && win_sc_error_is(r->out, code)) ||
+           (r->err && win_sc_error_is(r->err, code));
 }
 
-/* 禁用服务：Set-Service 是 PowerShell 语义且含动态值（服务名），
- * 按 §5 定死规则走 -EncodedCommand：脚本内服务名以单引号包裹并
- * 把单引号加倍转义（PowerShell 单引号字符串规则），整体再经
- * UTF-16LE+base64 编码，命令行上不出现任何未转义的动态值。 */
-/* Set-Service -StartupType <type>（PowerShell 编码命令，避免 shell 注入）。
- * DISABLE 与 ENABLE/UNMASK 共用：type 为 "Disabled" / "Automatic"。 */
+/* 改启动类型：sc.exe config <name> start= <type>（注意 sc.exe
+ * 语法要求 "start=" 后跟空格分隔的值）。type 为 "disabled"/"auto"。
+ * 服务名是独立 argv 元素，无 shell 注入面；驱动服务同样适用。 */
 static EngResult svc_startup_type(const char *unit, const char *type)
 {
-    struct sbuf esc;
-    sb_init(&esc);
-    for (const char *p = unit; *p; p++) {
-        if (*p == '\'') sb_add(&esc, "''");
-        else sb_addn(&esc, p, 1);
-    }
-    char *script = str_fmt("Set-Service -Name '%s' -StartupType %s",
-                           esc.buf ? esc.buf : "", type);
-    sb_free(&esc);
-    char *enc = win_ps_encoded_command(script);
-    free(script);
-    if (!enc) return result_error("win_ps_encoded_command: out of memory");
-    const char *argv[6];
-    argv[0] = "powershell.exe";
-    argv[1] = "-NoProfile";
-    argv[2] = "-NonInteractive";
-    argv[3] = "-EncodedCommand";
-    argv[4] = enc;
+    const char *argv[7];
+    argv[0] = "sc.exe";
+    argv[1] = "config";
+    argv[2] = unit;
+    argv[3] = "start=";
+    argv[4] = type;
     argv[5] = NULL;
-    EngResult r = eng_shell_argv(argv);
-    free(enc);
-    return r;
+    return eng_shell_argv(argv);
 }
 
 static EngResult svc_disable(const char *unit)
 {
-    return svc_startup_type(unit, "Disabled");
+    return svc_startup_type(unit, "disabled");
 }
 
 static EngResult svc_sc(const char *verb, const char *unit)
@@ -980,6 +1049,29 @@ static EngResult svc_sc(const char *verb, const char *unit)
     return eng_shell_argv(argv);
 }
 
+/* deep12 B-P2-5：sc stop/start 异步——命令返回时服务常仍在
+ * STOP_PENDING/START_PENDING，紧随的复扫竞态误判（危险服务
+ * "未运行"假 PASS、必需服务"未运行"假 FAIL）。轮询 sc query
+ * 至终态（1=STOPPED / 4=RUNNING），上限约 30 秒；服务不存在
+ * （1060）视为已停止终态。返回 0=达终态，-1=超时/查询失败。 */
+static int svc_wait_state(const char *unit, int target)
+{
+    for (int i = 0; i < 120; i++) {
+        EngResult r = svc_sc("query", unit);
+        if (r.rc == 0 && r.out && win_sc_state(r.out) == target) {
+            eng_result_free(&r);
+            return 0;
+        }
+        if (sc_output_has_code(&r, 1060)) {
+            eng_result_free(&r);
+            return target == 1 ? 0 : -1;
+        }
+        eng_result_free(&r);
+        Sleep(250);
+    }
+    return -1;
+}
+
 int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
 {
     if (diag) { diag->rc = 0; diag->out = NULL; diag->err = NULL; }
@@ -989,15 +1081,29 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
         return -1;
     }
     switch (op) {
+    case ENGSVC_IS_MASKED:
+        return 1; /* Windows 无 mask 语义：恒未 masked（B-P2-4） */
     case ENGSVC_IS_ACTIVE: {
         EngResult r = svc_sc("query", unit);
         if (r.rc < 0) { fill_diag(diag, &r); return -1; }
-        if (r.rc == 0 && r.out && strstr(r.out, "RUNNING")) {
+        if (r.rc == 0 && r.out && win_sc_state(r.out) == 4) { /* STATE 4=RUNNING */
             eng_result_free(&r);
             return 0;
         }
-        if (r.rc == 0 || sc_output_has(&r, "1060")) {
-            /* 已停止，或服务根本不存在（不可能处于运行状态）→ "假" */
+        if (r.rc == 0 && r.out) {
+            int st = win_sc_state(r.out);
+            if (st == 1) { /* STOPPED */
+                eng_result_free(&r);
+                return 1;
+            }
+            /* deep12 B-P2-5：pending 态（2 START_PENDING /
+             * 3 STOP_PENDING 等）返回未知 -1，不计未运行——
+             * 调用方走 WARN 而非假 PASS/假 FAIL。 */
+            fill_diag(diag, &r);
+            return -1;
+        }
+        if (sc_output_has_code(&r, 1060)) {
+            /* 服务根本不存在（不可能处于运行状态）→ "假" */
             eng_result_free(&r);
             return 1;
         }
@@ -1008,26 +1114,31 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
         EngResult r = svc_sc("qc", unit);
         if (r.rc < 0) { fill_diag(diag, &r); return -1; }
         if (r.rc != 0) {
-            int missing = sc_output_has(&r, "1060");
+            int missing = sc_output_has_code(&r, 1060);
             eng_result_free(&r);
             return missing ? 1 : -1;
         }
-        /* sc qc 输出形如 "START_TYPE         : 2   AUTO_START"：
-         * 0 BOOT / 1 SYSTEM / 2 AUTO 视为已启用，3 DEMAND / 4 DISABLED 为未启用 */
-        const char *hit = r.out ? strstr(r.out, "START_TYPE") : NULL;
-        if (!hit) { fill_diag(diag, &r); return -1; }
-        const char *colon = strchr(hit, ':');
-        long st = colon ? strtol(colon + 1, NULL, 10) : -1;
+        /* sc qc 输出形如 "START_TYPE         : 3   DEMAND_START"。
+         * D-14：0 BOOT / 1 SYSTEM / 2 AUTO / 3 DEMAND(Manual) 均
+         * 已启用（Manual+触发是 wuauserv 等默认形态，非禁用）；
+         * 只有 4 DISABLED 为未启用。 */
+        int st = r.out ? win_sc_start_type(r.out) : -1;
+        if (st < 0) { fill_diag(diag, &r); return -1; }
         eng_result_free(&r);
-        if (st == 0 || st == 1 || st == 2) return 0;
-        if (st == 3 || st == 4) return 1;
+        if (st >= 0 && st <= 3) return 0;
+        if (st == 4) return 1;
         return -1;
     }
     case ENGSVC_STOP: {
         EngResult r = svc_sc("stop", unit);
-        if (r.rc == 0 || sc_output_has(&r, "1062")) {
-            /* 1062=服务尚未启动：已停止即目标状态达成（幂等） */
+        if (r.rc == 0 || sc_output_has_code(&r, 1062)) {
             eng_result_free(&r);
+            /* 等终态 STOPPED（B-P2-5）；超时按失败报，不假成功 */
+            if (svc_wait_state(unit, 1) != 0) {
+                EngResult e = result_error("eng_service STOP: 服务未在 30 秒内停止");
+                fill_diag(diag, &e);
+                return -1;
+            }
             return 0;
         }
         fill_diag(diag, &r);
@@ -1048,16 +1159,21 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
         if (r.rc != 0) { fill_diag(diag, &r); return -1; }
         eng_result_free(&r);
         r = svc_sc("stop", unit);
-        if (r.rc != 0 && !sc_output_has(&r, "1062")) {
+        if (r.rc != 0 && !sc_output_has_code(&r, 1062)) {
             fill_diag(diag, &r);
             return -1;
         }
         eng_result_free(&r);
+        if (svc_wait_state(unit, 1) != 0) {
+            EngResult e = result_error("eng_service MASK: 服务未在 30 秒内停止");
+            fill_diag(diag, &e);
+            return -1;
+        }
         if (diag) {
             diag->rc = 0;
             diag->out = NULL;
             diag->err = xstrdup("ENGSVC_MASK: Windows 无 mask 语义，"
-                                "已降级为禁用+停止（Set-Service Disabled + sc stop）");
+                                "已降级为禁用+停止（sc.exe config start= disabled + sc stop）");
         }
         return 0;
     }
@@ -1065,14 +1181,24 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
         /* Windows 无 reload 概念：降级为 sc stop + sc start，并在 diag 注明。
          * stop 的 1062（尚未启动）可容忍，随后直接 start。 */
         EngResult r = svc_sc("stop", unit);
-        if (r.rc != 0 && !sc_output_has(&r, "1062")) {
+        if (r.rc != 0 && !sc_output_has_code(&r, 1062)) {
             fill_diag(diag, &r);
             return -1;
         }
         eng_result_free(&r);
+        if (svc_wait_state(unit, 1) != 0) {
+            EngResult e = result_error("eng_service RELOAD: 服务未在 30 秒内停止");
+            fill_diag(diag, &e);
+            return -1;
+        }
         r = svc_sc("start", unit);
         if (r.rc != 0) { fill_diag(diag, &r); return -1; }
         eng_result_free(&r);
+        if (svc_wait_state(unit, 4) != 0) {
+            EngResult e = result_error("eng_service RELOAD: 服务未在 30 秒内启动");
+            fill_diag(diag, &e);
+            return -1;
+        }
         if (diag) {
             diag->rc = 0;
             diag->out = NULL;
@@ -1086,8 +1212,13 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
          * D4-P2-34：成功时同样在 diag 注明降级（与 MASK/RELOAD 同口径，
          * dry-run 明细另见 txn.c action_desc 的 Windows 降级标注）。 */
         EngResult r = svc_sc("stop", unit);
-        if (r.rc == 0 || sc_output_has(&r, "1062")) {
+        if (r.rc == 0 || sc_output_has_code(&r, 1062)) {
             eng_result_free(&r);
+            if (svc_wait_state(unit, 1) != 0) {
+                EngResult e = result_error("eng_service KILL: 服务未在 30 秒内停止");
+                fill_diag(diag, &e);
+                return -1;
+            }
             if (diag) {
                 diag->rc = 0;
                 diag->out = NULL;
@@ -1101,9 +1232,13 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
     }
     case ENGSVC_START: { /* 仅供失败后逆向恢复服务状态 */
         EngResult r = svc_sc("start", unit);
-        if (r.rc == 0 || sc_output_has(&r, "1056")) {
-            /* 1056=服务已在运行：已运行即目标状态达成（幂等） */
+        if (r.rc == 0 || sc_output_has_code(&r, 1056)) {
             eng_result_free(&r);
+            if (svc_wait_state(unit, 4) != 0) {
+                EngResult e = result_error("eng_service START: 服务未在 30 秒内启动");
+                fill_diag(diag, &e);
+                return -1;
+            }
             return 0;
         }
         fill_diag(diag, &r);
@@ -1112,7 +1247,7 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
     case ENGSVC_ENABLE: /* 仅供失败后逆向恢复服务状态 */
     case ENGSVC_UNMASK: { /* 仅供失败后逆向恢复服务状态：MASK 降级为禁用+停止，
                              * 其逆向 UNMASK 对应降级为启用（不拉起服务）。 */
-        EngResult r = svc_startup_type(unit, "Automatic");
+        EngResult r = svc_startup_type(unit, "auto");
         if (r.rc != 0) { fill_diag(diag, &r); return -1; }
         eng_result_free(&r);
         if (diag) {

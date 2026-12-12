@@ -157,10 +157,26 @@ M1_TEST_SRC = tests/selftest_m1_profile.c \
       tests/selftest_fix20261211l_shardd.c \
       tests/selftest_fix20261211l_sharde.c \
       tests/selftest_fix20261211l_fixture.c \
+      tests/selftest_fix20261212m_a.c \
+      tests/selftest_fix20261212m_b.c \
+      tests/selftest_fix20261212n_a.c \
+      tests/selftest_fix20261212n_b.c \
+      tests/selftest_fix20261212n_c.c \
+      tests/selftest_fix20261212n_d.c \
       tests/selftest_win11_c.c \
       tests/selftest_win11_d.c \
       tests/selftest_win11_e.c \
-      tests/selftest_win11_f.c
+      tests/selftest_win11_f.c \
+      tests/selftest_fix20261212n_e.c \
+      tests/selftest_fix20261212o_e.c \
+      tests/selftest_fix20261212o_a.c \
+      tests/selftest_fix20261212o_b.c \
+      tests/selftest_fix20261212o_c.c \
+      tests/selftest_fix20261212o_d.c \
+      tests/selftest_fix20261212p_a.c \
+      tests/selftest_fix20261212p_b.c \
+      tests/selftest_fix20261212p_c.c \
+      tests/selftest_fix20261212p_d.c
 endif
 
 SRC = src/util.c \
@@ -305,6 +321,33 @@ tests/selftest_m3s_roles.o: tests/selftest_m3s_roles.c
 	$(CC) $(CFLAGS) -DCCS_SELFTEST_BUILD -c -o $@ $<
 
 tests/selftest_fix20261211l_fixture.o: tests/selftest_fix20261211l_fixture.c
+	$(CC) $(CFLAGS) -DCCS_SELFTEST_BUILD -c -o $@ $<
+
+# 2026-12-12m 分片 B 回归组（软件源解析 V2-V5）：显式规则带完整 recipe。
+tests/selftest_fix20261212m_b.o: tests/selftest_fix20261212m_b.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+tests/selftest_fix20261212n_b.o: tests/selftest_fix20261212n_b.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+# 2026-12-12n 分片 A 回归组（deep10 pam/minlen/sshd/firewall/su）。
+tests/selftest_fix20261212n_a.o: tests/selftest_fix20261212n_a.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+# 2026-12-12o 分片 E 回归组（deep11 pam/firewall/sshd/required/Windows）：
+# eng_probe_inject_* 声明在 CCS_SELFTEST_BUILD 下。
+tests/selftest_fix20261212o_e.o: tests/selftest_fix20261212o_e.c
+	$(CC) $(CFLAGS) -DCCS_SELFTEST_BUILD -c -o $@ $<
+
+# 2026-12-12n 分片 C 回归组（deep10 C 分片）：显式规则带完整 recipe。
+tests/selftest_fix20261212n_c.o: tests/selftest_fix20261212n_c.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+# 2026-12-12o 分片 C 回归组（deep11 BSD）：平台注入声明需 CCS_SELFTEST_BUILD。
+tests/selftest_fix20261212o_c.o: tests/selftest_fix20261212o_c.c
+	$(CC) $(CFLAGS) -DCCS_SELFTEST_BUILD -c -o $@ $<
+
+# 2026-12-12p 分片 C 回归组（deep12 Linux/CLI/BSD）：平台注入需 CCS_SELFTEST_BUILD。
+tests/selftest_fix20261212p_c.o: tests/selftest_fix20261212p_c.c
 	$(CC) $(CFLAGS) -DCCS_SELFTEST_BUILD -c -o $@ $<
 
 # src/compat.o 带自检故障注入钩子（低-13）：MinGW 构建中自检直接
@@ -528,17 +571,18 @@ cp-artifact: selftest cosmo
 	cp "$$SMOKE_DIR/.show-config.profile.err" dist/.show-config.profile.err; \
 	rm -rf "$$SMOKE_DIR"; \
 	if [ "$$SMOKE_RC" != "0" ]; then echo "cp-artifact: smoke 失败：隔离空目录 show-config 退出 $$SMOKE_RC"; exit 1; fi
-	@grep -q "baked" dist/.show-config.smoke || (echo "cp-artifact: smoke 失败：show-config 输出中未见 baked 来源标注"; exit 1)
-	@grep -q "candidate: cp-debian .* source=baked" dist/.show-config.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config 未见 baked 来源的 cp-debian 候选"; exit 1)
-	@grep -q "selected_profile: cp-debian" dist/.show-config.profile.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config --profile cp-debian 未选中 baked profile cp-debian"; exit 1)
-	@grep -q "fix_tier: cp-core" dist/.show-config.profile.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config --profile cp-debian 未见 baked fix_tier cp-core"; exit 1)
+	@grep -Eq "^candidate: cp-debian .* source=baked( |$$)" dist/.show-config.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config 未见 baked 来源的 cp-debian 候选"; exit 1)
+	@grep -qx "selected_profile: cp-debian" dist/.show-config.profile.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config --profile cp-debian 未选中 baked profile cp-debian"; exit 1)
+	@grep -Eq "^selected_profile: (cp-debian|debian12|general-linux|generic)$$" dist/.show-config.smoke || (echo "cp-artifact: smoke 失败：自动选择 selected_profile 不在 allowed_profiles 白名单内"; exit 1)
+	@grep -Eq "^fix_tier: cp-core( \(source: baked\))?$$" dist/.show-config.profile.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config --profile cp-debian 未见 baked fix_tier cp-core"; exit 1)
 	@if grep -q "父 profile 未知" dist/.show-config.smoke dist/.show-config.err dist/.show-config.profile.smoke dist/.show-config.profile.err; then echo "cp-artifact: smoke 失败：隔离空目录出现“父 profile 未知”"; exit 1; fi
-	@unzip -l "$(CP_ARTIFACT)" | grep -q "profiles/" || (echo "cp-artifact: smoke 失败：artifact 内无 /zip/profiles/ 内嵌模板"; exit 1)
-	@unzip -l "$(CP_ARTIFACT)" | grep -q "fix_tier_defaults.conf" || (echo "cp-artifact: smoke 失败：artifact 内无 /zip/fix_tier_defaults.conf"; exit 1)
+	@zipinfo -1 "$(CP_ARTIFACT)" | grep -Eq "^profiles/[^/]+\.conf$$" || (echo "cp-artifact: smoke 失败：artifact 内无 /zip/profiles/ 内嵌模板"; exit 1)
+	@zipinfo -1 "$(CP_ARTIFACT)" | grep -qx "fix_tier_defaults.conf" || (echo "cp-artifact: smoke 失败：artifact 内无 /zip/fix_tier_defaults.conf"; exit 1)
 	@zipinfo -1 "$(CP_ARTIFACT)" | grep -qx "profiles/generic.conf" || (echo "cp-artifact: smoke 失败：artifact 内无 /zip/profiles/generic.conf（零匹配回落画像，P1-1）"; exit 1)
-	@grep -q "bake_marker: present" dist/.show-config.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config 未见 bake_marker: present（默认产物须带 ccs-audit.cp 安全分诊标记）"; exit 1)
-	@unzip -l "$(CP_ARTIFACT)" | grep -q "ccs-audit.cp" || (echo "cp-artifact: smoke 失败：artifact 内无 /zip/ccs-audit.cp 安全分诊标记"; exit 1)
-	@echo "cp-artifact: [3/5] smoke: 零匹配回落（fake uname 报 Darwin，断言 selected_profile: generic，P1-1）"
+	@grep -Eq "^bake_marker: present( |$$)" dist/.show-config.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config 未见 bake_marker: present（默认产物须带 ccs-audit.cp 安全分诊标记）"; exit 1)
+	@zipinfo -1 "$(CP_ARTIFACT)" | grep -qx "ccs-audit.cp" || (echo "cp-artifact: smoke 失败：artifact 内无 /zip/ccs-audit.cp 安全分诊标记"; exit 1)
+	@test "$$(zipinfo -1 "$(CP_ARTIFACT)" | grep -cx "ccs-audit.conf")" = "1" || (echo "cp-artifact: smoke 失败：ccs-audit.conf 条目数不为 1"; exit 1)
+	@echo "cp-artifact: [3/5] smoke: 画像回落链（fake uname 报 Darwin + 空 debian_version，断言 selected_profile: general-linux；2026-12-12m V1 后 general-linux 走 os.name fact 不依赖外部 uname，零匹配 generic 回落由 selftest_m1_profile 单测覆盖）"
 	@if command -v unshare >/dev/null 2>&1; then \
 	  ZMDIR=$$(mktemp -d "$${TMPDIR:-/tmp}/ccs-zero-XXXXXX"); \
 	  trap 'rm -rf "$$ZMDIR"' EXIT; \
@@ -548,14 +592,14 @@ cp-artifact: selftest cosmo
 	  printf '#!/bin/sh\necho Darwin\n' > "$$ZMDIR/fake-uname"; \
 	  chmod +x "$$ZMDIR/fake-uname"; \
 	  if (cd "$$ZMDIR" && unshare -rm sh -c 'mount --bind ./fake-uname /usr/bin/uname') 2>/dev/null; then \
-	    (cd "$$ZMDIR" && unshare -rm sh -c 'mount --bind ./fake-uname /usr/bin/uname && env -u CCS_AUDIT_PROFILES_DIR ./$(notdir $(CP_ARTIFACT)) show-config > .show-config.zero 2> .show-config.zero.err'); \
+	    (cd "$$ZMDIR" && unshare -rm sh -c 'mount --bind ./fake-uname /usr/bin/uname && { [ ! -e /etc/debian_version ] || mount --bind /dev/null /etc/debian_version; } && env -u CCS_AUDIT_PROFILES_DIR ./$(notdir $(CP_ARTIFACT)) show-config > .show-config.zero 2> .show-config.zero.err'); \
 	    ZM_RC=$$?; \
 	    cp "$$ZMDIR/.show-config.zero" dist/.show-config.zero; \
 	    cp "$$ZMDIR/.show-config.zero.err" dist/.show-config.zero.err; \
 	    rm -rf "$$ZMDIR"; \
 	    trap - EXIT INT TERM; \
 	    if [ "$$ZM_RC" != "0" ]; then echo "cp-artifact: smoke 失败：零匹配回落检查运行失败（退出 $$ZM_RC）"; exit 1; fi; \
-	    grep -q "^selected_profile: generic$$" dist/.show-config.zero || (echo "cp-artifact: smoke 失败：零匹配条件下未回落 generic（见 dist/.show-config.zero）"; exit 1); \
+	    grep -q "^selected_profile: general-linux$$" dist/.show-config.zero || (echo "cp-artifact: smoke 失败：fake uname/空 debian_version 下未回落 general-linux（见 dist/.show-config.zero）"; exit 1); \
 	  else \
 	    rm -rf "$$ZMDIR"; \
 	    trap - EXIT INT TERM; \
@@ -575,6 +619,7 @@ cp-artifact: selftest cosmo
 	@unzip -p "$(CP_ARTIFACT)" ccs-audit.conf | grep -q "^auto_fix_authorized = false$$" || (echo "cp-artifact: smoke 失败：内嵌 baked 配置缺钉值 auto_fix_authorized = false"; exit 1)
 	@unzip -p "$(CP_ARTIFACT)" ccs-audit.conf | grep -q "^allow_ambient_config = false$$" || (echo "cp-artifact: smoke 失败：内嵌 baked 配置缺钉值 allow_ambient_config = false"; exit 1)
 	@unzip -p "$(CP_ARTIFACT)" ccs-audit.conf | grep -q "^allowed_profiles = cp-debian debian12 general-linux generic$$" || (echo "cp-artifact: smoke 失败：内嵌 baked 配置缺钉值 allowed_profiles（新发现 2 (d) 画像层白名单）"; exit 1)
+	@for k in fix_tier destructive quarantine_enabled custom_allow_cmd_empty local_deb_dir output_dir disabled_checks auto_fix_authorized allow_ambient_config allowed_profiles; do c=$$(unzip -p "$(CP_ARTIFACT)" ccs-audit.conf | awk -v k="$$k" '/^\[/{core=($$0=="[core]")} core && index($$0,k" =")==1{n++} END{print n+0}'); if [ "$$c" != "1" ]; then echo "cp-artifact: smoke 失败：钉值键 $$k 出现 $$c 次（须恰 1 次，重复覆写可绕过探针）"; exit 1; fi; done
 	@echo "cp-artifact: [4/5] gate: 已交付 APE selftest-runtime 树内与树外 CWD 均为 0 FAIL（D5-P1-9）"
 	@RT_IN_LOG=dist/.ape-selftest-runtime-in-tree.log; \
 	RT_EMPTY_DIR=dist/.ape-rt-empty; \
@@ -641,15 +686,17 @@ cp-artifact-win: selftest cosmo
 	cp "$$SMOKE_DIR/.show-config.profile.err" dist/.show-config-win11.profile.err; \
 	rm -rf "$$SMOKE_DIR"; \
 	if [ "$$SMOKE_RC" != "0" ]; then echo "cp-artifact-win: smoke 失败：隔离空目录 show-config 退出 $$SMOKE_RC"; exit 1; fi
-	@grep -q "baked" dist/.show-config-win11.smoke || (echo "cp-artifact-win: smoke 失败：show-config 输出中未见 baked 来源标注"; exit 1)
-	@grep -q "candidate: cp-win11 .* source=baked" dist/.show-config-win11.smoke || (echo "cp-artifact-win: smoke 失败：隔离空目录 show-config 未见 baked 来源的 cp-win11 候选"; exit 1)
-	@grep -q "selected_profile: cp-win11" dist/.show-config-win11.profile.smoke || (echo "cp-artifact-win: smoke 失败：隔离空目录 show-config --profile cp-win11 未选中 baked profile cp-win11"; exit 1)
-	@grep -q "fix_tier: cp-core" dist/.show-config-win11.profile.smoke || (echo "cp-artifact-win: smoke 失败：隔离空目录 show-config --profile cp-win11 未见 baked fix_tier cp-core"; exit 1)
+	@grep -Eq "^candidate: cp-win11 .* source=baked( |$$)" dist/.show-config-win11.smoke || (echo "cp-artifact-win: smoke 失败：隔离空目录 show-config 未见 baked 来源的 cp-win11 候选"; exit 1)
+	@grep -qx "selected_profile: cp-win11" dist/.show-config-win11.profile.smoke || (echo "cp-artifact-win: smoke 失败：隔离空目录 show-config --profile cp-win11 未选中 baked profile cp-win11"; exit 1)
+	@grep -Eq "^selected_profile: (cp-win11|win11|generic)$$" dist/.show-config-win11.smoke || (echo "cp-artifact-win: smoke 失败：自动选择 selected_profile 不在 allowed_profiles 白名单内"; exit 1)
+	@grep -Eq "^fix_tier: cp-core( \(source: baked\))?$$" dist/.show-config-win11.profile.smoke || (echo "cp-artifact-win: smoke 失败：隔离空目录 show-config --profile cp-win11 未见 baked fix_tier cp-core"; exit 1)
 	@if grep -q "父 profile 未知" dist/.show-config-win11.smoke dist/.show-config-win11.err dist/.show-config-win11.profile.smoke dist/.show-config-win11.profile.err; then echo "cp-artifact-win: smoke 失败：隔离空目录出现“父 profile 未知”"; exit 1; fi
-	@unzip -l "$(CP_ARTIFACT_WIN)" | grep -q "profiles/" || (echo "cp-artifact-win: smoke 失败：artifact 内无 /zip/profiles/ 内嵌模板"; exit 1)
-	@unzip -l "$(CP_ARTIFACT_WIN)" | grep -q "fix_tier_defaults.conf" || (echo "cp-artifact-win: smoke 失败：artifact 内无 /zip/fix_tier_defaults.conf"; exit 1)
+	@zipinfo -1 "$(CP_ARTIFACT_WIN)" | grep -Eq "^profiles/[^/]+\.conf$$" || (echo "cp-artifact-win: smoke 失败：artifact 内无 /zip/profiles/ 内嵌模板"; exit 1)
+	@zipinfo -1 "$(CP_ARTIFACT_WIN)" | grep -qx "fix_tier_defaults.conf" || (echo "cp-artifact-win: smoke 失败：artifact 内无 /zip/fix_tier_defaults.conf"; exit 1)
 	@zipinfo -1 "$(CP_ARTIFACT_WIN)" | grep -qx "profiles/generic.conf" || (echo "cp-artifact-win: smoke 失败：artifact 内无 /zip/profiles/generic.conf（零匹配回落画像，P1-1）"; exit 1)
-	@grep -q "bake_marker: present" dist/.show-config-win11.smoke || (echo "cp-artifact-win: smoke 失败：隔离空目录 show-config 未见 bake_marker: present（默认产物须带 ccs-audit.cp 安全分诊标记）"; exit 1)
+	@grep -Eq "^bake_marker: present( |$$)" dist/.show-config-win11.smoke || (echo "cp-artifact-win: smoke 失败：隔离空目录 show-config 未见 bake_marker: present（默认产物须带 ccs-audit.cp 安全分诊标记）"; exit 1)
+	@zipinfo -1 "$(CP_ARTIFACT_WIN)" | grep -qx "ccs-audit.cp" || (echo "cp-artifact-win: smoke 失败：artifact 内无 /zip/ccs-audit.cp 安全分诊标记"; exit 1)
+	@test "$$(zipinfo -1 "$(CP_ARTIFACT_WIN)" | grep -cx "ccs-audit.conf")" = "1" || (echo "cp-artifact-win: smoke 失败：ccs-audit.conf 条目数不为 1"; exit 1)
 	@echo "cp-artifact-win: [3/4] smoke: 内嵌 baked 配置含全部 [core] 安全钉值（Critical-1 (d)）"
 	@unzip -p "$(CP_ARTIFACT_WIN)" ccs-audit.conf | grep -q "^fix_tier = cp-core$$" || (echo "cp-artifact-win: smoke 失败：内嵌 baked 配置缺钉值 fix_tier = cp-core"; exit 1)
 	@unzip -p "$(CP_ARTIFACT_WIN)" ccs-audit.conf | grep -q "^destructive = false$$" || (echo "cp-artifact-win: smoke 失败：内嵌 baked 配置缺钉值 destructive = false"; exit 1)
@@ -661,7 +708,21 @@ cp-artifact-win: selftest cosmo
 	@unzip -p "$(CP_ARTIFACT_WIN)" ccs-audit.conf | grep -q "^auto_fix_authorized = false$$" || (echo "cp-artifact-win: smoke 失败：内嵌 baked 配置缺钉值 auto_fix_authorized = false"; exit 1)
 	@unzip -p "$(CP_ARTIFACT_WIN)" ccs-audit.conf | grep -q "^allow_ambient_config = false$$" || (echo "cp-artifact-win: smoke 失败：内嵌 baked 配置缺钉值 allow_ambient_config = false"; exit 1)
 	@unzip -p "$(CP_ARTIFACT_WIN)" ccs-audit.conf | grep -q "^allowed_profiles = cp-win11 win11 generic$$" || (echo "cp-artifact-win: smoke 失败：内嵌 baked 配置缺钉值 allowed_profiles"; exit 1)
-	@echo "cp-artifact-win: [4/4] sha256/manifest"
+	@for k in fix_tier destructive quarantine_enabled custom_allow_cmd_empty local_deb_dir output_dir disabled_checks auto_fix_authorized allow_ambient_config allowed_profiles; do c=$$(unzip -p "$(CP_ARTIFACT_WIN)" ccs-audit.conf | awk -v k="$$k" '/^\[/{core=($$0=="[core]")} core && index($$0,k" =")==1{n++} END{print n+0}'); if [ "$$c" != "1" ]; then echo "cp-artifact-win: smoke 失败：钉值键 $$k 出现 $$c 次（须恰 1 次）"; exit 1; fi; done
+	@echo "cp-artifact-win: [4/5] gate: APE selftest-runtime 树外空目录 0 FAIL（deep11 A-P2-8，与 cp-artifact 同门禁；POSIX APE 在构建宿主运行，非 Windows 真机验证）"
+	@RT_EMPTY_DIR=dist/.ape-rt-win-empty; \
+	rm -rf "$$RT_EMPTY_DIR"; mkdir -p "$$RT_EMPTY_DIR"; \
+	cp -p "$(CP_ARTIFACT_WIN)" "$$RT_EMPTY_DIR/"; \
+	(cd "$$RT_EMPTY_DIR" && umask 022; env -u CCS_AUDIT_PROFILES_DIR ./$(notdir $(CP_ARTIFACT_WIN)) selftest-runtime > .ape-selftest-runtime-win.log 2>&1); \
+	RT_RC=$$?; \
+	cp "$$RT_EMPTY_DIR/.ape-selftest-runtime-win.log" dist/.ape-selftest-runtime-win.log; \
+	rm -rf "$$RT_EMPTY_DIR"; \
+	if [ "$$RT_RC" != "0" ]; then echo "cp-artifact-win: gate 失败：selftest-runtime 退出 $$RT_RC（见 dist/.ape-selftest-runtime-win.log）"; exit 1; fi; \
+	if grep -q "^FAIL" dist/.ape-selftest-runtime-win.log; then echo "cp-artifact-win: gate 失败：日志含 FAIL 行"; exit 1; fi; \
+	grep -q "selftest 总计" dist/.ape-selftest-runtime-win.log || { echo "cp-artifact-win: gate 失败：无总计行"; exit 1; }; \
+	grep -q "^PASS" dist/.ape-selftest-runtime-win.log || { echo "cp-artifact-win: gate 失败：无 PASS 行（空跑不算通过）"; exit 1; }; \
+	echo "cp-artifact-win: [4/5] gate 通过：selftest-runtime rc=$$RT_RC，FAIL 0"
+	@echo "cp-artifact-win: [5/5] sha256/manifest"
 	@$(MAKE) --no-print-directory cp-manifest CP_CONFIG="$(CP_CONFIG_WIN)" CP_ARTIFACT="$(CP_ARTIFACT_WIN)" CP_MANIFEST="$(CP_MANIFEST_WIN)" CP_LABEL="cp-artifact-win"
 	@grep -q '"windows_runtime_engine": "none' "$(CP_MANIFEST_WIN)" || (echo "cp-artifact-win: manifest 缺 windows_runtime_engine=none 标注（A5，deep8）"; exit 1)
 	@grep -q '"windows_runnable_on_windows": false' "$(CP_MANIFEST_WIN)" || (echo "cp-artifact-win: manifest 缺 windows_runnable_on_windows=false 标注（deep9 P0-1）"; exit 1)

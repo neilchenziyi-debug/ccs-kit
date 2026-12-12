@@ -48,6 +48,26 @@ Answer Key 覆盖对照表：`tests/m7/b2-answer-key-coverage.csv`
 其中标 PROCEDURE 的行是人工复核项，工具不判定，备注写明分值影响；
 标 PARTIAL 的行是近似/代理覆盖，备注写明边界。
 
+## CLI 语义与退出码（deep11 B 分片）
+
+- 退出码：`0` 完成且无未处理 FAIL；`1` 执行/写失败（输出写失败
+  不报成功）；`2` 用法错误（未知子命令/选项、缺值、空值、不适用
+  选项、多余参数）或未完成（scan/fix/auto 仍有 FAIL/UNSUPPORTED
+  未处理、被跳过、修复失败）。例外：`diff-scan` 有差异 `1`；
+  `forensics`/`guesser`/`ff`/`recent`/`who` 完成即 `0`（含无匹配）；
+  `pkgs` 无匹配 `1`；`selftest` 返回失败数。
+- 空作用域（`--only ""`、`--only ","`、空 `--profile` 等）是用法
+  错误，绝不变全量。重复列表选项（`--only` 等）取并集去重；
+  重复标量选项后值覆盖并警告。支持 `--opt=value` 与 `--` 结束
+  选项；不做选项缩写。
+- `fix`/`auto --dry-run` 不改系统、不建输出目录、不写日志、不
+  更新影子指纹（仍取单实例锁）；汇总报“将修复 N（未执行）”。
+  被跳过的 FAIL/UNSUPPORTED 逐项列出并使退出码为 `2`。
+- `guesser --json` 与 `forensics <sub> --json` 输出单个 JSON
+  文档（含 `budget_exceeded`），提示走 stderr。
+  `forensics report` 三输出同路径拒绝；任一写失败整轮非零且
+  不报“已写入”。
+
 ## Windows 代码门禁（仅语法）
 
 ```sh

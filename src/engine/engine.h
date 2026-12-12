@@ -18,8 +18,22 @@ EngResult eng_shell(const char *cmd);          /* 平台默认 shell 执行命�
 EngResult eng_shell_argv(const char *argv[]);  /* 参数数组直传（execvp），杜绝 shell 注入 */
 /* 带 stdin 载荷的 argv 执行：stdin_data 喂子进程 stdin（凭据通道，不进 argv/ps） */
 EngResult eng_shell_argv_stdin(const char *argv[], const char *stdin_data);
+/* D11-P1-1：带单次超时（毫秒）的 argv 执行。timeout_ms>0 时本次
+ * 子进程超时取 min(timeout_ms, 全局 cmd_timeout)；<=0 用全局值。
+ * forensics 把剩余时间预算传进来，畸形输入（递归视图 sqlite 等）
+ * 拖住的子进程在预算内被终止，不再固定等满 60 秒。 */
+EngResult eng_shell_argv_timeout_ms(const char *argv[], long timeout_ms);
 
-int  eng_read(const char *path, char **buf, size_t *len);   /* 0=成功，buf malloc'd（多补 1 字节 NUL） */
+/* 0=成功，buf malloc'd（多补 1 字节 NUL）。
+ * C-P1-3（deep10）：原语层防阻塞/防特殊文件——POSIX 以
+ * O_RDONLY|O_NONBLOCK 打开 + fstat 校验常规文件（FIFO/设备/套接字
+ * 一律拒绝，绝不在 open/read 上无限阻塞）；符号链接仍跟随（/etc
+ * 配置链接是合法形态），但链接指向 FIFO/设备同样被 fstat 拒绝。
+ * 例外通道：/proc/ 与 /sys/ 下的内核伪文件允许非常规（其 stat
+ * 本就多为常规，此为纵深保留）；其余特殊文件须调用方另行处理，
+ * 不得借 eng_read 读取。Windows 无 FIFO 阻塞语义，以属性拒绝
+ * 目录/设备类目标（代码级，未真机验证）。 */
+int  eng_read(const char *path, char **buf, size_t *len);
 /* 单次文件读取上限（M6 资源预算）：eng_read 读入超过上限时失败，
  * 防止攻击者用超大 authorized_keys/rc/Web 文件让 root 扫描耗尽内存。
  * 64 MiB 远高于任何配置/密钥类文件；超过上限的文件在扫描端被跳过
@@ -126,11 +140,18 @@ void eng_probe_inject_svc(ServiceMgrKind svc);
 
 typedef enum { ENGSVC_DISABLE, ENGSVC_MASK, ENGSVC_STOP, ENGSVC_KILL,
                ENGSVC_IS_ACTIVE, ENGSVC_IS_ENABLED, ENGSVC_RELOAD,
-               /* 逆向操作：仅供失败后把服务恢复到修复前状态（START=拉起，
-                * ENABLE=恢复启用，UNMASK=解除 mask）；不由 vendor fix 直接排队。
+               /* 逆向操作：供失败后把服务恢复到修复前状态（START=拉起，
+                * ENABLE=恢复启用，UNMASK=解除 mask）；deep11 E-P1-6 起
+                * vendor fix 对 masked 的必需服务也直接排 UNMASK+ENABLE。
                 * MASK 在无 mask 语义的平台降级为 disable+stop，其逆向 UNMASK
                 * 对应降级为 enable（不拉起服务，与 systemd unmask 语义一致）。 */
-               ENGSVC_START, ENGSVC_ENABLE, ENGSVC_UNMASK } EngSvcOp;
+               ENGSVC_START, ENGSVC_ENABLE, ENGSVC_UNMASK,
+               /* B-P2-4（deep10）：查询是否处于 masked 状态（0=masked，
+                * 1=未 masked，负值=不可判定）。IS_ENABLED 把 masked 与
+                * disabled/static 一并归为非启用，回滚无法区分二者：
+                * 原 disabled 被 MASK 后须 UNMASK 还原，原已 masked 则
+                * 不得 UNMASK。无 mask 语义平台恒返回 1（未 masked）。 */
+               ENGSVC_IS_MASKED } EngSvcOp;
 /* 返回协议：变更类 op 0=成功/负值=错误；查询类 op 0=active(enabled)/
  * 1=inactive(disabled)/负值=错误——"假"与"错"必须可区分。
  * diag 非空且失败时填充诊断（caller 用 eng_result_free 释放），成功置空。

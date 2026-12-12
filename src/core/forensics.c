@@ -32,6 +32,8 @@
 #include <limits.h>
 #ifndef _WIN32
 #include <pwd.h> /* MinGW 不提供 pwd.h（main.c/ops.c 同模式守卫）。 */
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -41,8 +43,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifndef _WIN32
 #include <fcntl.h>
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0 /* MinGW 无 O_NOFOLLOW：O_EXCL 仍防预置文件 */
+#endif
+#ifndef _WIN32
 #include <sys/wait.h>
 #else
 #include <windows.h>
@@ -209,6 +214,63 @@ static char *fr_rooted(const char *path)
     return str_fmt("%s%s", root, path);
 }
 
+/* C-P2-1（deep10）：文本读取统一带长度并处理 NUL。旧实现 eng_read
+ * 后按 C 串 strtok 解析，首个 NUL 后的行整体不可见——bash 照常
+ * 执行 .bashrc 中 NUL 后的命令、auth.log 同理藏行。把 NUL 替换
+ * 为换行使隐藏行可见（行结构近似恢复），nul_out 回报个数。
+ * 二进制读取（browser strings）不走此路，仍 eng_read 带长度。 */
+static int fr_read_text(const char *path, char **buf, size_t *len_out,
+                        int *nul_out)
+{
+    size_t len = 0;
+    if (eng_read(path, buf, &len) != 0) return -1;
+    int nuls = 0;
+    for (size_t i = 0; i < len; i++)
+        if ((*buf)[i] == '\0') { (*buf)[i] = '\n'; nuls++; }
+    if (len_out) *len_out = len;
+    if (nul_out) *nul_out = nuls;
+    return 0;
+}
+
+/* C-P1-3（deep10）：流式读取的常规文件门。裸 fopen 对 FIFO 阻塞
+ * 打开、对设备文件可挂死；POSIX 改 O_NONBLOCK 打开 + fstat
+ * 常规文件校验后清 NONBLOCK 再 fdopen（nofollow=1 时链接本身
+ * 拒绝，fm_collect 已 lstat 判常规的竞态面）。Windows 预检
+ * 目录/重解析点/设备后 fopen（代码级，未真机验证）。 */
+static FILE *fr_fopen_regular(const char *path, int nofollow)
+{
+#ifndef _WIN32
+    int flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
+    if (nofollow) flags |= O_NOFOLLOW;
+#ifdef O_NOATIME
+    /* 建议12：取证读尽量不扰动 atime；无权限（非属主）时降级重试。 */
+    int fd = open(path, flags | O_NOATIME);
+    if (fd < 0 && errno == EPERM) fd = open(path, flags);
+#else
+    int fd = open(path, flags);
+#endif
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return NULL;
+    }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    FILE *f = fdopen(fd, "rb");
+    if (!f) close(fd);
+    return f;
+#else
+    (void)nofollow;
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & (FILE_ATTRIBUTE_DIRECTORY |
+                  FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)))
+        return NULL;
+    return fopen(path, "rb");
+#endif
+}
+
 /* time_t → "YYYY-MM-DD HH:MM:SS"（本地时区）；失败/0 写 unknown。 */
 static void fr_fmt_time(time_t t, char *buf, size_t n)
 {
@@ -255,6 +317,9 @@ time_t forensics_parse_time(const char *s)
     return fr_parse_time(s);
 }
 
+/* 前向声明（定义在预算段）：子进程剩余预算超时包装。 */
+static EngResult fr_shell_argv_budget_cap(const char *argv[], long cap_ms);
+
 /* 系统安装时间（只读代理值；缺失返回 (time_t)-1，不猜测）。
  * Linux：/etc/machine-id 的 mtime（安装时创建）；缺失时取
  * /var/log/installer 目录 mtime。Windows：假根下读
@@ -265,7 +330,7 @@ time_t forensics_install_time(void)
     if (forensics_windows_available()) {
         char *p = fr_win_path("C:/Windows/install-date.txt");
         char *buf = NULL;
-        if (eng_read(p, &buf, NULL) == 0 && buf) {
+        if (fr_read_text(p, &buf, NULL, NULL) == 0 && buf) {
             char *t = trim(buf);
             char *end = NULL;
             long v = strtol(t, &end, 10);
@@ -283,7 +348,7 @@ time_t forensics_install_time(void)
             const char *av[] = { "reg.exe", "query",
                 "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
                 "/v", "InstallDate", NULL };
-            EngResult r = eng_shell_argv(av);
+            EngResult r = fr_shell_argv_budget_cap(av, 0);
             time_t out = (time_t)-1;
             if (r.rc == 0 && r.out) {
                 const char *hx = strstr(r.out, "0x");
@@ -351,6 +416,29 @@ struct fr_entry {
 static struct fr_entry *g_entries = NULL;
 static int g_n_entries = 0, g_cap_entries = 0;
 static int g_collect = 0;
+/* D11-P1-7：条目表上限丢弃计数（总数 + 按节）。旧实现满 5000 后
+ * fr_add 静默 return，report JSON 无 truncated 标记，整节证据
+ * 消失无从察觉。另设单节软上限：单节洪水（如 startup cron.d
+ * 万行）不得吃光全表、挤掉后续节。 */
+#define FR_MAX_ENTRIES_PER_SECTION 2000
+static long g_dropped_entries = 0;
+struct fr_dropped_sec { char section[32]; long n; long kept; };
+static struct fr_dropped_sec g_dropped_secs[24];
+static int g_n_dropped_secs = 0;
+static struct fr_dropped_sec *fr_sec_stat(const char *section)
+{
+    const char *sec = section ? section : "unknown";
+    for (int i = 0; i < g_n_dropped_secs; i++)
+        if (strcmp(g_dropped_secs[i].section, sec) == 0)
+            return &g_dropped_secs[i];
+    if (g_n_dropped_secs >= 24) return NULL;
+    struct fr_dropped_sec *d = &g_dropped_secs[g_n_dropped_secs++];
+    snprintf(d->section, sizeof(d->section), "%s", sec);
+    d->n = 0;
+    d->kept = 0;
+    return d;
+}
+long forensics_collect_dropped(void) { return g_dropped_entries; }
 
 void forensics_collect_enable(int on)
 {
@@ -366,7 +454,14 @@ static void fr_add(const char *section, const char *time_s, const char *user,
                    const char *path, const char *detail, double confidence)
 {
     if (!g_collect) return;
-    if (g_n_entries >= FR_MAX_ENTRIES) return;
+    struct fr_dropped_sec *secstat = fr_sec_stat(section);
+    if (g_n_entries >= FR_MAX_ENTRIES ||
+        (secstat && secstat->kept >= FR_MAX_ENTRIES_PER_SECTION)) {
+        g_dropped_entries++;
+        if (secstat) secstat->n++;
+        return;
+    }
+    if (secstat) secstat->kept++;
     if (g_n_entries == g_cap_entries) {
         int ncap = g_cap_entries ? g_cap_entries * 2 : 64;
         g_entries = xrealloc(g_entries, (size_t)ncap * sizeof(*g_entries));
@@ -440,6 +535,30 @@ char *forensics_collect_ndjson(void)
         fr_entry_json(&sb, &g_entries[i]);
         sb_add(&sb, "\n");
     }
+    /* D11-P1-7：有丢弃时末行加机读截断标记（无丢弃时格式不变）。 */
+    if (g_dropped_entries > 0)
+        sb_addf(&sb, "{\"_truncated\":true,\"dropped_entries\":%ld}\n",
+                g_dropped_entries);
+    if (!sb.buf) sb.buf = xstrdup("");
+    return sb.buf;
+}
+
+/* D11-P1-7：按节丢弃明细 JSON 对象文本（调用方释放）。 */
+char *forensics_collect_dropped_json(void)
+{
+    struct sbuf sb;
+    sb_init(&sb);
+    sb_add(&sb, "{");
+    int first = 1;
+    for (int i = 0; i < g_n_dropped_secs; i++) {
+        if (g_dropped_secs[i].n <= 0) continue;
+        if (!first) sb_add(&sb, ",");
+        first = 0;
+        sb_add(&sb, "\"");
+        fr_json_escape(&sb, g_dropped_secs[i].section);
+        sb_addf(&sb, "\":%ld", g_dropped_secs[i].n);
+    }
+    sb_add(&sb, "}");
     return sb.buf;
 }
 
@@ -456,6 +575,9 @@ static void fr_entries_clear(void)
     g_entries = NULL;
     g_n_entries = 0;
     g_cap_entries = 0;
+    g_dropped_entries = 0;
+    g_n_dropped_secs = 0;
+    memset(g_dropped_secs, 0, sizeof(g_dropped_secs));
 }
 
 void forensics_collect_reset(void)
@@ -505,6 +627,11 @@ static long long fr_budget_deadline_ms = 0; /* 单调毫秒 deadline */
 static long fr_budget_ms = 0;               /* 本次生效预算毫秒；<=0 不限 */
 static int fr_budget_active = 0;
 static int fr_budget_exceeded = 0;
+/* D11-P2-20：预算 start/finish 引用计数。autorun 共享 deadline 内
+ * report/chains/antiforensics 自带 start+finish，旧 finish 无条件
+ * 清状态，后续子命令变不限时。现嵌套 start 只增深度、保持原
+ * deadline，finish 减深度，归零才清。 */
+static int fr_budget_depth = 0;
 
 /* 单调毫秒（Linux CLOCK_MONOTONIC / Windows GetTickCount64；
  * 与 src/engine/posix.c、src/engine/windows.c 的超时口径一致）。 */
@@ -530,10 +657,10 @@ static int fr_parse_budget_env(const char *s, long *ms_out)
     if (*end != '\0') return 0;
     if (sec != sec) return 0; /* NaN：无效，走默认 */
     if (sec <= 0.0) { *ms_out = -1; return 1; } /* 0 或负数 = 不限 */
-    /* +inf 与极大值钳到 long 安全范围；deadline 另钳到 +100 年。 */
-    double ms = sec * 1000.0;
-    if (ms >= (double)(LONG_MAX / 2)) *ms_out = LONG_MAX / 2;
-    else *ms_out = (long)(ms + 0.5);
+    /* B-P2-10（deep11）：inf/极大值不再钳成近无限——无效，走默认
+     * （与 CLI --time-budget 拒绝 inf 同口径）。 */
+    if (sec > 1e9) return 0;
+    *ms_out = (long)(sec * 1000.0 + 0.5);
     return 1;
 }
 
@@ -549,7 +676,11 @@ long forensics_effective_budget_ms(const struct forensics_opts *o)
 
 void forensics_budget_start(const struct forensics_opts *o)
 {
-    if (fr_budget_active) return; /* 已在本次调用内启用：保持原 deadline */
+    if (fr_budget_depth > 0) { /* 嵌套：保持外层 deadline */
+        fr_budget_depth++;
+        return;
+    }
+    fr_budget_depth = 1;
     long ms = forensics_effective_budget_ms(o);
     fr_budget_ms = ms;
     fr_budget_exceeded = 0;
@@ -562,10 +693,24 @@ void forensics_budget_start(const struct forensics_opts *o)
 
 void forensics_budget_finish(void)
 {
+    if (fr_budget_depth > 1) { fr_budget_depth--; return; }
+    fr_budget_depth = 0;
     fr_budget_active = 0;
     fr_budget_exceeded = 0;
     fr_budget_ms = 0;
     fr_budget_deadline_ms = 0;
+}
+
+/* 剩余预算毫秒：不限/未启用返回 -1；已耗尽返回 0。 */
+long forensics_budget_remaining_ms(void)
+{
+    if (!fr_budget_active) return -1;
+    long long rem = fr_budget_deadline_ms - fr_monotonic_ms();
+    if (rem <= 0) {
+        fr_budget_exceeded = 1;
+        return 0;
+    }
+    return rem > 0x3fffffffLL ? 0x3fffffffL : (long)rem;
 }
 
 int forensics_budget_expired(void)
@@ -599,6 +744,25 @@ static void fr_budget_note(FILE *out)
             "forensics：时间预算耗尽，已停止遍历，已产出部分结果"
             "（预算 %.3g 秒；本次输出不完整，需人工复核，或用 --time-budget 调大预算后重跑）\n",
             sec);
+}
+
+/* D11-P1-1 同类全扫：forensics 内全部子进程调用走剩余预算超时，
+ * 不再固定等引擎 60 秒。cap_ms>0 时再钳单次上限（如 sqlite 查询
+ * 即使预算充足也不该单查拖几十秒）；预算不限且无 cap 时走引擎
+ * 全局超时。已耗尽时不启动子进程，返回 rc=-1 的空结果。 */
+static EngResult fr_shell_argv_budget_cap(const char *argv[], long cap_ms)
+{
+    long rem = forensics_budget_remaining_ms();
+    if (rem == 0) {
+        EngResult r;
+        r.rc = -1;
+        r.out = xstrdup("");
+        r.err = xstrdup("forensics: time budget exhausted");
+        return r;
+    }
+    long tmo = rem;
+    if (cap_ms > 0 && (tmo < 0 || cap_ms < tmo)) tmo = cap_ms;
+    return eng_shell_argv_timeout_ms(argv, tmo);
 }
 
 /* ---- 通用目录 walk（不跟随符号链接目录；跳过伪文件系统） ---- */
@@ -661,6 +825,27 @@ static int fr_walk_partial_note(FILE *out, const char *label)
  * 当前目录的 readdir 循环、父目录继续遍历：同一目录内剩余条目被截断，
  * 其他目录却继续被扫描（白白读文件、files_scanned 虚增），上下不一致
  *（审查 P1）。现把停止信号逐层向上传播，整棵 walk 一次停干净。 */
+int fr_walk_cmp_depth = 0;
+static int fr_walk_root_priority(const char *name)
+{
+    static const char *const prio[] = {
+        "home", "root", "etc", "tmp", "var", "opt", "srv", "Users",
+        "ProgramData", "usr", "lib", "lib64", "bin", "sbin", NULL
+    };
+    for (int i = 0; prio[i]; i++)
+        if (strcmp(name, prio[i]) == 0) return i;
+    return 50;
+}
+int fr_walk_name_cmp(const void *a, const void *b)
+{
+    const char *x = *(char *const *)a, *y = *(char *const *)b;
+    if (fr_walk_cmp_depth == 0) {
+        int px = fr_walk_root_priority(x), py = fr_walk_root_priority(y);
+        if (px != py) return px - py;
+    }
+    return strcmp(x, y);
+}
+
 static int fr_walk_rec(const char *dir, int depth, fr_walk_cb cb, void *ctx,
                        int *count)
 {
@@ -669,21 +854,44 @@ static int fr_walk_rec(const char *dir, int depth, fr_walk_cb cb, void *ctx,
     if (forensics_budget_expired()) return 1;
     DIR *d = opendir(dir);
     if (!d) { fr_walk_unreadable_dirs++; return 0; }
+    /* D11-P2-16：目录项先收集排序再遍历——readdir 顺序决定
+     * 20000 上限子集时 /usr 大树可填满配额、/home 埋点不在子集。
+     * 根层按取证价值排序（home/root/etc/tmp/var/opt/srv 优先于
+     * usr/lib 等系统大树），其余层按名排序保证确定性。单目录
+     * 条目收集上限 65536，超出计不可读（部分结果明示）。 */
+    char **names = NULL;
+    size_t nnames = 0, capnames = 0;
     struct dirent *de;
-    int stopped = 0;
     while ((de = readdir(d)) != NULL) {
-        if (*count >= FR_MAX_FILES) { fr_walk_file_limited = 1; break; }
-        /* P2-5：每 64 个目录项检查一次全局时间预算，超时即干净停止
-         *（返回 1，停止信号逐层上传，与回调请求停止同一口径）。 */
-        if ((*count & (FR_BUDGET_CHECK_EVERY - 1)) == 0 &&
-            forensics_budget_expired()) { stopped = 1; break; }
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
             continue;
+        if (nnames >= 65536) { fr_walk_unreadable_dirs++; break; }
+        if (nnames == capnames) {
+            capnames = capnames ? capnames * 2 : 64;
+            names = xrealloc(names, capnames * sizeof(char *));
+        }
+        names[nnames++] = xstrdup(de->d_name);
+    }
+    closedir(d);
+    {
+        extern int fr_walk_name_cmp(const void *, const void *);
+        /* 深度经全局传递给比较器（单线程 walk）。 */
+        extern int fr_walk_cmp_depth;
+        fr_walk_cmp_depth = depth;
+        if (nnames > 1) qsort(names, nnames, sizeof(char *), fr_walk_name_cmp);
+    }
+    int stopped = 0;
+    for (size_t ni = 0; ni < nnames; ni++) {
+        const char *dname = names[ni];
+        if (*count >= FR_MAX_FILES) { fr_walk_file_limited = 1; break; }
+        /* D11-P2-4：预算检查下沉到每目录项（单调时钟读取便宜），
+         * 不再每 64 项才查——search 大文件场景超支 60 倍即源于此。 */
+        if (forensics_budget_expired()) { stopped = 1; break; }
         /* dir 已以 '/' 结尾时（如根 "/"）不再补斜杠，避免 "//home" 式路径。 */
         size_t dlen = strlen(dir);
         char *child = (dlen > 0 && dir[dlen - 1] == '/')
-                          ? str_fmt("%s%s", dir, de->d_name)
-                          : str_fmt("%s/%s", dir, de->d_name);
+                          ? str_fmt("%s%s", dir, dname)
+                          : str_fmt("%s/%s", dir, dname);
         struct stat st;
         if (lstat(child, &st) != 0) { free(child); continue; }
         (*count)++;
@@ -692,7 +900,7 @@ static int fr_walk_rec(const char *dir, int depth, fr_walk_cb cb, void *ctx,
         if (S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
             /* 根下第一层跳过伪文件系统（只对绝对根路径的直接子目录生效，
              * 假根沙箱里同名目录同样跳过——沙箱不应含 proc/sys 夹具）。 */
-            if (!(depth == 0 && fr_skip_dirname(de->d_name))) {
+            if (!(depth == 0 && fr_skip_dirname(dname))) {
                 if (fr_walk_rec(child, depth + 1, cb, ctx, count)) {
                     free(child);
                     stopped = 1;
@@ -702,7 +910,8 @@ static int fr_walk_rec(const char *dir, int depth, fr_walk_cb cb, void *ctx,
         }
         free(child);
     }
-    closedir(d);
+    for (size_t ni = 0; ni < nnames; ni++) free(names[ni]);
+    free(names);
     return stopped;
 }
 
@@ -740,15 +949,44 @@ static void fr_walk_roots(char **roots, int nroots, fr_walk_cb cb, void *ctx)
     free(mapped);
 }
 
-/* 路径是否含隐藏成分（"." 开头的路径段，不含 "." / ".." 本身）。 */
+/* D11-P1-3：隐藏判定收窄。旧口径任一路径段以 '.' 开头即隐藏，
+ * ~/.config/~/.cache/~/.mozilla 下成千上万普通文件全算隐藏，
+ * 填满 find-media 上限埋掉真媒体、guesser 还给 Chrome History
+ * 加 hidden 分。现口径：basename 隐藏（.evil/.hidden.jpg）或
+ * 紧邻父目录隐藏且非常规配置目录（.hidden/secret.txt）才算；
+ * 常规配置目录（.config/.cache/.local/.mozilla/.gnome/.kde/
+ * .vscode/.pki/.ssh 等）内的普通文件不算隐藏——它们仍可凭
+ * 媒体扩展名/magic 入选，只是不占隐藏名额、不拿 hidden 加分。 */
+static int fr_is_conventional_hidden_dir(const char *seg, size_t len)
+{
+    static const char *const dirs[] = {
+        ".config", ".cache", ".local", ".mozilla", ".gnome", ".kde",
+        ".vscode", ".pki", ".ssh", ".gnupg", ".thunderbird", ".java",
+        ".var", ".snap", ".dbus", ".fontconfig", ".icons", ".themes",
+        NULL
+    };
+    for (int i = 0; dirs[i]; i++)
+        if (strlen(dirs[i]) == len && strncmp(seg, dirs[i], len) == 0)
+            return 1;
+    return 0;
+}
 static int fr_is_hidden_path(const char *path)
 {
-    const char *p = path;
-    while (*p) {
-        if (*p == '/' && p[1] == '.' && p[2] != '\0' && p[2] != '/')
-            return 1;
-        p++;
-    }
+    if (!path || !*path) return 0;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (base[0] == '.' && base[1] != '\0' &&
+        !(base[1] == '.' && base[2] == '\0'))
+        return 1; /* basename 隐藏 */
+    if (base == path) return 0;
+    /* 紧邻父目录段 */
+    const char *pend = base - 1; /* 指向 '/' */
+    const char *pstart = pend;
+    while (pstart > path && pstart[-1] != '/') pstart--;
+    size_t plen = (size_t)(pend - pstart);
+    if (plen > 1 && pstart[0] == '.' &&
+        !fr_is_conventional_hidden_dir(pstart, plen))
+        return 1;
     return 0;
 }
 
@@ -759,8 +997,8 @@ static int fr_b64_val(int c)
     if (c >= 'A' && c <= 'Z') return c - 'A';
     if (c >= 'a' && c <= 'z') return c - 'a' + 26;
     if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
+    if (c == '+' || c == '-') return 62; /* D11-P2-9：URL-safe 字母表 */
+    if (c == '/' || c == '_') return 63;
     return -1;
 }
 
@@ -857,8 +1095,9 @@ char *forensics_url_decode(const char *s)
         if (out[i] == '+') { out[o++] = ' '; i++; }
         else if (out[i] == '%' && fr_hex_val((unsigned char)out[i + 1]) >= 0 &&
                  fr_hex_val((unsigned char)out[i + 2]) >= 0) {
-            out[o++] = (char)((fr_hex_val((unsigned char)out[i + 1]) << 4) |
-                              fr_hex_val((unsigned char)out[i + 2]));
+            int v = (fr_hex_val((unsigned char)out[i + 1]) << 4) |
+                    fr_hex_val((unsigned char)out[i + 2]);
+            out[o++] = v == 0 ? '\n' : (char)v; /* D11-P2-9：%00 不截断 */
             i += 3;
         } else {
             out[o++] = out[i++];
@@ -876,28 +1115,62 @@ char *forensics_html_decode(const char *s)
     for (size_t i = 0; s[i]; ) {
         if (s[i] == '&') {
             const char *semi = strchr(s + i, ';');
-            if (semi && (size_t)(semi - (s + i)) <= 10) {
+            if (semi && (size_t)(semi - (s + i)) <= 12) {
                 size_t elen = (size_t)(semi - (s + i)) - 1;
                 char ent[12];
                 if (elen < sizeof(ent)) {
                     memcpy(ent, s + i + 1, elen);
                     ent[elen] = '\0';
                     const char *rep = NULL;
-                    char numbuf[8] = "";
+                    char numbuf[8] = ""; /* UTF-8 最多 4 字节 + NUL */
                     if (strcmp(ent, "amp") == 0) rep = "&";
                     else if (strcmp(ent, "lt") == 0) rep = "<";
                     else if (strcmp(ent, "gt") == 0) rep = ">";
                     else if (strcmp(ent, "quot") == 0) rep = "\"";
                     else if (strcmp(ent, "apos") == 0) rep = "'";
                     else if (ent[0] == '#') {
+                        /* D11-P2-9：数字实体严格校验（全数字/全 hex，
+                         * &#12a; 不再被 strtol 部分解析接受）且认
+                         * >127 码点（中文实体 &#20320; 编 UTF-8）。 */
                         long v = -1;
-                        if (ent[1] == 'x' || ent[1] == 'X')
-                            v = strtol(ent + 2, NULL, 16);
-                        else
-                            v = strtol(ent + 1, NULL, 10);
-                        if (v >= 0 && v < 128 && v != 0) {
-                            numbuf[0] = (char)v;
-                            numbuf[1] = '\0';
+                        int ok = 0;
+                        if ((ent[1] == 'x' || ent[1] == 'X') && ent[2]) {
+                            ok = 1;
+                            v = 0;
+                            for (const char *q = ent + 2; *q; q++) {
+                                int hv = fr_hex_val((unsigned char)*q);
+                                if (hv < 0) { ok = 0; break; }
+                                v = v * 16 + hv;
+                                if (v > 0x10FFFF) { ok = 0; break; }
+                            }
+                        } else if (ent[1]) {
+                            ok = 1;
+                            v = 0;
+                            for (const char *q = ent + 1; *q; q++) {
+                                if (*q < '0' || *q > '9') { ok = 0; break; }
+                                v = v * 10 + (*q - '0');
+                                if (v > 0x10FFFF) { ok = 0; break; }
+                            }
+                        }
+                        if (ok && v > 0 && !(v >= 0xD800 && v <= 0xDFFF)) {
+                            if (v < 0x80) {
+                                numbuf[0] = (char)v; numbuf[1] = '\0';
+                            } else if (v < 0x800) {
+                                numbuf[0] = (char)(0xC0 | (v >> 6));
+                                numbuf[1] = (char)(0x80 | (v & 0x3F));
+                                numbuf[2] = '\0';
+                            } else if (v < 0x10000) {
+                                numbuf[0] = (char)(0xE0 | (v >> 12));
+                                numbuf[1] = (char)(0x80 | ((v >> 6) & 0x3F));
+                                numbuf[2] = (char)(0x80 | (v & 0x3F));
+                                numbuf[3] = '\0';
+                            } else {
+                                numbuf[0] = (char)(0xF0 | (v >> 18));
+                                numbuf[1] = (char)(0x80 | ((v >> 12) & 0x3F));
+                                numbuf[2] = (char)(0x80 | ((v >> 6) & 0x3F));
+                                numbuf[3] = (char)(0x80 | (v & 0x3F));
+                                numbuf[4] = '\0';
+                            }
                             rep = numbuf;
                         }
                     }
@@ -932,9 +1205,24 @@ static double fr_readability(const char *s, size_t len)
 {
     if (len == 0) return 0.0;
     size_t printable = 0;
-    for (size_t i = 0; i < len; i++) {
+    size_t utf8_chars = 0;
+    for (size_t i = 0; i < len;) {
         unsigned char c = (unsigned char)s[i];
-        if ((c >= 0x20 && c < 0x7f) || c == '\n' || c == '\t') printable++;
+        if ((c >= 0x20 && c < 0x7f) || c == '\n' || c == '\t') {
+            printable++;
+            i++;
+        } else if (c >= 0x80) {
+            /* D11-P2-9：合法 UTF-8 多字节（中文明文）算可打印，
+             * 按字符计入分子、分母仍为字节数时比例会低估，
+             * 故 printable 按字节加权。 */
+            size_t ul = utf8_valid_seq_len((const unsigned char *)s + i,
+                                           len - i);
+            if (ul > 0) {
+                printable += ul;
+                utf8_chars++;
+                i += ul;
+            } else i++;
+        } else i++;
     }
     double p = (double)printable / (double)len;
     if (p < 0.9) return p * 0.5; /* 含大量不可打印字节：直接低分 */
@@ -970,12 +1258,16 @@ static double fr_readability(const char *s, size_t len)
         "patriot","ctf","dawn","congratulations","correct","welcome","please",
         "enter","key","code","access","granted","denied","server","network",
         "security","computer","data","information","message","hidden","found",
+        "yes","no","true","false","pass","answer","done","open","close",
         NULL
     };
     /* 词元化（字母序列，小写）+ 字母频率统计 */
     /* 英文字母频率的自然对数（预计算，避免引入 -lm 依赖） */
     static const double logfreq[26] = {-2.5047,-4.2064,-3.5827,-3.1583,-2.0636,-3.8032,-3.9021,-2.7985,-2.6636,-6.5023,-4.8665,-3.2114,-3.7255,-2.6956,-2.5889,-3.9477,-6.9078,-2.8151,-2.7599,-2.4013,-3.5899,-4.6254,-3.7465,-6.5023,-3.9271,-7.2644};
     int hits = 0, letters = 0, spaces = 0;
+    int hit_words[512]; /* D11-P2-9：词典命中按不同词计数，
+                           "the the the the" 不再满分 */
+    int n_hit_words = 0;
     double loglik = 0.0;
     size_t i = 0;
     while (i < len) {
@@ -991,8 +1283,17 @@ static double fr_readability(const char *s, size_t len)
             i++;
         }
         tok[tl] = '\0';
-        for (int w = 0; words[w]; w++)
-            if (strcmp(tok, words[w]) == 0) { hits++; break; }
+        for (int w = 0; words[w]; w++) {
+            if (strcmp(tok, words[w]) != 0) continue;
+            int seen = 0;
+            for (int k = 0; k < n_hit_words; k++)
+                if (hit_words[k] == w) seen = 1;
+            if (!seen && n_hit_words < 512) {
+                hit_words[n_hit_words++] = w;
+                hits++;
+            }
+            break;
+        }
     }
     double d = hits >= 2 ? 1.0 : (double)hits / 2.0;
     double f = 0.0;
@@ -1007,7 +1308,17 @@ static double fr_readability(const char *s, size_t len)
     /* 标点占比过高（如 !!!not-encoded!!! 反转出的 !!!dedocne-ton!!!）
      * 不是英文短语形态：按字母+空格占比折减，防单个词元命中误报。 */
     double alpha_ratio = len ? (double)(letters + spaces) / (double)len : 0.0;
-    return (0.35 * p + 0.35 * d + 0.30 * f) * alpha_ratio;
+    double score = (0.35 * p + 0.35 * d + 0.30 * f) * alpha_ratio;
+    /* D11-P2-9/建议13：中文等 UTF-8 明文——可打印比例高且多字节
+     * 字符成串时给可读分（随机二进制凑出合法 UTF-8 串概率极低）；
+     * 短答案白名单：单个词典词（如 yes）也算可读候选。 */
+    if (p >= 0.9 && utf8_chars >= 2 && score < 0.70) score = 0.70;
+    /* 多词但词典不同词 <=1（重复词灌水）封顶。 */
+    if (spaces >= 2 && hits <= 1 && score > 0.60) score = 0.60;
+    if (hits >= 1 && letters > 0 && spaces == 0 && len <= 16 &&
+        alpha_ratio > 0.9 && score < 0.65)
+        score = 0.65;
+    return score;
 }
 
 struct fr_state {
@@ -1031,14 +1342,99 @@ static int fr_cmp_state(const void *a, const void *b)
 }
 
 /* 对 s 应用一种变换；name 为变换名。不可用返回 NULL。 */
+/* D11-P2-9：解码结果内嵌 NUL 不得截断后续明文——按长度把 NUL
+ * 换成换行（与 fr_read_text 同口径）再进可读性/链搜索。 */
+static char *fr_decode_len_fix(char *r, size_t len)
+{
+    if (!r) return NULL;
+    for (size_t i = 0; i < len; i++)
+        if (r[i] == '\0') r[i] = '\n';
+    return r;
+}
+
+/* 建议13：base32（RFC4648，大小写不敏感，padding 可缺）。 */
+static char *fr_base32_decode(const char *s, size_t *out_len)
+{
+    size_t n = 0;
+    for (const char *p = s; *p; p++)
+        if (!isspace((unsigned char)*p) && *p != '=') n++;
+    if (n < 2) return NULL;
+    unsigned char *out = xmalloc(n * 5 / 8 + 2);
+    size_t o = 0;
+    unsigned acc = 0;
+    int nbits = 0;
+    for (const char *p = s; *p; p++) {
+        if (isspace((unsigned char)*p) || *p == '=') continue;
+        int v;
+        char c = *p;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a';
+        else if (c >= '2' && c <= '7') v = c - '2' + 26;
+        else { free(out); return NULL; }
+        acc = (acc << 5) | (unsigned)v;
+        nbits += 5;
+        if (nbits >= 8) {
+            nbits -= 8;
+            out[o++] = (unsigned char)(acc >> nbits);
+        }
+    }
+    out[o] = '\0';
+    if (out_len) *out_len = o;
+    return (char *)out;
+}
+
+/* 建议13：quoted-printable（=XX 与软换行 =\n）。 */
+static char *fr_qp_decode(const char *s)
+{
+    if (!strchr(s, '=')) return NULL;
+    struct sbuf sb;
+    sb_init(&sb);
+    int any = 0;
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] == '=' && s[i + 1] == '\n') { i++; any = 1; continue; }
+        if (s[i] == '=' && s[i + 1] == '\r' && s[i + 2] == '\n') {
+            i += 2; any = 1; continue;
+        }
+        if (s[i] == '=' && fr_hex_val((unsigned char)s[i + 1]) >= 0 &&
+            fr_hex_val((unsigned char)s[i + 2]) >= 0) {
+            int v = (fr_hex_val((unsigned char)s[i + 1]) << 4) |
+                    fr_hex_val((unsigned char)s[i + 2]);
+            char ch = v == 0 ? '\n' : (char)v;
+            sb_addn(&sb, &ch, 1);
+            i += 2;
+            any = 1;
+            continue;
+        }
+        sb_addn(&sb, s + i, 1);
+    }
+    if (!any) { sb_free(&sb); return NULL; }
+    if (!sb.buf) sb.buf = xstrdup("");
+    return sb.buf;
+}
+
 static char *fr_apply(const char *name, const char *s)
 {
     if (strcmp(name, "rot13") == 0) return forensics_rot13(s);
-    if (strcmp(name, "base64") == 0) return forensics_b64_decode(s, NULL);
-    if (strcmp(name, "hex") == 0) return forensics_hex_decode(s, NULL);
+    if (strcmp(name, "base64") == 0) {
+        size_t len = 0;
+        return fr_decode_len_fix(forensics_b64_decode(s, &len), len);
+    }
+    if (strcmp(name, "base32") == 0) {
+        size_t len = 0;
+        return fr_decode_len_fix(fr_base32_decode(s, &len), len);
+    }
+    if (strcmp(name, "qp") == 0) return fr_qp_decode(s);
+    if (strcmp(name, "hex") == 0) {
+        size_t len = 0;
+        return fr_decode_len_fix(forensics_hex_decode(s, &len), len);
+    }
     if (strcmp(name, "url") == 0) {
         if (!strchr(s, '%') && !strchr(s, '+')) return NULL;
-        return forensics_url_decode(s);
+        char *r = forensics_url_decode(s);
+        /* %00 解出的 NUL 在 C 串里截断后续明文：换成换行。
+         * url_decode 输出长度 <= 输入，逐字节扫到输入长为止
+         * 不安全（输出已 NUL 终止），故在解码器内处理见下。 */
+        return r;
     }
     if (strcmp(name, "html") == 0) {
         if (!strchr(s, '&')) return NULL;
@@ -1067,7 +1463,7 @@ int forensics_decode_best(const char *input, char **plain_out, char **chain_out,
     if (!input) return -1;
     if (strlen(input) > FR_DECODE_MAX_INPUT) return -1;
 
-    static const char *kinds[] = { "base64", "rot13", "hex", "url", "html", "reverse", NULL };
+    static const char *kinds[] = { "base64", "base32", "rot13", "hex", "url", "html", "qp", "reverse", NULL };
     struct fr_state *states = NULL;
     int n = 0, cap = 0;
     int *depths = NULL;
@@ -1150,7 +1546,11 @@ int forensics_decode_best(const char *input, char **plain_out, char **chain_out,
 
 struct fr_bucket {
     long idx;
-    int n_mtime;
+    int n_primary;
+    int n_both;
+    int n_divergent;     /* ctime 路：mtime 在窗外数 */
+    int n_gap30;         /* ctime 路：ctime-mtime >30 天数 */
+    time_t mtime_min, mtime_max; /* ctime 路：窗内文件 mtime 跨度 */
     double score;
 };
 
@@ -1170,83 +1570,205 @@ static int fr_cmp_window_score(const void *a, const void *b)
     return 0;
 }
 
-int forensics_cluster_find(const struct forensics_time_point *pts, int n,
-                           long window_sec, int min_files,
-                           struct forensics_cluster_window *out, int cap)
+/* C-P2-3（deep10）：cluster 降复杂度。旧实现建桶 O(n·桶数)、
+ * 每候选桶重排 others O(桶² log 桶)、nf 每候选扫全部点
+ * O(候选·n)，且不查时间预算。现：点按桶下标排序单遍建桶、
+ * scores 排序一次后下中位数 O(1) 秩调整、nf 用桶计数 +
+ * ctime 排序二分计数减重叠；各循环定期查预算。语义不变：
+ * 下中位数、ctime 同窗加权、nf=mtime 或 ctime 落窗去重计数。 */
+struct fr_bucket_pt { long idx; int i; };
+static int fr_cmp_bucket_pt(const void *a, const void *b)
+{
+    const struct fr_bucket_pt *x = a, *y = b;
+    if (x->idx != y->idx) return x->idx < y->idx ? -1 : 1;
+    return x->i < y->i ? -1 : x->i > y->i;
+}
+static int fr_cmp_time_t(const void *a, const void *b)
+{
+    time_t x = *(const time_t *)a, y = *(const time_t *)b;
+    return x < y ? -1 : x > y;
+}
+/* 排序数组中 [ws,we) 计数（二分）。 */
+static int fr_sorted_time_count(const time_t *v, int n, time_t ws, time_t we)
+{
+    int lo = 0, hi = n;
+    while (lo < hi) { int mid = lo + (hi - lo) / 2;
+        if (v[mid] < ws) lo = mid + 1; else hi = mid; }
+    int first = lo;
+    lo = first; hi = n;
+    while (lo < hi) { int mid = lo + (hi - lo) / 2;
+        if (v[mid] < we) lo = mid + 1; else hi = mid; }
+    return lo - first;
+}
+
+/* D11-P2-5：双偏移分桶。固定 epoch 对齐分桶时跨界峰（4+4 跨
+ * 小时界、窗宽 3600、min 5）两边都不成峰。phase=window/2 再
+ * 分一遍，合并后按分排序、重叠过半的窗只留高分者。 */
+static int fr_cluster_find_phase(const struct forensics_time_point *pts, int n,
+                                 long window_sec, int min_files, long phase,
+                                 int by_ctime,
+                                 struct forensics_cluster_window *out, int cap)
 {
     if (!pts || n <= 0 || !out || cap <= 0) return 0;
     if (window_sec <= 0) window_sec = FORENSICS_CLUSTER_WINDOW_SEC;
     if (min_files <= 0) min_files = FORENSICS_CLUSTER_MIN_FILES;
 
-    /* 以 mtime 分桶（mtime 是可设时间戳的判别信号，夹具与生产均可用）；
-     * ctime 只在与 mtime 落在同一窗时加权佐证（ctime 难伪造，权重高于
-     * mtime；ctime 退化为同一时刻时不单独成峰、不抬高中位数）。 */
-    struct fr_bucket *buckets = NULL;
-    int nb = 0, bcap = 0;
+    /* D-P1-5：双路分桶。mtime 路抓正常埋点峰；ctime 路抓 timestomp
+     *（mtime 摊开/改旧、ctime 集中）——最难伪造的信号可独立成峰。 */
+    struct fr_bucket_pt *order = xmalloc((size_t)n * sizeof(*order));
+    time_t *others = xmalloc((size_t)n * sizeof(time_t));
+    int no = 0;
     for (int i = 0; i < n; i++) {
-        if (pts[i].mtime <= 0) continue;
-        long idx = (long)(pts[i].mtime / window_sec);
-        int found = -1;
-        for (int b = 0; b < nb; b++)
-            if (buckets[b].idx == idx) { found = b; break; }
-        if (found < 0) {
-            if (nb == bcap) {
-                bcap = bcap ? bcap * 2 : 16;
-                buckets = xrealloc(buckets, (size_t)bcap * sizeof(*buckets));
-            }
-            found = nb++;
-            buckets[found].idx = idx;
-            buckets[found].n_mtime = 0;
-            buckets[found].score = 0.0;
-        }
-        buckets[found].score += FORENSICS_CLUSTER_MTIME_WEIGHT;
-        buckets[found].n_mtime++;
-        if (pts[i].ctime >= idx * window_sec &&
-            pts[i].ctime < (idx + 1) * window_sec)
-            buckets[found].score += FORENSICS_CLUSTER_CTIME_WEIGHT;
+        time_t primary = by_ctime ? pts[i].ctime : pts[i].mtime;
+        others[i] = by_ctime ? pts[i].mtime : pts[i].ctime;
+        if (primary <= 0) continue;
+        order[no].idx = (long)((primary + phase) / window_sec);
+        order[no].i = i;
+        no++;
     }
-    if (nb == 0) { free(buckets); return 0; }
+    if (no == 0) { free(order); free(others); return 0; }
+    qsort(order, (size_t)no, sizeof(*order), fr_cmp_bucket_pt);
+    qsort(others, (size_t)n, sizeof(time_t), fr_cmp_time_t);
+
+    struct fr_bucket *buckets = xmalloc((size_t)no * sizeof(*buckets));
+    int nb = 0;
+    for (int k = 0; k < no; k++) {
+        if ((k & 4095) == 0 && k > 0 && forensics_budget_expired()) break;
+        long idx = order[k].idx;
+        if (nb == 0 || buckets[nb - 1].idx != idx) {
+            memset(&buckets[nb], 0, sizeof(buckets[nb]));
+            buckets[nb].idx = idx;
+            buckets[nb].mtime_min = 0;
+            buckets[nb].mtime_max = 0;
+            nb++;
+        }
+        struct fr_bucket *b = &buckets[nb - 1];
+        time_t ws = (time_t)(idx * window_sec - phase);
+        time_t we = ws + (time_t)window_sec;
+        time_t mt = pts[order[k].i].mtime;
+        time_t ct = pts[order[k].i].ctime;
+        time_t other = by_ctime ? mt : ct;
+        b->n_primary++;
+        b->score += by_ctime ? FORENSICS_CLUSTER_CTIME_WEIGHT
+                             : FORENSICS_CLUSTER_MTIME_WEIGHT;
+        if (other >= ws && other < we) {
+            b->score += by_ctime ? FORENSICS_CLUSTER_MTIME_WEIGHT
+                                 : FORENSICS_CLUSTER_CTIME_WEIGHT;
+            b->n_both++;
+        } else if (by_ctime) {
+            b->n_divergent++;
+            if (ct > 0 && mt > 0 && ct - mt > 30L * 86400) b->n_gap30++;
+        }
+        if (by_ctime && mt > 0) {
+            if (!b->mtime_min || mt < b->mtime_min) b->mtime_min = mt;
+            if (mt > b->mtime_max) b->mtime_max = mt;
+        }
+    }
+    free(order);
+    if (nb == 0) { free(buckets); free(others); return 0; }
+
+    double *sorted = xmalloc((size_t)nb * sizeof(double));
+    for (int b = 0; b < nb; b++) sorted[b] = buckets[b].score;
+    qsort(sorted, (size_t)nb, sizeof(double), fr_cmp_double);
 
     struct forensics_cluster_window *cands =
         xmalloc((size_t)nb * sizeof(*cands));
     int nc = 0;
     for (int b = 0; b < nb; b++) {
-        if (buckets[b].n_mtime < min_files) continue;
-        /* 其余 mtime 桶加权分的下中位数（无其余桶时为 0）。下中位数使
-         * “两个相当的峰 + 少量背景桶”仍能各自成峰（见自测锁定）。 */
-        double *others = NULL;
-        int no = 0;
-        if (nb > 1) {
-            others = xmalloc((size_t)(nb - 1) * sizeof(double));
-            for (int k = 0; k < nb; k++)
-                if (k != b) others[no++] = buckets[k].score;
-            qsort(others, (size_t)no, sizeof(double), fr_cmp_double);
+        if ((b & 1023) == 0 && b > 0 && forensics_budget_expired()) break;
+        if (buckets[b].n_primary < min_files) continue;
+        if (by_ctime) {
+            /* timestomp 形态门：足够多文件 mtime 在窗外，且 mtime
+             * 摊开（跨度 >7 天）或统一改旧（gap>30 天）。mtime 亦
+             * 集中的普通批量拷贝不靠 ctime 单独成峰。 */
+            if (buckets[b].n_divergent < min_files) continue;
+            /* 批量拷贝/安装退化：过半文件 ctime 同窗不是埋点子集
+             *（夹具/检出/整盘拷贝形态），不单独成峰。 */
+            if (n > 2 * min_files && buckets[b].n_primary * 2 > n)
+                continue;
+            long span = (long)(buckets[b].mtime_max - buckets[b].mtime_min);
+            if (buckets[b].n_gap30 < min_files && span <= 7L * 86400)
+                continue;
         }
-        double median = no > 0 ? others[(no - 1) / 2] : 0.0;
-        free(others);
-        if (buckets[b].score < 2.0 * median) continue;
-        /* 窗内去重文件数：ctime 或 mtime 落窗即计 1 次。 */
-        time_t ws = (time_t)(buckets[b].idx * window_sec);
+        double median = 0.0;
+        if (nb > 1) {
+            int lo = 0, hi = nb;
+            while (lo < hi) { int mid = lo + (hi - lo) / 2;
+                if (sorted[mid] < buckets[b].score) lo = mid + 1;
+                else hi = mid; }
+            int rank = (nb - 2) / 2;
+            median = sorted[rank < lo ? rank : rank + 1];
+        }
+        /* 洪水退化门：大量等高 decoy 桶抬高 median 时，足够大的
+         * 峰（>=2×min_files）仍成峰。 */
+        if (buckets[b].score < 2.0 * median &&
+            buckets[b].n_primary < 2 * min_files)
+            continue;
+        time_t ws = (time_t)(buckets[b].idx * window_sec - phase);
         time_t we = ws + (time_t)window_sec;
-        int nf = 0;
-        for (int i = 0; i < n; i++)
-            if ((pts[i].ctime >= ws && pts[i].ctime < we) ||
-                (pts[i].mtime >= ws && pts[i].mtime < we))
-                nf++;
+        int n_other = fr_sorted_time_count(others, n, ws, we);
+        int nf = buckets[b].n_primary + n_other - buckets[b].n_both;
+        memset(&cands[nc], 0, sizeof(cands[nc]));
         cands[nc].start = ws;
         cands[nc].end = we;
         cands[nc].n_files = nf;
-        cands[nc].n_mtime = buckets[b].n_mtime;
+        cands[nc].n_mtime = by_ctime ? n_other : buckets[b].n_primary;
+        cands[nc].n_ctime = by_ctime ? buckets[b].n_primary : n_other;
+        cands[nc].ctime_peak = by_ctime;
         cands[nc].score = buckets[b].score;
         cands[nc].excluded = 0;
         cands[nc].reason[0] = '\0';
         nc++;
     }
+    free(sorted);
     free(buckets);
+    free(others);
     if (nc > 0) qsort(cands, (size_t)nc, sizeof(*cands), fr_cmp_window_score);
     int ret = nc < cap ? nc : cap;
     for (int i = 0; i < ret; i++) out[i] = cands[i];
     free(cands);
+    return ret;
+}
+
+int forensics_cluster_find(const struct forensics_time_point *pts, int n,
+                           long window_sec, int min_files,
+                           struct forensics_cluster_window *out, int cap)
+{
+    if (!pts || n <= 0 || !out || cap <= 0) return 0;
+    long win = window_sec > 0 ? window_sec : FORENSICS_CLUSTER_WINDOW_SEC;
+    int cap2 = cap * 2 + 4;
+    int capall = cap2 * 4;
+    struct forensics_cluster_window *all =
+        xmalloc((size_t)capall * sizeof(*all));
+    /* 四路：mtime phase0/1 + ctime phase0/1（D-P1-5）。合并时
+     * 先到者优先，重叠过半的后到窗仅在分数严格更高时替换。 */
+    int na = 0;
+    na += fr_cluster_find_phase(pts, n, window_sec, min_files, 0, 0,
+                                all + na, cap2);
+    int first_alt = na;
+    na += fr_cluster_find_phase(pts, n, window_sec, min_files, win / 2, 0,
+                                all + na, cap2);
+    na += fr_cluster_find_phase(pts, n, window_sec, min_files, 0, 1,
+                                all + na, cap2);
+    na += fr_cluster_find_phase(pts, n, window_sec, min_files, win / 2, 1,
+                                all + na, cap2);
+    int ret = 0;
+    for (int i = 0; i < na; i++) {
+        int overlap = 0;
+        for (int j = 0; j < ret; j++) {
+            time_t os = all[i].start > out[j].start ? all[i].start : out[j].start;
+            time_t oe = all[i].end < out[j].end ? all[i].end : out[j].end;
+            if (oe > os && oe - os >= win / 2) {
+                overlap = 1;
+                if (i >= first_alt && all[i].score > out[j].score)
+                    out[j] = all[i];
+                break;
+            }
+        }
+        if (!overlap && ret < cap) out[ret++] = all[i];
+    }
+    if (ret > 1) qsort(out, (size_t)ret, sizeof(*out), fr_cmp_window_score);
+    free(all);
     return ret;
 }
 
@@ -1267,6 +1789,17 @@ int forensics_name_distance(const char *a, const char *b)
     size_t la = strlen(a), lb = strlen(b);
     if (la == 0) return (int)lb;
     if (lb == 0) return (int)la;
+    /* 建议14：输入钳长，防 O(la*lb) 与大分配被长 token 放大；
+     * 伪装名判定只关心小距离，长串直接给大距离。 */
+    if (la > 256 || lb > 256) {
+        size_t m = la < lb ? la : lb;
+        if (m > 256) m = 256;
+        int diff = (int)(la > lb ? la - lb : lb - la);
+        for (size_t i = 0; i < m; i++)
+            if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i]))
+                diff++;
+        return diff > 2 ? diff : 3;
+    }
     int *prev = xmalloc((lb + 1) * sizeof(int));
     int *cur = xmalloc((lb + 1) * sizeof(int));
     for (size_t j = 0; j <= lb; j++) prev[j] = (int)j;
@@ -1512,13 +2045,15 @@ static void fr_chain_basename(const char *path, char *buf, size_t n)
     buf[len] = '\0';
 }
 
-/* detail 中最长路径型 token 的 basename（须含 '.'，避免把 "curl"、
- * "sh" 这类普通词当成对象）；无则空串。 */
+/* detail 中最长路径型 token 的完整路径（basename 须含 '.'，避免
+ * 把 "curl"、"sh" 这类普通词当成对象）；无则空串。
+ * D11-P2-10：键用完整路径，同名不同目录不再误关联。 */
 static void fr_chain_detail_obj(const char *detail, char *buf, size_t n)
 {
     buf[0] = '\0';
     if (!detail || !*detail) return;
-    char best[256] = "";
+    char best[512] = "";
+    size_t best_base_len = 0;
     const char *p = detail;
     while (*p) {
         while (*p && (isspace((unsigned char)*p) || *p == '"' || *p == '\'' ||
@@ -1537,8 +2072,10 @@ static void fr_chain_detail_obj(const char *detail, char *buf, size_t n)
             if (strchr(tok, '/') || strchr(tok, '\\')) {
                 char base[256];
                 fr_chain_basename(tok, base, sizeof(base));
-                if (strlen(base) > strlen(best) && strchr(base, '.'))
-                    snprintf(best, sizeof(best), "%s", base);
+                if (strlen(base) > best_base_len && strchr(base, '.')) {
+                    best_base_len = strlen(base);
+                    snprintf(best, sizeof(best), "%s", tok);
+                }
             }
         }
     }
@@ -1575,6 +2112,28 @@ static int fr_chain_group_cmp(const void *a, const void *b)
     return strcmp(x->key, y->key);
 }
 
+/* D11-P2-10：仅有 basename（无目录）时，通用名不建对象键——
+ * 两处无关的 History/auth.log 不构成同一对象。 */
+static int fr_chain_generic_basename(const char *base)
+{
+    static const char *generic[] = {
+        "history", "places.sqlite", "cookies", "index.dat",
+        "ntuser.dat", ".bash_history", "auth.log", "syslog",
+        "secure", "messages", "wtmp", "btmp", "lastlog", "passwd",
+        "shadow", "group", "crontab", "authorized_keys",
+        "known_hosts", "config", "settings", "preferences",
+        "bookmarks", "manifest.json", "package.json", "index",
+        "main", "data", "cache", "default", "readme", "license",
+        NULL
+    };
+    char *low = fr_lower_dup(base);
+    int hit = 0;
+    for (int i = 0; generic[i]; i++)
+        if (strcmp(low, generic[i]) == 0) { hit = 1; break; }
+    free(low);
+    return hit;
+}
+
 int forensics_trace_chains(const struct forensic_entry *ents, int n, FILE *out)
 {
     if (!ents || n <= 0) {
@@ -1586,14 +2145,43 @@ int forensics_trace_chains(const struct forensic_entry *ents, int n, FILE *out)
     for (int i = 0; i < n; i++) {
         /* 每条目最多贡献两个键：对象键（path basename 或 detail 对象）
          * 与用户键。对象键优先 path，path 无 basename 时用 detail。 */
-        char pbase[256] = "", dobj[256] = "";
+        char pbase[256] = "", dobj[512] = "";
         fr_chain_basename(ents[i].path, pbase, sizeof(pbase));
         fr_chain_detail_obj(ents[i].detail, dobj, sizeof(dobj));
-        const char *obj = pbase[0] ? pbase : dobj;
+        /* 对象键：path 含目录用完整路径；否则 detail 完整路径；
+         * 只有 basename 时通用名不建键（D11-P2-10）。 */
+        const char *obj = NULL;
+        char objbuf[512] = "";
+        /* 风险扩展名 basename 仍作键（evil.exe 跨目录/跨节关联是
+         * 预期证据链）；其余用完整路径，通用名不建键。 */
+        const char *risky_ext[] = { ".exe", ".sh", ".ps1", ".bat",
+            ".dll", ".scr", ".msi", ".vbs", ".py", ".pl", ".hta", NULL };
+        int risky = 0;
+        size_t bl = strlen(pbase);
+        for (int q = 0; risky_ext[q]; q++) {
+            size_t el = strlen(risky_ext[q]);
+            if (bl > el && strcasecmp(pbase + bl - el, risky_ext[q]) == 0)
+                risky = 1;
+        }
+        if (risky && pbase[0]) {
+            snprintf(objbuf, sizeof(objbuf), "%s", pbase);
+            obj = objbuf;
+        } else if (ents[i].path && strchr(ents[i].path, '/') && pbase[0]) {
+            snprintf(objbuf, sizeof(objbuf), "%s", ents[i].path);
+            obj = objbuf;
+        } else if (dobj[0]) {
+            snprintf(objbuf, sizeof(objbuf), "%s", dobj);
+            obj = objbuf;
+        } else if (pbase[0] && !fr_chain_generic_basename(pbase)) {
+            snprintf(objbuf, sizeof(objbuf), "%s", pbase);
+            obj = objbuf;
+        }
         char *keys[2] = { NULL, NULL };
         int nkeys = 0;
         if (obj && *obj) {
             char *low = fr_lower_dup(obj);
+            for (char *q = low; *q; q++)
+                if (*q == '\\') *q = '/';
             keys[nkeys++] = str_fmt("P:%s", low);
             free(low);
         }
@@ -1616,8 +2204,14 @@ int forensics_trace_chains(const struct forensic_entry *ents, int n, FILE *out)
                 groups[found].key = keys[k];
                 keys[k] = NULL;
                 groups[found].is_user = (groups[found].key[0] == 'U');
-                groups[found].object = xstrdup(
-                    groups[found].is_user ? ents[i].user : obj);
+                /* 显示对象用 basename（键仍为完整路径）。 */
+                if (groups[found].is_user) {
+                    groups[found].object = xstrdup(ents[i].user);
+                } else {
+                    char obase[256] = "";
+                    fr_chain_basename(obj, obase, sizeof(obase));
+                    groups[found].object = xstrdup(obase[0] ? obase : obj);
+                }
                 groups[found].tmin = (time_t)-1;
                 groups[found].tmax = (time_t)-1;
             }
@@ -1631,7 +2225,9 @@ int forensics_trace_chains(const struct forensic_entry *ents, int n, FILE *out)
         }
         for (int k = 0; k < nkeys; k++) free(keys[k]);
     }
-    /* 定性：section 去重计数、时间窗、共同用户、规则。 */
+    /* 定性：section 去重计数、时间窗、共同用户、规则。
+     * D11-P2-10：贪心分配后按剩余成员重算（见下方 fr_chain_requalify
+     * 内联逻辑），元数据不再过期。 */
     for (int g = 0; g < ng; g++) {
         struct fr_chain_group *gr = &groups[g];
         char *seen_sections[16];
@@ -1691,7 +2287,62 @@ int forensics_trace_chains(const struct forensic_entry *ents, int n, FILE *out)
     for (int g = 0; g < ng; g++) {
         struct fr_chain_group *gr = &groups[g];
         if (!gr->rule) continue;
-        /* 组内未被占用的成员；少于 2 条则不成链。 */
+        /* D11-P2-10：按未占用成员重算 sections/时间窗/用户/规则；
+         * 重算后不满足则不成链，成员留给后续组。 */
+        {
+            char *seen2[16];
+            int nsec2 = 0, nknown2 = 0, mixed2 = 0;
+            time_t tmin2 = (time_t)-1, tmax2 = (time_t)-1;
+            const char *cu2 = NULL;
+            struct sbuf sb2;
+            sb_init(&sb2);
+            for (int m = 0; m < gr->n_members; m++) {
+                if (used[gr->members[m]]) continue;
+                const struct forensic_entry *e = &ents[gr->members[m]];
+                int dup = 0;
+                for (int q = 0; q < nsec2; q++)
+                    if (strcmp(seen2[q], e->section) == 0) dup = 1;
+                if (!dup && nsec2 < 16) {
+                    seen2[nsec2++] = (char *)e->section;
+                    if (sb2.len > 0) sb_add(&sb2, "+");
+                    sb_add(&sb2, e->section);
+                }
+                time_t t = forensics_parse_time(e->time_s);
+                if (t != (time_t)-1) {
+                    nknown2++;
+                    if (tmin2 == (time_t)-1 || t < tmin2) tmin2 = t;
+                    if (tmax2 == (time_t)-1 || t > tmax2) tmax2 = t;
+                }
+                if (e->user && *e->user && strcmp(e->user, "unknown") != 0) {
+                    if (!cu2) cu2 = e->user;
+                    else if (strcmp(cu2, e->user) != 0) mixed2 = 1;
+                }
+            }
+            gr->n_sections = nsec2;
+            free(gr->sections);
+            gr->sections = xstrdup(sb2.buf ? sb2.buf : "");
+            sb_free(&sb2);
+            free(gr->user);
+            gr->user = xstrdup((cu2 && !mixed2) ? cu2 : "unknown");
+            gr->n_known = nknown2;
+            gr->tmin = tmin2;
+            gr->tmax = tmax2;
+            gr->rule = NULL;
+            if (!gr->is_user) {
+                if (gr->n_sections >= 2) {
+                    if (cu2 && !mixed2 && gr->n_known >= 2 &&
+                        gr->tmax - gr->tmin <= 24L * 3600)
+                        gr->rule = "R1";
+                    else
+                        gr->rule = "R3";
+                }
+            } else {
+                if (gr->n_sections >= 3 &&
+                    (gr->n_known < 2 || gr->tmax - gr->tmin <= 24L * 3600))
+                    gr->rule = "R2";
+            }
+            if (!gr->rule) continue;
+        }
         int avail = 0;
         for (int m = 0; m < gr->n_members; m++)
             if (!used[gr->members[m]]) avail++;
@@ -1747,14 +2398,33 @@ struct tl_ctx {
     const char *user_filter; /* owner 名或 uid 串；NULL=不过滤 */
     time_t since, until;     /* (time_t)-1=无界 */
     int win;                 /* Windows 分支：owner 取自 C:/Users/<名> 路径段 */
+    long n_symlink;          /* D11-P2-16：符号链接条目数（已列出） */
+    long n_special;          /* FIFO/设备/套接字等未列出计数 */
+    long n_dir;              /* 目录计数（不逐条列出） */
 };
 
 static int tl_collect(const char *path, const struct stat *st, void *ctx)
 {
     struct tl_ctx *c = ctx;
-    if (!S_ISREG(st->st_mode)) return 1;
-    if (c->since != (time_t)-1 && st->st_mtime < c->since) return 1;
-    if (c->until != (time_t)-1 && st->st_mtime > c->until) return 1;
+    /* D11-P2-16：符号链接也是埋点形态（指向载荷的链接），列出并
+     * 计数；目录只计数；FIFO/设备计数明示，不再静默排除。 */
+    if (S_ISDIR(st->st_mode)) { c->n_dir++; return 1; }
+    if (!S_ISREG(st->st_mode) && !S_ISLNK(st->st_mode)) {
+        c->n_special++;
+        return 1;
+    }
+    if (S_ISLNK(st->st_mode)) c->n_symlink++;
+    /* since/until 主按 mtime；mtime 被改旧（ctime-mtime>30 天
+     * timestomp 形态）且 ctime 落窗时仍列出（P2-16），普通旧
+     * 文件不因 ctime 新近被误纳。 */
+    if (c->since != (time_t)-1 && st->st_mtime < c->since &&
+        !(st->st_ctime >= c->since &&
+          st->st_ctime - st->st_mtime > 30L * 86400))
+        return 1;
+    if (c->until != (time_t)-1 && st->st_mtime > c->until &&
+        !(st->st_ctime <= c->until &&
+          st->st_mtime - st->st_ctime > 30L * 86400))
+        return 1;
     if (c->user_filter) {
         char owner[64];
         if (c->win) {
@@ -1855,6 +2525,10 @@ int forensics_run_timeline(const struct forensics_opts *o, FILE *out)
     fprintf_term(out, "timeline：共 %d 个文件（按 mtime 倒序，显示前 %ld 条；"
                  "埋点聚类用 timeline --cluster）\n",
             ctx.n, limit < ctx.n ? limit : ctx.n);
+    if (ctx.n_symlink > 0 || ctx.n_special > 0)
+        fprintf_term(out, "timeline：含符号链接 %ld 条；另有特殊文件（FIFO/设备等）"
+                     "%ld 个未逐条列出、目录 %ld 个\n",
+                ctx.n_symlink, ctx.n_special, ctx.n_dir);
     fprintf_term(out, "%-19s %-19s %-19s %-16s %s\n",
             "mtime", "ctime", "atime", "owner", "path");
     int shown = 0;
@@ -1930,6 +2604,113 @@ int forensics_run_timeline(const struct forensics_opts *o, FILE *out)
 
 /* ---- timeline --cluster：按时间聚类找埋点（M4-B2） ---- */
 
+static time_t fr_parse_syslog_time(const char *line);
+
+/* C-P2-3（deep10）：日志解析缓存。fr_pkglog_hits_in_window 对每个
+ * 候选组、fr_log_time_for_user 对每个文件都整读+逐行 mktime 解析
+ * auth.log/dpkg.log（64MiB 上限下二次放大）。按 path+kind 缓存
+ * 解析结果（时间 + 需用户匹配时的行文本），以 stat 的
+ * ino/size/mtime 校验失效；解析与查询均查时间预算。 */
+enum { FR_TC_PKGLOG = 0, FR_TC_WIN_WHOLE = 1, FR_TC_WIN_STAMP = 2,
+       FR_TC_SYSLOG = 3 };
+struct fr_timed_line { time_t lt; char *line; };
+struct fr_timed_cache {
+    char *path;
+    int kind;
+    long long ino, size, mt_sec, mt_nsec;
+    struct fr_timed_line *v;
+    int n, cap;
+    int valid;
+    int partial; /* D11-P2-13：预算耗尽时只解析了部分行 */
+};
+static struct fr_timed_cache g_fr_tc[8];
+static int g_fr_tc_next = 0;
+
+static const struct fr_timed_cache *fr_timed_cache_get(const char *path,
+                                                       int kind)
+{
+    struct stat st;
+    if (stat(path, &st) != 0) return NULL;
+    long long mt_nsec = 0;
+#ifndef _WIN32
+    mt_nsec = (long long)st.st_mtim.tv_nsec;
+#endif
+    for (int i = 0; i < 8; i++) {
+        struct fr_timed_cache *c = &g_fr_tc[i];
+        if (c->valid && c->kind == kind && c->path &&
+            strcmp(c->path, path) == 0 &&
+            c->ino == (long long)st.st_ino &&
+            c->size == (long long)st.st_size &&
+            c->mt_sec == (long long)st.st_mtime &&
+            c->mt_nsec == mt_nsec) {
+            /* D11-P2-13：partial 缓存不得毒化后续大预算调用——
+             * 预算已恢复（未耗尽）时重解析全量；仍耗尽时用 partial。 */
+            if (!c->partial || forensics_budget_expired())
+                return c;
+            break;
+        }
+    }
+    char *buf = NULL;
+    if (fr_read_text(path, &buf, NULL, NULL) != 0) return NULL;
+    struct fr_timed_cache *c = &g_fr_tc[g_fr_tc_next];
+    g_fr_tc_next = (g_fr_tc_next + 1) % 8;
+    for (int i = 0; i < c->n; i++) free(c->v[i].line);
+    free(c->v);
+    free(c->path);
+    memset(c, 0, sizeof(*c));
+    c->path = xstrdup(path);
+    c->kind = kind;
+    c->ino = (long long)st.st_ino;
+    c->size = (long long)st.st_size;
+    c->mt_sec = (long long)st.st_mtime;
+    c->mt_nsec = mt_nsec;
+    char *save = NULL;
+    long nline = 0;
+    int partial = 0;
+    for (char *line = strtok_r(buf, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        if ((nline++ & 63) == 0 && forensics_budget_expired()) {
+            partial = 1;
+            break;
+        }
+        time_t lt = (time_t)-1;
+        if (kind == FR_TC_PKGLOG) {
+            const char *ts = line;
+            if (starts_with(line, "Start-Date:")) ts = trim(line + 11);
+            if (strlen(ts) < 19) continue;
+            char stamp[20];
+            memcpy(stamp, ts, 19);
+            stamp[19] = '\0';
+            lt = fr_parse_time(stamp);
+        } else if (kind == FR_TC_WIN_WHOLE) {
+            char *t = trim(line);
+            if (!*t) continue;
+            lt = fr_parse_time(t);
+        } else if (kind == FR_TC_WIN_STAMP) {
+            if (strlen(line) < 19) continue;
+            char stamp[20];
+            memcpy(stamp, line, 19);
+            stamp[19] = '\0';
+            lt = fr_parse_time(stamp);
+        } else {
+            lt = fr_parse_syslog_time(line);
+        }
+        if (lt == (time_t)-1) continue;
+        if (c->n == c->cap) {
+            c->cap = c->cap ? c->cap * 2 : 256;
+            c->v = xrealloc(c->v, (size_t)c->cap * sizeof(*c->v));
+        }
+        c->v[c->n].lt = lt;
+        c->v[c->n].line = (kind == FR_TC_WIN_STAMP || kind == FR_TC_SYSLOG)
+                              ? xstrdup(line) : NULL;
+        c->n++;
+    }
+    free(buf);
+    c->valid = 1;
+    c->partial = partial;
+    return c;
+}
+
 /* 读包管理/更新日志中落在 [start, end) 内的行数（Linux：dpkg.log 与
  * apt history.log；Windows：C/Windows/update-history.txt，每行一个
  * ISO 时间戳）。返回行数（文件缺失返回 0）。 */
@@ -1938,41 +2719,22 @@ static int fr_pkglog_hits_in_window(time_t start, time_t end, int win)
     int hits = 0;
     if (win) {
         char *p = fr_win_path("C:/Windows/update-history.txt");
-        char *buf = NULL;
-        if (eng_read(p, &buf, NULL) == 0) {
-            char *save = NULL;
-            for (char *line = strtok_r(buf, "\n", &save); line;
-                 line = strtok_r(NULL, "\n", &save)) {
-                char *t = trim(line);
-                if (!*t) continue;
-                time_t lt = fr_parse_time(t);
-                if (lt != (time_t)-1 && lt >= start && lt < end) hits++;
-            }
-            free(buf);
-        }
+        const struct fr_timed_cache *c =
+            fr_timed_cache_get(p, FR_TC_WIN_WHOLE);
+        if (c)
+            for (int i = 0; i < c->n; i++)
+                if (c->v[i].lt >= start && c->v[i].lt < end) hits++;
         free(p);
         return hits;
     }
     static const char *logs[] = { "/var/log/dpkg.log", "/var/log/apt/history.log", NULL };
     for (int i = 0; logs[i]; i++) {
         char *p = fr_rooted(logs[i]);
-        char *buf = NULL;
-        if (eng_read(p, &buf, NULL) != 0) { free(p); continue; }
-        char *save = NULL;
-        for (char *line = strtok_r(buf, "\n", &save); line;
-             line = strtok_r(NULL, "\n", &save)) {
-            /* dpkg.log："YYYY-MM-DD HH:MM:SS ..."；history.log：
-             * "Start-Date: YYYY-MM-DD  HH:MM:SS"。 */
-            const char *ts = line;
-            if (starts_with(line, "Start-Date:")) ts = trim(line + 11);
-            char stamp[20];
-            if (strlen(ts) < 19) continue;
-            memcpy(stamp, ts, 19);
-            stamp[19] = '\0';
-            time_t lt = fr_parse_time(stamp);
-            if (lt != (time_t)-1 && lt >= start && lt < end) hits++;
-        }
-        free(buf);
+        const struct fr_timed_cache *c =
+            fr_timed_cache_get(p, FR_TC_PKGLOG); /* C-P2-3 缓存 */
+        if (c)
+            for (int j = 0; j < c->n; j++)
+                if (c->v[j].lt >= start && c->v[j].lt < end) hits++;
         free(p);
     }
     return hits;
@@ -2044,10 +2806,92 @@ static int fr_batch_timestamp_report(FILE *out, struct tl_ctx *ctx, int win)
     return ncand;
 }
 
+/* D-P1-3：ISO8601 行首时间戳解析（rsyslog 高精度模板、
+ * journalctl -o short-iso）：YYYY-MM-DD[T ]HH:MM:SS[.frac][Z|±HH:MM]。
+ * 无时区按本地时区。成功返回 time_t 并写 *consumed（时间戳字节数，
+ * 不含其后空白），失败 (time_t)-1。 */
+static time_t fr_parse_iso_time(const char *line, int *consumed)
+{
+    if (consumed) *consumed = 0;
+    if (!line || strlen(line) < 19) return (time_t)-1;
+    int y, mo, d, hh, mm, ss;
+    char sep;
+    if (sscanf(line, "%4d-%2d-%2d%c%2d:%2d:%2d",
+               &y, &mo, &d, &sep, &hh, &mm, &ss) != 7)
+        return (time_t)-1;
+    if (sep != 'T' && sep != ' ') return (time_t)-1;
+    if (y < 1970 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31 ||
+        hh > 23 || mm > 59 || ss > 60)
+        return (time_t)-1;
+    /* 校验数字位形态（sscanf %2d 接受 " 1"，ISO 不接受） */
+    static const int digit_pos[] = { 0,1,2,3,5,6,8,9,11,12,14,15,17,18 };
+    for (size_t i = 0; i < sizeof(digit_pos) / sizeof(digit_pos[0]); i++)
+        if (!isdigit((unsigned char)line[digit_pos[i]])) return (time_t)-1;
+    if (line[4] != '-' || line[7] != '-' || line[13] != ':' ||
+        line[16] != ':')
+        return (time_t)-1;
+    const char *p = line + 19;
+    if (*p == '.' || *p == ',') {
+        p++;
+        if (!isdigit((unsigned char)*p)) return (time_t)-1;
+        while (isdigit((unsigned char)*p)) p++;
+    }
+    long tz_off = 0;
+    int has_tz = 0;
+    if (*p == 'Z' || *p == 'z') { has_tz = 1; p++; }
+    else if (*p == '+' || *p == '-') {
+        int sign = *p == '-' ? -1 : 1;
+        int th = 0, tm = 0;
+        if (isdigit((unsigned char)p[1]) && isdigit((unsigned char)p[2])) {
+            th = (p[1] - '0') * 10 + (p[2] - '0');
+            const char *q = p + 3;
+            if (*q == ':') q++;
+            if (isdigit((unsigned char)q[0]) && isdigit((unsigned char)q[1])) {
+                tm = (q[0] - '0') * 10 + (q[1] - '0');
+                q += 2;
+            } else if (q != p + 3) return (time_t)-1;
+            if (th > 14 || tm > 59) return (time_t)-1;
+            tz_off = sign * (th * 3600L + tm * 60L);
+            has_tz = 1;
+            p = q;
+        }
+    }
+    struct tm tmv;
+    memset(&tmv, 0, sizeof(tmv));
+    tmv.tm_year = y - 1900;
+    tmv.tm_mon = mo - 1;
+    tmv.tm_mday = d;
+    tmv.tm_hour = hh;
+    tmv.tm_min = mm;
+    tmv.tm_sec = ss;
+    tmv.tm_isdst = -1;
+    time_t t;
+    if (has_tz) {
+        /* timegm 等价：用 mktime 后按本地偏移修正不可靠，改
+         * days-from-civil 直接算 UTC epoch。 */
+        long yy = y - (mo <= 2);
+        long era = (yy >= 0 ? yy : yy - 399) / 400;
+        long yoe = yy - era * 400;
+        long mp = (mo + 9) % 12;
+        long doy = (153 * mp + 2) / 5 + d - 1;
+        long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        long days = era * 146097 + doe - 719468;
+        t = (time_t)(days * 86400L + hh * 3600L + mm * 60L + ss - tz_off);
+    } else {
+        t = mktime(&tmv);
+        if (t == (time_t)-1) return (time_t)-1;
+    }
+    if (consumed) *consumed = (int)(p - line);
+    return t;
+}
+
 /* syslog 行首 "Mon DD HH:MM:SS" → time_t（年份取当前本地年；syslog
- * 本身无年份，这是标准日志解析惯例）。失败返回 (time_t)-1。 */
+ * 本身无年份，这是标准日志解析惯例）。ISO8601 行首同样认（D-P1-3，
+ * timeline 日志关联同口径）。失败返回 (time_t)-1。 */
 static time_t fr_parse_syslog_time(const char *line)
 {
+    time_t iso = fr_parse_iso_time(line, NULL);
+    if (iso != (time_t)-1) return iso;
     static const char *mons[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
                                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", NULL };
     if (!line || strlen(line) < 15) return (time_t)-1;
@@ -2057,16 +2901,37 @@ static time_t fr_parse_syslog_time(const char *line)
     if (mi < 0) return (time_t)-1;
     int day = 0, hh = 0, mm = 0, ss = 0;
     if (sscanf(line + 4, "%d %d:%d:%d", &day, &hh, &mm, &ss) != 4) return (time_t)-1;
+    /* D11-P2-13：逐行 mktime 是 18MB 日志解析 5 秒的主因。改
+     * 年初基准（每年算一次 mktime）+ 日历偏移（忽略 DST 的
+     * ±1 小时，timestomp 三方窗 7 天不受影响）。
+     * D11-P2-6 跨年：解析结果在未来 >1 天（如 1 月读 12 月日志）
+     * 归到上一年。 */
+    static time_t year_base = 0;
+    static int base_year = -1;
     time_t now = time(NULL);
     struct tm tmv;
     if (!localtime_r(&now, &tmv)) return (time_t)-1;
-    tmv.tm_mon = mi;
-    tmv.tm_mday = day;
-    tmv.tm_hour = hh;
-    tmv.tm_min = mm;
-    tmv.tm_sec = ss;
-    tmv.tm_isdst = -1;
-    return mktime(&tmv);
+    if (base_year != tmv.tm_year) {
+        struct tm jan1;
+        memset(&jan1, 0, sizeof(jan1));
+        jan1.tm_year = tmv.tm_year;
+        jan1.tm_mday = 1;
+        jan1.tm_isdst = -1;
+        year_base = mktime(&jan1);
+        base_year = tmv.tm_year;
+    }
+    static const int mdays[12] = { 31, 28, 31, 30, 31, 30,
+                                   31, 31, 30, 31, 30, 31 };
+    int leap = ((tmv.tm_year + 1900) % 4 == 0 &&
+                ((tmv.tm_year + 1900) % 100 != 0 ||
+                 (tmv.tm_year + 1900) % 400 == 0)) ? 1 : 0;
+    long doy = 0;
+    for (int m = 0; m < mi; m++) doy += mdays[m] + (m == 1 ? leap : 0);
+    doy += day - 1;
+    time_t lt = year_base + (time_t)(doy * 86400L + hh * 3600L +
+                                     mm * 60L + ss);
+    if (lt > now + 86400) lt -= (time_t)(365L + leap) * 86400L;
+    return lt;
 }
 
 /* M5 deep：日志中与某用户相关的事件时间（离 near_ts 最近的一条；无则 -1）。
@@ -2112,25 +2977,22 @@ static time_t fr_log_time_for_user(const char *user, int win, time_t near_ts)
         };
         for (int i = 0; files[i]; i++) {
             char *p = fr_win_path(files[i]);
-            char *buf = NULL;
-            if (eng_read(p, &buf, NULL) != 0) { free(p); continue; }
-            char *save = NULL;
-            for (char *line = strtok_r(buf, "\n", &save); line;
-                 line = strtok_r(NULL, "\n", &save)) {
-                if (strlen(line) < 19) continue;
-                if (!fr_line_has_user(line, user)) continue;
-                char stamp[20];
-                memcpy(stamp, line, 19);
-                stamp[19] = '\0';
-                time_t lt = fr_parse_time(stamp);
-                if (lt == (time_t)-1) continue;
-                long diff = lt >= near_ts ? (long)(lt - near_ts) : (long)(near_ts - lt);
-                if (best < 0 || diff < best_diff) {
-                    best = lt;
-                    best_diff = diff;
+            const struct fr_timed_cache *c =
+                fr_timed_cache_get(p, FR_TC_WIN_STAMP); /* C-P2-3 */
+            if (c) {
+                for (int j = 0; j < c->n; j++) {
+                    if ((j & 1023) == 0 && forensics_budget_expired())
+                        break;
+                    if (!fr_line_has_user(c->v[j].line, user)) continue;
+                    time_t lt = c->v[j].lt;
+                    long diff = lt >= near_ts ? (long)(lt - near_ts)
+                                              : (long)(near_ts - lt);
+                    if (best < 0 || diff < best_diff) {
+                        best = lt;
+                        best_diff = diff;
+                    }
                 }
             }
-            free(buf);
             free(p);
         }
         return best;
@@ -2138,21 +3000,21 @@ static time_t fr_log_time_for_user(const char *user, int win, time_t near_ts)
     static const char *logs[] = { "/var/log/auth.log", "/var/log/auth.log.1", NULL };
     for (int i = 0; logs[i]; i++) {
         char *p = fr_rooted(logs[i]);
-        char *buf = NULL;
-        if (eng_read(p, &buf, NULL) != 0) { free(p); continue; }
-        char *save = NULL;
-        for (char *line = strtok_r(buf, "\n", &save); line;
-             line = strtok_r(NULL, "\n", &save)) {
-            if (!fr_line_has_user(line, user)) continue;
-            time_t lt = fr_parse_syslog_time(line);
-            if (lt == (time_t)-1) continue;
-            long diff = lt >= near_ts ? (long)(lt - near_ts) : (long)(near_ts - lt);
-            if (best < 0 || diff < best_diff) {
-                best = lt;
-                best_diff = diff;
+        const struct fr_timed_cache *c =
+            fr_timed_cache_get(p, FR_TC_SYSLOG); /* C-P2-3 缓存 */
+        if (c) {
+            for (int j = 0; j < c->n; j++) {
+                if ((j & 1023) == 0 && forensics_budget_expired()) break;
+                if (!fr_line_has_user(c->v[j].line, user)) continue;
+                time_t lt = c->v[j].lt;
+                long diff = lt >= near_ts ? (long)(lt - near_ts)
+                                          : (long)(near_ts - lt);
+                if (best < 0 || diff < best_diff) {
+                    best = lt;
+                    best_diff = diff;
+                }
             }
         }
-        free(buf);
         free(p);
     }
     return best;
@@ -2217,9 +3079,12 @@ int forensics_run_timeline_cluster(const struct forensics_opts *o, FILE *out)
             pts[i].ctime = ctx.v[i].ctime;
         }
     }
-    struct forensics_cluster_window wins[FORENSICS_CLUSTER_MAX_WINDOWS];
-    int nw = forensics_cluster_find(pts, ctx.n, window_sec, min_files,
-                                    wins, FORENSICS_CLUSTER_MAX_WINDOWS);
+    /* D11-P2-5：先取更多候选窗、排除后再截断显示——旧实现先
+     * top5 后排除，5 个排除窗可把真峰挤出返回集。 */
+    struct forensics_cluster_window wins[20];
+    int nw_all = forensics_cluster_find(pts, ctx.n, window_sec, min_files,
+                                        wins, 20);
+    int nw = nw_all;
     free(pts);
 
     time_t install = forensics_install_time();
@@ -2239,6 +3104,7 @@ int forensics_run_timeline_cluster(const struct forensics_opts *o, FILE *out)
     }
 
     int total_cand_files = 0;
+    int shown_cand = 0, shown_excl = 0;
     for (int w = 0; w < nw; w++) {
         /* 误报排除：(a) 安装峰——窗起点在安装时间前后 24 小时内；
          * (b) 系统更新/批量安装峰——包管理/更新日志在窗内 >=3 行，
@@ -2247,7 +3113,7 @@ int forensics_run_timeline_cluster(const struct forensics_opts *o, FILE *out)
             wins[w].start <= install + 24 * 3600) {
             wins[w].excluded = 1;
             snprintf(wins[w].reason, sizeof(wins[w].reason),
-                     "安装峰：窗起点在系统安装时间前后 24 小时内");
+                     "安装峰：窗起点在系统安装时间前后 24 小时内（证据强度：中；窗内文件仍列为已排除供人工复核）");
         } else {
             int hits = fr_pkglog_hits_in_window(wins[w].start, wins[w].end, win);
             int nsys = 0, nwin = 0;
@@ -2262,14 +3128,23 @@ int forensics_run_timeline_cluster(const struct forensics_opts *o, FILE *out)
                 wins[w].excluded = 1;
                 snprintf(wins[w].reason, sizeof(wins[w].reason),
                          "系统更新/批量安装峰：包管理/更新日志窗内 %d 行，"
-                         "窗内 %d/%d 个文件在系统目录下", hits, nsys, nwin);
+                         "窗内 %d/%d 个文件在系统目录下（证据强度：中；包管理日志可被伪造，需人工核对日志真实性）", hits, nsys, nwin);
             }
+        }
+        /* 排除后截断：候选与已排除各显示至多 5 个。 */
+        if (wins[w].excluded) {
+            if (shown_excl >= FORENSICS_CLUSTER_MAX_WINDOWS) continue;
+            shown_excl++;
+        } else {
+            if (shown_cand >= FORENSICS_CLUSTER_MAX_WINDOWS) continue;
+            shown_cand++;
         }
         char ws[32], we[32];
         fr_fmt_time(wins[w].start, ws, sizeof(ws));
         fr_fmt_time(wins[w].end, we, sizeof(we));
-        fprintf_term(out, "CLUSTER-WINDOW: start=%s end=%s files=%d score=%.1f status=%s%s%s\n",
+        fprintf_term(out, "CLUSTER-WINDOW: start=%s end=%s files=%d score=%.1f signal=%s status=%s%s%s\n",
                 ws, we, wins[w].n_files, wins[w].score,
+                wins[w].ctime_peak ? "ctime" : "mtime",
                 wins[w].excluded ? "excluded" : "candidate",
                 wins[w].excluded ? " reason=" : "",
                 wins[w].excluded ? wins[w].reason : "");
@@ -2332,6 +3207,10 @@ int forensics_run_timeline_cluster(const struct forensics_opts *o, FILE *out)
     fprintf_term(out, "timeline --cluster：峰值窗 %d 个，其中候选 %d 个（已排除 %d 个），"
                  "候选文件 %d 个（fix_tier audit-only：只输出候选清单，不修、不删）\n",
             nw, ncand, nw - ncand, total_cand_files);
+    if (shown_cand < ncand || shown_excl < nw - ncand)
+        fprintf_term(out, "timeline --cluster：窗显示已截断（候选显示 %d/%d、"
+                         "已排除显示 %d/%d）\n",
+                shown_cand, ncand, shown_excl, nw - ncand);
     for (int i = 0; i < ctx.n; i++) free(ctx.v[i].path);
     free(ctx.v);
     return total_cand_files;
@@ -2363,6 +3242,13 @@ struct log_summary {
     long clear_minutes; /* 首条清除标记行的 syslog 分钟数（-1=无） */
     long time_gap_minutes; /* 最近一次时间跳变行的 syslog 分钟数（-1=无） */
     int rotated_lines; /* 轮转文件（auth.log.1）读到的行数 */
+    int partial_files; /* D11-P2-6：超大只读尾部的文件数 */
+    int compressed_files; /* 已解压读入的 .gz 轮转数 */
+    int compressed_unread; /* 存在但未能读的 .gz 轮转数 */
+    int compressed_partial; /* D-P2-15：解压捕获截断的 .gz 数 */
+    int unparsed_ts;      /* D-P1-3：时间戳无法解析的行数 */
+    int prev_kind;        /* 上一行时间口径：0=无 1=传统 2=ISO */
+    int clear_kind, gap_kind; /* 清除/跳变行口径（相邻判定同口径） */
 };
 
 /* log_summary 初始化：memset 0 后把“无”语义的字段置 -1
@@ -2380,9 +3266,16 @@ static void log_summary_init(struct log_summary *s)
     s->time_gap_minutes = -1;
 }
 
-/* "Mon DD HH:MM:SS" → 自 1 月 1 日起分钟数；失败返回 -1。 */
-static long fr_syslog_minutes(const char *line)
+/* 行首时间 → 分钟数；*kind 写口径（1=传统 Mon DD，自 1 月 1 日起
+ * 分钟；2=ISO8601，epoch 分钟）。失败返回 -1。D-P1-3。 */
+static long fr_syslog_minutes(const char *line, int *kind)
 {
+    if (kind) *kind = 0;
+    time_t iso = fr_parse_iso_time(line, NULL);
+    if (iso != (time_t)-1) {
+        if (kind) *kind = 2;
+        return (long)(iso / 60);
+    }
     static const char *mons[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
                                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", NULL };
     if (strlen(line) < 15) return -1;
@@ -2393,32 +3286,95 @@ static long fr_syslog_minutes(const char *line)
     int day = 0, hh = 0, mm = 0;
     if (sscanf(line + 4, "%d %d:%d", &day, &hh, &mm) != 3) return -1;
     if (day < 1 || day > 31 || hh < 0 || hh > 23 || mm < 0 || mm > 59) return -1;
+    if (kind) *kind = 1;
     return (long)((mi * 31 + (day - 1)) * 24 * 60 + hh * 60 + mm);
+}
+
+/* D-P2-15：提取 syslog 进程标签（时间戳 主机名 标签[pid]: 消息）。
+ * 分类锚定标签，消息正文含 "failed password" 等子串不再冒充计数。
+ * 无标签形态（裸行）返回空串，调用方回落子串分类。 */
+static void fr_log_tag(const char *line, char *buf, size_t n)
+{
+    buf[0] = '\0';
+    int consumed = 0;
+    const char *p = line;
+    if (fr_parse_iso_time(line, &consumed) != (time_t)-1)
+        p = line + consumed;
+    else if (strlen(line) >= 15 && isalpha((unsigned char)line[0]))
+        p = line + 15;
+    else return;
+    while (*p == ' ' || *p == '\t') p++;
+    /* 主机名 token */
+    const char *h = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    if (p == h || !*p) return;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *t = p;
+    while (*p && (isalnum((unsigned char)*p) || *p == '_' || *p == '-' ||
+                  *p == '.' || *p == '/' || *p == '(' || *p == ')'))
+        p++;
+    if (p == t) return;
+    if (*p == '[') {
+        const char *q = p + 1;
+        while (isdigit((unsigned char)*q)) q++;
+        if (*q != ']' || q[1] != ':') return;
+    } else if (*p != ':') return;
+    size_t len = (size_t)(p - t);
+    if (len >= n) len = n - 1;
+    memcpy(buf, t, len);
+    buf[len] = '\0';
+    for (char *q = buf; *q; q++) *q = (char)tolower((unsigned char)*q);
+    /* pam_unix(sshd:auth) 形态归一为 pam_unix */
+    char *paren = strchr(buf, '(');
+    if (paren) *paren = '\0';
+}
+static int fr_tag_in(const char *tag, const char *const *set)
+{
+    if (!tag[0]) return 1; /* 裸行回落子串口径 */
+    for (int i = 0; set[i]; i++)
+        if (strcmp(tag, set[i]) == 0) return 1;
+    return 0;
 }
 
 static void log_summary_line(struct log_summary *s, const char *line)
 {
     /* 时间窗：行首 "Mon DD HH:MM:SS" 粗取；audit.log 行（"type=..."）
      * 无 syslog 时间戳，不进时间窗（否则末行时间会被写成 "type=SYSCALL"）。 */
+    int ts_kind = 0;
+    long mins = fr_syslog_minutes(line, &ts_kind);
     if (!starts_with(line, "type=")) {
-        if (!s->first_ts[0] && strlen(line) >= 15) {
-            snprintf(s->first_ts, sizeof(s->first_ts), "%.15s", line);
+        if (mins >= 0) {
+            /* ISO 取完整 19 字节（或带时区 consumed），传统取 15。 */
+            int consumed = 0;
+            int tslen = 15;
+            if (ts_kind == 2 &&
+                fr_parse_iso_time(line, &consumed) != (time_t)-1 && consumed > 0)
+                tslen = consumed < 31 ? consumed : 31;
+            if (!s->first_ts[0])
+                snprintf(s->first_ts, sizeof(s->first_ts), "%.*s", tslen, line);
+            snprintf(s->last_ts, sizeof(s->last_ts), "%.*s", tslen, line);
+        } else if (*line) {
+            s->unparsed_ts++; /* D-P1-3：未解析时间戳明示计数 */
         }
-        if (strlen(line) >= 15) snprintf(s->last_ts, sizeof(s->last_ts), "%.15s", line);
     }
     /* 反取证：同一文件内时间跳变——前跳 >30 天或后退 >1 天，计一次缺口。
      * 跨文件（auth.log 与 auth.log.1）由 log_summary_file 在文件开头
      * 重置 prev_minutes，避免轮转造成的误报。 */
-    long mins = fr_syslog_minutes(line);
     if (mins >= 0) {
-        if (s->prev_minutes >= 0) {
+        if (s->prev_minutes >= 0 && s->prev_kind == ts_kind) {
             long d = mins - s->prev_minutes;
+            /* D11-P2-6：跨年归一（仅传统口径）——Dec 31 -> Jan 1
+             * 是正常连续日志，不是时间缺口。ISO 有年份不归一。 */
+            if (ts_kind == 1 && d < -180L * 24 * 60)
+                d += 12L * 31 * 24 * 60;
             if (d > 30L * 24 * 60 || d < -1L * 24 * 60) {
                 s->time_gaps++;
                 s->time_gap_minutes = mins;
+                s->gap_kind = ts_kind;
             }
         }
         s->prev_minutes = mins;
+        s->prev_kind = ts_kind;
     }
     /* M5 deep：audit 序列号（"msg=audit(<epoch>:<seq>)" 或 "seq=<n>"）。
      * 仅前进跳变计缺口（倒序/重复不计）；首条序列号 >1 即残留索引。 */
@@ -2463,25 +3419,50 @@ static void log_summary_line(struct log_summary *s, const char *line)
         (strstr(low, "truncat") && strstr(low, "log"))) {
         s->log_cleared++;
         if (s->clear_seq < 0) s->clear_seq = seq;
-        if (s->clear_minutes < 0) s->clear_minutes = mins;
+        if (s->clear_minutes < 0) {
+            s->clear_minutes = mins;
+            s->clear_kind = ts_kind;
+        }
     }
-    if (strstr(low, "failed password") || strstr(low, "authentication failure") ||
-        strstr(low, "failed login")) {
+    char tag[64];
+    fr_log_tag(line, tag, sizeof(tag));
+    static const char *const auth_tags[] = {
+        "sshd", "login", "su", "sudo", "cron", "gdm", "gdm-password",
+        "sddm", "lightdm", "pam_unix", "systemd-logind", NULL };
+    static const char *const sudo_tags[] = { "sudo", NULL };
+    static const char *const su_tags[] = { "su", NULL };
+    static const char *const user_tags[] = {
+        "useradd", "userdel", "usermod", "groupadd", "groupdel",
+        "newusers", "chage", "passwd", NULL };
+    static const char *const session_tags[] = {
+        "systemd-logind", "sshd", "su", "sudo", "login", "cron",
+        "pam_unix", "systemd", NULL };
+    static const char *const service_tags[] = { "systemd", "init", NULL };
+    if ((strstr(low, "failed password") || strstr(low, "authentication failure") ||
+        strstr(low, "failed login")) && fr_tag_in(tag, auth_tags)) {
         s->failed_login++;
         if (s->n_s_failed < 3) s->samples_failed[s->n_s_failed++] = xstrdup(line);
-    } else if (strstr(low, "accepted password") || strstr(low, "accepted publickey")) {
+    } else if ((strstr(low, "accepted password") ||
+                strstr(low, "accepted publickey")) &&
+               fr_tag_in(tag, auth_tags)) {
         s->accepted_login++;
-    } else if (strstr(low, "sudo:")) {
+    } else if (strstr(low, "sudo:") && fr_tag_in(tag, sudo_tags)) {
         s->sudo_ev++;
         if (s->n_s_sudo < 3) s->samples_sudo[s->n_s_sudo++] = xstrdup(line);
-    } else if (strstr(low, " su:") || strstr(low, "su[") || strstr(low, " pam_unix(su:")) {
+    } else if ((strstr(low, " su:") || strstr(low, "su[") ||
+                strstr(low, " pam_unix(su:")) && fr_tag_in(tag, su_tags)) {
         s->su_ev++;
-    } else if (strstr(low, "useradd") || strstr(low, "userdel") || strstr(low, "usermod") ||
-               strstr(low, "groupadd") || strstr(low, "groupdel") || strstr(low, "new user")) {
+    } else if ((strstr(low, "useradd") || strstr(low, "userdel") ||
+                strstr(low, "usermod") || strstr(low, "groupadd") ||
+                strstr(low, "groupdel") || strstr(low, "new user")) &&
+               fr_tag_in(tag, user_tags)) {
         s->user_change++;
-    } else if (strstr(low, "session opened") || strstr(low, "session closed")) {
+    } else if ((strstr(low, "session opened") ||
+                strstr(low, "session closed")) &&
+               fr_tag_in(tag, session_tags)) {
         s->session_ev++;
-    } else if (strstr(low, "started ") || strstr(low, "stopped ") || strstr(low, "starting ")) {
+    } else if ((strstr(low, "started ") || strstr(low, "stopped ") ||
+                strstr(low, "starting ")) && fr_tag_in(tag, service_tags)) {
         s->service_ev++;
     } else {
         s->other++;
@@ -2498,12 +3479,43 @@ static void log_summary_free(struct log_summary *s)
 /* 读一个日志文件进摘要；不存在返回 0（调用方自行说明 unknown）。
  * 每个文件开头重置 prev_minutes/prev_seq（轮转文件时间倒序/序列号
  * 倒序不是缺口）。rotated=1 时把行数计入 s->rotated_lines（残留索引）。 */
+/* D11-P2-6：超大日志（>64MiB eng_read 上限）读尾部 8MiB 并标注
+ * partial，不再整份放弃报 unknown。 */
+static char *fr_read_text_tail(const char *path, size_t tail_bytes)
+{
+    FILE *f = fr_fopen_regular(path, 0);
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long size = ftell(f);
+    if (size < 0) { fclose(f); return NULL; }
+    long start = size > (long)tail_bytes ? size - (long)tail_bytes : 0;
+    if (fseek(f, start, SEEK_SET) != 0) { fclose(f); return NULL; }
+    size_t want = (size_t)(size - start);
+    char *buf = xmalloc(want + 1);
+    size_t got = fread(buf, 1, want, f);
+    fclose(f);
+    buf[got] = '\0';
+    for (size_t i = 0; i < got; i++)
+        if (buf[i] == '\0') buf[i] = '\n';
+    if (start > 0) {
+        /* 丢弃可能截断的首行 */
+        char *nl = strchr(buf, '\n');
+        if (nl) memmove(buf, nl + 1, strlen(nl + 1) + 1);
+    }
+    return buf;
+}
+
 static int log_summary_file(const char *rooted_path, struct log_summary *s,
                             int rotated)
 {
     char *buf = NULL;
-    if (eng_read(rooted_path, &buf, NULL) != 0) return 0;
+    if (fr_read_text(rooted_path, &buf, NULL, NULL) != 0) {
+        buf = fr_read_text_tail(rooted_path, 8u * 1024u * 1024u);
+        if (!buf) return 0;
+        s->partial_files++;
+    }
     s->prev_minutes = -1;
+    s->prev_kind = 0;
     s->prev_seq = -1;
     char *save = NULL;
     int nline = 0;
@@ -2519,6 +3531,39 @@ static int log_summary_file(const char *rooted_path, struct log_summary *s,
     return 1;
 }
 
+/* D11-P2-6：压缩轮转（auth.log.2.gz 等）经 gzip -dc 只读解压
+ * （argv 直传、剩余预算超时、引擎捕获上限 4MiB 截断续排空）。
+ * 解压失败/无 gzip 时计数明示未读，不静默当无日志。 */
+static int log_summary_gz_file(const char *rooted_path, struct log_summary *s)
+{
+    struct stat st;
+    if (stat(rooted_path, &st) != 0) return 0;
+    const char *av[] = { "gzip", "-dc", "--", rooted_path, NULL };
+    EngResult r = fr_shell_argv_budget_cap(av, 30000);
+    if (r.rc != 0 || !r.out) {
+        s->compressed_unread++;
+        eng_result_free(&r);
+        return 0;
+    }
+    /* D-P2-15：合法空 gz（rc=0 空输出）是已读空文件，不是未读；
+     * 捕获上限截断（err 含 truncated）标 partial，不静默丢尾行。 */
+    s->compressed_files++;
+    if (r.err && strstr(r.err, "truncated")) s->compressed_partial++;
+    s->prev_minutes = -1;
+    s->prev_kind = 0;
+    s->prev_seq = -1;
+    char *save = NULL;
+    int nline = 0;
+    for (char *line = strtok_r(r.out, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        if ((nline++ & 63) == 0 && forensics_budget_expired()) break;
+        s->rotated_lines++;
+        log_summary_line(s, line);
+    }
+    eng_result_free(&r);
+    return 1;
+}
+
 /* M5 deep：Linux 三联输入——清除事件须与缺口相邻：
  * 序列号口径：清除行序列号在缺口末条后 10 条内；syslog 时间口径：
  * 清除行与时间跳变行相距 <=60 分钟。任一口径成立即算相邻。 */
@@ -2527,7 +3572,8 @@ static int fr_linux_gap_adjacent(const struct log_summary *s)
     if (s->seq_gaps > 0 && s->clear_seq > 0 && s->gap_end_seq > 0 &&
         s->clear_seq >= s->gap_end_seq && s->clear_seq - s->gap_end_seq <= 10)
         return 1;
-    if (s->time_gaps > 0 && s->clear_minutes >= 0 && s->time_gap_minutes >= 0) {
+    if (s->time_gaps > 0 && s->clear_minutes >= 0 && s->time_gap_minutes >= 0 &&
+        s->clear_kind == s->gap_kind) {
         long d = s->clear_minutes - s->time_gap_minutes;
         if (d < 0) d = -d;
         if (d <= 60) return 1;
@@ -2545,6 +3591,12 @@ static void fr_print_antiforensics(FILE *out, const struct log_summary *s)
     if (s->log_cleared > 0)
         fprintf_term(out, "  ANTI-FORENSICS：检测到 %d 条日志清理/截断标记（log clear 疑似，"
                      "需人工核对是否为轮转或清理证据）\n", s->log_cleared);
+    if (s->unparsed_ts > 0)
+        fprintf_term(out, "  （%d 行日志时间戳无法解析，时间缺口判定对这些行盲区，结果可能不完整）\n",
+                     s->unparsed_ts);
+    if (s->compressed_partial > 0)
+        fprintf_term(out, "  （%d 个压缩轮转日志解压输出达捕获上限被截断，尾部事件可能缺失，结果不完整）\n",
+                     s->compressed_partial);
     if (s->time_gaps > 0)
         fprintf_term(out, "  ANTI-FORENSICS：检测到 %d 处日志时间跳变缺口（事件缺口疑似，"
                      "前跳 >30 天或后退 >1 天）\n", s->time_gaps);
@@ -2585,6 +3637,58 @@ static int fr_win_is_builtin_user_dir(const char *name)
            strcmp(name, "Default User") == 0 || strcmp(name, "All Users") == 0;
 }
 
+/* 建议3（deep10）：uid/gid 严格解析。裸 strtol 把 "0x"/"abc"/
+ * "" 读成 0（误报 UID0 或漏报）、"1000junk" 读成 1000、溢出
+ * 静默钳制。要求全数字（可带前导零）、0..2^32-2（-1 为
+ * nobody 保留值不接受为 passwd uid）。 */
+static int fr_parse_id_strict(const char *s, long *out)
+{
+    if (!s || !*s) return -1;
+    long long v = 0;
+    for (const char *c = s; *c; c++) {
+        if (*c < '0' || *c > '9') return -1;
+        v = v * 10 + (*c - '0');
+        if (v > 4294967294LL) return -1;
+    }
+    *out = (long)v;
+    return 0;
+}
+
+/* 建议3：expected_users 名单预解析一次（旧实现每用户整串
+ * xstrdup+strtok 重解析，账户数 x 名单长二次）。 */
+struct fr_expected_users { char **v; int n; };
+static void fr_expected_parse(const char *expected,
+                              struct fr_expected_users *eu)
+{
+    memset(eu, 0, sizeof(*eu));
+    if (!expected || !*expected) return;
+    char *exp = xstrdup(expected);
+    char *sv = NULL;
+    int cap = 0;
+    for (char *t = strtok_r(exp, " ,", &sv); t;
+         t = strtok_r(NULL, " ,", &sv)) {
+        if (eu->n == cap) {
+            cap = cap ? cap * 2 : 16;
+            eu->v = xrealloc(eu->v, (size_t)cap * sizeof(char *));
+        }
+        eu->v[eu->n++] = xstrdup(t);
+    }
+    free(exp);
+}
+static int fr_expected_contains(const struct fr_expected_users *eu,
+                                const char *name)
+{
+    for (int i = 0; i < eu->n; i++)
+        if (strcmp(eu->v[i], name) == 0) return 1;
+    return 0;
+}
+static void fr_expected_free(struct fr_expected_users *eu)
+{
+    for (int i = 0; i < eu->n; i++) free(eu->v[i]);
+    free(eu->v);
+    memset(eu, 0, sizeof(*eu));
+}
+
 /* Windows 本地账户与登录侦查（只读）：
  * 账户：假根下列 C:/Users 子目录（NTUSER.DAT mtime 为 profile 时间
  * 代理值）；真实 Windows 下 `net user`。特权组：假根读
@@ -2598,6 +3702,8 @@ static int forensics_run_users_win(const struct forensics_opts *o, FILE *out)
     const char *expected = NULL;
     if (profile_expected_value)
         expected = profile_expected_value("scenario_baseline", "expected_users");
+    struct fr_expected_users eu;
+    fr_expected_parse(expected, &eu);
 
     fprintf_term(out, "-- 本地账户（C:/Users） --\n");
     int have_accounts = 0;
@@ -2616,14 +3722,8 @@ static int forensics_run_users_win(const struct forensics_opts *o, FILE *out)
             free(ntuser);
             const char *flag = "";
             char flagbuf[192] = "";
-            if (expected && *expected) {
-                char *exp = xstrdup(expected);
-                int in = 0;
-                char *sv = NULL;
-                for (char *t = strtok_r(exp, " ,", &sv); t; t = strtok_r(NULL, " ,", &sv))
-                    if (strcmp(t, names[i]) == 0) in = 1;
-                free(exp);
-                if (!in) {
+            if (eu.n > 0) {
+                if (!fr_expected_contains(&eu, names[i])) {
                     snprintf(flagbuf, sizeof(flagbuf),
                              " <-- CANDIDATE: 不在 scenario 授权用户单内（待人工核对）");
                     flag = flagbuf;
@@ -2647,7 +3747,7 @@ static int forensics_run_users_win(const struct forensics_opts *o, FILE *out)
     free(users_dir);
     if (!have_accounts && eng_probe()->os == OS_WINDOWS) {
         const char *av[] = { "net.exe", "user", NULL };
-        EngResult r = eng_shell_argv(av);
+        EngResult r = fr_shell_argv_budget_cap(av, 0);
         if (r.rc == 0 && r.out) {
             char *save = NULL;
             int in_list = 0;
@@ -2677,7 +3777,7 @@ static int forensics_run_users_win(const struct forensics_opts *o, FILE *out)
     int have_admins = 0;
     char *ap = fr_win_path("C:/Windows/admins.txt");
     char *abuf = NULL;
-    if (eng_read(ap, &abuf, NULL) == 0) {
+    if (fr_read_text(ap, &abuf, NULL, NULL) == 0) {
         char *save = NULL;
         for (char *line = strtok_r(abuf, "\n", &save); line;
              line = strtok_r(NULL, "\n", &save)) {
@@ -2691,7 +3791,7 @@ static int forensics_run_users_win(const struct forensics_opts *o, FILE *out)
     free(ap);
     if (!have_admins && eng_probe()->os == OS_WINDOWS) {
         const char *av[] = { "net.exe", "localgroup", "administrators", NULL };
-        EngResult r = eng_shell_argv(av);
+        EngResult r = fr_shell_argv_budget_cap(av, 0);
         if (r.rc == 0 && r.out) {
             char *save = NULL;
             int in_list = 0;
@@ -2715,14 +3815,29 @@ static int forensics_run_users_win(const struct forensics_opts *o, FILE *out)
     int total = 0;
     if (!fr_win_evt_summarize(out, &total))
         fprintf_term(out, "  （无 Security/System 事件文本可读：unknown）\n");
+    fr_expected_free(&eu);
     return shown;
 }
+
+/* D11-P2-14：passwd 条目先收集再判定——重复名/重复 uid 检测与
+ * 特权组主组（primary gid）成员并入都需要全表。 */
+struct fr_account { char *name; long uid; long gid; char *home; char *shell; };
+static struct fr_account *g_fr_accounts = NULL;
+static int g_fr_naccounts = 0;
 
 int forensics_run_users(const struct forensics_opts *o, FILE *out)
 {
     if (forensics_windows_available()) return forensics_run_users_win(o, out);
     (void)o;
     int shown = 0;
+    for (int ai = 0; ai < g_fr_naccounts; ai++) {
+        free(g_fr_accounts[ai].name);
+        free(g_fr_accounts[ai].home);
+        free(g_fr_accounts[ai].shell);
+    }
+    free(g_fr_accounts);
+    g_fr_accounts = NULL;
+    g_fr_naccounts = 0;
     fprintf_term(out, "users：账户与登录侦查（只读）\n");
 
     /* /etc/passwd：ccs_split_colon 保留空字段（空 GECOS 不错位）。 */
@@ -2731,7 +3846,9 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
     const char *expected = NULL;
     if (profile_expected_value)
         expected = profile_expected_value("scenario_baseline", "expected_users");
-    if (eng_read(pwpath, &pwbuf, NULL) == 0) {
+    struct fr_expected_users eu;
+    fr_expected_parse(expected, &eu);
+    if (fr_read_text(pwpath, &pwbuf, NULL, NULL) == 0) {
         fprintf_term(out, "-- 账户列表（/etc/passwd） --\n");
         char *save = NULL;
         int nline = 0;
@@ -2747,44 +3864,72 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
                 continue;
             }
             const char *name = fields[0];
-            long uid = strtol(fields[2], NULL, 10);
-            long gid = strtol(fields[3], NULL, 10);
+            long uid = -1, gid = -1;
+            if (fr_parse_id_strict(fields[2], &uid) != 0 ||
+                fr_parse_id_strict(fields[3], &gid) != 0) {
+                fprintf_term(out, "  [malformed] %s uid=%s gid=%s"
+                             "（uid/gid 非严格数字）  <-- ANOMALY: "
+                             "passwd 条目畸形\n",
+                             name, fields[2], fields[3]);
+                fr_add("users", "unknown", name,
+                       fields[5] && *fields[5] ? fields[5] : "unknown",
+                       "malformed uid/gid in passwd", -1);
+                shown++;
+                continue;
+            }
             const char *shell = fields[6];
             const char *home = fields[5];
-            const char *flag = "";
-            char flagbuf[128] = "";
-            if (uid == 0 && strcmp(name, "root") != 0) {
-                snprintf(flagbuf, sizeof(flagbuf), " <-- ANOMALY: UID 0 非 root 账户");
-                flag = flagbuf;
-            } else if (uid < 1000 && uid != 0 && shell &&
-                       strcmp(shell, "/usr/sbin/nologin") != 0 &&
-                       strcmp(shell, "/bin/false") != 0 &&
-                       strcmp(shell, "/sbin/nologin") != 0) {
-                snprintf(flagbuf, sizeof(flagbuf), " <-- NOTE: 系统 UID 配登录 shell");
-                flag = flagbuf;
+            /* D11-P2-14：重复名/重复 uid（与已收集条目比对）。 */
+            int dup_name = 0, dup_uid = 0;
+            for (int ai = 0; ai < g_fr_naccounts; ai++) {
+                if (strcmp(g_fr_accounts[ai].name, name) == 0) dup_name = 1;
+                if (g_fr_accounts[ai].uid == uid &&
+                    strcmp(g_fr_accounts[ai].name, name) != 0) dup_uid = 1;
             }
-            if (expected && *expected) {
-                /* 期望值为空格/逗号分隔的授权用户名单；不在单内标 unknown 候选 */
-                char *exp = xstrdup(expected);
-                int in = 0;
-                char *sv = NULL;
-                for (char *t = strtok_r(exp, " ,", &sv); t; t = strtok_r(NULL, " ,", &sv))
-                    if (strcmp(t, name) == 0) in = 1;
-                free(exp);
-                if (!in && uid >= 1000) {
-                    snprintf(flagbuf, sizeof(flagbuf),
-                             " <-- CANDIDATE: 不在 scenario 授权用户单内（待人工核对）");
-                    flag = flagbuf;
-                }
-            }
+            g_fr_accounts = xrealloc(g_fr_accounts,
+                (size_t)(g_fr_naccounts + 1) * sizeof(*g_fr_accounts));
+            g_fr_accounts[g_fr_naccounts].name = xstrdup(name);
+            g_fr_accounts[g_fr_naccounts].uid = uid;
+            g_fr_accounts[g_fr_naccounts].gid = gid;
+            g_fr_accounts[g_fr_naccounts].home = xstrdup(home ? home : "");
+            g_fr_accounts[g_fr_naccounts].shell = xstrdup(shell ? shell : "");
+            g_fr_naccounts++;
+            char flagbuf[384] = "";
+            const char *flag = flagbuf;
+            if (dup_name)
+                strncat(flagbuf, " <-- ANOMALY: 重复账户名（passwd 多条同名）",
+                        sizeof(flagbuf) - strlen(flagbuf) - 1);
+            if (dup_uid)
+                strncat(flagbuf, " <-- ANOMALY: 重复 UID（多账户共享 uid）",
+                        sizeof(flagbuf) - strlen(flagbuf) - 1);
+            if (uid == 0 && strcmp(name, "root") != 0)
+                strncat(flagbuf, " <-- ANOMALY: UID 0 非 root 账户",
+                        sizeof(flagbuf) - strlen(flagbuf) - 1);
+            else if (uid < 1000 && uid != 0 && shell &&
+                     strcmp(shell, "/usr/sbin/nologin") != 0 &&
+                     strcmp(shell, "/bin/false") != 0 &&
+                     strcmp(shell, "/sbin/nologin") != 0)
+                /* uid 999 等系统段配登录 shell 权重提升为 ANOMALY */
+                strncat(flagbuf, uid >= 900
+                        ? " <-- ANOMALY: 系统 UID 配登录 shell"
+                        : " <-- NOTE: 系统 UID 配登录 shell",
+                        sizeof(flagbuf) - strlen(flagbuf) - 1);
+            if (eu.n > 0 && !fr_expected_contains(&eu, name) && uid >= 1000)
+                strncat(flagbuf,
+                        " <-- CANDIDATE: 不在 scenario 授权用户单内（待人工核对）",
+                        sizeof(flagbuf) - strlen(flagbuf) - 1);
             fprintf_term(out, "  %-16s uid=%-6ld gid=%-6ld home=%-24s shell=%s%s\n",
                     name, uid, gid, home && *home ? home : "unknown",
                     shell && *shell ? shell : "unknown", flag);
-            if (flag[0]) {
+            if (flag[0] || uid >= 1000) {
+                /* D11-P2-14：普通 uid>=1000 账户也进条目表（detail
+                 * 标 normal-account，guesser 低分候选），无 expected
+                 * 时新账户不再完全不进候选。 */
                 struct sbuf dsb;
                 sb_init(&dsb);
-                sb_addf(&dsb, "uid=%ld shell=%s%s", uid,
-                        shell ? shell : "unknown", flag);
+                sb_addf(&dsb, "uid=%ld gid=%ld shell=%s%s%s", uid, gid,
+                        shell ? shell : "unknown", flag,
+                        flag[0] ? "" : " normal-account");
                 fr_add("users", "unknown", name, home && *home ? home : "unknown", dsb.buf, -1);
                 sb_free(&dsb);
             }
@@ -2795,6 +3940,7 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
         fprintf_term(out, "-- 账户列表：unknown（无法读取 /etc/passwd） --\n");
     }
     free(pwpath);
+    fr_expected_free(&eu);
     if (!expected)
         fprintf_term(out, "  （授权用户比对：unknown——未配置 scenario expected_users，"
                      "未做授权集比对）\n");
@@ -2802,7 +3948,7 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
     /* /etc/group：sudo/wheel/admin 组成员 */
     char *grpath = fr_rooted("/etc/group");
     char *grbuf = NULL;
-    if (eng_read(grpath, &grbuf, NULL) == 0) {
+    if (fr_read_text(grpath, &grbuf, NULL, NULL) == 0) {
         fprintf_term(out, "-- 特权组成员（sudo/wheel/admin/root） --\n");
         int any = 0;
         char *save = NULL;
@@ -2817,8 +3963,29 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
             if (strcmp(fields[0], "sudo") != 0 && strcmp(fields[0], "wheel") != 0 &&
                 strcmp(fields[0], "admin") != 0 && strcmp(fields[0], "root") != 0)
                 continue;
+            /* D11-P2-14：主组为该 gid 的用户也是特权成员（group
+             * 成员字段为空时旧实现报"无成员"漏掉 alice 主组 sudo）。 */
+            long ggid = -1;
+            fr_parse_id_strict(fields[2], &ggid);
+            struct sbuf msb;
+            sb_init(&msb);
+            if (fields[3] && *fields[3]) sb_add(&msb, fields[3]);
+            for (int ai = 0; ai < g_fr_naccounts; ai++) {
+                if (ggid < 0 || g_fr_accounts[ai].gid != ggid) continue;
+                if (msb.len > 0) sb_add(&msb, ",");
+                sb_addf(&msb, "%s(primary)", g_fr_accounts[ai].name);
+                char det[256];
+                snprintf(det, sizeof(det),
+                         "uid=%ld primary-group=%s ANOMALY: 主组特权",
+                         g_fr_accounts[ai].uid, fields[0]);
+                fr_add("users", "unknown", g_fr_accounts[ai].name,
+                       g_fr_accounts[ai].home[0] ? g_fr_accounts[ai].home
+                                                 : "unknown",
+                       det, -1);
+            }
             fprintf_term(out, "  %s: %s\n", fields[0],
-                    fields[3] && *fields[3] ? fields[3] : "(无成员)");
+                    msb.buf && msb.buf[0] ? msb.buf : "(无成员)");
+            sb_free(&msb);
             any = 1;
         }
         if (!any) fprintf_term(out, "  （未找到 sudo/wheel/admin/root 组记录）\n");
@@ -2832,7 +3999,7 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
      * time(8) + line(32) + host(256)）；无假根时走 lastlog argv。 */
     fprintf_term(out, "-- lastlog（最近登录） --\n");
     char *llpath = fr_rooted("/var/log/lastlog");
-    FILE *llf = fopen(llpath, "rb");
+    FILE *llf = fr_fopen_regular(llpath, 0); /* C-P1-3 FIFO 不阻塞 */
     if (llf) {
         int any = 0;
         unsigned char rec[296];
@@ -2862,7 +4029,7 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
             fprintf_term(out, "  （lastlog 未运行：时间预算耗尽）\n");
         } else {
             const char *av[] = { "lastlog", NULL };
-            EngResult r = eng_shell_argv(av);
+            EngResult r = fr_shell_argv_budget_cap(av, 0);
             if (r.rc == 0 && r.out && *r.out) {
                 char *m = fr_mask_print(r.out);
                 fputs_term(out, m ? m : r.out);
@@ -2881,7 +4048,7 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
         /* D4-P2-28：子进程调用前查预算；D4-P2-29：输出过脱敏再打印。 */
         if (!forensics_budget_expired()) {
             const char *av1[] = { "last", "-n", "20", NULL };
-            EngResult r1 = eng_shell_argv(av1);
+            EngResult r1 = fr_shell_argv_budget_cap(av1, 0);
             if (r1.rc == 0 && r1.out && *r1.out) {
                 char *m = fr_mask_print(r1.out);
                 fputs_term(out, m ? m : r1.out);
@@ -2893,7 +4060,7 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
         }
         if (!forensics_budget_expired()) {
             const char *av2[] = { "w", NULL };
-            EngResult r2 = eng_shell_argv(av2);
+            EngResult r2 = fr_shell_argv_budget_cap(av2, 0);
             if (r2.rc == 0 && r2.out && *r2.out) {
                 char *m = fr_mask_print(r2.out);
                 fputs_term(out, m ? m : r2.out);
@@ -2922,11 +4089,16 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
     char *au = fr_rooted("/var/log/audit/audit.log");
     if (log_summary_file(au, &s, 0)) have = 1;
     free(au);
+    {
+        char *gz = fr_rooted("/var/log/auth.log.2.gz");
+        if (log_summary_gz_file(gz, &s)) have = 1;
+        free(gz);
+    }
     if (!have && !ccs_audit_root_active() && !forensics_budget_expired()) {
         /* D4-P2-28：子进程调用前查预算。 */
         const char *av[] = { "journalctl", "--no-pager", "-n", "200",
                              "-o", "short-iso", NULL };
-        EngResult r = eng_shell_argv(av);
+        EngResult r = fr_shell_argv_budget_cap(av, 0);
         if (r.rc == 0 && r.out) {
             char *save = NULL;
             int nline = 0;
@@ -3007,6 +4179,17 @@ static void fr_magic_type(const unsigned char *b, size_t n, char *out, size_t ou
     if (n >= 4 && memcmp(b, "\x7f" "ELF", 4) == 0) { snprintf(out, outn, "elf"); return; }
     if (n >= 2 && b[0] == 0x1f && b[1] == 0x8b) { snprintf(out, outn, "gzip"); return; }
     if (n >= 4 && memcmp(b, "Rar!", 4) == 0) { snprintf(out, outn, "rar"); return; }
+    /* D11-P2-19：补 MZ/flac/ogg/avi/mkv/7z/tar/bmp/webp/wmv。 */
+    if (n >= 2 && b[0] == 'M' && b[1] == 'Z') { snprintf(out, outn, "pe"); return; }
+    if (n >= 4 && memcmp(b, "fLaC", 4) == 0) { snprintf(out, outn, "flac"); return; }
+    if (n >= 4 && memcmp(b, "OggS", 4) == 0) { snprintf(out, outn, "ogg"); return; }
+    if (n >= 12 && memcmp(b, "RIFF", 4) == 0 && memcmp(b + 8, "AVI ", 4) == 0) { snprintf(out, outn, "avi"); return; }
+    if (n >= 12 && memcmp(b, "RIFF", 4) == 0 && memcmp(b + 8, "WEBP", 4) == 0) { snprintf(out, outn, "webp"); return; }
+    if (n >= 4 && b[0] == 0x1a && b[1] == 0x45 && b[2] == 0xdf && b[3] == 0xa3) { snprintf(out, outn, "mkv"); return; }
+    if (n >= 6 && memcmp(b, "7z\xbc\xaf\x27\x1c", 6) == 0) { snprintf(out, outn, "7z"); return; }
+    if (n >= 2 && b[0] == 'B' && b[1] == 'M') { snprintf(out, outn, "bmp"); return; }
+    if (n >= 16 && memcmp(b, "\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c", 16) == 0) { snprintf(out, outn, "wmv"); return; }
+    if (n >= 265 && memcmp(b + 257, "ustar", 5) == 0) { snprintf(out, outn, "tar"); return; }
     snprintf(out, outn, "unknown");
 }
 
@@ -3030,11 +4213,17 @@ static const char *fr_ext_kind(const char *name)
 
 static const char *fr_magic_kind(const char *magic)
 {
-    if (strcmp(magic, "mp3") == 0 || strcmp(magic, "wav") == 0) return "audio";
-    if (strcmp(magic, "mp4") == 0) return "video";
-    if (strcmp(magic, "png") == 0 || strcmp(magic, "jpeg") == 0 || strcmp(magic, "gif") == 0) return "image";
-    if (strcmp(magic, "zip") == 0 || strcmp(magic, "gzip") == 0 || strcmp(magic, "rar") == 0) return "archive";
-    if (strcmp(magic, "elf") == 0) return "exec";
+    if (strcmp(magic, "mp3") == 0 || strcmp(magic, "wav") == 0 ||
+        strcmp(magic, "flac") == 0 || strcmp(magic, "ogg") == 0) return "audio";
+    if (strcmp(magic, "mp4") == 0 || strcmp(magic, "avi") == 0 ||
+        strcmp(magic, "mkv") == 0 || strcmp(magic, "wmv") == 0) return "video";
+    if (strcmp(magic, "png") == 0 || strcmp(magic, "jpeg") == 0 ||
+        strcmp(magic, "gif") == 0 || strcmp(magic, "bmp") == 0 ||
+        strcmp(magic, "webp") == 0) return "image";
+    if (strcmp(magic, "zip") == 0 || strcmp(magic, "gzip") == 0 ||
+        strcmp(magic, "rar") == 0 || strcmp(magic, "7z") == 0 ||
+        strcmp(magic, "tar") == 0) return "archive";
+    if (strcmp(magic, "elf") == 0 || strcmp(magic, "pe") == 0) return "exec";
     return "unknown";
 }
 
@@ -3051,12 +4240,87 @@ static const char *fr_ext_expected_magic(const char *name)
         { "gif", "gif" }, { "mp3", "mp3" }, { "wav", "wav" },
         { "mp4", "mp4" }, { "mov", "mp4" },
         { "zip", "zip" }, { "rar", "rar" }, { "gz", "gzip" },
+        { "exe", "pe" }, { "dll", "pe" }, { "flac", "flac" },
+        { "ogg", "ogg" }, { "avi", "avi" }, { "mkv", "mkv" },
+        { "bmp", "bmp" }, { "webp", "webp" }, { "7z", "7z" },
+        { "tar", "tar" }, { "wmv", "wmv" },
         { "sh", "" }, { "py", "" }, { "pl", "" }, { "ps1", "" }, { "bat", "" },
         { NULL, NULL }
     };
     for (int i = 0; tab[i].ext; i++)
         if (strcasecmp(dot + 1, tab[i].ext) == 0) return tab[i].magic;
     return NULL;
+}
+
+/* D11-P2-19：zip 中央目录项名列举（不解压内容）。尾部找 EOCD，
+ * 逐项读文件名；含媒体/可执行扩展名时回报。返回 malloc'd 摘要
+ * 或 NULL。文件大小上限 256MiB、项数上限 10000、只读尾部
+ * 1MiB 找 EOCD + 中央目录区（上限 4MiB）。 */
+static char *fr_zip_listing(const char *path, int *has_risky)
+{
+    *has_risky = 0;
+    FILE *f = fr_fopen_regular(path, 1);
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long size = ftell(f);
+    if (size < 22 || size > 256L * 1024 * 1024) { fclose(f); return NULL; }
+    long tail = size > 65557 ? 65557 : size;
+    unsigned char *tb = xmalloc((size_t)tail);
+    if (fseek(f, size - tail, SEEK_SET) != 0 ||
+        fread(tb, 1, (size_t)tail, f) != (size_t)tail) {
+        free(tb); fclose(f); return NULL;
+    }
+    long eocd = -1;
+    for (long i = tail - 22; i >= 0; i--) {
+        if (tb[i] == 'P' && tb[i + 1] == 'K' && tb[i + 2] == 5 &&
+            tb[i + 3] == 6) { eocd = i; break; }
+    }
+    if (eocd < 0) { free(tb); fclose(f); return NULL; }
+    unsigned cd_size = (unsigned)tb[eocd + 12] |
+                       ((unsigned)tb[eocd + 13] << 8) |
+                       ((unsigned)tb[eocd + 14] << 16) |
+                       ((unsigned)tb[eocd + 15] << 24);
+    unsigned cd_off = (unsigned)tb[eocd + 16] |
+                      ((unsigned)tb[eocd + 17] << 8) |
+                      ((unsigned)tb[eocd + 18] << 16) |
+                      ((unsigned)tb[eocd + 19] << 24);
+    free(tb);
+    if (cd_size > 4u * 1024 * 1024 || cd_off + cd_size > (unsigned)size) {
+        fclose(f);
+        return NULL;
+    }
+    unsigned char *cd = xmalloc(cd_size ? cd_size : 1);
+    if (fseek(f, (long)cd_off, SEEK_SET) != 0 ||
+        fread(cd, 1, cd_size, f) != cd_size) {
+        free(cd); fclose(f); return NULL;
+    }
+    fclose(f);
+    struct sbuf sb;
+    sb_init(&sb);
+    size_t off = 0;
+    int items = 0;
+    while (off + 46 <= cd_size && items < 10000) {
+        if (memcmp(cd + off, "PK\x01\x02", 4) != 0) break;
+        unsigned nlen = (unsigned)cd[off + 28] | ((unsigned)cd[off + 29] << 8);
+        unsigned elen = (unsigned)cd[off + 30] | ((unsigned)cd[off + 31] << 8);
+        unsigned clen = (unsigned)cd[off + 32] | ((unsigned)cd[off + 33] << 8);
+        if (off + 46 + nlen > cd_size) break;
+        char *name = xstrndup((const char *)cd + off + 46, nlen);
+        if (fr_is_media_ext(name)) *has_risky = 1;
+        if (items < 20) {
+            if (items) sb_add(&sb, ",");
+            sb_add(&sb, name);
+        }
+        free(name);
+        items++;
+        off += 46 + nlen + elen + clen;
+    }
+    free(cd);
+    if (items == 0) { sb_free(&sb); return NULL; }
+    char *out = str_fmt("zip-items=%d [%s%s]", items,
+                        sb.buf ? sb.buf : "", items > 20 ? ",..." : "");
+    sb_free(&sb);
+    return out;
 }
 
 struct fm_ctx {
@@ -3078,9 +4342,9 @@ static int fm_collect(const char *path, const struct stat *st, void *ctx)
     int media = fr_is_media_ext(base);
     if (!media && !hidden) return 1;
     if (c->shown >= c->limit) { c->truncated = 1; return 0; } /* P2-22 */
-    unsigned char head[12];
+    unsigned char head[512]; /* tar ustar 在偏移 257 */
     size_t hn = 0;
-    FILE *f = fopen(path, "rb");
+    FILE *f = fr_fopen_regular(path, 1); /* C-P1-3：竞态换 FIFO 不阻塞 */
     if (f) { hn = fread(head, 1, sizeof(head), f); fclose(f); }
     char magic[16];
     fr_magic_type(head, hn, magic, sizeof(magic));
@@ -3097,6 +4361,43 @@ static int fm_collect(const char *path, const struct stat *st, void *ctx)
         else mismatch = strcmp(ek, mk) != 0;
     }
     int oversize = st->st_size > (off_t)500 * 1024 * 1024;
+    /* D11-P2-19：双扩展名（evil.jpg.exe / evil.exe.jpg）与 zip
+     * 内含媒体/可执行项、图片头后追加载荷（polyglot 粗检：
+     * 前 64KiB 内出现 PK/MZ/ELF 第二 magic）。 */
+    int double_ext = 0;
+    {
+        const char *dot2 = strrchr(base, '.');
+        if (dot2 && dot2 > base) {
+            char stem[256];
+            size_t sl = (size_t)(dot2 - base);
+            if (sl < sizeof(stem)) {
+                memcpy(stem, base, sl);
+                stem[sl] = '\0';
+                if (fr_is_media_ext(stem)) double_ext = 1;
+            }
+        }
+    }
+    char *zip_list = NULL;
+    int zip_risky = 0;
+    if (strcmp(magic, "zip") == 0)
+        zip_list = fr_zip_listing(path, &zip_risky);
+    int polyglot = 0;
+    if (media && strcmp(ek, "archive") != 0 && st->st_size > 1024) {
+        FILE *pf = fr_fopen_regular(path, 1);
+        if (pf) {
+            unsigned char buf[65536];
+            size_t rn = fread(buf, 1, sizeof(buf), pf);
+            fclose(pf);
+            for (size_t i = 64; i + 4 < rn; i++) {
+                if ((buf[i] == 'P' && buf[i + 1] == 'K' &&
+                     buf[i + 2] == 3 && buf[i + 3] == 4) ||
+                    (buf[i] == 0x7f && memcmp(buf + i + 1, "ELF", 3) == 0)) {
+                    polyglot = 1;
+                    break;
+                }
+            }
+        }
+    }
     char mt[32], owner[64];
     fr_fmt_time(st->st_mtime, mt, sizeof(mt));
     if (c->win) {
@@ -3106,19 +4407,30 @@ static int fm_collect(const char *path, const struct stat *st, void *ctx)
     } else {
         fr_owner(st->st_uid, owner, sizeof(owner));
     }
-    fprintf_term(c->out, "%-19s %-10s %12lld %-7s %-7s %-8s %s%s%s%s\n",
+    fprintf_term(c->out, "%-19s %-10s %12lld %-7s %-7s %-8s %s%s%s%s%s%s%s\n",
             mt, owner, (long long)st->st_size, ek, magic,
             hidden ? "hidden" : "-",
             path,
             mismatch ? "  <-- SUSPECT: magic 与扩展名不符" : "",
             oversize ? "  <-- NOTE: 异常大文件" : "",
-            (!media && hidden) ? "  <-- NOTE: 隐藏文件" : "");
-    if (mismatch || oversize) c->n_suspect++;
-    char det[128];
-    snprintf(det, sizeof(det), "ext_kind=%s magic=%s size=%lld%s%s",
+            (!media && hidden) ? "  <-- NOTE: 隐藏文件" : "",
+            double_ext ? "  <-- SUSPECT: 双扩展名" : "",
+            polyglot ? "  <-- SUSPECT: polyglot（文件内含第二 magic）" : "",
+            zip_risky ? "  <-- SUSPECT: zip 内含媒体/可执行项" : "");
+    if (zip_list)
+        fprintf_term(c->out, "    %s\n", zip_list);
+    if (mismatch || oversize || double_ext || polyglot || zip_risky)
+        c->n_suspect++;
+    char det[640];
+    snprintf(det, sizeof(det), "ext_kind=%s magic=%s size=%lld%s%s%s%s%s %s",
              ek, magic, (long long)st->st_size,
-             mismatch ? " MISMATCH" : "", hidden ? " hidden" : "");
+             mismatch ? " MISMATCH" : "", hidden ? " hidden" : "",
+             double_ext ? " DOUBLE-EXT" : "",
+             polyglot ? " POLYGLOT" : "",
+             zip_risky ? " ZIP-RISKY" : "",
+             zip_list ? zip_list : "");
     fr_add("find-media", mt, owner, path, det, -1);
+    free(zip_list);
     c->shown++;
     return 1;
 }
@@ -3132,7 +4444,7 @@ int forensics_run_find_media(const struct forensics_opts *o, FILE *out)
     if (ctx.limit > 5000) ctx.limit = 5000;
     ctx.win = forensics_windows_available();
     fr_walk_stats_reset(); /* P1-4 */
-    fprintf_term(out, "find-media：媒体/隐藏文件搜索（只读；magic 只读前 12 字节）\n");
+    fprintf_term(out, "find-media：媒体/隐藏文件搜索（只读；magic 读前 512 字节，zip 列中央目录项）\n");
     fprintf_term(out, "%-19s %-10s %12s %-7s %-7s %-8s %s\n",
             "mtime", "owner", "size", "ext", "magic", "hidden", "path");
     if (ctx.win) {
@@ -3179,10 +4491,44 @@ struct search_ctx {
     int shown;
     long limit;
     long files_scanned;
-    long files_skipped_big;
+    long files_skipped_big; /* D11-P1-4：现为超大文件部分扫描数 */
     long files_skipped_bin;
+    long files_partial;     /* 只扫前段（超大/解压截断） */
+    long files_compressed;  /* 已解压扫描的 gzip */
+    long files_compressed_unread; /* zip/7z/rar 等未展开计数 */
+    long files_link;        /* 符号链接（未跟随） */
+    long files_special;     /* FIFO/设备等 */
+    long files_unreadable;  /* 打开失败（权限等） */
+    int truncated;          /* D-P2-10：命中达 limit 截断 */
     int win;
 };
+
+/* deep12 建议：大小写折叠含非 ASCII 简单折叠（Latin-1 补充、
+ * 希腊、西里尔大写 → 小写，均为 2 字节 UTF-8 原地改写）。
+ * 其余脚本仍按字节精确匹配（文档注明）。 */
+static void fr_fold_case_inplace(char *s)
+{
+    unsigned char *p = (unsigned char *)s;
+    for (size_t i = 0; p[i]; i++) {
+        if (p[i] < 0x80) {
+            p[i] = (unsigned char)tolower(p[i]);
+            continue;
+        }
+        if ((p[i] & 0xE0) == 0xC0 && (p[i + 1] & 0xC0) == 0x80) {
+            unsigned cp = ((unsigned)(p[i] & 0x1F) << 6) | (p[i + 1] & 0x3F);
+            unsigned folded = cp;
+            if (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7) folded = cp + 0x20;
+            else if (cp >= 0x391 && cp <= 0x3A1) folded = cp + 0x20;
+            else if (cp >= 0x3A3 && cp <= 0x3AB) folded = cp + 0x20;
+            else if (cp >= 0x410 && cp <= 0x42F) folded = cp + 0x20;
+            if (folded != cp) {
+                p[i] = (unsigned char)(0xC0 | (folded >> 6));
+                p[i + 1] = (unsigned char)(0x80 | (folded & 0x3F));
+            }
+            i++;
+        }
+    }
+}
 
 /* P2-21：UTF-16 解码（LE/BE）为 UTF-8 文本。返回 malloc'd 串或 NULL
  *（非 UTF-16 文本）。判定：BOM 直接认；无 BOM 时要求解码后可打印
@@ -3245,57 +4591,166 @@ static char *utf16_decode(const unsigned char *data, size_t len, int be,
     return sb.buf;
 }
 
+/* D11-P1-4：search 藏词面全扫。超大文件扫前 4MiB 并标部分；
+ * 含 NUL 文本 UTF-16 不合格时按 NUL->换行口径再扫；gzip 解压
+ * 扫描（预算超时+捕获上限）；zip/7z/rar 计数明示未展开；
+ * 符号链接/特殊文件/打开失败全部计数进汇总，不再静默。
+ * D11-P2-4：open 带 O_NONBLOCK（lstat 后竞态换 FIFO 不阻塞），
+ * 每文件查预算。 */
+static int search_scan_text(const char *path, const struct stat *st,
+                            struct search_ctx *c, char *text,
+                            const char *enc_tag)
+{
+    char mt[32], owner[64];
+    fr_fmt_time(st->st_mtime, mt, sizeof(mt));
+    if (c->win) {
+        const char *rel = fr_relpath(path);
+        if (!fr_win_user_from_relpath(rel, owner, sizeof(owner)))
+            snprintf(owner, sizeof(owner), "unknown");
+    } else {
+        fr_owner(st->st_uid, owner, sizeof(owner));
+    }
+    long lineno = 0;
+    char *cursor = text;
+    while (cursor && *cursor) {
+        char *eol = strchr(cursor, '\n');
+        size_t llen = eol ? (size_t)(eol - cursor) : strlen(cursor);
+        while (llen > 0 && cursor[llen - 1] == '\r') llen--;
+        lineno++;
+        if ((lineno & 1023) == 0 && forensics_budget_expired()) break;
+        if (c->shown >= c->limit) {
+            if (*cursor) c->truncated = 1; /* 尚有未扫文本 */
+            break;
+        }
+        if (llen < strlen(c->keyword_low)) {
+            cursor = eol ? eol + 1 : NULL;
+            continue;
+        }
+        char *line = xstrndup(cursor, llen);
+        char *low = xstrdup(line);
+        fr_fold_case_inplace(low);
+        const char *hitp = strstr(low, c->keyword_low);
+        int hit = hitp != NULL;
+        size_t hit_off = hit ? (size_t)(hitp - low) : 0;
+        free(low);
+        if (hit) {
+            /* D-P2-10：snippet 以命中点为中心开窗（旧版取行首
+             * 200 字节，长行命中在尾部时 snippet 无关键词）。 */
+            char snippet[280];
+            size_t sl = strlen(line);
+            size_t klen = strlen(c->keyword_low);
+            if (sl <= 200) {
+                snprintf(snippet, sizeof(snippet), "%s", line);
+            } else {
+                size_t start = hit_off > 80 ? hit_off - 80 : 0;
+                size_t avail = sl - start;
+                size_t take = avail > 200 ? 200 : avail;
+                if (take < klen && start + klen <= sl) take = klen;
+                if (take > 240) take = 240;
+                snprintf(snippet, sizeof(snippet), "%s%.*s%s",
+                         start > 0 ? "..." : "", (int)take, line + start,
+                         start + take < sl ? "..." : "");
+            }
+            char *masked = mask_secrets(snippet);
+            fprintf_term(c->out, "%s:%ld: %s  [mtime=%s owner=%s]%s\n",
+                    path, lineno, masked, mt, owner, enc_tag);
+            free(masked);
+            char det[512];
+            snprintf(det, sizeof(det), "line=%ld snippet=%s", lineno, snippet);
+            fr_add("search", mt, owner, path, det, -1);
+            c->shown++;
+            if (c->shown >= c->limit && eol && eol[1])
+                c->truncated = 1;
+        }
+        free(line);
+        cursor = eol ? eol + 1 : NULL;
+    }
+    return c->shown < c->limit;
+}
+
 static int search_file(const char *path, const struct stat *st, struct search_ctx *c)
 {
+    if (forensics_budget_expired()) return 0;
+    int partial = 0;
     if (st->st_size > (off_t)FR_MAX_FILE_SCAN_BYTES) {
         c->files_skipped_big++;
-        return 1; /* F8：超大文件只跳过本文件，不得停 walk。 */
+        c->files_partial++;
+        partial = 1; /* 扫前段，不整文件跳过 */
     }
-    /* 疑似3（deep9）：lstat→fopen TOCTOU。POSIX 改 open(O_NOFOLLOW)
-     * + fstat 复验常规文件/大小，打开对象与判定对象同一；竞态换成
-     * 符号链接时 ELOOP 跳过本文件。Windows 无 O_NOFOLLOW：重解析点
-     * 预检后 fopen（代码级，未真机验证）。 */
     FILE *f = NULL;
     long fsize = -1;
 #ifndef _WIN32
     {
-        int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0) return 1;
+        int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+#ifdef O_NOATIME
+        int fd = open(path, flags | O_NOATIME);
+        if (fd < 0 && errno == EPERM) fd = open(path, flags);
+#else
+        int fd = open(path, flags);
+#endif
+        if (fd < 0) { c->files_unreadable++; return 1; }
         struct stat fst;
-        if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) ||
-            fst.st_size > (off_t)FR_MAX_FILE_SCAN_BYTES) {
+        if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
             close(fd);
-            if (fst.st_size > (off_t)FR_MAX_FILE_SCAN_BYTES)
-                c->files_skipped_big++;
+            c->files_special++;
             return 1;
         }
-        fsize = (long)fst.st_size;
+        int fl = fcntl(fd, F_GETFL);
+        if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+        fsize = (long)(fst.st_size > (off_t)FR_MAX_FILE_SCAN_BYTES
+                           ? FR_MAX_FILE_SCAN_BYTES : fst.st_size);
         f = fdopen(fd, "rb");
-        if (!f) { close(fd); return 1; }
+        if (!f) { close(fd); c->files_unreadable++; return 1; }
     }
 #else
-    if (ccs_win_is_reparse_point(path) == 1) return 1;
+    if (ccs_win_is_reparse_point(path) == 1) { c->files_link++; return 1; }
     f = fopen(path, "rb");
-    if (!f) return 1;
-    fsize = (long)st->st_size;
+    if (!f) { c->files_unreadable++; return 1; }
+    fsize = (long)(st->st_size > (off_t)FR_MAX_FILE_SCAN_BYTES
+                       ? FR_MAX_FILE_SCAN_BYTES : st->st_size);
 #endif
     c->files_scanned++;
-    /* 整文件读入（上限 4 MiB 已验）：UTF-16 判定需要全量字节。 */
     unsigned char *data = xmalloc((size_t)(fsize > 0 ? fsize : 1));
     size_t dn = fsize > 0 ? fread(data, 1, (size_t)fsize, f) : 0;
     fclose(f);
+
+    /* gzip：解压扫描（关键词藏进 .gz 不再躲过）。 */
+    if (dn >= 2 && data[0] == 0x1f && data[1] == 0x8b && !c->win) {
+        free(data);
+        const char *av[] = { "gzip", "-dc", "--", path, NULL };
+        EngResult r = fr_shell_argv_budget_cap(av, 30000);
+        if (r.rc == 0 && r.out) {
+            c->files_compressed++;
+            if (r.err && strstr(r.err, "truncated")) c->files_partial++;
+            int go = search_scan_text(path, st, c, r.out,
+                                      partial ? " [gzip,partial-scan]"
+                                              : " [gzip]");
+            eng_result_free(&r);
+            return go;
+        }
+        eng_result_free(&r);
+        c->files_compressed_unread++;
+        return 1;
+    }
+    /* zip/7z/rar：不展开内容，但计数明示（不再混进二进制静默）。 */
+    if ((dn >= 4 && memcmp(data, "PK\x03\x04", 4) == 0) ||
+        (dn >= 6 && memcmp(data, "7z\xbc\xaf\x27\x1c", 6) == 0) ||
+        (dn >= 4 && memcmp(data, "Rar!", 4) == 0)) {
+        free(data);
+        c->files_compressed_unread++;
+        return 1;
+    }
+
     int has_nul = 0;
     for (size_t i = 0; i < dn; i++)
         if (data[i] == 0) { has_nul = 1; break; }
     char *text = NULL;
-    const char *enc_tag = "";
+    const char *enc_tag = partial ? " [partial-scan:只扫前4MiB]" : "";
     if (!has_nul) {
         text = xmalloc(dn + 1);
         memcpy(text, data, dn);
         text[dn] = '\0';
     } else {
-        /* P2-21：含 NUL 先试 UTF-16（BOM 定端序；无 BOM 双试取
-         * 可打印比例合格者，LE 优先——Windows 文本以 LE 为主）。 */
         int bom_le = dn >= 2 && data[0] == 0xFF && data[1] == 0xFE;
         int bom_be = dn >= 2 && data[0] == 0xFE && data[1] == 0xFF;
         int ok = 0;
@@ -3315,59 +4770,53 @@ static int search_file(const char *path, const struct stat *st, struct search_ct
             }
         }
         if (!ok && !bom_le && !bom_be) {
+            /* D11-P1-4：NUL 文本回退——NUL 换行后可打印比例
+             * 合格则按文本扫（首字节加 NUL 藏词失效）。 */
             free(text);
-            free(data);
-            c->files_skipped_bin++;
-            return 1; /* 真二进制只跳过本文件（F8）。 */
+            size_t printable = 0;
+            for (size_t i = 0; i < dn; i++) {
+                unsigned char ch = data[i];
+                if (ch == '\n' || ch == '\r' || ch == '\t' ||
+                    (ch >= 0x20 && ch < 0x7f) || ch >= 0x80)
+                    printable++; /* NUL 本身不计可打印 */
+            }
+            if (dn > 0 && printable * 100 >= dn * 85) {
+                text = xmalloc(dn + 1);
+                memcpy(text, data, dn);
+                text[dn] = '\0';
+                for (size_t i = 0; i < dn; i++)
+                    if (text[i] == '\0') text[i] = '\n';
+                enc_tag = partial ? " [nul-text,partial-scan]"
+                                  : " [nul-text]";
+            } else if (partial && dn > 0) {
+                /* 超大文件头部文本段仍扫（关键词藏文件头不漏）。 */
+                size_t hn = dn > 262144 ? 262144 : dn;
+                text = xmalloc(hn + 1);
+                memcpy(text, data, hn);
+                text[hn] = '\0';
+                for (size_t i = 0; i < hn; i++)
+                    if (text[i] == '\0') text[i] = '\n';
+                enc_tag = " [partial-head]";
+            } else {
+                free(data);
+                c->files_skipped_bin++;
+                return 1;
+            }
         }
     }
     free(data);
-    char mt[32], owner[64];
-    fr_fmt_time(st->st_mtime, mt, sizeof(mt));
-    if (c->win) {
-        const char *rel = fr_relpath(path);
-        if (!fr_win_user_from_relpath(rel, owner, sizeof(owner)))
-            snprintf(owner, sizeof(owner), "unknown");
-    } else {
-        fr_owner(st->st_uid, owner, sizeof(owner));
-    }
-    long lineno = 0;
-    char *cursor = text;
-    while (cursor && *cursor) {
-        char *eol = strchr(cursor, '\n');
-        size_t llen = eol ? (size_t)(eol - cursor) : strlen(cursor);
-        while (llen > 0 && cursor[llen - 1] == '\r') llen--;
-        lineno++;
-        if (c->shown >= c->limit) break;
-        char *line = xstrndup(cursor, llen);
-        char *low = xstrdup(line);
-        for (char *p = low; *p; p++) *p = (char)tolower((unsigned char)*p);
-        int hit = strstr(low, c->keyword_low) != NULL;
-        free(low);
-        if (hit) {
-            char snippet[256];
-            size_t sl = strlen(line);
-            if (sl > 200) { memcpy(snippet, line, 200); snippet[200] = '\0'; }
-            else snprintf(snippet, sizeof(snippet), "%s", line);
-            char *masked = mask_secrets(snippet);
-            fprintf_term(c->out, "%s:%ld: %s  [mtime=%s owner=%s]%s\n",
-                    path, lineno, masked, mt, owner, enc_tag);
-            free(masked);
-            char det[512];
-            snprintf(det, sizeof(det), "line=%ld snippet=%s", lineno, snippet);
-            fr_add("search", mt, owner, path, det, -1);
-            c->shown++;
-        }
-        free(line);
-        cursor = eol ? eol + 1 : NULL;
-    }
+    int go = search_scan_text(path, st, c, text, enc_tag);
     free(text);
-    return c->shown < c->limit;
+    return go;
 }
 
 static int search_collect(const char *path, const struct stat *st, void *ctx)
 {
-    if (!S_ISREG(st->st_mode)) return 1;
+    struct search_ctx *c = ctx;
+    /* D11-P1-4：非普通文件计数明示，不再静默。目录由 walk 下钻。 */
+    if (S_ISDIR(st->st_mode)) return 1;
+    if (S_ISLNK(st->st_mode)) { c->files_link++; return 1; }
+    if (!S_ISREG(st->st_mode)) { c->files_special++; return 1; }
     return search_file(path, st, ctx);
 }
 
@@ -3377,13 +4826,22 @@ int forensics_run_search(const struct forensics_opts *o, FILE *out)
         fprintf_term(out, "search：需要关键字参数（用法：forensics search <keyword> [--path DIR] [--limit N]）\n");
         return -1;
     }
+    /* D-P2-10：逐行匹配下含换行/控制字符的关键词永不命中，
+     * 静默 0 匹配误导——报用法错误。 */
+    for (const unsigned char *p = (const unsigned char *)o->keyword; *p; p++) {
+        if (*p == '\n' || *p == '\r' || (*p < 0x20 && *p != '\t') ||
+            *p == 0x7f) {
+            fprintf_term(out, "search：关键字含换行/控制字符，逐行匹配无法命中（用法错误）\n");
+            return -1;
+        }
+    }
     struct search_ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.out = out;
     ctx.limit = o->limit > 0 ? o->limit : FR_MAX_MATCHES_DEFAULT;
     if (ctx.limit > 5000) ctx.limit = 5000;
     ctx.keyword_low = xstrdup(o->keyword);
-    for (char *p = ctx.keyword_low; *p; p++) *p = (char)tolower((unsigned char)*p);
+    fr_fold_case_inplace(ctx.keyword_low);
     ctx.win = forensics_windows_available();
     fr_walk_stats_reset();
     if (o->path) {
@@ -3415,8 +4873,8 @@ int forensics_run_search(const struct forensics_opts *o, FILE *out)
         }
         free(probe);
     }
-    fprintf_term(out, "search：关键字 \"%s\"（大小写不敏感；单文件上限 %u 字节，"
-                 "匹配上限 %ld）\n",
+    fprintf_term(out, "search：关键字 \"%s\"（大小写不敏感，含 Latin/希腊/西里尔简单折叠；"
+                 "单文件上限 %u 字节，匹配上限 %ld）\n",
             o->keyword, FR_MAX_FILE_SCAN_BYTES, ctx.limit);
     if (o->path) {
         if (ctx.win) {
@@ -3454,8 +4912,21 @@ int forensics_run_search(const struct forensics_opts *o, FILE *out)
     }
     /* P2-5：预算触发时注明“部分结果”。 */
     fr_budget_note(out);
+    if (ctx.truncated)
+        fprintf_term(out, "search：已截断（达到匹配上限 %ld 条，上限外可能仍有匹配，"
+                     "结果不完整）\n", ctx.limit);
     fprintf_term(out, "search：共 %d 处匹配；已扫文件 %ld，跳过超大 %ld、二进制 %ld\n",
             ctx.shown, ctx.files_scanned, ctx.files_skipped_big, ctx.files_skipped_bin);
+    if (ctx.files_partial > 0 || ctx.files_compressed > 0 ||
+        ctx.files_compressed_unread > 0 || ctx.files_link > 0 ||
+        ctx.files_special > 0 || ctx.files_unreadable > 0)
+        fprintf_term(out, "search：覆盖说明：部分扫描（超大只扫前段）%ld 个、"
+                     "gzip 已解压扫描 %ld 个、压缩包未展开 %ld 个、"
+                     "符号链接未跟随 %ld 个、特殊文件 %ld 个、"
+                     "打开失败 %ld 个（结果可能不完整）\n",
+                ctx.files_partial, ctx.files_compressed,
+                ctx.files_compressed_unread, ctx.files_link,
+                ctx.files_special, ctx.files_unreadable);
     /* A8（deep8）+ P1-4：子树不可读或命中遍历上限时标为部分结果
      *（共用 fr_walk_partial_note）。部分结果仍返回匹配数（退出 0）：
      * 不可读子树是环境事实而非本次调用失败，失败口径只留给显式
@@ -3467,18 +4938,153 @@ int forensics_run_search(const struct forensics_opts *o, FILE *out)
 
 /* ---- startup ---- */
 
+/* C-P1-3/C-P2-3（deep10）：startup 时间预算 + 输出上限。旧实现
+ * 对 cron.d/systemd/home 逐文件整读逐行打印，不查预算、无上限，
+ * 大目录/大文件可无限输出拖死终端与 guesser 条目表。 generous
+ * 上限（正常系统远达不到）：文件 4096、总打印行 20000、单文件
+ * 打印行 2000、单目录条目 1024；截断明示一次。 */
+#define FR_STARTUP_MAX_FILES 4096
+#define FR_STARTUP_MAX_LINES 20000
+#define FR_STARTUP_MAX_FILE_LINES 2000
+#define FR_STARTUP_MAX_DIR_ENTRIES 1024
+#define FR_STARTUP_MAX_LINE_BYTES 512 /* D-P2-12：单行打印截断 */
+#define FR_STARTUP_MAX_BYTES (4L * 1024 * 1024)
+static int g_startup_files, g_startup_lines, g_startup_noted;
+static long g_startup_bytes;
+static void startup_caps_reset(void)
+{
+    g_startup_files = 0;
+    g_startup_lines = 0;
+    g_startup_noted = 0;
+    g_startup_bytes = 0;
+}
+/* 返回 1=应停止继续枚举/打印。 */
+static int startup_gate(FILE *out)
+{
+    if (g_startup_files < FR_STARTUP_MAX_FILES &&
+        g_startup_lines < FR_STARTUP_MAX_LINES &&
+        g_startup_bytes < FR_STARTUP_MAX_BYTES &&
+        !forensics_budget_expired())
+        return 0;
+    if (!g_startup_noted) {
+        g_startup_noted = 1;
+        fprintf_term(out, "  [startup] 已达时间预算或输出上限"
+                     "（文件 %d/%d、打印行 %d/%d），其余持久化条目"
+                     "未列出（部分结果）\n",
+                     g_startup_files, FR_STARTUP_MAX_FILES,
+                     g_startup_lines, FR_STARTUP_MAX_LINES);
+    }
+    return 1;
+}
+
+/* D-P1-1：startup 不跟随符号链接读目标内容（cron.d 链接 ->
+ * /etc/shadow 曾把秘密全文打进报告）。仅当链接目标落在同一目录
+ * 内（词法归一后同目录）才读；跨目录只报链接与目标路径。
+ * 返回 1=已按链接处理（调用方不得再读），0=非链接/同目录可读。 */
+static char *startup_logical_path(const char *rooted)
+{
+    const char *root = ccs_audit_root();
+    if (root && *root && strncmp(rooted, root, strlen(root)) == 0 &&
+        rooted[strlen(root)] == '/')
+        return xstrdup(rooted + strlen(root));
+    return xstrdup(rooted);
+}
+static char *startup_normalize_path(const char *path)
+{
+    /* 词法归一绝对路径（. / .. 分量），不触文件系统。 */
+    char *copy = xstrdup(path);
+    char **parts = NULL;
+    int n = 0, cap = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, "/", &save); tok;
+         tok = strtok_r(NULL, "/", &save)) {
+        if (strcmp(tok, ".") == 0) continue;
+        if (strcmp(tok, "..") == 0) {
+            if (n > 0) free(parts[--n]);
+            continue;
+        }
+        if (n == cap) {
+            cap = cap ? cap * 2 : 8;
+            parts = xrealloc(parts, (size_t)cap * sizeof(char *));
+        }
+        parts[n++] = xstrdup(tok);
+    }
+    free(copy);
+    struct sbuf sb;
+    sb_init(&sb);
+    if (n == 0) sb_add(&sb, "/");
+    for (int i = 0; i < n; i++) {
+        sb_add(&sb, "/");
+        sb_add(&sb, parts[i]);
+        free(parts[i]);
+    }
+    free(parts);
+    return sb.buf ? sb.buf : xstrdup("/");
+}
+static int startup_link_handle(FILE *out, const char *label,
+                               const char *rooted, const char *user)
+{
+    struct stat lst;
+    if (lstat(rooted, &lst) != 0 || !S_ISLNK(lst.st_mode)) return 0;
+    char target[1024] = "";
+    ssize_t ll = readlink(rooted, target, sizeof(target) - 1);
+    if (ll > 0) target[ll] = '\0';
+    else snprintf(target, sizeof(target), "unknown");
+    /* 同目录目标可读（cron.d 内部链接等合法形态） */
+    char *logical = startup_logical_path(rooted);
+    char *dir = xstrdup(logical);
+    char *slash = strrchr(dir, '/');
+    if (slash && slash != dir) *slash = '\0';
+    else if (slash) slash[1] = '\0';
+    char *joined = target[0] == '/' ? xstrdup(target)
+                                     : str_fmt("%s/%s", dir, target);
+    char *resolved = startup_normalize_path(joined);
+    char *rdir = xstrdup(resolved);
+    slash = strrchr(rdir, '/');
+    if (slash && slash != rdir) *slash = '\0';
+    else if (slash) slash[1] = '\0';
+    int same_dir = strcmp(dir, rdir) == 0;
+    free(logical); free(dir); free(joined); free(resolved); free(rdir);
+    if (same_dir && ll > 0) return 0;
+    char mt[32] = "unknown";
+    fr_fmt_time(lst.st_mtime, mt, sizeof(mt));
+    int masked = strcmp(target, "/dev/null") == 0;
+    fprintf_term(out, "  [%s] user=%s mtime=%s %s -> %s（符号链接%s："
+                 "不跟随读取目标内容）\n",
+            label, user, mt, rooted, target,
+            masked ? "，masked（指向 /dev/null，单元被禁用）" : "");
+    char det[1200];
+    snprintf(det, sizeof(det), "%s: symlink -> %s%s (not followed)",
+             label, target, masked ? " masked" : "");
+    fr_add("startup", mt, user, rooted, det, -1);
+    g_startup_files++;
+    g_startup_lines++;
+    return 1;
+}
+
 static void startup_print_file(FILE *out, const char *label, const char *rooted,
                                const char *user, int show_suspicious_lines)
 {
+    if (startup_gate(out)) return;
+    if (startup_link_handle(out, label, rooted, user)) return;
     char *buf = NULL;
-    if (eng_read(rooted, &buf, NULL) != 0) return;
+    if (fr_read_text(rooted, &buf, NULL, NULL) != 0) return;
+    g_startup_files++;
     char mt[32] = "unknown";
     struct stat st;
     if (stat(rooted, &st) == 0) fr_fmt_time(st.st_mtime, mt, sizeof(mt));
     char *save = NULL;
-    int lines = 0;
+    int lines = 0, printed = 0;
+    long nline = 0;
     for (char *line = strtok_r(buf, "\n", &save); line;
          line = strtok_r(NULL, "\n", &save)) {
+        if ((nline++ & 63) == 0 && startup_gate(out)) break;
+        if (printed >= FR_STARTUP_MAX_FILE_LINES) {
+            fprintf_term(out, "  [%s] %s 单文件打印行达上限 %d，其余行"
+                         "未列出（部分结果）\n", label, rooted,
+                         FR_STARTUP_MAX_FILE_LINES);
+            break;
+        }
         char *t = trim(line);
         if (!*t || *t == '#') continue;
         lines++;
@@ -3486,17 +5092,52 @@ static void startup_print_file(FILE *out, const char *label, const char *rooted,
                    (strstr(t, "curl") || strstr(t, "wget") || strstr(t, "nc ") ||
                     strstr(t, "ncat") || strstr(t, "netcat") || strstr(t, "python") ||
                     strstr(t, "perl") || strstr(t, "/tmp/") || strstr(t, "/dev/shm") ||
-                    strstr(t, "/dev/tcp") || strstr(t, "base64"));
+                    strstr(t, "/dev/tcp") || strstr(t, "base64") ||
+                    starts_with(t, "Exec=") || starts_with(t, "ExecStart") ||
+                    strstr(t, "pam_exec") || strstr(t, "command="));
+        if (show_suspicious_lines && !susp) {
+            /* D-P1-4：pam.d 按模块语义列行——pam_permit/nullok/
+             * pam_succeed_if 是认证绕过持久化，旧子串表全漏。
+             * pam.d 文件小，含 pam_ 的行全列。 */
+            if (strcmp(label, "pam.d") == 0 && strstr(t, "pam_"))
+                susp = 1;
+            /* autostart Exec 带空格/引号变体：Exec = "..." */
+            else if (starts_with(t, "Exec") || starts_with(t, "TryExec")) {
+                const char *p = t + (starts_with(t, "TryExec") ? 7 : 4);
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p == '=') susp = 1;
+            }
+            /* shell 持久化无关键词形态 */
+            else if (starts_with(t, "alias ") || starts_with(t, "alias\t") ||
+                     strstr(t, "PROMPT_COMMAND") || starts_with(t, "precmd") ||
+                     starts_with(t, "preexec") || starts_with(t, "BASH_ENV") ||
+                     (starts_with(t, "PS1=") && strstr(t, "$(")))
+                susp = 1;
+        }
         /* M5 deep：fileless 命令链（解释器 + 远程/编码载荷）只报告、
          * 不判定为确定后门；fileless 行即使不在可疑子串表里也列出。 */
         char fl_kind[48] = "";
         int fileless = forensics_fileless_classify(t, fl_kind, sizeof(fl_kind));
         if (fileless) susp = 1;
         if (show_suspicious_lines && !susp) continue;
-        fprintf_term(out, "  [%s] user=%s mtime=%s %s%s%s%s\n", label, user, mt, t,
+        printed++;
+        g_startup_lines++;
+        /* D-P2-12：单行截断并标注原长；打印前脱敏（同类秘密面）。 */
+        char linebuf[FR_STARTUP_MAX_LINE_BYTES + 64];
+        size_t tlen = strlen(t);
+        if (tlen > FR_STARTUP_MAX_LINE_BYTES)
+            snprintf(linebuf, sizeof(linebuf), "%.*s...[行截断：原长 %zu 字节]",
+                     FR_STARTUP_MAX_LINE_BYTES, t, tlen);
+        else
+            snprintf(linebuf, sizeof(linebuf), "%s", t);
+        g_startup_bytes += (long)strlen(linebuf) + 64;
+        char *masked_line = fr_mask_print(linebuf);
+        fprintf_term(out, "  [%s] user=%s mtime=%s %s%s%s%s\n", label, user, mt,
+                masked_line ? masked_line : linebuf,
                 susp ? "  <-- SUSPECT" : "",
                 fileless ? "  <-- FILELESS-CANDIDATE: " : "",
                 fileless ? fl_kind : "");
+        free(masked_line);
         if (fileless)
             fprintf_term(out, "      （fileless 模式标记：只报告，不判定为确定后门；"
                          "合法管理脚本可能相同形态）\n");
@@ -3521,7 +5162,17 @@ static void startup_list_dir(FILE *out, const char *label, const char *rooted_di
     char **names = NULL;
     size_t n = 0;
     if (eng_listdir(rooted_dir, &names, &n) != 0) return;
+    if (n > FR_STARTUP_MAX_DIR_ENTRIES) {
+        fprintf_term(out, "  [%s] %s 目录条目 %zu 超过上限 %d，"
+                     "只列前 %d 条（部分结果）\n", label, rooted_dir, n,
+                     FR_STARTUP_MAX_DIR_ENTRIES,
+                     FR_STARTUP_MAX_DIR_ENTRIES);
+        /* 建议14：截断只限遍历，free 须用原始条目数防泄漏。 */
+    }
+    size_t n_all = n;
+    if (n > FR_STARTUP_MAX_DIR_ENTRIES) n = FR_STARTUP_MAX_DIR_ENTRIES;
     for (size_t i = 0; i < n; i++) {
+        if (startup_gate(out)) break;
         char *child = str_fmt("%s/%s", rooted_dir, names[i]);
         struct stat st;
         char mt[32] = "unknown", owner[64] = "unknown";
@@ -3535,7 +5186,7 @@ static void startup_list_dir(FILE *out, const char *label, const char *rooted_di
         startup_print_file(out, label, child, user, show_suspicious_lines);
         free(child);
     }
-    eng_listdir_free(names, n);
+    eng_listdir_free(names, n_all);
 }
 
 /* M5 deep：systemd timer 链与 path 触发关联。
@@ -3562,26 +5213,89 @@ static void startup_systemd_dir(FILE *out, const char *rooted_dir)
     char **names = NULL;
     size_t n = 0;
     if (eng_listdir(rooted_dir, &names, &n) != 0) return;
+    size_t n_all = n;
+    if (n > FR_STARTUP_MAX_DIR_ENTRIES) {
+        fprintf_term(out, "  [systemd] %s 目录条目 %zu 超过上限 %d，"
+                     "只列前 %d 条（部分结果）\n", rooted_dir, n,
+                     FR_STARTUP_MAX_DIR_ENTRIES,
+                     FR_STARTUP_MAX_DIR_ENTRIES);
+        n = FR_STARTUP_MAX_DIR_ENTRIES;
+    }
     struct fr_sysd_unit *units = NULL;
     int nu = 0, ucap = 0;
     for (size_t i = 0; i < n; i++) {
+        if (startup_gate(out)) break;
         const char *nm = names[i];
         size_t l = strlen(nm);
         int kind = -1;
         if (l > 8 && strcmp(nm + l - 8, ".service") == 0) kind = 0;
         else if (l > 6 && strcmp(nm + l - 6, ".timer") == 0) kind = 1;
         else if (l > 5 && strcmp(nm + l - 5, ".path") == 0) kind = 2;
-        if (kind < 0) continue;
+        /* D11-P1-6：.socket/.mount 单元同样是持久化面。 */
+        else if (l > 7 && strcmp(nm + l - 7, ".socket") == 0) kind = 3;
+        else if (l > 6 && strcmp(nm + l - 6, ".mount") == 0) kind = 4;
+        if (kind < 0) {
+            /* D11-P1-6：.wants/.requires 启用链接子目录与
+             * drop-in 子目录下钻一层。 */
+            char *child = str_fmt("%s/%s", rooted_dir, nm);
+            struct stat cst;
+            if (lstat(child, &cst) == 0 && S_ISDIR(cst.st_mode) &&
+                (strstr(nm, ".wants") || strstr(nm, ".requires") ||
+                 (l > 2 && strcmp(nm + l - 2, ".d") == 0))) {
+                char **sub = NULL;
+                size_t nsub = 0;
+                if (eng_listdir(child, &sub, &nsub) == 0) {
+                    size_t lim = nsub > FR_STARTUP_MAX_DIR_ENTRIES
+                                     ? FR_STARTUP_MAX_DIR_ENTRIES : nsub;
+                    for (size_t j = 0; j < lim; j++) {
+                        if (startup_gate(out)) break;
+                        char *sc = str_fmt("%s/%s", child, sub[j]);
+                        char linkbuf[1024] = "";
+                        ssize_t ll = readlink(sc, linkbuf, sizeof(linkbuf) - 1);
+                        if (ll > 0) linkbuf[ll] = '\0';
+                        char mt2[32] = "unknown";
+                        struct stat sst;
+                        if (lstat(sc, &sst) == 0)
+                            fr_fmt_time(sst.st_mtime, mt2, sizeof(mt2));
+                        fprintf_term(out, "  [systemd-enable] mtime=%s %s%s%s\n",
+                                mt2, sc, ll > 0 ? " -> " : "",
+                                ll > 0 ? linkbuf : "");
+                        char det[1200];
+                        snprintf(det, sizeof(det), "systemd-enable %s -> %s",
+                                 sub[j], ll > 0 ? linkbuf : sc);
+                        fr_add("startup", mt2, "unknown", sc, det, -1);
+                        /* drop-in .conf 内容（ExecStart 覆盖） */
+                        if (strstr(sub[j], ".conf"))
+                            startup_print_file(out, "systemd-dropin", sc,
+                                               "unknown", 1);
+                        free(sc);
+                    }
+                    eng_listdir_free(sub, nsub);
+                }
+            }
+            free(child);
+            continue;
+        }
         char *child = str_fmt("%s/%s", rooted_dir, nm);
+        /* D-P1-1/D-P1-4：unit 链接不跟随（masked -> /dev/null
+         * 单独标注，不再误标“无 ExecStart”；alias 链接报目标）。 */
+        if (startup_link_handle(out, "systemd", child, "unknown")) {
+            free(child);
+            continue;
+        }
         char *buf = NULL;
         char execs[512] = "";
         char unit[128] = "";
         char triggers[256] = "";
         char watches[256] = "";
-        if (eng_read(child, &buf, NULL) == 0) {
+        if (fr_read_text(child, &buf, NULL, NULL) == 0) {
+            g_startup_files++;
             char *save = NULL;
+            long nline = 0;
             for (char *line = strtok_r(buf, "\n", &save); line;
                  line = strtok_r(NULL, "\n", &save)) {
+                if ((nline++ & 63) == 0 && forensics_budget_expired())
+                    break;
                 char *t = trim(line);
                 if (starts_with(t, "ExecStart=") || starts_with(t, "ExecStartPre=") ||
                     starts_with(t, "OnCalendar=") || starts_with(t, "OnBootSec=") ||
@@ -3595,6 +5309,13 @@ static void startup_systemd_dir(FILE *out, const char *rooted_dir)
                         strncat(triggers, t, sizeof(triggers) - strlen(triggers) - 2);
                         strncat(triggers, "; ", sizeof(triggers) - strlen(triggers) - 2);
                     }
+                } else if (starts_with(t, "ListenStream=") ||
+                           starts_with(t, "ListenDatagram=") ||
+                           starts_with(t, "What=") ||
+                           starts_with(t, "Where=") ||
+                           starts_with(t, "Accept=")) {
+                    strncat(execs, t, sizeof(execs) - strlen(execs) - 2);
+                    strncat(execs, "; ", sizeof(execs) - strlen(execs) - 2);
                 } else if (starts_with(t, "Unit=")) {
                     snprintf(unit, sizeof(unit), "%s", trim(t + 5));
                 } else if (starts_with(t, "PathExists=") ||
@@ -3626,7 +5347,7 @@ static void startup_systemd_dir(FILE *out, const char *rooted_dir)
         snprintf(u->watches, sizeof(u->watches), "%s", watches);
         free(child);
     }
-    eng_listdir_free(names, n);
+    eng_listdir_free(names, n_all);
     /* 关联行：timer 链与 path 触发。 */
     for (int i = 0; i < nu; i++) {
         struct fr_sysd_unit *u = &units[i];
@@ -3654,7 +5375,7 @@ static void startup_systemd_dir(FILE *out, const char *rooted_dir)
                              "trigger=%s（systemd timer 链）\n",
                         u->name, target, svc->execs[0] ? svc->execs : "unknown",
                         u->triggers[0] ? u->triggers : "unknown");
-                char det[640];
+                char det[1536];
                 snprintf(det, sizeof(det), "timer-chain %s -> %s exec=%s",
                          u->name, target, svc->execs[0] ? svc->execs : "unknown");
                 fr_add("startup", "unknown", "unknown", u->name, det, -1);
@@ -4111,7 +5832,7 @@ static int fr_win_wmi_text(FILE *out, const char *text)
             if (fl[0])
                 fprintf_term(out, "      （fileless 模式标记：只报告，不判定为确定后门；"
                              "合法管理脚本/企业监控代理可能相同形态）\n");
-            char det[1024];
+            char det[2048];
             snprintf(det, sizeof(det), "wmi-triple filter=%s consumer=%s cmd=%s%s%s",
                      f->name, c->name, c->cmd, fl[0] ? " " : "",
                      fl[0] ? fl : "");
@@ -4325,7 +6046,7 @@ static int fr_win_winlogon_text(FILE *out, const char *text)
         } else if (extra > 0) {
             fprintf_term(out, "  [winlogon] Userinit=%s  <-- SUSPECT: 含额外条目：%s\n",
                     userinit, extras);
-            char det[640];
+            char det[1536];
             snprintf(det, sizeof(det), "winlogon Userinit=%s extra=%s", userinit, extras);
             fr_add("startup", "unknown", "unknown", "Winlogon", det, -1);
             susp++;
@@ -4350,7 +6071,7 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
     {
         char *p = fr_win_path("C:/Windows/runkeys.txt");
         char *buf = NULL;
-        if (eng_read(p, &buf, NULL) == 0) {
+        if (fr_read_text(p, &buf, NULL, NULL) == 0) {
             shown += fr_win_runkeys_text(out, buf, "C:/Windows/runkeys.txt");
             free(buf);
         } else if (real_win) {
@@ -4364,7 +6085,7 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
             };
             for (int k = 0; keys[k]; k++) {
                 const char *av[] = { "reg.exe", "query", keys[k], NULL };
-                EngResult r = eng_shell_argv(av);
+                EngResult r = fr_shell_argv_budget_cap(av, 0);
                 if (r.rc == 0 && r.out)
                     shown += fr_win_runkeys_text(out, r.out, keys[k]);
                 eng_result_free(&r);
@@ -4387,7 +6108,7 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
         for (int i = 0; extra_keys[i].file; i++) {
             char *p = fr_win_path(extra_keys[i].file);
             char *buf = NULL;
-            if (eng_read(p, &buf, NULL) == 0) {
+            if (fr_read_text(p, &buf, NULL, NULL) == 0) {
                 shown += fr_win_runkeys_text(out, buf, extra_keys[i].label);
                 free(buf);
             } else if (real_win) {
@@ -4399,7 +6120,7 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
                     };
                     for (int k = 0; keys[k]; k++) {
                         const char *av[] = { "reg.exe", "query", keys[k], NULL };
-                        EngResult r = eng_shell_argv(av);
+                        EngResult r = fr_shell_argv_budget_cap(av, 0);
                         if (r.rc == 0 && r.out)
                             shown += fr_win_runkeys_text(out, r.out, keys[k]);
                         eng_result_free(&r);
@@ -4412,7 +6133,7 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
                     };
                     for (int k = 0; pkeys[k]; k++) {
                         const char *av[] = { "reg.exe", "query", pkeys[k], NULL };
-                        EngResult r = eng_shell_argv(av);
+                        EngResult r = fr_shell_argv_budget_cap(av, 0);
                         if (r.rc == 0 && r.out)
                             shown += fr_win_runkeys_text(out, r.out, pkeys[k]);
                         eng_result_free(&r);
@@ -4428,14 +6149,14 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
         {
             char *p = fr_win_path("C:/Windows/ifeo.txt");
             char *buf = NULL;
-            if (eng_read(p, &buf, NULL) == 0) {
+            if (fr_read_text(p, &buf, NULL, NULL) == 0) {
                 shown += fr_win_ifeo_text(out, buf);
                 free(buf);
             } else if (real_win) {
                 const char *base =
                     "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options";
                 const char *av0[] = { "reg.exe", "query", base, NULL };
-                EngResult r0 = eng_shell_argv(av0);
+                EngResult r0 = fr_shell_argv_budget_cap(av0, 0);
                 struct sbuf sb;
                 sb_init(&sb);
                 if (r0.rc == 0 && r0.out) {
@@ -4451,7 +6172,7 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
                         sb_add(&sb, t);
                         sb_add(&sb, "\n");
                         const char *av[] = { "reg.exe", "query", t, "/v", "Debugger", NULL };
-                        EngResult r = eng_shell_argv(av);
+                        EngResult r = fr_shell_argv_budget_cap(av, 0);
                         if (r.rc == 0 && r.out) sb_add(&sb, r.out);
                         eng_result_free(&r);
                         nsub++;
@@ -4471,7 +6192,7 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
         {
             char *p = fr_win_path("C:/Windows/appinit.txt");
             char *buf = NULL;
-            if (eng_read(p, &buf, NULL) == 0) {
+            if (fr_read_text(p, &buf, NULL, NULL) == 0) {
                 shown += fr_win_appinit_text(out, buf);
                 free(buf);
             } else if (real_win) {
@@ -4480,11 +6201,11 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
                 struct sbuf sb;
                 sb_init(&sb);
                 const char *av1[] = { "reg.exe", "query", base, "/v", "AppInit_DLLs", NULL };
-                EngResult r1 = eng_shell_argv(av1);
+                EngResult r1 = fr_shell_argv_budget_cap(av1, 0);
                 if (r1.rc == 0 && r1.out) sb_add(&sb, r1.out);
                 eng_result_free(&r1);
                 const char *av2[] = { "reg.exe", "query", base, "/v", "LoadAppInit_DLLs", NULL };
-                EngResult r2 = eng_shell_argv(av2);
+                EngResult r2 = fr_shell_argv_budget_cap(av2, 0);
                 if (r2.rc == 0 && r2.out) sb_add(&sb, r2.out);
                 eng_result_free(&r2);
                 if (sb.buf && *sb.buf) shown += fr_win_appinit_text(out, sb.buf);
@@ -4499,7 +6220,7 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
         {
             char *p = fr_win_path("C:/Windows/winlogon.txt");
             char *buf = NULL;
-            if (eng_read(p, &buf, NULL) == 0) {
+            if (fr_read_text(p, &buf, NULL, NULL) == 0) {
                 shown += fr_win_winlogon_text(out, buf);
                 free(buf);
             } else if (real_win) {
@@ -4508,11 +6229,11 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
                 struct sbuf sb;
                 sb_init(&sb);
                 const char *av1[] = { "reg.exe", "query", base, "/v", "Shell", NULL };
-                EngResult r1 = eng_shell_argv(av1);
+                EngResult r1 = fr_shell_argv_budget_cap(av1, 0);
                 if (r1.rc == 0 && r1.out) sb_add(&sb, r1.out);
                 eng_result_free(&r1);
                 const char *av2[] = { "reg.exe", "query", base, "/v", "Userinit", NULL };
-                EngResult r2 = eng_shell_argv(av2);
+                EngResult r2 = fr_shell_argv_budget_cap(av2, 0);
                 if (r2.rc == 0 && r2.out) sb_add(&sb, r2.out);
                 eng_result_free(&r2);
                 if (sb.buf && *sb.buf) shown += fr_win_winlogon_text(out, sb.buf);
@@ -4530,7 +6251,7 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
     {
         char *p = fr_win_path("C:/Windows/wmi.txt");
         char *buf = NULL;
-        if (eng_read(p, &buf, NULL) == 0) {
+        if (fr_read_text(p, &buf, NULL, NULL) == 0) {
             shown += fr_win_wmi_text(out, buf);
             free(buf);
         } else if (real_win) {
@@ -4545,7 +6266,7 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
                                     "-Class %s | Format-List %s",
                                     classes[i], props[i]);
                 const char *av[] = { "powershell.exe", "-NoProfile", "-Command", cmd, NULL };
-                EngResult r = eng_shell_argv(av);
+                EngResult r = fr_shell_argv_budget_cap(av, 0);
                 if (r.rc == 0 && r.out) {
                     sb_add(&sb, r.out);
                     sb_add(&sb, "\n");
@@ -4569,14 +6290,18 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
         char **names = NULL;
         size_t n = 0;
         if (eng_listdir(users_dir, &names, &n) == 0) {
-            for (size_t i = 0; i < n; i++) {
+            for (size_t i = 0; i < n && i < FR_STARTUP_MAX_DIR_ENTRIES; i++) {
+                if (startup_gate(out)) break;
                 if (fr_win_is_builtin_user_dir(names[i])) continue;
                 char *sd = str_fmt("%s/%s/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
                                    users_dir, names[i]);
                 char **ents = NULL;
                 size_t ne = 0;
                 if (eng_listdir(sd, &ents, &ne) == 0) {
-                    for (size_t j = 0; j < ne; j++) {
+                    for (size_t j = 0; j < ne &&
+                         j < FR_STARTUP_MAX_DIR_ENTRIES; j++) {
+                        if (startup_gate(out)) break;
+                        g_startup_lines++;
                         char *child = str_fmt("%s/%s", sd, ents[j]);
                         struct stat st;
                         char mt[32] = "unknown";
@@ -4598,7 +6323,10 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
         char **ents = NULL;
         size_t ne = 0;
         if (eng_listdir(pub, &ents, &ne) == 0) {
-            for (size_t j = 0; j < ne; j++) {
+            for (size_t j = 0; j < ne &&
+                 j < FR_STARTUP_MAX_DIR_ENTRIES; j++) {
+                if (startup_gate(out)) break;
+                g_startup_lines++;
                 char *child = str_fmt("%s/%s", pub, ents[j]);
                 struct stat st;
                 char mt[32] = "unknown";
@@ -4621,12 +6349,12 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
     {
         char *p = fr_win_path("C:/Windows/schtasks.txt");
         char *buf = NULL;
-        if (eng_read(p, &buf, NULL) == 0) {
+        if (fr_read_text(p, &buf, NULL, NULL) == 0) {
             shown += fr_win_tasks_text(out, buf);
             free(buf);
         } else if (real_win) {
             const char *av[] = { "schtasks.exe", "/query", "/fo", "LIST", "/v", NULL };
-            EngResult r = eng_shell_argv(av);
+            EngResult r = fr_shell_argv_budget_cap(av, 0);
             if (r.rc == 0 && r.out)
                 shown += fr_win_tasks_text(out, r.out);
             else
@@ -4642,14 +6370,14 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
     {
         char *p = fr_win_path("C:/Windows/services.txt");
         char *buf = NULL;
-        if (eng_read(p, &buf, NULL) == 0) {
+        if (fr_read_text(p, &buf, NULL, NULL) == 0) {
             shown += fr_win_services_text(out, buf);
             free(buf);
         } else if (real_win) {
             const char *av[] = { "powershell.exe", "-NoProfile", "-Command",
                 "Get-Service | ForEach-Object { $_.Name + '|' + $_.Status + '|' + $_.StartType + '|' }",
                 NULL };
-            EngResult r = eng_shell_argv(av);
+            EngResult r = fr_shell_argv_budget_cap(av, 0);
             if (r.rc == 0 && r.out)
                 shown += fr_win_services_text(out, r.out);
             else
@@ -4664,8 +6392,111 @@ static int forensics_run_startup_win(const struct forensics_opts *o, FILE *out)
     return shown;
 }
 
+/* D11-P1-6：authorized_keys 持久化面——只报条数/类型/注释与
+ * command= 强制命令，不把公钥本体写进报告。 */
+static void startup_authorized_keys(FILE *out, const char *rooted,
+                                    const char *user)
+{
+    if (startup_gate(out)) return;
+    if (startup_link_handle(out, "authorized_keys", rooted, user)) return;
+    char *buf = NULL;
+    if (fr_read_text(rooted, &buf, NULL, NULL) != 0) return;
+    g_startup_files++;
+    char mt[32] = "unknown";
+    struct stat st;
+    if (stat(rooted, &st) == 0) fr_fmt_time(st.st_mtime, mt, sizeof(mt));
+    int nkeys = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        char *t = trim(line);
+        if (!*t || *t == '#') continue;
+        nkeys++;
+        /* 注释为末字段；command= 选项是强制命令持久化。 */
+        const char *comment = strrchr(t, ' ');
+        comment = comment ? comment + 1 : t;
+        int has_cmd = strstr(t, "command=") != NULL;
+        fprintf_term(out, "  [authorized_keys] user=%s mtime=%s %s "
+                     "key#%d comment=%s%s\n",
+                user, mt, rooted, nkeys, comment,
+                has_cmd ? "  <-- SUSPECT: command= 强制命令" : "");
+        char det[512];
+        snprintf(det, sizeof(det), "authorized_keys comment=%s%s",
+                 comment, has_cmd ? " command=forced" : "");
+        fr_add("startup", mt, user, rooted, det, -1);
+        g_startup_lines++;
+        if (startup_gate(out)) break;
+    }
+    if (nkeys == 0)
+        fprintf_term(out, "  [authorized_keys] user=%s mtime=%s %s（无密钥行）\n",
+                user, mt, rooted);
+    free(buf);
+}
+
+/* D-P2-11：按 /etc/passwd 家目录枚举（非 /home 家目录如
+ * /srv/home/bob 旧实现全漏）。返回条目数，调用方 free 每项与数组。 */
+struct fr_passwd_home { char *user; char *home; };
+static int fr_passwd_homes(struct fr_passwd_home **out)
+{
+    *out = NULL;
+    char *p = fr_rooted("/etc/passwd");
+    char *buf = NULL;
+    int rc = fr_read_text(p, &buf, NULL, NULL);
+    free(p);
+    if (rc != 0) return 0;
+    struct fr_passwd_home *v = NULL;
+    int n = 0, cap = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save); line && n < 1024;
+         line = strtok_r(NULL, "\n", &save)) {
+        char *fields[7];
+        int nf = 0;
+        char *sv = NULL;
+        for (char *tok = strtok_r(line, ":", &sv); tok && nf < 7;
+             tok = strtok_r(NULL, ":", &sv))
+            fields[nf++] = tok;
+        if (nf < 6) continue;
+        const char *user = fields[0];
+        const char *home = fields[5];
+        if (!*user || strchr(user, '/')) continue;
+        if (home[0] != '/' || strstr(home, "/../") ||
+            (strlen(home) >= 3 && strcmp(home + strlen(home) - 3, "/..") == 0))
+            continue;
+        int dup = 0;
+        for (int i = 0; i < n; i++)
+            if (strcmp(v[i].user, user) == 0 &&
+                strcmp(v[i].home, home) == 0) dup = 1;
+        if (dup) continue;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 16;
+            v = xrealloc(v, (size_t)cap * sizeof(*v));
+        }
+        v[n].user = xstrdup(user);
+        v[n].home = xstrdup(home);
+        n++;
+    }
+    free(buf);
+    *out = v;
+    return n;
+}
+static void fr_passwd_homes_free(struct fr_passwd_home *v, int n)
+{
+    for (int i = 0; i < n; i++) { free(v[i].user); free(v[i].home); }
+    free(v);
+}
+/* /root 与 /home/<user> 已由常规枚举覆盖。 */
+static int fr_home_is_standard(const char *home)
+{
+    if (strcmp(home, "/root") == 0) return 1;
+    if (strncmp(home, "/home/", 6) == 0 && home[6] &&
+        !strchr(home + 6, '/'))
+        return 1;
+    return 0;
+}
+
 int forensics_run_startup(const struct forensics_opts *o, FILE *out)
 {
+    startup_caps_reset();
     if (forensics_windows_available()) return forensics_run_startup_win(o, out);
     (void)o;
     int shown = 0;
@@ -4685,7 +6516,8 @@ int forensics_run_startup(const struct forensics_opts *o, FILE *out)
             char **names = NULL;
             size_t n = 0;
             if (eng_listdir(sd, &names, &n) == 0) {
-                for (size_t j = 0; j < n; j++) {
+                for (size_t j = 0; j < n && j < FR_STARTUP_MAX_DIR_ENTRIES; j++) {
+                    if (startup_gate(out)) break;
                     char *child = str_fmt("%s/%s", sd, names[j]);
                     startup_print_file(out, "user-cron", child, names[j], 0);
                     free(child);
@@ -4706,16 +6538,31 @@ int forensics_run_startup(const struct forensics_opts *o, FILE *out)
 
     fprintf_term(out, "-- systemd --\n");
     {
-        char *s1 = fr_rooted("/etc/systemd/system");
-        startup_systemd_dir(out, s1);
-        free(s1);
+        /* D11-P1-6：/lib、/usr/lib、/run 与 user 单元目录全枚举
+         *（含 .wants 启用链接与 drop-in，见 startup_systemd_dir）。 */
+        static const char *sysd_dirs[] = {
+            "/etc/systemd/system", "/lib/systemd/system",
+            "/usr/lib/systemd/system", "/run/systemd/system",
+            "/etc/systemd/user", "/lib/systemd/user",
+            "/usr/lib/systemd/user", "/run/systemd/user", NULL
+        };
+        for (int i = 0; sysd_dirs[i]; i++) {
+            if (startup_gate(out)) break;
+            char *sd = fr_rooted(sysd_dirs[i]);
+            startup_systemd_dir(out, sd);
+            free(sd);
+        }
         /* 用户级单元：/home 下各用户 .config/systemd/user */
         char *home = fr_rooted("/home");
         char **names = NULL;
         size_t n = 0;
         if (eng_listdir(home, &names, &n) == 0) {
-            for (size_t i = 0; i < n; i++) {
+            for (size_t i = 0; i < n && i < FR_STARTUP_MAX_DIR_ENTRIES; i++) {
+                if (startup_gate(out)) break;
                 char *ud = str_fmt("%s/%s/.config/systemd/user", home, names[i]);
+                startup_systemd_dir(out, ud);
+                free(ud);
+                ud = str_fmt("%s/%s/.local/share/systemd/user", home, names[i]);
                 startup_systemd_dir(out, ud);
                 free(ud);
             }
@@ -4754,7 +6601,8 @@ int forensics_run_startup(const struct forensics_opts *o, FILE *out)
         char **names = NULL;
         size_t n = 0;
         if (eng_listdir(home, &names, &n) == 0) {
-            for (size_t i = 0; i < n; i++) {
+            for (size_t i = 0; i < n && i < FR_STARTUP_MAX_DIR_ENTRIES; i++) {
+                if (startup_gate(out)) break;
                 for (int j = 0; user_rc[j]; j++) {
                     char *p = str_fmt("%s/%s/%s", home, names[i], user_rc[j]);
                     startup_print_file(out, "shell-user", p, names[i], 1);
@@ -4772,23 +6620,141 @@ int forensics_run_startup(const struct forensics_opts *o, FILE *out)
             free(p);
         }
     }
+
+    /* D11-P1-6：profile.d / autostart / PAM / at / authorized_keys
+     * 等经典持久化位（旧实现全漏）。 */
+    fprintf_term(out, "-- profile.d / autostart / PAM / at / SSH --\n");
+    {
+        char *d = fr_rooted("/etc/profile.d");
+        startup_list_dir(out, "profile.d", d, "root", 1);
+        free(d);
+        d = fr_rooted("/etc/xdg/autostart");
+        startup_list_dir(out, "autostart", d, "root", 1);
+        free(d);
+        d = fr_rooted("/etc/pam.d");
+        startup_list_dir(out, "pam.d", d, "root", 1);
+        free(d);
+        d = fr_rooted("/var/spool/cron/atjobs");
+        startup_list_dir(out, "atjobs", d, "root", 1);
+        free(d);
+        char *p = fr_rooted("/etc/anacrontab");
+        startup_print_file(out, "anacrontab", p, "root", 0);
+        free(p);
+        p = fr_rooted("/etc/ld.so.preload");
+        startup_print_file(out, "ld.so.preload", p, "root", 0);
+        free(p);
+        /* 每用户 autostart + 额外 shell 配置 + authorized_keys */
+        static const char *extra_rc[] = {
+            ".bash_login", ".zshenv", ".zlogin",
+            ".config/fish/config.fish", NULL
+        };
+        char *home = fr_rooted("/home");
+        char **names = NULL;
+        size_t n = 0;
+        if (eng_listdir(home, &names, &n) == 0) {
+            size_t lim = n > FR_STARTUP_MAX_DIR_ENTRIES
+                             ? FR_STARTUP_MAX_DIR_ENTRIES : n;
+            for (size_t i = 0; i < lim; i++) {
+                if (startup_gate(out)) break;
+                char *ad = str_fmt("%s/%s/.config/autostart", home, names[i]);
+                startup_list_dir(out, "autostart", ad, names[i], 1);
+                free(ad);
+                for (int j = 0; extra_rc[j]; j++) {
+                    char *rp = str_fmt("%s/%s/%s", home, names[i], extra_rc[j]);
+                    startup_print_file(out, "shell-user", rp, names[i], 1);
+                    free(rp);
+                }
+                char *ak = str_fmt("%s/%s/.ssh/authorized_keys", home, names[i]);
+                startup_authorized_keys(out, ak, names[i]);
+                free(ak);
+                ak = str_fmt("%s/%s/.ssh/authorized_keys2", home, names[i]);
+                startup_authorized_keys(out, ak, names[i]);
+                free(ak);
+            }
+            eng_listdir_free(names, n);
+        }
+        free(home);
+        char *ad = fr_rooted("/root/.config/autostart");
+        startup_list_dir(out, "autostart", ad, "root", 1);
+        free(ad);
+        /* D-P2-11：root 的 extra rc 与 authorized_keys2 旧实现全漏。 */
+        for (int j = 0; extra_rc[j]; j++) {
+            char *rp = fr_rooted("/root");
+            char *full = str_fmt("%s/%s", rp, extra_rc[j]);
+            startup_print_file(out, "shell-user", full, "root", 1);
+            free(full);
+            free(rp);
+        }
+        char *ak = fr_rooted("/root/.ssh/authorized_keys");
+        startup_authorized_keys(out, ak, "root");
+        free(ak);
+        ak = fr_rooted("/root/.ssh/authorized_keys2");
+        startup_authorized_keys(out, ak, "root");
+        free(ak);
+        /* D-P2-11：passwd 非标准家目录补扫（shell/autostart/SSH/
+         * systemd user）。系统账户家目录（/usr/sbin 等）无这些
+         * 文件时静默无输出。 */
+        static const char *const pw_rc[] = {
+            ".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile",
+            ".bash_login", ".zshenv", ".zlogin",
+            ".config/fish/config.fish", NULL
+        };
+        struct fr_passwd_home *homes = NULL;
+        int nh = fr_passwd_homes(&homes);
+        for (int i = 0; i < nh; i++) {
+            if (startup_gate(out)) break;
+            if (fr_home_is_standard(homes[i].home)) continue;
+            char *hroot = fr_rooted(homes[i].home);
+            for (int j = 0; pw_rc[j]; j++) {
+                char *rp = str_fmt("%s/%s", hroot, pw_rc[j]);
+                startup_print_file(out, "shell-user", rp, homes[i].user, 1);
+                free(rp);
+            }
+            char *ad2 = str_fmt("%s/.config/autostart", hroot);
+            startup_list_dir(out, "autostart", ad2, homes[i].user, 1);
+            free(ad2);
+            char *ak2 = str_fmt("%s/.ssh/authorized_keys", hroot);
+            startup_authorized_keys(out, ak2, homes[i].user);
+            free(ak2);
+            ak2 = str_fmt("%s/.ssh/authorized_keys2", hroot);
+            startup_authorized_keys(out, ak2, homes[i].user);
+            free(ak2);
+            char *ud = str_fmt("%s/.config/systemd/user", hroot);
+            startup_systemd_dir(out, ud);
+            free(ud);
+            free(hroot);
+        }
+        fr_passwd_homes_free(homes, nh);
+    }
+    fprintf_term(out, "startup：覆盖面 cron/systemd（含 .wants/drop-in/socket/mount）/"
+                 "init.d/rc.local/shell（含 passwd 非 /home 家目录）/profile.d/"
+                 "autostart/PAM/at/authorized_keys(+2)/ld.so.preload；符号链接"
+                 "跨目录不跟随（只报目标）；未覆盖：内核模块、固件、浏览器扩展"
+                 "（见 browser）、sshd AuthorizedKeysFile 自定义路径\n");
     return shown;
 }
 
 /* ---- procs ---- */
 
 /* /proc/net/tcp 行解析出 LISTEN 端口（与 ops.c 同格式，不复用其打印）。 */
-static void procs_listeners(FILE *out)
+/* 调用方在 POSIX 分支；Windows 下未用，attribute 免
+ * -Werror=unused-function（CI run #1 同类全扫）。 */
+static __attribute__((unused)) void procs_listeners(FILE *out)
 {
     static const char *files[4] = { "/proc/net/tcp", "/proc/net/tcp6",
                                     "/proc/net/udp", "/proc/net/udp6" };
     static const char *protos[4] = { "tcp", "tcp6", "udp", "udp6" };
-    fprintf_term(out, "-- 监听端口（/proc/net/*） --\n");
+    fprintf_term(out, "-- 监听端口（/proc/net） --\n");
     int any = 0;
+    char missing[128] = "";
     for (int fi = 0; fi < 4; fi++) {
         int is_udp = fi >= 2;
-        FILE *f = fopen(files[fi], "r");
-        if (!f) continue;
+        FILE *f = fr_fopen_regular(files[fi], 0);
+        if (!f) {
+            if (missing[0]) strncat(missing, "、", sizeof(missing) - strlen(missing) - 1);
+            strncat(missing, protos[fi], sizeof(missing) - strlen(missing) - 1);
+            continue;
+        }
         char *line = NULL;
         size_t cap = 0;
         ssize_t len;
@@ -4810,7 +6776,30 @@ static void procs_listeners(FILE *out)
             if (strlen(local) == 8 && sscanf(local, "%x", &a) == 1)
                 snprintf(addrbuf, sizeof(addrbuf), "%u.%u.%u.%u",
                          a & 0xff, (a >> 8) & 0xff, (a >> 16) & 0xff, (a >> 24) & 0xff);
-            else
+            else if (strlen(local) == 32) {
+                /* D-P2-16 同类：IPv6 解码（4 组小端 32 位字）。 */
+                unsigned char bytes[16];
+                int ok6 = 1;
+                for (int g = 0; g < 4 && ok6; g++) {
+                    char grp[9];
+                    memcpy(grp, local + g * 8, 8);
+                    grp[8] = '\0';
+                    char *endp = NULL;
+                    unsigned w = (unsigned)strtoul(grp, &endp, 16);
+                    if (!endp || *endp) { ok6 = 0; break; }
+                    bytes[g * 4 + 0] = (unsigned char)(w & 0xff);
+                    bytes[g * 4 + 1] = (unsigned char)((w >> 8) & 0xff);
+                    bytes[g * 4 + 2] = (unsigned char)((w >> 16) & 0xff);
+                    bytes[g * 4 + 3] = (unsigned char)((w >> 24) & 0xff);
+                }
+#ifndef _WIN32
+                if (!ok6 || !inet_ntop(AF_INET6, bytes, addrbuf, sizeof(addrbuf)))
+                    snprintf(addrbuf, sizeof(addrbuf), "%s", local);
+#else
+                (void)bytes;
+                snprintf(addrbuf, sizeof(addrbuf), "%s", local);
+#endif
+            } else
                 snprintf(addrbuf, sizeof(addrbuf), "%s", local);
             fprintf_term(out, "  %-6s %-42s %u\n", protos[fi], addrbuf, port);
             char det[160];
@@ -4821,13 +6810,18 @@ static void procs_listeners(FILE *out)
         free(line);
         fclose(f);
     }
-    if (!any) fprintf_term(out, "  （无监听端口或 /proc/net 不可读：unknown）\n");
+    if (missing[0])
+        fprintf_term(out, "  （部分结果：%s 不可读，该协议监听未列出）\n", missing);
+    if (!any && !missing[0])
+        fprintf_term(out, "  （无监听端口）\n");
+    else if (!any)
+        fprintf_term(out, "  （无监听端口或 /proc/net 不可读：unknown）\n");
 }
 
-static void procs_read_file(const char *path, char *buf, size_t n)
+static __attribute__((unused)) void procs_read_file(const char *path, char *buf, size_t n)
 {
     buf[0] = '\0';
-    FILE *f = fopen(path, "rb");
+    FILE *f = fr_fopen_regular(path, 0); /* C-P1-3 */
     if (!f) return;
     size_t r = fread(buf, 1, n - 1, f);
     buf[r] = '\0';
@@ -4969,13 +6963,13 @@ static int forensics_run_procs_win(const struct forensics_opts *o, FILE *out)
     int have = 0;
     char *tp = fr_win_path("C:/Windows/tasklist.csv");
     char *tbuf = NULL;
-    if (eng_read(tp, &tbuf, NULL) == 0) {
+    if (fr_read_text(tp, &tbuf, NULL, NULL) == 0) {
         nprocs = fr_win_parse_tasklist(tbuf, &procs);
         free(tbuf);
         have = 1;
     } else if (eng_probe()->os == OS_WINDOWS) {
         const char *av[] = { "tasklist.exe", "/FO", "CSV", "/V", "/NH", NULL };
-        EngResult r = eng_shell_argv(av);
+        EngResult r = fr_shell_argv_budget_cap(av, 0);
         if (r.rc == 0 && r.out) {
             nprocs = fr_win_parse_tasklist(r.out, &procs);
             have = 1;
@@ -4985,13 +6979,13 @@ static int forensics_run_procs_win(const struct forensics_opts *o, FILE *out)
     free(tp);
     char *np = fr_win_path("C:/Windows/netstat.txt");
     char *nbuf = NULL;
-    if (eng_read(np, &nbuf, NULL) == 0) {
+    if (fr_read_text(np, &nbuf, NULL, NULL) == 0) {
         nlisteners = fr_win_parse_netstat(nbuf, &listeners);
         free(nbuf);
         have = 1;
     } else if (eng_probe()->os == OS_WINDOWS) {
         const char *av[] = { "netstat.exe", "-ano", NULL };
-        EngResult r = eng_shell_argv(av);
+        EngResult r = fr_shell_argv_budget_cap(av, 0);
         if (r.rc == 0 && r.out) {
             nlisteners = fr_win_parse_netstat(r.out, &listeners);
             have = 1;
@@ -5063,10 +7057,75 @@ static int forensics_run_procs_win(const struct forensics_opts *o, FILE *out)
     return shown;
 }
 
+/* D11-P2-15：进程先全量收集（扫描上限+预算）再按 suspect 优先
+ * 排序打印（旧版 readdir 顺序前 500 任意截断，可疑进程可被噪声
+ * 埋掉）；监听 socket inode -> pid 关联；cmdline/environ 放宽。 */
+struct proc_rec {
+    char pid[32], ppid[32], owner[64], name[128];
+    char *exe, *cmd, *env_pre, *listen;
+    int suspect;
+    char why[256];
+};
+#ifndef _WIN32
+static int proc_rec_cmp(const void *a, const void *b)
+{
+    const struct proc_rec *x = a, *y = b;
+    if (x->suspect != y->suspect) return y->suspect - x->suspect;
+    long px = strtol(x->pid, NULL, 10), py = strtol(y->pid, NULL, 10);
+    return px < py ? -1 : px > py ? 1 : 0;
+}
+struct listen_ent { unsigned long inode; char desc[48]; };
+static size_t procs_listen_map(struct listen_ent *ents, size_t cap)
+{
+    static const char *files[] = { "/proc/net/tcp", "/proc/net/tcp6",
+                                   "/proc/net/udp", "/proc/net/udp6", NULL };
+    size_t n = 0;
+    for (int fi = 0; files[fi] && n < cap; fi++) {
+        FILE *f = fopen(files[fi], "r");
+        if (!f) continue;
+        char line[1024];
+        if (!fgets(line, sizeof(line), f)) { fclose(f); continue; }
+        while (fgets(line, sizeof(line), f) && n < cap) {
+            /* 字段: sl local rem st tx:rx tr:tm retr uid timeout inode */
+            char local[96], rem[96], st[8];
+            unsigned long inode = 0;
+            char *save = NULL;
+            char *tok = strtok_r(line, " \t", &save); /* sl */
+            if (!tok) continue;
+            tok = strtok_r(NULL, " \t", &save);
+            if (!tok) continue;
+            snprintf(local, sizeof(local), "%s", tok);
+            tok = strtok_r(NULL, " \t", &save);
+            if (!tok) continue;
+            snprintf(rem, sizeof(rem), "%s", tok);
+            tok = strtok_r(NULL, " \t", &save);
+            if (!tok) continue;
+            snprintf(st, sizeof(st), "%s", tok);
+            int is_tcp = fi < 2;
+            if (is_tcp && strcmp(st, "0A") != 0) continue; /* LISTEN */
+            if (!is_tcp && strcmp(st, "07") != 0) continue; /* unconnected */
+            for (int k = 0; k < 5; k++) tok = strtok_r(NULL, " \t", &save);
+            if (!tok) continue;
+            inode = strtoul(tok, NULL, 10);
+            if (!inode) continue;
+            const char *colon = strrchr(local, ':');
+            long port = colon ? strtol(colon + 1, NULL, 16) : 0;
+            ents[n].inode = inode;
+            snprintf(ents[n].desc, sizeof(ents[n].desc), "%s:%ld",
+                     fi == 0 ? "tcp" : fi == 1 ? "tcp6" :
+                     fi == 2 ? "udp" : "udp6", port);
+            n++;
+        }
+        fclose(f);
+    }
+    return n;
+}
+
+#endif /* !_WIN32：proc_rec_cmp/procs_listen_map 仅 Linux /proc 面使用 */
+
 int forensics_run_procs(const struct forensics_opts *o, FILE *out)
 {
     if (forensics_windows_available()) return forensics_run_procs_win(o, out);
-    (void)o;
     fprintf_term(out, "procs：进程与网络侦查（只读）\n");
     if (ccs_audit_root_active()) {
         fprintf_term(out, "  （假根沙箱：/proc 不可用，进程/监听信息 unknown——"
@@ -5074,7 +7133,6 @@ int forensics_run_procs(const struct forensics_opts *o, FILE *out)
         return 0;
     }
 #ifndef _WIN32
-    /* LD_PRELOAD：/etc/ld.so.preload（全局） */
     {
         char preload[1024] = "";
         procs_read_file("/etc/ld.so.preload", preload, sizeof(preload));
@@ -5091,26 +7149,35 @@ int forensics_run_procs(const struct forensics_opts *o, FILE *out)
         fr_budget_note(out);
         return 0;
     }
-    int shown = 0;
+    struct listen_ent *lmap = xmalloc(sizeof(struct listen_ent) * 4096);
+    size_t nlmap = procs_listen_map(lmap, 4096);
+    struct proc_rec *recs = NULL;
+    size_t nrec = 0, caprec = 0;
+    int nscanned = 0, scan_trunc = 0;
     struct dirent *de;
-    int nscanned = 0;
     while ((de = readdir(d)) != NULL) {
-        /* D4-P2-28：每 64 个目录项检查一次预算，超时即停止列举进程。 */
         if ((nscanned++ & 63) == 0 && forensics_budget_expired()) break;
         if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-        char *pid = de->d_name;
-        char sp[PATH_MAX];
+        if (nrec >= 20000) { scan_trunc = 1; break; }
+        char pid[32];
+        snprintf(pid, sizeof(pid), "%.31s", de->d_name);
+        char sp[4096];
         snprintf(sp, sizeof(sp), "/proc/%s/status", pid);
         char status[4096];
         procs_read_file(sp, status, sizeof(status));
         if (!status[0]) continue;
-        char name[128] = "unknown", uid_s[32] = "unknown", ppid[32] = "unknown";
+        struct proc_rec rec;
+        memset(&rec, 0, sizeof(rec));
+        snprintf(rec.pid, sizeof(rec.pid), "%s", pid);
+        snprintf(rec.name, sizeof(rec.name), "unknown");
+        snprintf(rec.ppid, sizeof(rec.ppid), "unknown");
+        char uid_s[32] = "unknown";
         char *save = NULL;
         char *copy = xstrdup(status);
         for (char *line = strtok_r(copy, "\n", &save); line;
              line = strtok_r(NULL, "\n", &save)) {
-            if (starts_with(line, "Name:")) snprintf(name, sizeof(name), "%s", trim(line + 5));
-            else if (starts_with(line, "PPid:")) snprintf(ppid, sizeof(ppid), "%s", trim(line + 5));
+            if (starts_with(line, "Name:")) snprintf(rec.name, sizeof(rec.name), "%s", trim(line + 5));
+            else if (starts_with(line, "PPid:")) snprintf(rec.ppid, sizeof(rec.ppid), "%s", trim(line + 5));
             else if (starts_with(line, "Uid:")) {
                 char *t = trim(line + 4);
                 char *sp2 = strchr(t, '\t');
@@ -5119,10 +7186,10 @@ int forensics_run_procs(const struct forensics_opts *o, FILE *out)
             }
         }
         free(copy);
-        char cmdline[1024] = "";
+        char cmdline[8192] = "";
         snprintf(sp, sizeof(sp), "/proc/%s/cmdline", pid);
         {
-            FILE *f = fopen(sp, "rb");
+            FILE *f = fr_fopen_regular(sp, 0);
             if (f) {
                 size_t r = fread(cmdline, 1, sizeof(cmdline) - 1, f);
                 for (size_t i = 0; i < r; i++)
@@ -5131,68 +7198,145 @@ int forensics_run_procs(const struct forensics_opts *o, FILE *out)
                 fclose(f);
             }
         }
-        char exe[PATH_MAX] = "unknown";
+        rec.cmd = xstrdup(cmdline);
+        char exe[4096] = "unknown";
         snprintf(sp, sizeof(sp), "/proc/%s/exe", pid);
         ssize_t el = readlink(sp, exe, sizeof(exe) - 1);
         if (el > 0) exe[el] = '\0';
-        else snprintf(exe, sizeof(exe), "unknown");
-        char env_pre[256] = "";
+        rec.exe = xstrdup(exe);
+        rec.env_pre = xstrdup("");
         snprintf(sp, sizeof(sp), "/proc/%s/environ", pid);
         {
-            FILE *f = fopen(sp, "rb");
+            FILE *f = fr_fopen_regular(sp, 0);
             if (f) {
-                char env[4096];
-                size_t r = fread(env, 1, sizeof(env) - 1, f);
+                /* 流式扫 64KiB，只认行首 LD_PRELOAD= */
+                char *env = xmalloc(65537);
+                size_t r = fread(env, 1, 65536, f);
                 env[r] = '\0';
                 for (size_t i = 0; i < r; i++)
                     if (env[i] == '\0') env[i] = '\n';
-                char *p = strstr(env, "LD_PRELOAD=");
-                if (p) {
-                    char *eol = strchr(p, '\n');
-                    size_t ll = eol ? (size_t)(eol - p) : strlen(p);
-                    if (ll >= sizeof(env_pre)) ll = sizeof(env_pre) - 1;
-                    memcpy(env_pre, p, ll);
-                    env_pre[ll] = '\0';
+                char *p = env;
+                while (p && *p) {
+                    if (starts_with(p, "LD_PRELOAD=")) {
+                        char *eol = strchr(p, '\n');
+                        size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+                        free(rec.env_pre);
+                        rec.env_pre = xstrndup(p, ll > 512 ? 512 : ll);
+                        break;
+                    }
+                    p = strchr(p, '\n');
+                    if (p) p++;
                 }
+                free(env);
                 fclose(f);
             }
         }
-        char owner[64] = "unknown";
+        snprintf(rec.owner, sizeof(rec.owner), "unknown");
         {
             long uv = strtol(uid_s, NULL, 10);
-            if (uv >= 0) fr_owner((uid_t)uv, owner, sizeof(owner));
+            if (uv >= 0) fr_owner((uid_t)uv, rec.owner, sizeof(rec.owner));
         }
-        int suspect = 0;
-        char why[256] = "";
-        if (strstr(exe, " (deleted)")) { suspect = 1; strncat(why, "exe-deleted ", sizeof(why) - strlen(why) - 1); }
-        if (starts_with(exe, "/tmp/") || starts_with(exe, "/dev/shm/")) { suspect = 1; strncat(why, "exe-in-tmp ", sizeof(why) - strlen(why) - 1); }
-        if (env_pre[0]) { suspect = 1; strncat(why, "LD_PRELOAD ", sizeof(why) - strlen(why) - 1); }
-        if (strstr(cmdline, "nc -l") || strstr(cmdline, "ncat -l") ||
-            strstr(cmdline, "netcat")) { suspect = 1; strncat(why, "netcat-listen ", sizeof(why) - strlen(why) - 1); }
-        fprintf_term(out, "  pid=%-8s ppid=%-8s user=%-12s name=%-20s exe=%s cmd=%s%s%s\n",
-                pid, ppid, owner, name, exe,
-                cmdline[0] ? cmdline : "(unknown)",
-                suspect ? "  <-- SUSPECT: " : "",
-                suspect ? why : "");
-        if (env_pre[0]) fprintf_term(out, "      %s\n", env_pre);
-        if (suspect) {
+        /* 监听关联：fd socket inode 命中监听表 */
+        rec.listen = xstrdup("");
+        if (nlmap > 0) {
+            char fdp[4096];
+            snprintf(fdp, sizeof(fdp), "/proc/%s/fd", pid);
+            DIR *fdd = opendir(fdp);
+            if (fdd) {
+                struct dirent *fe;
+                struct sbuf lb;
+                sb_init(&lb);
+                while ((fe = readdir(fdd)) != NULL) {
+                    char lp[4400], tgt[256];
+                    snprintf(lp, sizeof(lp), "%s/%s", fdp, fe->d_name);
+                    ssize_t tl = readlink(lp, tgt, sizeof(tgt) - 1);
+                    if (tl <= 0) continue;
+                    tgt[tl] = '\0';
+                    unsigned long ino;
+                    if (sscanf(tgt, "socket:[%lu]", &ino) != 1) continue;
+                    for (size_t li = 0; li < nlmap; li++) {
+                        if (lmap[li].inode == ino) {
+                            if (lb.len) sb_add(&lb, ",");
+                            sb_add(&lb, lmap[li].desc);
+                            break;
+                        }
+                    }
+                }
+                closedir(fdd);
+                if (lb.len) {
+                    free(rec.listen);
+                    rec.listen = xstrdup(lb.buf);
+                }
+                sb_free(&lb);
+            }
+        }
+        size_t exlen = strlen(rec.exe);
+        if (exlen > 10 && strcmp(rec.exe + exlen - 10, " (deleted)") == 0) {
+            rec.suspect = 1;
+            strncat(rec.why, "exe-deleted ", sizeof(rec.why) - strlen(rec.why) - 1);
+        }
+        if (starts_with(rec.exe, "/tmp/") || starts_with(rec.exe, "/dev/shm/")) {
+            rec.suspect = 1;
+            strncat(rec.why, "exe-in-tmp ", sizeof(rec.why) - strlen(rec.why) - 1);
+        }
+        if (rec.env_pre[0]) {
+            rec.suspect = 1;
+            strncat(rec.why, "LD_PRELOAD ", sizeof(rec.why) - strlen(rec.why) - 1);
+        }
+        if (strstr(rec.cmd, "nc -l") || strstr(rec.cmd, "ncat -l") ||
+            strstr(rec.cmd, "netcat")) {
+            rec.suspect = 1;
+            strncat(rec.why, "netcat-listen ", sizeof(rec.why) - strlen(rec.why) - 1);
+        }
+        if (rec.listen[0] && rec.suspect)
+            strncat(rec.why, "listening ", sizeof(rec.why) - strlen(rec.why) - 1);
+        if (nrec == caprec) {
+            caprec = caprec ? caprec * 2 : 256;
+            recs = xrealloc(recs, caprec * sizeof(*recs));
+        }
+        recs[nrec++] = rec;
+    }
+    closedir(d);
+    free(lmap);
+    if (nrec > 1) qsort(recs, nrec, sizeof(*recs), proc_rec_cmp);
+    long limit = (o && o->limit > 0) ? o->limit : 500;
+    int shown = 0, nsuspect = 0;
+    for (size_t i = 0; i < nrec; i++) if (recs[i].suspect) nsuspect++;
+    for (size_t i = 0; i < nrec && shown < limit; i++) {
+        struct proc_rec *r = &recs[i];
+        fprintf_term(out, "  pid=%-8s ppid=%-8s user=%-12s name=%-20s exe=%s cmd=%s%s%s%s%s\n",
+                r->pid, r->ppid, r->owner, r->name, r->exe,
+                r->cmd[0] ? r->cmd : "(unknown)",
+                r->listen[0] ? " listen=" : "", r->listen,
+                r->suspect ? "  <-- SUSPECT: " : "",
+                r->suspect ? r->why : "");
+        if (r->env_pre[0]) fprintf_term(out, "      %s\n", r->env_pre);
+        if (r->suspect || r->listen[0]) {
             struct sbuf dsb;
             sb_init(&dsb);
-            sb_addf(&dsb, "name=%s exe=%s cmd=%s %s", name, exe,
-                    cmdline[0] ? cmdline : "", why);
-            fr_add("procs", "unknown", owner, exe, dsb.buf, -1);
+            sb_addf(&dsb, "name=%s exe=%s cmd=%s listen=%s %s", r->name,
+                    r->exe, r->cmd, r->listen, r->why);
+            fr_add("procs", "unknown", r->owner, r->exe, dsb.buf, -1);
             sb_free(&dsb);
         }
         shown++;
-        if (shown >= 500) break; /* 噪声上限 */
     }
-    closedir(d);
-    fprintf_term(out, "procs：共列出 %d 个进程（上限 500）\n", shown);
-    /* D4-P2-28：监听端口收集走子进程（ss/netstat），调用前查预算。 */
+    fprintf_term(out, "procs：共 %zu 个进程（可疑 %d 个），列出 %d 个"
+                 "（上限 %ld，suspect 优先）%s\n",
+            nrec, nsuspect, shown, limit,
+            (size_t)shown < nrec ? "——已截断（部分结果）" : "");
+    if (scan_trunc)
+        fprintf_term(out, "procs：进程扫描达 20000 上限，后续未扫（部分结果）\n");
+    for (size_t i = 0; i < nrec; i++) {
+        free(recs[i].exe); free(recs[i].cmd);
+        free(recs[i].env_pre); free(recs[i].listen);
+    }
+    free(recs);
     if (!forensics_budget_expired()) procs_listeners(out);
     fr_budget_note(out);
     return shown;
 #else
+    (void)o;
     fprintf_term(out, "  （Windows 平台：本子命令 Linux 面暂不支持）\n");
     return 0;
 #endif
@@ -5200,18 +7344,30 @@ int forensics_run_procs(const struct forensics_opts *o, FILE *out)
 
 /* ---- browser ---- */
 
-/* 从 sqlite 文件原始字节里抽可打印串找 URL（sqlite3 CLI 不可用时的回退）。 */
+/* D11-P2-7：browser --limit 真生效（默认 200）。 */
+static int g_browser_cap = 200;
+static int g_browser_truncated = 0; /* D-P1-2：每表 LIMIT 截断计数 */
+#define FR_BROWSER_TABLE_LIMIT 50
+
+/* 从 sqlite 文件原始字节里抽可打印串找 URL（sqlite3 CLI 不可用时的回退）。
+ * D11-P1-5：一个可打印 run 内的多个 URL 全部提取（旧版只取首个，
+ * WAL 页里相邻记录粘连成假 URL）；run 上限放宽；读失败明示。
+ * detail 标 source=strings，path 用 URL 本身（P2-10/P2-17）。 */
 static void browser_strings_scan(FILE *out, const char *path, const char *browser,
                                  const char *profile, const char *user,
                                  int *count)
 {
     char *buf = NULL;
     size_t len = 0;
-    if (eng_read(path, &buf, &len) != 0) return;
+    if (eng_read(path, &buf, &len) != 0) {
+        fprintf_term(out, "  [%s] user=%s profile=%s strings 回退失败："
+                     "%s 不可读或超过读取上限（该 profile 结果缺失）\n",
+                browser, user, profile, path);
+        return;
+    }
     size_t i = 0;
     size_t next_check = 0;
     while (i < len) {
-        /* D4-P2-28：每 64 KiB 检查一次预算（大文件 strings 扫描须可停）。 */
         if (i >= next_check) {
             next_check = i + 65536;
             if (forensics_budget_expired()) break;
@@ -5220,96 +7376,400 @@ static void browser_strings_scan(FILE *out, const char *path, const char *browse
             size_t start = i;
             while (i < len && (isprint((unsigned char)buf[i]) || buf[i] == '\t')) i++;
             size_t run = i - start;
-            if (run >= 12 && run < 2048) {
-                char *s = xstrndup(buf + start, run);
-                if (strstr(s, "http://") || strstr(s, "https://")) {
-                    /* 只取 URL 子串 */
-                    char *u = strstr(s, "http");
-                    char *end = u;
-                    while (*end && !isspace((unsigned char)*end) && *end != '"' &&
-                           *end != '\'' && *end != '<' && *end != '>')
-                        end++;
-                    char *url = xstrndup(u, (size_t)(end - u));
-                    /* D4-P2-29：URL 打印前统一脱敏（查询串整体遮盖）。 */
+            if (run >= 12) {
+                /* run 内逐个找 http(s)://，URL 在空白/引号处截断 */
+                size_t pos = start;
+                int per_run = 0;
+                while (pos + 7 < i && per_run < 20 && *count < g_browser_cap) {
+                    const char *h = NULL;
+                    for (size_t q = pos; q + 7 < i; q++) {
+                        if (memcmp(buf + q, "http://", 7) == 0 ||
+                            (q + 8 < i && memcmp(buf + q, "https://", 8) == 0)) {
+                            h = buf + q;
+                            break;
+                        }
+                    }
+                    if (!h) break;
+                    const char *endp = h;
+                    const char *run_end = buf + i;
+                    while (endp < run_end && !isspace((unsigned char)*endp) &&
+                           *endp != '"' && *endp != '\'' && *endp != '<' &&
+                           *endp != '>' && *endp != '\\')
+                        endp++;
+                    if (endp - h > 2048) endp = h + 2048;
+                    char *url = xstrndup(h, (size_t)(endp - h));
                     char *murl = fr_mask_print(url);
-                    fprintf_term_line(out, "  [%s] user=%s profile=%s time=unknown url=%s （strings 回退提取）\n",
+                    fprintf_term_line(out, "  [%s] user=%s profile=%s time=unknown url=%s （strings 回退提取，可能粘连相邻记录）\n",
                             browser, user, profile, murl ? murl : url);
                     free(murl);
-                    fr_add("browser", "unknown", user, path, url, -1);
+                    char det[2200];
+                    snprintf(det, sizeof(det), "source=strings url=%s", url);
+                    fr_add("browser", "unknown", user, url, det, -1);
                     (*count)++;
+                    per_run++;
                     free(url);
+                    pos = (size_t)(endp - buf);
+                    if (pos <= start) break;
                 }
-                free(s);
             }
         } else i++;
-        if (*count >= 200) break;
+        if (*count >= g_browser_cap) break;
     }
     free(buf);
 }
 
-/* sqlite3 CLI 直传查询（只读 URI）。成功返回 1 并打印行。 */
-static int browser_sqlite_query(FILE *out, const char *dbpath, const char *sql,
-                                const char *browser, const char *profile,
-                                const char *user, int *count)
+/* C-P2-6（deep10）：sqlite URI 百分号编码。dbpath 原样拼
+ * file:<path>?mode=ro 时，路径含 ?/# 会被 sqlite 当 URI 参数/
+ * 片段解析（?mode=rwc 可改写打开模式、# 后路径截断），含 %
+ * 会被当转义解码指向另一文件，空格/非 ASCII/控制字符同样
+ * 不合 URI 语法。保留 unreserved 与 '/'（及 Windows 盘符 ':'），
+ * 其余字节 %XX 编码。非 static 供自检直测。 */
+char *forensics_test_sqlite_uri(const char *dbpath)
 {
-    /* D4-P2-28：子进程调用前查预算。 */
-    if (forensics_budget_expired()) return 0;
-    char *uri = str_fmt("file:%s?mode=ro", dbpath);
-    const char *av[] = { "sqlite3", "-readonly", "-separator", "\t", uri, sql, NULL };
-    EngResult r = eng_shell_argv(av);
+    static const char hexd[] = "0123456789ABCDEF";
+    size_t cap = strlen(dbpath) * 3 + 16;
+    char *uri = xmalloc(cap);
+    char *w = uri;
+    w += sprintf(w, "file:");
+    for (const unsigned char *s = (const unsigned char *)dbpath; *s; s++) {
+        unsigned char c = *s;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '/' || c == ':' ||
+            c == '-' || c == '.' || c == '_' || c == '~')
+            *w++ = (char)c;
+        else {
+            *w++ = '%';
+            *w++ = hexd[c >> 4];
+            *w++ = hexd[c & 15];
+        }
+    }
+    w += sprintf(w, "?mode=ro");
+    *w = '\0';
+    return uri;
+}
+
+/* D11-P1-1/P1-5：WAL 恢复。-wal 存在时把 db+wal+shm 拷到
+ * 临时目录再只读查询（原库 mode=ro 且无 -shm 时 sqlite 读不到
+ * WAL 里最近记录）。返回需清理的临时目录（*tmpdir_out）与
+ * 实际查询路径；无 WAL 返回原路径。拷贝流式+总量上限+预算。 */
+static int fr_copy_file_stream(const char *src, const char *dst, long cap)
+{
+    FILE *in = fr_fopen_regular(src, 1);
+    if (!in) return -1;
+    int fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) { fclose(in); return -1; }
+    FILE *of = fdopen(fd, "wb");
+    if (!of) { close(fd); fclose(in); return -1; }
+    char buf[65536];
+    long total = 0;
+    size_t n;
+    int rc = 0;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        total += (long)n;
+        if (total > cap || forensics_budget_expired()) { rc = -1; break; }
+        if (fwrite(buf, 1, n, of) != n) { rc = -1; break; }
+    }
+    if (fclose(of) != 0) rc = -1;
+    fclose(in);
+    if (rc != 0) unlink(dst);
+    return rc;
+}
+
+static char *browser_prepare_db(FILE *out, const char *dbpath,
+                                const char *browser, const char *user,
+                                char **tmpdir_out)
+{
+    *tmpdir_out = NULL;
+    char *wal = str_fmt("%s-wal", dbpath);
+    struct stat st;
+    int has_wal = stat(wal, &st) == 0 && st.st_size > 0;
+    free(wal);
+    if (!has_wal) return xstrdup(dbpath);
+    char tmpl[] = "/tmp/ccs-browser-XXXXXX";
+    char *td = mkdtemp(tmpl);
+    if (!td) {
+        fprintf_term(out, "  [%s] user=%s 检出 WAL 但临时目录创建失败，"
+                     "最近记录可能缺失\n", browser, user);
+        return xstrdup(dbpath);
+    }
+    char *copy = str_fmt("%s/db.sqlite", td);
+    char *cwal = str_fmt("%s/db.sqlite-wal", td);
+    char *cshm = str_fmt("%s/db.sqlite-shm", td);
+    char *owal = str_fmt("%s-wal", dbpath);
+    char *oshm = str_fmt("%s-shm", dbpath);
+    int ok = fr_copy_file_stream(dbpath, copy, 512L * 1024 * 1024) == 0 &&
+             fr_copy_file_stream(owal, cwal, 512L * 1024 * 1024) == 0;
+    if (ok) (void)fr_copy_file_stream(oshm, cshm, 64L * 1024 * 1024);
+    free(owal); free(oshm); free(cwal); free(cshm);
+    if (!ok) {
+        fprintf_term(out, "  [%s] user=%s WAL 拷贝失败（过大/预算/IO），"
+                     "最近记录可能缺失\n", browser, user);
+        unlink(copy);
+        rmdir(td);
+        free(copy);
+        return xstrdup(dbpath);
+    }
+    fprintf_term(out, "  [%s] user=%s 检出 WAL：已拷贝 db+wal 到临时目录查询"
+                 "（恢复最近记录）\n", browser, user);
+    *tmpdir_out = xstrdup(td);
+    return copy;
+}
+
+static void browser_cleanup_db(char *qpath, char *tmpdir)
+{
+    if (tmpdir) {
+        char *p;
+        p = str_fmt("%s/db.sqlite", tmpdir); unlink(p); free(p);
+        p = str_fmt("%s/db.sqlite-wal", tmpdir); unlink(p); free(p);
+        p = str_fmt("%s/db.sqlite-shm", tmpdir); unlink(p); free(p);
+        rmdir(tmpdir);
+        free(tmpdir);
+    }
+    free(qpath);
+}
+
+/* D11-P1-1：查询前 schema 校验——urls/downloads/moz_places 必须是
+ * 普通表；递归视图等畸形对象直接拒绝（防子进程挂死）。
+ * 返回 1=普通表，0=非表/不存在，-1=校验查询失败。 */
+static int browser_schema_is_table(const char *dbpath, const char *table)
+{
+    if (forensics_budget_expired()) return -1;
+    char *uri = forensics_test_sqlite_uri(dbpath);
+    char *sql = str_fmt("SELECT type FROM sqlite_master WHERE name='%s';",
+                        table);
+    const char *av[] = { "sqlite3", "-readonly", "-separator", "\t",
+                         uri, sql, NULL };
+    EngResult r = fr_shell_argv_budget_cap(av, 5000);
     free(uri);
-    if (r.rc != 0 || !r.out || !*r.out) { eng_result_free(&r); return 0; }
-    char *save = NULL;
-    int nline = 0;
-    for (char *line = strtok_r(r.out, "\n", &save); line;
-         line = strtok_r(NULL, "\n", &save)) {
-        /* D4-P2-28：每 64 行检查一次预算。 */
-        if ((nline++ & 63) == 0 && forensics_budget_expired()) break;
-        if (!*line) continue;
-        /* D4-P2-29：行内含 URL 与标题，打印前统一脱敏（URL 查询串整体
-         * 遮盖；单行语义，行内 '\n' 同样转义）。证据快照由 fr_add 另行脱敏。 */
-        char *m = fr_mask_print(line);
-        fprintf_term_line(out, "  [%s] user=%s profile=%s %s\n", browser, user, profile,
-                          m ? m : line);
-        free(m);
-        fr_add("browser", "unknown", user, dbpath, line, -1);
-        (*count)++;
-        if (*count >= 200) break;
+    free(sql);
+    int rc = -1;
+    if (r.rc == 0 && r.out) {
+        if (strstr(r.out, "table")) rc = 1;
+        else rc = 0;
     }
     eng_result_free(&r);
-    return 1;
+    return rc;
+}
+
+/* sqlite3 CLI 直传查询（只读 URI）。三态：1=有行，0=成功但空，
+ * -1=失败（超时/错误）。D11-P1-5：空结果不回退 strings（空历史
+ * 不拼假证据）；失败由调用方明示后回退。单次上限 10s（P1-1）。
+ * source 标 history/downloads（P2-17），path 用 URL/target_path、
+ * time 用 SQL 首字段真实时间（P2-10）。 */
+/* D-P2-14：字段以 hex 传输（SQL hex(substr(...))），title/URL 内
+ * tab/换行不再拆行伪造条目；解码后控制字符转义为字面 \n/\t。 */
+static char *browser_hex_decode(const char *hex)
+{
+    size_t hl = strlen(hex);
+    char *out = xmalloc(hl / 2 * 2 + 8);
+    size_t oi = 0;
+    for (size_t i = 0; i + 1 < hl; i += 2) {
+        char hx[3] = { hex[i], hex[i + 1], '\0' };
+        char *endp = NULL;
+        long v = strtol(hx, &endp, 16);
+        if (!endp || *endp) break;
+        if (v == '\n') { out[oi++] = '\\'; out[oi++] = 'n'; }
+        else if (v == '\r') { out[oi++] = '\\'; out[oi++] = 'r'; }
+        else if (v == '\t') { out[oi++] = '\\'; out[oi++] = 't'; }
+        else if (v == 0 || (v < 0x20) || v == 0x7f) out[oi++] = '?';
+        else out[oi++] = (char)v;
+    }
+    out[oi] = '\0';
+    return out;
+}
+
+static int browser_sqlite_query(FILE *out, const char *dbpath, const char *sql,
+                                const char *browser, const char *profile,
+                                const char *user, int *count,
+                                const char *source)
+{
+    if (forensics_budget_expired()) return -1;
+    char *uri = forensics_test_sqlite_uri(dbpath); /* C-P2-6 编码 */
+    const char *av[] = { "sqlite3", "-readonly", "-separator", "\t", uri, sql, NULL };
+    EngResult r = fr_shell_argv_budget_cap(av, 10000);
+    free(uri);
+    if (r.rc != 0 || !r.out) {
+        if (r.err && strstr(r.err, "timeout"))
+            fprintf_term(out, "  [%s] user=%s profile=%s sqlite 查询超时"
+                         "（已杀子进程，该表结果缺失）\n",
+                    browser, user, profile);
+        eng_result_free(&r);
+        return -1;
+    }
+    if (!*r.out) { eng_result_free(&r); return 0; }
+    char *save = NULL;
+    int nline = 0, rows = 0;
+    time_t now = time(NULL);
+    for (char *line = strtok_r(r.out, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        if ((nline++ & 63) == 0 && forensics_budget_expired()) break;
+        if (!*line) continue;
+        rows++;
+        /* D-P1-2：查询 LIMIT 51 探截断——第 51 行只作截断证据，
+         * 不打印、不计数，并明示部分结果。 */
+        if (rows > FR_BROWSER_TABLE_LIMIT) {
+            g_browser_truncated++;
+            fprintf_term(out, "  [%s] user=%s profile=%s %s 表超过 %d 条，"
+                         "只列前 %d 条（已截断，部分结果）\n",
+                    browser, user, profile, source,
+                    FR_BROWSER_TABLE_LIMIT, FR_BROWSER_TABLE_LIMIT);
+            break;
+        }
+        /* 字段：time \t hex(path) \t hex(rest) \t truncflag */
+        char tbuf[32] = "unknown";
+        char *path_dec = NULL, *rest_dec = NULL;
+        int field_trunc = 0;
+        char *tab1 = strchr(line, '\t');
+        if (tab1 && tab1 > line && (size_t)(tab1 - line) < sizeof(tbuf)) {
+            memcpy(tbuf, line, (size_t)(tab1 - line));
+            tbuf[tab1 - line] = '\0';
+            char *tab2 = strchr(tab1 + 1, '\t');
+            if (tab2) {
+                *tab2 = '\0';
+                path_dec = browser_hex_decode(tab1 + 1);
+                char *tab3 = strchr(tab2 + 1, '\t');
+                if (tab3) {
+                    *tab3 = '\0';
+                    field_trunc = atoi(tab3 + 1) != 0;
+                }
+                rest_dec = browser_hex_decode(tab2 + 1);
+            } else {
+                path_dec = browser_hex_decode(tab1 + 1);
+            }
+        }
+        /* 未来时间戳标注（排序已降权，见各查询 ORDER BY） */
+        int future = 0;
+        if (strlen(tbuf) >= 19) {
+            char stamp[20];
+            memcpy(stamp, tbuf, 19);
+            stamp[19] = '\0';
+            time_t tt = fr_parse_time(stamp);
+            /* SQL datetime 为 UTC，本地解析偏差至多时区量级；
+             * 未来判定留 2 天宽限。 */
+            if (tt != (time_t)-1 && tt > now + 2 * 86400) future = 1;
+        }
+        char *disp = str_fmt("%s\t%s\t%s%s%s", tbuf,
+                             path_dec ? path_dec : "",
+                             rest_dec ? rest_dec : "",
+                             field_trunc ? " [字段截断]" : "",
+                             future ? " [FUTURE-TIMESTAMP?]" : "");
+        char *m = fr_mask_print(disp);
+        fprintf_term_line(out, "  [%s] user=%s profile=%s %s\n", browser, user, profile,
+                          m ? m : disp);
+        free(m);
+        char det[2800];
+        snprintf(det, sizeof(det), "source=%s %s", source, disp ? disp : "");
+        fr_add("browser", tbuf, user,
+               path_dec && *path_dec ? path_dec : dbpath, det, -1);
+        free(disp);
+        free(path_dec);
+        free(rest_dec);
+        (*count)++;
+        if (*count >= g_browser_cap) break;
+    }
+    eng_result_free(&r);
+    return rows > 0 ? 1 : 0;
 }
 
 static void browser_chrome_profile(FILE *out, const char *hist_path,
                                    const char *browser, const char *profile,
                                    const char *user, int *count)
 {
-    /* Chrome 时间：自 1601-01-01 的微秒；SQL 内换算为 ISO（UTC）。 */
-    const char *sql =
-        "SELECT datetime(last_visit_time/1000000-11644473600,'unixepoch'),url,title "
-        "FROM urls ORDER BY last_visit_time DESC LIMIT 50;";
-    if (!browser_sqlite_query(out, hist_path, sql, browser, profile, user, count))
+    if (*count >= g_browser_cap || forensics_budget_expired()) return;
+    char *tmpdir = NULL;
+    char *qpath = browser_prepare_db(out, hist_path, browser, user, &tmpdir);
+    /* Chrome 时间：自 1601-01-01 的微秒；SQL 内换算为 ISO（UTC）。
+     * D-P1-2：未来时间戳（>now+1天）排序降权，诱饵挤不掉真记录；
+     * LIMIT 51 探截断。D-P2-14：字段 hex 传输+截断标记。 */
+    long long chrome_future_us =
+        (long long)(time(NULL) + 86400 + 11644473600LL) * 1000000LL;
+    char *sql = str_fmt(
+        "SELECT datetime(last_visit_time/1000000-11644473600,'unixepoch'),"
+        "hex(substr(url,1,2048)),hex(substr(title,1,512)),"
+        "(length(url)>2048 OR length(title)>512) "
+        "FROM urls ORDER BY (last_visit_time>%lld) ASC, "
+        "last_visit_time DESC LIMIT %d;",
+        chrome_future_us, FR_BROWSER_TABLE_LIMIT + 1);
+    int schema = browser_schema_is_table(qpath, "urls");
+    if (schema == 0) {
+        fprintf_term(out, "  [%s] user=%s profile=%s urls 非普通表"
+                     "（畸形/被篡改库），跳过 SQL 改 strings 回退\n",
+                browser, user, profile);
         browser_strings_scan(out, hist_path, browser, profile, user, count);
-    /* 下载表 */
+    } else {
+        int qr = browser_sqlite_query(out, qpath, sql, browser, profile,
+                                      user, count, "history");
+        (void)qr;
+        if (qr < 0) {
+            fprintf_term(out, "  [%s] user=%s profile=%s 历史查询失败，"
+                         "改 strings 回退（结果可能粘连/不完整）\n",
+                    browser, user, profile);
+            browser_strings_scan(out, hist_path, browser, profile, user, count);
+            char *wal = str_fmt("%s-wal", hist_path);
+            struct stat wst;
+            if (stat(wal, &wst) == 0 && wst.st_size > 0)
+                browser_strings_scan(out, wal, browser, profile, user, count);
+            free(wal);
+        } else if (qr == 0) {
+            fprintf_term(out, "  [%s] user=%s profile=%s 历史为空"
+                         "（查询成功 0 行，不做 strings 回退）\n",
+                    browser, user, profile);
+        }
+    }
+    free(sql);
+    /* 下载表（与历史同库）。D-P2-13：非普通表/缺失与 urls 同口径
+     * 明示，不再静默跳过。 */
+    {
+        int dschema = browser_schema_is_table(qpath, "downloads");
+        if (dschema == 1) {
+            char *dsql = str_fmt(
+                "SELECT datetime(start_time/1000000-11644473600,'unixepoch'),"
+                "hex(substr(target_path,1,1024)),hex(substr(tab_url,1,2048)),"
+                "(length(target_path)>1024 OR length(tab_url)>2048) "
+                "FROM downloads ORDER BY (start_time>%lld) ASC, "
+                "start_time DESC LIMIT %d;",
+                chrome_future_us, FR_BROWSER_TABLE_LIMIT + 1);
+            int qr = browser_sqlite_query(out, qpath, dsql, browser, profile,
+                                          user, count, "downloads");
+            free(dsql);
+            if (qr < 0)
+                fprintf_term(out, "  [%s] user=%s profile=%s 下载查询失败"
+                             "（下载证据缺失）\n", browser, user, profile);
+        } else if (dschema == 0) {
+            fprintf_term(out, "  [%s] user=%s profile=%s downloads 非普通表/不存在"
+                         "（畸形/被篡改库或无下载表，下载证据缺失）\n",
+                    browser, user, profile);
+        } else {
+            fprintf_term(out, "  [%s] user=%s profile=%s downloads schema 校验失败"
+                         "（下载证据 unknown）\n", browser, user, profile);
+        }
+    }
+    browser_cleanup_db(qpath, tmpdir);
+    /* 扩展目录：计数+上限+预算（D11-P2-3 洪水不计数）。 */
     char *dir = xstrdup(hist_path);
     char *slash = strrchr(dir, '/');
     if (slash) *slash = '\0';
-    char *dl = str_fmt("%s/History", dir); /* 下载与历史同库 */
-    const char *dsql =
-        "SELECT datetime(start_time/1000000-11644473600,'unixepoch'),target_path,tab_url "
-        "FROM downloads ORDER BY start_time DESC LIMIT 50;";
-    browser_sqlite_query(out, dl, dsql, browser, profile, user, count);
-    free(dl);
-    /* 扩展目录 */
     char *ext = str_fmt("%s/Extensions", dir);
     char **names = NULL;
     size_t n = 0;
     if (eng_listdir(ext, &names, &n) == 0) {
-        for (size_t i = 0; i < n; i++) {
+        /* D-P2-13：扩展计入 count/上限/汇总（旧版洪水不计数）。 */
+        size_t lim = n > 100 ? 100 : n;
+        size_t shown_ext = 0;
+        for (size_t i = 0; i < lim; i++) {
+            if (forensics_budget_expired() || *count >= g_browser_cap) break;
             fprintf_term(out, "  [%s] user=%s profile=%s extension-dir=%s\n",
                     browser, user, profile, names[i]);
-            fr_add("browser", "unknown", user, ext, names[i], -1);
+            char det[512];
+            snprintf(det, sizeof(det), "source=extension %s", names[i]);
+            fr_add("browser", "unknown", user, ext, det, -1);
+            (*count)++;
+            shown_ext++;
         }
+        if (n > shown_ext)
+            fprintf_term(out, "  [%s] user=%s profile=%s 扩展目录共 %zu 个，"
+                         "只列 %zu 个（部分结果）\n",
+                    browser, user, profile, n, shown_ext);
         eng_listdir_free(names, n);
     }
     free(ext);
@@ -5319,13 +7779,67 @@ static void browser_chrome_profile(FILE *out, const char *hist_path,
 static void browser_firefox_profile(FILE *out, const char *places_path,
                                     const char *profile, const char *user, int *count)
 {
-    /* Firefox 时间：自 epoch 的微秒。 */
-    const char *sql =
-        "SELECT datetime(last_visit_date/1000000,'unixepoch'),url,title "
+    if (*count >= g_browser_cap || forensics_budget_expired()) return;
+    char *tmpdir = NULL;
+    char *qpath = browser_prepare_db(out, places_path, "firefox", user, &tmpdir);
+    long long ff_future_us = (long long)(time(NULL) + 86400) * 1000000LL;
+    char *sql = str_fmt(
+        "SELECT datetime(last_visit_date/1000000,'unixepoch'),"
+        "hex(substr(url,1,2048)),hex(substr(title,1,512)),"
+        "(length(url)>2048 OR length(title)>512) "
         "FROM moz_places WHERE last_visit_date IS NOT NULL "
-        "ORDER BY last_visit_date DESC LIMIT 50;";
-    if (!browser_sqlite_query(out, places_path, sql, "firefox", profile, user, count))
+        "ORDER BY (last_visit_date>%lld) ASC, last_visit_date DESC "
+        "LIMIT %d;", ff_future_us, FR_BROWSER_TABLE_LIMIT + 1);
+    int schema = browser_schema_is_table(qpath, "moz_places");
+    if (schema == 0) {
+        fprintf_term(out, "  [firefox] user=%s profile=%s moz_places 非普通表"
+                     "（畸形/被篡改库），跳过 SQL 改 strings 回退\n",
+                user, profile);
         browser_strings_scan(out, places_path, "firefox", profile, user, count);
+    } else {
+        int qr = browser_sqlite_query(out, qpath, sql, "firefox", profile,
+                                      user, count, "history");
+        if (qr < 0) {
+            fprintf_term(out, "  [firefox] user=%s profile=%s 历史查询失败，"
+                         "改 strings 回退（结果可能粘连/不完整）\n",
+                    user, profile);
+            browser_strings_scan(out, places_path, "firefox", profile, user, count);
+        } else if (qr == 0) {
+            fprintf_term(out, "  [firefox] user=%s profile=%s 历史为空"
+                         "（查询成功 0 行，不做 strings 回退）\n",
+                    user, profile);
+        }
+    }
+    free(sql);
+    /* D-P2-13：Firefox 下载（moz_annos downloads 注解）旧实现
+     * 不查。表缺失/非普通表明示。 */
+    {
+        int aschema = browser_schema_is_table(qpath, "moz_annos");
+        int tschema = browser_schema_is_table(qpath, "moz_anno_attributes");
+        if (aschema == 1 && tschema == 1) {
+            char *dsql = str_fmt(
+                "SELECT datetime(a.dateAdded/1000000,'unixepoch'),"
+                "hex(substr(a.content,1,2048)),"
+                "hex(substr(COALESCE(p.url,''),1,2048)),"
+                "(length(a.content)>2048) "
+                "FROM moz_annos a "
+                "JOIN moz_anno_attributes at ON at.id=a.anno_attribute_id "
+                "LEFT JOIN moz_places p ON p.id=a.place_id "
+                "WHERE at.name LIKE 'downloads/%%' "
+                "ORDER BY (a.dateAdded>%lld) ASC, a.dateAdded DESC "
+                "LIMIT %d;", ff_future_us, FR_BROWSER_TABLE_LIMIT + 1);
+            int qr = browser_sqlite_query(out, qpath, dsql, "firefox",
+                                          profile, user, count, "downloads");
+            free(dsql);
+            if (qr < 0)
+                fprintf_term(out, "  [firefox] user=%s profile=%s 下载查询失败"
+                             "（下载证据缺失）\n", user, profile);
+        } else if (aschema == 0 || tschema == 0) {
+            fprintf_term(out, "  [firefox] user=%s profile=%s moz_annos 下载表"
+                         "不存在/非普通表（下载证据缺失）\n", user, profile);
+        }
+    }
+    browser_cleanup_db(qpath, tmpdir);
 }
 
 /* Windows 浏览器 profile（M4-B1）：Chrome/Edge/Chromium 在
@@ -5334,7 +7848,8 @@ static void browser_firefox_profile(FILE *out, const char *places_path,
  * <profile>/places.sqlite。复用 Linux 面的 sqlite 只读查询与 strings 回退。 */
 static int forensics_run_browser_win(const struct forensics_opts *o, FILE *out)
 {
-    (void)o;
+    g_browser_cap = (o && o->limit > 0) ? (int)o->limit : 200;
+    g_browser_truncated = 0;
     int count = 0;
     fprintf_term(out, "browser：Windows 浏览器历史/下载记录提取（只读；sqlite3 只读 URI，缺失时 strings 回退）\n");
     char *users_dir = fr_win_path("C:/Users");
@@ -5356,7 +7871,8 @@ static int forensics_run_browser_win(const struct forensics_opts *o, FILE *out)
                 char **profs = NULL;
                 size_t np = 0;
                 if (eng_listdir(base, &profs, &np) == 0) {
-                    for (size_t j = 0; j < np; j++) {
+                    for (size_t j = 0; j < np && j < 1024; j++) {
+                        if (count >= g_browser_cap || forensics_budget_expired()) break;
                         char *hist = str_fmt("%s/%s/History", base, profs[j]);
                         if (eng_is_regular_file(hist)) {
                             found_profile = 1;
@@ -5373,7 +7889,8 @@ static int forensics_run_browser_win(const struct forensics_opts *o, FILE *out)
             char **profs = NULL;
             size_t np = 0;
             if (eng_listdir(ffbase, &profs, &np) == 0) {
-                for (size_t j = 0; j < np; j++) {
+                for (size_t j = 0; j < np && j < 1024; j++) {
+                    if (count >= g_browser_cap || forensics_budget_expired()) break;
                     char *places = str_fmt("%s/%s/places.sqlite", ffbase, profs[j]);
                     if (eng_is_regular_file(places)) {
                         found_profile = 1;
@@ -5390,15 +7907,94 @@ static int forensics_run_browser_win(const struct forensics_opts *o, FILE *out)
     free(users_dir);
     if (!found_profile)
         fprintf_term(out, "  （未找到可用浏览器 profile：unknown——Chrome/Chromium/Edge/Firefox 均无 History/places.sqlite）\n");
+    if (count >= g_browser_cap)
+        fprintf_term(out, "browser：已达条数上限，后续 profile 未查（部分结果）\n");
     fprintf_term(out, "browser：共 %d 条历史/下载/扩展线索\n", count);
     fr_budget_note(out);
     return count;
 }
 
+/* D-P2-13：单家目录浏览器扫描——.config / snap / flatpak / Brave
+ * 全路径。hist_rooted 为已 rooted 的家目录。 */
+static void browser_scan_home(FILE *out, const char *hist_rooted,
+                              const char *user, int *count,
+                              int *found_profile)
+{
+    static const struct { const char *sub; const char *browser; } chrome_like[] = {
+        { ".config/google-chrome", "chrome" },
+        { ".config/chromium", "chromium" },
+        { ".config/microsoft-edge", "edge" },
+        { ".config/BraveSoftware/Brave-Browser", "brave" },
+        { "snap/chromium/common/chromium", "chromium-snap" },
+        { "snap/brave/common/BraveSoftware/Brave-Browser", "brave-snap" },
+        { ".var/app/org.chromium.Chromium/config/chromium", "chromium-flatpak" },
+        { ".var/app/com.google.Chrome/config/google-chrome", "chrome-flatpak" },
+        { ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser", "brave-flatpak" },
+        { ".var/app/com.microsoft.Edge/config/microsoft-edge", "edge-flatpak" },
+        { NULL, NULL }
+    };
+    for (int k = 0; chrome_like[k].sub; k++) {
+        char *base = str_fmt("%s/%s", hist_rooted, chrome_like[k].sub);
+        char **profs = NULL;
+        size_t np = 0;
+        if (eng_listdir(base, &profs, &np) == 0) {
+            for (size_t j = 0; j < np && j < 1024; j++) {
+                if (*count >= g_browser_cap || forensics_budget_expired()) break;
+                char *hist = str_fmt("%s/%s/History", base, profs[j]);
+                struct stat lst;
+                if (lstat(hist, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+                    /* History 链接不跟随（同 D-P1-1 秘密面） */
+                    fprintf_term(out, "  [%s] user=%s profile=%s History 为符号链接，"
+                                 "不跟随读取\n",
+                            chrome_like[k].browser, user, profs[j]);
+                    *found_profile = 1;
+                } else if (eng_is_regular_file(hist)) {
+                    *found_profile = 1;
+                    browser_chrome_profile(out, hist, chrome_like[k].browser,
+                                           profs[j], user, count);
+                }
+                free(hist);
+            }
+            eng_listdir_free(profs, np);
+        }
+        free(base);
+    }
+    static const char *const ff_bases[] = {
+        ".mozilla/firefox",
+        "snap/firefox/common/.mozilla/firefox",
+        ".var/app/org.mozilla.firefox/.mozilla/firefox",
+        NULL
+    };
+    for (int k = 0; ff_bases[k]; k++) {
+        char *ffbase = str_fmt("%s/%s", hist_rooted, ff_bases[k]);
+        char **profs = NULL;
+        size_t np = 0;
+        if (eng_listdir(ffbase, &profs, &np) == 0) {
+            for (size_t j = 0; j < np && j < 1024; j++) {
+                if (*count >= g_browser_cap || forensics_budget_expired()) break;
+                char *places = str_fmt("%s/%s/places.sqlite", ffbase, profs[j]);
+                struct stat lst;
+                if (lstat(places, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+                    fprintf_term(out, "  [firefox] user=%s profile=%s places.sqlite "
+                                 "为符号链接，不跟随读取\n", user, profs[j]);
+                    *found_profile = 1;
+                } else if (eng_is_regular_file(places)) {
+                    *found_profile = 1;
+                    browser_firefox_profile(out, places, profs[j], user, count);
+                }
+                free(places);
+            }
+            eng_listdir_free(profs, np);
+        }
+        free(ffbase);
+    }
+}
+
 int forensics_run_browser(const struct forensics_opts *o, FILE *out)
 {
     if (forensics_windows_available()) return forensics_run_browser_win(o, out);
-    (void)o;
+    g_browser_cap = (o && o->limit > 0) ? (int)o->limit : 200;
+    g_browser_truncated = 0;
     int count = 0;
     fprintf_term(out, "browser：浏览器历史/下载记录提取（只读；sqlite3 只读 URI，缺失时 strings 回退）\n");
     char *home = fr_rooted("/home");
@@ -5407,79 +8003,45 @@ int forensics_run_browser(const struct forensics_opts *o, FILE *out)
     int found_profile = 0;
     if (eng_listdir(home, &users, &nusers) == 0) {
         for (size_t i = 0; i < nusers; i++) {
-            /* D4-P2-28：每用户检查一次预算（每用户触发若干 sqlite 子进程）。 */
             if (forensics_budget_expired()) break;
-            const char *u = users[i];
-            static const struct { const char *sub; const char *browser; } chrome_like[] = {
-                { ".config/google-chrome", "chrome" },
-                { ".config/chromium", "chromium" },
-                { ".config/microsoft-edge", "edge" },
-                { NULL, NULL }
-            };
-            for (int k = 0; chrome_like[k].sub; k++) {
-                char *base = str_fmt("%s/%s/%s", home, u, chrome_like[k].sub);
-                char **profs = NULL;
-                size_t np = 0;
-                if (eng_listdir(base, &profs, &np) == 0) {
-                    for (size_t j = 0; j < np; j++) {
-                        char *hist = str_fmt("%s/%s/History", base, profs[j]);
-                        if (eng_is_regular_file(hist)) {
-                            found_profile = 1;
-                            browser_chrome_profile(out, hist, chrome_like[k].browser, profs[j], u, &count);
-                        }
-                        free(hist);
-                    }
-                    eng_listdir_free(profs, np);
-                }
-                free(base);
-            }
-            /* Firefox */
-            char *ffbase = str_fmt("%s/%s/.mozilla/firefox", home, u);
-            char **profs = NULL;
-            size_t np = 0;
-            if (eng_listdir(ffbase, &profs, &np) == 0) {
-                for (size_t j = 0; j < np; j++) {
-                    char *places = str_fmt("%s/%s/places.sqlite", ffbase, profs[j]);
-                    if (eng_is_regular_file(places)) {
-                        found_profile = 1;
-                        browser_firefox_profile(out, places, profs[j], u, &count);
-                    }
-                    free(places);
-                }
-                eng_listdir_free(profs, np);
-            }
-            free(ffbase);
+            char *uhome = str_fmt("%s/%s", home, users[i]);
+            browser_scan_home(out, uhome, users[i], &count, &found_profile);
+            free(uhome);
         }
         eng_listdir_free(users, nusers);
     }
     free(home);
-    /* root 用户的浏览器 profile */
+    /* root 全浏览器面（旧版只认 chrome Default + firefox） */
     {
-        char *rh = fr_rooted("/root/.config/google-chrome/Default/History");
-        if (eng_is_regular_file(rh)) {
-            found_profile = 1;
-            browser_chrome_profile(out, rh, "chrome", "Default", "root", &count);
-        }
+        char *rh = fr_rooted("/root");
+        browser_scan_home(out, rh, "root", &count, &found_profile);
         free(rh);
-        char *rf = fr_rooted("/root/.mozilla/firefox");
-        char **profs = NULL;
-        size_t np = 0;
-        if (eng_listdir(rf, &profs, &np) == 0) {
-            for (size_t j = 0; j < np; j++) {
-                char *places = str_fmt("%s/%s/places.sqlite", rf, profs[j]);
-                if (eng_is_regular_file(places)) {
-                    found_profile = 1;
-                    browser_firefox_profile(out, places, profs[j], "root", &count);
-                }
-                free(places);
-            }
-            eng_listdir_free(profs, np);
+    }
+    /* passwd 非标准家目录（D-P2-11 同类） */
+    {
+        struct fr_passwd_home *homes = NULL;
+        int nh = fr_passwd_homes(&homes);
+        for (int i = 0; i < nh; i++) {
+            if (forensics_budget_expired() || count >= g_browser_cap) break;
+            if (fr_home_is_standard(homes[i].home)) continue;
+            char *hroot = fr_rooted(homes[i].home);
+            browser_scan_home(out, hroot, homes[i].user, &count,
+                              &found_profile);
+            free(hroot);
         }
-        free(rf);
+        fr_passwd_homes_free(homes, nh);
     }
     if (!found_profile)
-        fprintf_term(out, "  （未找到可用浏览器 profile：unknown——Chrome/Chromium/Edge/Firefox 均无 History/places.sqlite）\n");
+        fprintf_term(out, "  （未找到可用浏览器 profile：unknown——Chrome/Chromium/Edge/Brave/Firefox"
+                     "（含 snap/flatpak）均无 History/places.sqlite）\n");
+    if (count >= g_browser_cap)
+        fprintf_term(out, "browser：已达条数上限，后续 profile 未查（部分结果）\n");
+    if (g_browser_truncated > 0)
+        fprintf_term(out, "browser：%d 张表达每表 %d 条上限被截断（部分结果）\n",
+                     g_browser_truncated, FR_BROWSER_TABLE_LIMIT);
     fprintf_term(out, "browser：共 %d 条历史/下载/扩展线索\n", count);
+    fprintf_term(out, "browser：覆盖面 .config/snap/flatpak 下 Chrome/Chromium/Edge/Brave/Firefox，"
+                 "含 root 与 passwd 非 /home 家目录；未来时间戳降权标注\n");
     fr_budget_note(out);
     return count;
 }
@@ -5588,7 +8150,7 @@ static void win_evt_line(struct win_evt_summary *s, const char *line)
 static int win_evt_file(struct win_evt_summary *s, const char *path)
 {
     char *buf = NULL;
-    if (eng_read(path, &buf, NULL) != 0) return 0;
+    if (fr_read_text(path, &buf, NULL, NULL) != 0) return 0;
     char *save = NULL;
     for (char *line = strtok_r(buf, "\n", &save); line;
          line = strtok_r(NULL, "\n", &save))
@@ -5686,7 +8248,7 @@ static int fr_win_evt_summarize(FILE *out, int *total_out)
     for (int i = 0; rotated[i]; i++) {
         char *p = fr_win_path(rotated[i]);
         char *buf = NULL;
-        if (eng_read(p, &buf, NULL) == 0) {
+        if (fr_read_text(p, &buf, NULL, NULL) == 0) {
             s.rotated_exists = 1;
             free(buf);
         }
@@ -5698,7 +8260,7 @@ static int fr_win_evt_summarize(FILE *out, int *total_out)
         for (int i = 0; logs2[i]; i++) {
             const char *av[] = { "wevtutil.exe", "qe", logs2[i], "/c:200",
                                  "/f:text", NULL };
-            EngResult r = eng_shell_argv(av);
+            EngResult r = fr_shell_argv_budget_cap(av, 0);
             if (r.rc == 0 && r.out) {
                 char *save = NULL;
                 for (char *line = strtok_r(r.out, "\n", &save); line;
@@ -5760,19 +8322,49 @@ int forensics_run_logs(const struct forensics_opts *o, FILE *out)
     struct log_summary s;
     log_summary_init(&s);
     int have = 0;
+    /* D-P2-15：auth.log 与 secure 并存时多为同一事件双写/镜像，
+     * 两份都读会双计。auth.log 存在则跳过 secure 并明示。 */
+    int have_auth = 0;
+    {
+        char *p = fr_rooted("/var/log/auth.log");
+        struct stat st;
+        have_auth = stat(p, &st) == 0;
+        free(p);
+    }
     static const char *files[] = { "/var/log/auth.log", "/var/log/auth.log.1",
-                                   "/var/log/secure",
+                                   "/var/log/secure", "/var/log/secure.1",
                                    "/var/log/audit/audit.log", NULL };
     for (int i = 0; files[i]; i++) {
+        if (have_auth && strstr(files[i], "secure")) continue;
         char *p = fr_rooted(files[i]);
         if (log_summary_file(p, &s, strstr(files[i], ".1") != NULL)) have = 1;
+        free(p);
+    }
+    if (have_auth) {
+        char *p = fr_rooted("/var/log/secure");
+        struct stat st;
+        if (stat(p, &st) == 0)
+            fprintf_term(out, "  （auth.log 与 secure 并存：为避免同一事件双计，"
+                         "secure 未读入；如 secure 为独立来源请人工核对）\n");
+        free(p);
+    }
+    /* D11-P2-6：压缩轮转一并读（auth.log.2.gz 起、secure.*.gz）。 */
+    static const char *gzfiles[] = {
+        "/var/log/auth.log.2.gz", "/var/log/auth.log.3.gz",
+        "/var/log/auth.log.4.gz", "/var/log/secure.2.gz",
+        "/var/log/secure.3.gz", "/var/log/audit/audit.log.1.gz", NULL
+    };
+    for (int i = 0; gzfiles[i]; i++) {
+        if (have_auth && strstr(gzfiles[i], "secure")) continue;
+        char *p = fr_rooted(gzfiles[i]);
+        if (log_summary_gz_file(p, &s)) have = 1;
         free(p);
     }
     if (!have && !ccs_audit_root_active() && !forensics_budget_expired()) {
         /* D4-P2-28：子进程调用前查预算。 */
         const char *av[] = { "journalctl", "--no-pager", "-n", "500",
                              "-o", "short-iso", NULL };
-        EngResult r = eng_shell_argv(av);
+        EngResult r = fr_shell_argv_budget_cap(av, 0);
         if (r.rc == 0 && r.out) {
             char *save = NULL;
             int nline = 0;
@@ -5788,8 +8380,17 @@ int forensics_run_logs(const struct forensics_opts *o, FILE *out)
     }
     if (!have) {
         fprintf_term(out, "  （无 auth.log/secure/journal 可读：unknown）\n");
+        if (s.compressed_unread > 0)
+            fprintf_term(out, "  （另有 %d 个压缩轮转日志存在但未能解压读入，"
+                         "结果不完整）\n", s.compressed_unread);
         return 0;
     }
+    if (s.partial_files > 0 || s.compressed_files > 0 ||
+        s.compressed_unread > 0 || s.compressed_partial > 0)
+        fprintf_term(out, "  （日志覆盖：超大文件只读尾部 %d 个；压缩轮转已读 "
+                     "%d 个（其中截断 %d 个）、未能读 %d 个）\n",
+                s.partial_files, s.compressed_files, s.compressed_partial,
+                s.compressed_unread);
     int total = s.failed_login + s.accepted_login + s.sudo_ev + s.su_ev +
                 s.user_change + s.session_ev + s.service_ev + s.other;
     fprintf_term(out, "  事件总数=%d：失败登录=%d 成功登录=%d sudo=%d su=%d 用户增删改=%d 会话=%d 服务启停=%d 其他=%d\n",
@@ -5833,7 +8434,7 @@ int forensics_run_decode(const struct forensics_opts *o, FILE *out)
     if (o->decode_is_file && o->decode_input) {
         loc = o->decode_input;
         char *p = fr_rooted(o->decode_input);
-        if (eng_read(p, &input, NULL) != 0) {
+        if (fr_read_text(p, &input, NULL, NULL) != 0) {
             fprintf_term(out, "decode：无法读取输入文件：%s\n", o->decode_input);
             free(p);
             return -1;
@@ -5879,13 +8480,30 @@ int forensics_run_decode(const struct forensics_opts *o, FILE *out)
 
 /* ---- report ---- */
 
+/* 建议11：单节拷贝字节上限，超限截断并明示（tmpfile 无界增长
+ * 与报告膨胀防护）。 */
+#define FR_COPY_TMP_CAP (32L * 1024 * 1024)
 static int fr_copy_tmp(FILE *tmp, FILE *dst)
 {
     rewind(tmp);
     char buf[4096];
     size_t r;
-    while ((r = fread(buf, 1, sizeof(buf), tmp)) > 0)
+    long total = 0;
+    int truncated = 0;
+    while ((r = fread(buf, 1, sizeof(buf), tmp)) > 0) {
+        if (total + (long)r > FR_COPY_TMP_CAP) {
+            size_t room = (size_t)(FR_COPY_TMP_CAP - total);
+            if (room && fwrite(buf, 1, room, dst) != room) return -1;
+            truncated = 1;
+            break;
+        }
         if (fwrite(buf, 1, r, dst) != r) return -1;
+        total += (long)r;
+    }
+    if (ferror(tmp)) return -1;
+    if (truncated)
+        fprintf_term(dst, "\n（本节输出超过 %ld 字节上限，已截断——部分结果）\n",
+                FR_COPY_TMP_CAP);
     return 0;
 }
 
@@ -5941,7 +8559,7 @@ static FILE *fr_open_output_nofollow(const char *path, FILE *out, int force)
         return NULL;
     }
     if (path[0] != '/') {
-        char cwd[PATH_MAX];
+        char cwd[4096]; /* 建议2 */
         if (getcwd(cwd, sizeof(cwd))) {
             char *abs = str_fmt("%s/%s", cwd, path);
             int deny = txn_undo_target_needs_yes(abs);
@@ -5954,7 +8572,7 @@ static FILE *fr_open_output_nofollow(const char *path, FILE *out, int force)
     }
     /* 拆父目录/末分量。 */
     const char *slash = strrchr(path, '/');
-    char parent[PATH_MAX];
+    char parent[4096];
     const char *base;
     if (!slash) {
         snprintf(parent, sizeof(parent), ".");
@@ -5994,14 +8612,14 @@ static FILE *fr_open_output_nofollow(const char *path, FILE *out, int force)
      * realpath 失败，改解父目录 + 末分量拼接后再查（父目录已由 2a
      * 验为无链接，故拼接结果即解析结果）。 */
     {
-        char rp[PATH_MAX];
+        char rp[4096];
         if (realpath(path, rp) != NULL) {
             if (txn_undo_target_needs_yes(rp)) {
                 fprintf_term(out, "report：拒绝写入敏感目标：%s\n", path);
                 return NULL;
             }
         } else {
-            char prp[PATH_MAX];
+            char prp[4096];
             if (realpath(parent, prp) != NULL) {
                 char *joined = str_fmt("%s/%s", prp, base);
                 int deny = txn_undo_target_needs_yes(joined);
@@ -6110,17 +8728,113 @@ static FILE *fr_open_output_nofollow(const char *path, FILE *out, int force)
 #endif
 }
 
+
+/* B-P1-4（deep11）：三输出路径两两相同（含 ./x 与 x、a/../x 等
+ * 词法等价、以及已存在文件的硬链接同 inode）必须在打开任何输出
+ * 前拒绝——旧行为后写覆盖先写且两条“已写入”都打。规范化：已
+ * 存在走 realpath；不存在走父目录 realpath + 末分量；父目录也
+ * 不存在则词法绝对化并折叠 ./ ../。返回 malloc'd 规范路径。 */
+static char *fr_canonical_output_path(const char *path)
+{
+    if (!path || !*path) return xstrdup("");
+#ifndef _WIN32
+    char rp[4096];
+    if (realpath(path, rp) != NULL) return xstrdup(rp);
+    const char *slash = strrchr(path, '/');
+    if (slash && slash != path) {
+        char *parent = xstrndup(path, (size_t)(slash - path));
+        char prp[4096];
+        char *res = NULL;
+        if (realpath(parent, prp) != NULL)
+            res = str_fmt("%s/%s", prp, slash + 1);
+        free(parent);
+        if (res) return res;
+    } else if (!slash) {
+        char cwd[4096];
+        if (getcwd(cwd, sizeof(cwd))) return str_fmt("%s/%s", cwd, path);
+    }
+#endif
+    char *abs = NULL;
+    if (path[0] == '/') abs = xstrdup(path);
+    else {
+        char cwd[4096];
+        if (getcwd(cwd, sizeof(cwd))) abs = str_fmt("%s/%s", cwd, path);
+        else abs = xstrdup(path);
+    }
+    struct strvec parts = {0};
+    char *copy = xstrdup(abs);
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, "/", &save); tok;
+         tok = strtok_r(NULL, "/", &save)) {
+        if (strcmp(tok, ".") == 0) continue;
+        if (strcmp(tok, "..") == 0) {
+            if (parts.n > 0) free(parts.v[--parts.n]);
+            continue;
+        }
+        sv_push_dup(&parts, tok);
+    }
+    free(copy);
+    free(abs);
+    struct sbuf sb;
+    sb_init(&sb);
+    for (size_t i = 0; i < parts.n; i++) {
+        sb_add(&sb, "/");
+        sb_add(&sb, parts.v[i]);
+    }
+    sv_free(&parts);
+    return sb.buf ? sb.buf : xstrdup("/");
+}
+
+static int fr_same_output_path(const char *a, const char *b)
+{
+    if (!a || !b) return 0;
+    char *ca = fr_canonical_output_path(a);
+    char *cb = fr_canonical_output_path(b);
+    int same = strcmp(ca, cb) == 0;
+    free(ca); free(cb);
+    if (same) return 1;
+#ifndef _WIN32
+    struct stat sa, sb2;
+    if (stat(a, &sa) == 0 && stat(b, &sb2) == 0 &&
+        sa.st_dev == sb2.st_dev && sa.st_ino == sb2.st_ino)
+        return 1; /* 硬链接同文件 */
+#endif
+    return 0;
+}
+
 int forensics_run_report(const struct forensics_opts *o, FILE *out)
 {
     /* 文本报告只写显式 --output；机读只写显式 --json-output / --ndjson-output。
      * 三者都未给时文本打到 stdout，机读不落盘（并注明）。 */
+    /* B-P1-4：三输出同路径在打开任何文件前拒绝。 */
+    if (fr_same_output_path(o->output, o->json_output) ||
+        fr_same_output_path(o->output, o->ndjson_output) ||
+        fr_same_output_path(o->json_output, o->ndjson_output)) {
+        fprintf_term(out, "report：拒绝执行：--output/--json-output/--ndjson-output "
+                          "指向同一路径（同一文件），三种输出须用不同路径\n");
+        return -1;
+    }
     FILE *rep = out;
     int close_rep = 0;
+    FILE *jf = NULL, *nf = NULL;
     if (o->output) {
         rep = fr_open_output_nofollow(o->output, out, o->force);
         if (!rep) return -1;
         close_rep = 1;
     }
+    if (o->json_output) {
+        jf = fr_open_output_nofollow(o->json_output, out, o->force);
+        if (!jf) { if (close_rep) fclose(rep); return -1; }
+    }
+    if (o->ndjson_output) {
+        nf = fr_open_output_nofollow(o->ndjson_output, out, o->force);
+        if (!nf) {
+            if (jf) fclose(jf);
+            if (close_rep) fclose(rep);
+            return -1;
+        }
+    }
+    int write_failed = 0;
     /* P2-5：本次报告内全部 10 节共享一个 deadline（经 forensics_cmd
      * 进入时已启用则保持原 deadline，不延长预算）。 */
     forensics_budget_start(o);
@@ -6136,6 +8850,9 @@ int forensics_run_report(const struct forensics_opts *o, FILE *out)
     fprintf_term(rep, "扫描根：%s\n", (root && *root) ? root : "/");
     fprintf_term(rep, "说明：本报告只提供候选答案底稿；不写入 Forensics Questions 答案文件，"
                  "不与 scoring client 交互；置信度只用于排序。\n");
+    fprintf_term(rep, "自扰动说明：本工具只读扫描；读取文件可能更新 atime"
+                 "（已尽量 O_NOATIME，权限不足时降级普通打开），"
+                 "不修改文件内容/mtime。\n");
     int nauto = 0;
     char **autorun = forensics_autorun_list(&nauto);
     if (autorun && nauto > 0) {
@@ -6236,31 +8953,42 @@ int forensics_run_report(const struct forensics_opts *o, FILE *out)
                      "--time-budget 调大预算后重跑。\n", bsec);
     }
     fprintf_term(rep, "\n机读条目数：%d\n", forensics_collect_count());
+    /* D11-P1-7：条目表丢弃明示（文本+JSON truncated 标记）。 */
+    long dropped = forensics_collect_dropped();
+    if (dropped > 0)
+        fprintf_term(rep, "注意：条目表上限导致 %ld 条证据未收录"
+                     "（truncated，结果不完整；分节计数见 JSON dropped_by_section）。\n",
+                dropped);
 
-    /* 机读输出：只写显式路径（nofollow，见 fr_open_output_nofollow）。 */
+    /* 机读输出：写预先打开的显式路径；写/关失败如实报（P2-11）。 */
     char *json = forensics_collect_json();
     char *ndjson = forensics_collect_ndjson();
-    if (o->json_output) {
-        FILE *jf = fr_open_output_nofollow(o->json_output, out, o->force);
-        if (jf) {
-            struct sbuf sb;
-            sb_init(&sb);
-            sb_addf(&sb, "{\"generated\":\"%s\",\"root\":\"", ts);
-            fr_json_escape(&sb, (root && *root) ? root : "/");
-            sb_add(&sb, "\",\"draft\":true,\"entries\":");
-            sb_add(&sb, json);
-            sb_add(&sb, "}\n");
-            fputs(sb.buf, jf);
-            sb_free(&sb);
-            fclose(jf);
-        }
+    int json_ok = 0, ndjson_ok = 0;
+    if (jf) {
+        struct sbuf sb;
+        sb_init(&sb);
+        sb_addf(&sb, "{\"generated\":\"%s\",\"root\":\"", ts);
+        fr_json_escape(&sb, (root && *root) ? root : "/");
+        sb_addf(&sb, "\",\"draft\":true,\"truncated\":%s,"
+                     "\"dropped_entries\":%ld,\"dropped_by_section\":",
+                dropped > 0 ? "true" : "false", dropped);
+        char *dsec = forensics_collect_dropped_json();
+        sb_add(&sb, dsec);
+        free(dsec);
+        sb_add(&sb, ",\"entries\":");
+        sb_add(&sb, json);
+        sb_add(&sb, "}\n");
+        json_ok = fputs(sb.buf ? sb.buf : "", jf) >= 0 && !ferror(jf);
+        sb_free(&sb);
+        if (fflush(jf) != 0) json_ok = 0;
+        if (fclose(jf) != 0) json_ok = 0;
+        if (!json_ok) write_failed = 1;
     }
-    if (o->ndjson_output) {
-        FILE *nf = fr_open_output_nofollow(o->ndjson_output, out, o->force);
-        if (nf) {
-            fputs(ndjson, nf);
-            fclose(nf);
-        }
+    if (nf) {
+        ndjson_ok = fputs(ndjson ? ndjson : "", nf) >= 0 && !ferror(nf);
+        if (fflush(nf) != 0) ndjson_ok = 0;
+        if (fclose(nf) != 0) ndjson_ok = 0;
+        if (!ndjson_ok) write_failed = 1;
     }
     if (!o->json_output || !o->ndjson_output) {
         fprintf_term(rep, "（机读输出：JSON/NDJSON 只写显式 --json-output / --ndjson-output 路径；"
@@ -6272,16 +9000,38 @@ int forensics_run_report(const struct forensics_opts *o, FILE *out)
     fr_entries_clear();
 
     if (close_rep) {
-        fclose(rep);
-        fprintf_term(out, "report：取证底稿已写入 %s\n", o->output);
-        if (o->json_output) fprintf_term(out, "report：机读 JSON 已写入 %s\n", o->json_output);
-        if (o->ndjson_output) fprintf_term(out, "report：机读 NDJSON 已写入 %s\n", o->ndjson_output);
+        int rep_ok = !ferror(rep);
+        if (fflush(rep) != 0) rep_ok = 0;
+        if (fclose(rep) != 0) rep_ok = 0;
+        if (!rep_ok) write_failed = 1;
+        if (rep_ok)
+            fprintf_term(out, "report：取证底稿已写入 %s\n", o->output);
+        else
+            fprintf_term(out, "report：取证底稿写入失败：%s\n", o->output);
+        if (o->json_output)
+            fprintf_term(out, json_ok ? "report：机读 JSON 已写入 %s\n"
+                                      : "report：机读 JSON 写入失败：%s\n",
+                    o->json_output);
+        if (o->ndjson_output)
+            fprintf_term(out, ndjson_ok ? "report：机读 NDJSON 已写入 %s\n"
+                                        : "report：机读 NDJSON 写入失败：%s\n",
+                    o->ndjson_output);
         /* P2-5：写文件时预算提示在报告文件内，stdout 上只留一行醒目提醒。 */
         if (forensics_budget_exceeded_flag())
             fprintf_term(out, "report：注意：本次报告因时间预算耗尽而提前停止遍历，部分章节为部分结果（见报告末尾）。\n");
+    } else {
+        if (ferror(rep)) write_failed = 1;
+        if (o->json_output)
+            fprintf_term_line(stderr, json_ok ? "report：机读 JSON 已写入 %s\n"
+                                              : "report：机读 JSON 写入失败：%s\n",
+                              o->json_output);
+        if (o->ndjson_output)
+            fprintf_term_line(stderr, ndjson_ok ? "report：机读 NDJSON 已写入 %s\n"
+                                                : "report：机读 NDJSON 写入失败：%s\n",
+                              o->ndjson_output);
     }
     forensics_budget_finish();
-    return 0;
+    return write_failed ? -1 : 0;
 }
 
 /* ---- config 接入 ---- */
@@ -6347,11 +9097,16 @@ static char **fr_split_argv(const char *s, int *n_out)
         } else if (c == '\'') { in_s = 1; has = 1; }
         else if (c == '"') { in_d = 1; has = 1; }
         else if (isspace((unsigned char)c)) {
-            if (has || cur.len > 0) { sv_push(&sv, cur.buf); sb_init(&cur); has = 0; }
+            if (has || cur.len > 0) {
+                /* D11-P2-12：空引号 "" 是空串参数，不是 NULL
+                 *（NULL 会截断 argv，后续参数被吞）。 */
+                sv_push(&sv, cur.buf ? cur.buf : xstrdup(""));
+                sb_init(&cur); has = 0;
+            }
         } else { sb_addn(&cur, &c, 1); has = 1; }
     }
     if (in_s || in_d) { sb_free(&cur); sv_free(&sv); return NULL; }
-    if (has || cur.len > 0) sv_push(&sv, cur.buf);
+    if (has || cur.len > 0) sv_push(&sv, cur.buf ? cur.buf : xstrdup(""));
     else sb_free(&cur);
     sv_push(&sv, NULL);
     *n_out = (int)sv.n - 1;
@@ -6386,7 +9141,7 @@ int forensics_run_custom_step(const char *name, FILE *out)
     fprintf_term(out, "custom：执行队伍自定义步骤 %s（argv 直传，无 shell）：", name);
     for (int i = 0; i < nargs; i++) fprintf_term(out, " [%s]", av[i]);
     fprintf_term(out, "\n");
-    EngResult r = eng_shell_argv((const char **)av);
+    EngResult r = fr_shell_argv_budget_cap((const char **)av, 0);
     if (r.out && *r.out) fputs_term(out, r.out);
     if (r.err && *r.err) fputs_term(out, r.err);
     int rc = r.rc;
@@ -6450,73 +9205,206 @@ static void forensics_usage(FILE *out)
         "  默认 120 秒；--time-budget <秒>（可带小数，0=不限）或环境变量\n"
         "  CCS_AUDIT_FORENSICS_TIME_BUDGET（秒）可覆盖，CLI 优先于环境变量；\n"
         "  超时即干净停止遍历，已产出部分结果照常输出并注明“时间预算耗尽”，不是错误。\n");
+    fprintf_term(out,
+        "--json（report 除外）：stdout 只输出一个 JSON 文档 {subcommand,draft,budget_exceeded,entries}；\n"
+        "  report 的机读输出用 --json-output/--ndjson-output，三输出路径须互不相同。\n"
+        "--limit N：0..1000000（0=各子命令默认值）。选项支持 --opt=value，-- 后为位置参数；\n"
+        "  不适用于该子命令的选项与多余位置参数报用法错误。退出码：0 完成（发现多少信号不影响，\n"
+        "  本族是候选底稿工具）、1 执行/写失败、2 用法错误。\n");
 }
 
-/* 解析各子命令通用选项；positionals 收集进 pos（调用方释放指针数组，
- * 字符串仍归 argv）。未知选项返回 -1 并打印；--help 返回 -2。 */
+/* B-P2-4/7/8/10（deep11）：forensics 子解析器与主解析器同口径。
+ * seen 位图记录选项出现过，供 forensics_cmd 按子命令校验不适用
+ * 选项（旧实现 --json 解析不用、不适用选项与多余位置参数全吞）。
+ * --opt=value、-- 结束选项、值不得吞已知选项、缺值明示、空值
+ * 拒绝、数值溢出/inf 拒绝、重复标量警告（后值覆盖）。
+ * 返回 0=成功，-1=用法错误（已打印），-2=--help。 */
+enum fr_opt_bit {
+    FRB_PATH, FRB_USER, FRB_SINCE, FRB_UNTIL, FRB_LIMIT, FRB_OUTPUT,
+    FRB_JSON_OUTPUT, FRB_NDJSON_OUTPUT, FRB_FORCE, FRB_FILE, FRB_JSON,
+    FRB_CLUSTER, FRB_CLUSTER_WINDOW, FRB_CLUSTER_MIN, FRB_TIME_BUDGET,
+    FRB_COUNT
+};
+#define FRB(bit) (1u << (bit))
+static const char *const k_fr_opt_names[FRB_COUNT] = {
+    "--path", "--user", "--since", "--until", "--limit", "--output",
+    "--json-output", "--ndjson-output", "--force", "--file", "--json",
+    "--cluster", "--cluster-window", "--cluster-min", "--time-budget"
+};
+static int fr_is_value_opt(int bit)
+{
+    return bit != FRB_FORCE && bit != FRB_JSON && bit != FRB_CLUSTER;
+}
+static int fr_is_known_opt(const char *a)
+{
+    if (!a) return 0;
+    for (int i = 0; i < FRB_COUNT; i++)
+        if (strcmp(a, k_fr_opt_names[i]) == 0) return 1;
+    return strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0 ||
+           strcmp(a, "--") == 0;
+}
+
 static int fr_parse_opts(int argc, char **argv, struct forensics_opts *o,
-                         char ***pos, int *npos)
+                         char ***pos, int *npos, unsigned *seen_out)
 {
     memset(o, 0, sizeof(*o));
     *pos = NULL;
     *npos = 0;
+    unsigned seen = 0;
+    int help = 0, end_opts = 0;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
-        if (strcmp(a, "--path") == 0 && i + 1 < argc) o->path = argv[++i];
-        else if (strcmp(a, "--user") == 0 && i + 1 < argc) o->user = argv[++i];
-        else if (strcmp(a, "--since") == 0 && i + 1 < argc) o->since = argv[++i];
-        else if (strcmp(a, "--until") == 0 && i + 1 < argc) o->until = argv[++i];
-        else if (strcmp(a, "--limit") == 0 && i + 1 < argc) {
-            char *end = NULL;
-            long v = strtol(argv[++i], &end, 10);
-            if (end && *end == '\0' && v >= 0) o->limit = v;
-            else { fprintf_term(stderr, "forensics：--limit 须为非负整数\n"); return -1; }
+        if (!end_opts && strcmp(a, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0)) {
+            help = 1;
+            continue;
         }
-        else if (strcmp(a, "--output") == 0 && i + 1 < argc) o->output = argv[++i];
-        else if (strcmp(a, "--json-output") == 0 && i + 1 < argc) o->json_output = argv[++i];
-        else if (strcmp(a, "--ndjson-output") == 0 && i + 1 < argc) o->ndjson_output = argv[++i];
-        else if (strcmp(a, "--force") == 0) o->force = 1;
-        else if (strcmp(a, "--file") == 0 && i + 1 < argc) {
-            o->decode_input = argv[++i];
+        int bit = -1;
+        const char *value = NULL;
+        if (!end_opts && a[0] == '-' && a[1] != '\0') {
+            for (int k = 0; k < FRB_COUNT; k++) {
+                size_t nl = strlen(k_fr_opt_names[k]);
+                if (strcmp(a, k_fr_opt_names[k]) == 0) { bit = k; break; }
+                if (fr_is_value_opt(k) &&
+                    strncmp(a, k_fr_opt_names[k], nl) == 0 && a[nl] == '=') {
+                    bit = k;
+                    value = a + nl + 1;
+                    break;
+                }
+            }
+            if (bit < 0) {
+                fprintf_term_line(stderr, "forensics：未知选项：%s\n", a);
+                *seen_out = seen;
+                return -1;
+            }
+        }
+        if (bit < 0) {
+            *pos = xrealloc(*pos, (size_t)(*npos + 1) * sizeof(char *));
+            (*pos)[(*npos)++] = argv[i];
+            continue;
+        }
+        if (seen & FRB(bit))
+            fprintf_term(stderr, "forensics：警告：选项 %s 重复给出，后值覆盖前值\n",
+                         k_fr_opt_names[bit]);
+        seen |= FRB(bit);
+        if (!fr_is_value_opt(bit)) {
+            if (bit == FRB_FORCE) o->force = 1;
+            else if (bit == FRB_JSON) o->json = 1;
+            else if (bit == FRB_CLUSTER) o->cluster = 1;
+            continue;
+        }
+        if (!value) {
+            if (i + 1 >= argc || fr_is_known_opt(argv[i + 1])) {
+                fprintf_term(stderr, "forensics：选项 %s 需要一个参数值\n",
+                             k_fr_opt_names[bit]);
+                *seen_out = seen;
+                return -1;
+            }
+            value = argv[++i];
+        }
+        if (!*value) {
+            fprintf_term(stderr, "forensics：选项 %s 的值不得为空\n",
+                         k_fr_opt_names[bit]);
+            *seen_out = seen;
+            return -1;
+        }
+        char *end = NULL;
+        long v = 0;
+        switch (bit) {
+        case FRB_PATH: o->path = value; break;
+        case FRB_USER: o->user = value; break;
+        case FRB_SINCE: o->since = value; break;
+        case FRB_UNTIL: o->until = value; break;
+        case FRB_OUTPUT: o->output = value; break;
+        case FRB_JSON_OUTPUT: o->json_output = value; break;
+        case FRB_NDJSON_OUTPUT: o->ndjson_output = value; break;
+        case FRB_FILE:
+            o->decode_input = value;
             o->decode_is_file = 1;
-        }
-        else if (strcmp(a, "--json") == 0) o->json = 1;
-        else if (strcmp(a, "--cluster") == 0) o->cluster = 1;
-        else if (strcmp(a, "--cluster-window") == 0 && i + 1 < argc) {
-            char *end = NULL;
-            long v = strtol(argv[++i], &end, 10);
-            if (end && *end == '\0' && v > 0) o->cluster_window = v;
-            else { fprintf_term(stderr, "forensics：--cluster-window 须为正整数秒\n"); return -1; }
-        }
-        else if (strcmp(a, "--cluster-min") == 0 && i + 1 < argc) {
-            char *end = NULL;
-            long v = strtol(argv[++i], &end, 10);
-            if (end && *end == '\0' && v > 0) o->cluster_min = (int)v;
-            else { fprintf_term(stderr, "forensics：--cluster-min 须为正整数\n"); return -1; }
-        }
-        else if (strcmp(a, "--time-budget") == 0 && i + 1 < argc) {
-            /* P2-5：全局时间预算（秒，可带小数；0=不限；负数/非数字拒绝）。 */
-            char *end = NULL;
-            const char *varg = argv[++i];
-            double sec = strtod(varg, &end);
-            if (end == varg || *end != '\0' || sec != sec || sec < 0.0) {
-                fprintf_term(stderr, "forensics：--time-budget 须为非负数秒（0=不限）\n");
+            break;
+        case FRB_LIMIT:
+            errno = 0;
+            v = strtol(value, &end, 10);
+            if (errno == ERANGE || end == value || *end != '\0' ||
+                v < 0 || v > 1000000) {
+                fprintf_term(stderr, "forensics：--limit 须为 0..1000000 的整数（0=各子命令默认值）\n");
+                *seen_out = seen;
+                return -1;
+            }
+            o->limit = v;
+            break;
+        case FRB_CLUSTER_WINDOW:
+            errno = 0;
+            v = strtol(value, &end, 10);
+            if (errno == ERANGE || end == value || *end != '\0' ||
+                v < 1 || v > 315576000L) {
+                fprintf_term(stderr, "forensics：--cluster-window 须为 1..315576000 的整数秒\n");
+                *seen_out = seen;
+                return -1;
+            }
+            o->cluster_window = v;
+            break;
+        case FRB_CLUSTER_MIN:
+            errno = 0;
+            v = strtol(value, &end, 10);
+            if (errno == ERANGE || end == value || *end != '\0' ||
+                v < 1 || v > 1000000) {
+                fprintf_term(stderr, "forensics：--cluster-min 须为 1..1000000 的整数\n");
+                *seen_out = seen;
+                return -1;
+            }
+            o->cluster_min = (int)v;
+            break;
+        case FRB_TIME_BUDGET: {
+            errno = 0;
+            double sec = strtod(value, &end);
+            if (end == value || *end != '\0' || sec != sec ||
+                sec < 0.0 || sec > 1e9) {
+                fprintf_term(stderr, "forensics：--time-budget 须为有限非负数秒（0=不限，inf/溢出拒绝）\n");
+                *seen_out = seen;
                 return -1;
             }
             if (sec == 0.0) o->time_budget_ms = -1;
-            else if (sec * 1000.0 >= (double)(LONG_MAX / 2)) o->time_budget_ms = LONG_MAX / 2;
-            else o->time_budget_ms = (long)(sec * 1000.0 + 0.5);
+            else {
+                long ms = (long)(sec * 1000.0 + 0.5);
+                o->time_budget_ms = ms < 1 ? 1 : ms;
+            }
+            break;
         }
-        else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) return -2;
-        else if (a[0] == '-' && a[1] != '\0') {
-            fprintf_term(stderr, "forensics：未知选项：%s\n", a);
-            return -1;
-        } else {
-            *pos = xrealloc(*pos, (size_t)(*npos + 1) * sizeof(char *));
-            (*pos)[(*npos)++] = argv[i];
+        default: break;
         }
     }
-    return 0;
+    *seen_out = seen;
+    o->seen_mask = seen;
+    return help ? -2 : 0;
+}
+
+/* 各子命令适用选项表（B-P2-4）：给了但本子命令不用即用法错误。
+ * --json 适用于除 report 外的收集型子命令（stdout 单 JSON 文档）；
+ * report 的机读走 --json-output。--cluster* 只属 timeline 且
+ * cluster-window/min 须配 --cluster（在 forensics_cmd 另验）。 */
+static unsigned fr_allowed_opts(const char *sub)
+{
+    unsigned common = FRB(FRB_TIME_BUDGET) | FRB(FRB_JSON);
+    if (strcmp(sub, "timeline") == 0)
+        return common | FRB(FRB_PATH) | FRB(FRB_USER) | FRB(FRB_SINCE) |
+               FRB(FRB_UNTIL) | FRB(FRB_LIMIT) | FRB(FRB_CLUSTER) |
+               FRB(FRB_CLUSTER_WINDOW) | FRB(FRB_CLUSTER_MIN);
+    if (strcmp(sub, "find-media") == 0 || strcmp(sub, "search") == 0)
+        return common | FRB(FRB_PATH) | FRB(FRB_LIMIT);
+    if (strcmp(sub, "decode") == 0)
+        return common | FRB(FRB_FILE);
+    if (strcmp(sub, "report") == 0)
+        return FRB(FRB_TIME_BUDGET) | FRB(FRB_PATH) | FRB(FRB_USER) |
+               FRB(FRB_SINCE) | FRB(FRB_UNTIL) | FRB(FRB_LIMIT) |
+               FRB(FRB_OUTPUT) | FRB(FRB_JSON_OUTPUT) |
+               FRB(FRB_NDJSON_OUTPUT) | FRB(FRB_FORCE) | FRB(FRB_FILE);
+    if (strcmp(sub, "procs") == 0 || strcmp(sub, "browser") == 0)
+        return common | FRB(FRB_LIMIT);
+    if (strcmp(sub, "chains") == 0 || strcmp(sub, "antiforensics") == 0)
+        return common | FRB(FRB_PATH) | FRB(FRB_LIMIT);
+    /* users/startup/logs */
+    return common;
 }
 
 /* ---- M5 deep：反取证检测汇总（D2）与跨证据痕迹链（D3） ---- */
@@ -6528,14 +9416,25 @@ static void fr_copy_tmp_count(FILE *tmp, FILE *out, int *triples, int *gaps,
     if (!tmp) return;
     rewind(tmp);
     char line[8192];
+    long total = 0;
     while (fgets(line, sizeof(line), tmp)) {
-        if (triples && strstr(line, "LOG-CLEAR-TRIPLE")) (*triples)++;
-        if (gaps && (strstr(line, "RECORD-GAP:") || strstr(line, "SEQ-GAP:")))
+        /* D11-P1-2 纵深：只认行首/固定前缀锚定的标记，文件名等
+         * 证据内容里出现的同名字符串不计数（换行注入已在
+         * fprintf_term 层转义，此处再锚定一层）。 */
+        if (triples && strstr(line, "ANTI-FORENSICS-DEEP: LOG-CLEAR-TRIPLE"))
+            (*triples)++;
+        if (gaps && (strstr(line, " RECORD-GAP:") ||
+                     strstr(line, " SEQ-GAP:")))
             (*gaps)++;
-        if (batches && strstr(line, "BATCH-TIMESTAMP:") &&
-            !strstr(line, "BATCH-TIMESTAMP-EXCLUDED:"))
+        if (batches && starts_with(line, "BATCH-TIMESTAMP:"))
             (*batches)++;
-        if (stomps && strstr(line, "TIMESTOMP-CROSS:")) (*stomps)++;
+        if (stomps && strstr(line, " ^-- TIMESTOMP-CROSS:"))
+            (*stomps)++;
+        total += (long)strlen(line);
+        if (total > FR_COPY_TMP_CAP) {
+            fprintf_term(out, "（本节输出超过字节上限，已截断——部分结果）\n");
+            break;
+        }
         fputs_term(out, line);
     }
 }
@@ -6671,6 +9570,10 @@ int forensics_cmd(int argc, char **argv, FILE *out)
         return 0;
     }
     if (strcmp(sub, "autorun") == 0) {
+        if (argc > 1) {
+            fprintf_term_line(stderr, "forensics autorun：多余参数：%s（autorun 不接受参数）\n", argv[1]);
+            return 2;
+        }
         int n = 0;
         char **list = forensics_autorun_list(&n);
         if (!list || n == 0) {
@@ -6703,6 +9606,10 @@ int forensics_cmd(int argc, char **argv, FILE *out)
         return failed ? 1 : 0;
     }
     if (strcmp(sub, "custom") == 0) {
+        if (argc > 2) {
+            fprintf_term_line(stderr, "forensics custom：多余参数：%s（只接受一个步骤名）\n", argv[2]);
+            return 2;
+        }
         if (argc < 2) {
             fprintf_term(stderr, "forensics custom：需要步骤名（用法：forensics custom <步骤名>）\n");
             return 2;
@@ -6720,7 +9627,7 @@ int forensics_cmd(int argc, char **argv, FILE *out)
     for (int i = 0; known[i]; i++)
         if (strcmp(sub, known[i]) == 0) is_known = 1;
     if (!is_known) {
-        fprintf_term(stderr, "forensics：未知子命令：%s\n", sub);
+        fprintf_term_line(stderr, "forensics：未知子命令：%s\n", sub);
         forensics_usage(stderr);
         return 2;
     }
@@ -6728,7 +9635,8 @@ int forensics_cmd(int argc, char **argv, FILE *out)
     struct forensics_opts o;
     char **pos = NULL;
     int npos = 0;
-    int pr = fr_parse_opts(argc - 1, argv + 1, &o, &pos, &npos);
+    unsigned seen = 0;
+    int pr = fr_parse_opts(argc - 1, argv + 1, &o, &pos, &npos, &seen);
     if (pr == -2) {
         forensics_usage(out);
         free(pos);
@@ -6738,42 +9646,116 @@ int forensics_cmd(int argc, char **argv, FILE *out)
         free(pos);
         return 2;
     }
+    /* B-P2-4：不适用选项报错，不静默吞。 */
+    {
+        unsigned bad = seen & ~fr_allowed_opts(sub);
+        if (bad) {
+            for (int i = 0; i < FRB_COUNT; i++)
+                if (bad & FRB(i))
+                    fprintf_term(stderr, "forensics：选项 %s 对子命令 %s 不生效，拒绝静默忽略\n",
+                                 k_fr_opt_names[i], sub);
+            free(pos);
+            return 2;
+        }
+        if ((seen & (FRB(FRB_CLUSTER_WINDOW) | FRB(FRB_CLUSTER_MIN))) &&
+            !(seen & FRB(FRB_CLUSTER))) {
+            fprintf_term(stderr, "forensics：--cluster-window/--cluster-min 须与 --cluster 同用\n");
+            free(pos);
+            return 2;
+        }
+    }
+    /* B-P2-4：位置参数个数按子命令校验，多余即用法错误。 */
     if (strcmp(sub, "search") == 0) {
-        if (npos < 1) {
-            fprintf_term(stderr, "forensics search：需要关键字参数\n");
+        if (npos != 1) {
+            fprintf_term(stderr, "forensics search：需要恰好一个关键字参数（带空格的关键字请加引号）\n");
             free(pos);
             return 2;
         }
         o.keyword = pos[0];
-    }
-    if (strcmp(sub, "decode") == 0 && !o.decode_is_file) {
-        if (npos < 1) {
+    } else if (strcmp(sub, "decode") == 0) {
+        if (o.decode_is_file && npos > 0) {
+            fprintf_term(stderr, "forensics decode：--file 与位置参数输入串不得同给\n");
+            free(pos);
+            return 2;
+        }
+        if (!o.decode_is_file && npos < 1) {
             fprintf_term(stderr, "forensics decode：需要输入串或 --file <路径>\n");
             free(pos);
             return 2;
         }
-        /* 多个位置参数用空格连接成一个输入串 */
+    } else if (npos > 0) {
+        fprintf_term_line(stderr, "forensics %s：多余位置参数：%s\n", sub, pos[0]);
+        free(pos);
+        return 2;
+    }
+    char *decode_joined = NULL;
+    if (strcmp(sub, "decode") == 0 && !o.decode_is_file) {
+        /* 多个位置参数用空格连接成一个输入串（既有语义，保留） */
         struct sbuf sb;
         sb_init(&sb);
         for (int i = 0; i < npos; i++) {
             if (i) sb_add(&sb, " ");
             sb_add(&sb, pos[i]);
         }
-        o.decode_input = sb.buf; /* 下方释放 */
-        int rc = forensics_run_decode(&o, out);
-        free(sb.buf);
-        free(pos);
-        return rc < 0 ? 1 : 0;
+        decode_joined = sb.buf;
+        o.decode_input = decode_joined;
     }
     if (strcmp(sub, "report") == 0 && !o.output && !o.json_output && !o.ndjson_output) {
-        fprintf_term(out, "report：未给 --output，文本打到 stdout（机读 JSON/NDJSON 不落盘）。\n");
+        fprintf_term(stderr, "report：未给 --output，文本打到 stdout（机读 JSON/NDJSON 不落盘）。\n");
     }
     /* P2-5：本次调用内各子命令共享一个 deadline；report/chains/
      * antiforensics 入口另有自己的 start，直接调它们时同样生效，
      * 经此分发进入时保持本 deadline（不延长预算）。 */
     forensics_budget_start(&o);
-    int rc = fr_run_named(sub, &o, out);
+    int rc;
+    if (o.json) {
+        /* D11-P2-7：--json 真消费——收集器输出进 tmpfile，stdout
+         * 只出合法 JSON（output 转义 + 条目 + truncated 标记）。 */
+        forensics_collect_enable(1);
+        fr_entries_clear();
+        FILE *tmp = tmpfile();
+        rc = tmp ? fr_run_named(sub, &o, tmp) : -1;
+        char *text = NULL;
+        int text_trunc = 0;
+        if (tmp) {
+            rewind(tmp);
+            size_t cap = 16u * 1024 * 1024, len = 0;
+            text = xmalloc(cap + 1);
+            size_t r;
+            while ((r = fread(text + len, 1, cap - len, tmp)) > 0) {
+                len += r;
+                if (len == cap) { text_trunc = 1; break; }
+            }
+            text[len] = '\0';
+            fclose(tmp);
+        }
+        char *entries = forensics_collect_json();
+        long dropped = forensics_collect_dropped();
+        struct sbuf js;
+        sb_init(&js);
+        sb_add(&js, "{\"subcommand\":\"");
+        fr_json_escape(&js, sub);
+        sb_addf(&js, "\",\"draft\":true,\"rc\":%d,\"truncated\":%s,"
+                     "\"dropped_entries\":%ld,\"budget_exceeded\":%s,"
+                     "\"output\":\"",
+                rc, (dropped > 0 || text_trunc) ? "true" : "false",
+                dropped,
+                forensics_budget_expired() ? "true" : "false");
+        fr_json_escape(&js, text ? text : "");
+        sb_add(&js, "\",\"entries\":");
+        sb_add(&js, entries);
+        sb_add(&js, "}\n");
+        fputs(js.buf, out);
+        sb_free(&js);
+        free(entries);
+        free(text);
+        forensics_collect_enable(0);
+        fr_entries_clear();
+    } else {
+        rc = fr_run_named(sub, &o, out);
+    }
     forensics_budget_finish();
+    free(decode_joined);
     free(pos);
     if (rc == -2) return 2;
     return rc < 0 ? 1 : 0;

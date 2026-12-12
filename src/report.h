@@ -20,6 +20,9 @@ void report_free(struct report *r);
 int report_count(struct report *r);
 const char *report_entry_id(struct report *r, int i);
 int report_entry_status(struct report *r, int i);
+int report_entry_finding_count(struct report *r, int i);
+int report_entry_finding_status(struct report *r, int i, int j);
+const char *report_entry_finding_detail(struct report *r, int i, int j);
 
 /* ---- M1：CP checklist 视图 + Override/Disable 报告模型（v3 设计 §3.11/§4.4） ---- */
 /* 检查结果显示状态（六态）。判定优先级见 cp_display_status（report.c）：

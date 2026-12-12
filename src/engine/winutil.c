@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 /* ---- 内部动态缓冲（不用 util.h 的 x* 分配：本文件须可独立链接做 selftest，
  *      且 OOM 时以 NULL 失败而非 exit，与 engine 层错误协议一致） ---- */
@@ -212,44 +213,45 @@ char *win_ps_encoded_command(const char *script_utf8)
     return wb_finish(&out);
 }
 
-/* ---- wevtutil /f:xml 输出解析（win_eventlog_cleared 用，D4-P2-33） ----
- * XML 形态（每事件一块，语言无关；块内顺序为 EventID → … →
- * TimeCreated → …，与 wevtutil 真实输出一致）：
+/* ---- wevtutil /f:xml 输出解析（win_eventlog_cleared 用） ----
+ * XML 形态（每事件一块，语言无关）：
  *   <Event ...><System><EventID>1102</EventID>
  *   <TimeCreated SystemTime="2026-01-02T03:04:05.000000000Z"/>...
- * 按数字解析 EventID（不依赖英文标签）；首个命中的 SystemTime 回填
- * 给调用方（在本事件块内、下一 <EventID> 之前找 TimeCreated）。
- * 输出中完全没有 <EventID>（空输出/格式不对）时返回 -1（调用方按
- * F_UNSUPPORTED 处理），不再把“解析不到”报成 count=0——旧实现在
- * Date: 行缺失时 count=0，会把“日志被清空（1102/104）”误报为
- * “无事件”（false PASS 方向）。旧 /f:text 解析已删除：文本标签
- * 本地化，且 Date 缺失时无法区分“无事件”与“解析失败”。 */
+ * EventID 也可能带属性：<EventID Qualifiers="16384">1102</EventID>。
+ * deep10 D-21：无匹配事件时 wevtutil 输出为空（rc 通常 0）——
+ * 空/纯空白返回 0（无事件，干净机器可 PASS）；非空但无 <EventID>
+ * 仍返回 -1（格式不对，调用方 F_UNSUPPORTED，不 false PASS）。 */
 int win_wevtutil_count_events(const char *text, long event_id,
                               char *first_date, size_t dsz)
 {
     if (!text) return -1;
     if (first_date && dsz > 0) first_date[0] = '\0';
+    const char *ws = text;
+    while (*ws == ' ' || *ws == '\t' || *ws == '\r' || *ws == '\n') ws++;
+    if (!*ws) return 0; /* 空输出 = 无匹配事件 */
     int count = 0;
     int saw_any_id = 0;
     const char *p = text;
     while (*p) {
-        const char *idtag = strstr(p, "<EventID>");
-        const char *v, *end;
-        long id;
-        char *e = NULL;
+        const char *idtag = strstr(p, "<EventID");
         if (!idtag) break;
-        v = idtag + strlen("<EventID>");
-        id = strtol(v, &e, 10);
-        end = e;
-        if (end != v) {
+        const char *after = idtag + strlen("<EventID");
+        if (*after != '>' && *after != ' ' && *after != '\t') {
+            p = after; /* <EventIDxxx> 不是 EventID 元素 */
+            continue;
+        }
+        const char *gt = strchr(after, '>');
+        if (!gt) break;
+        const char *v = gt + 1;
+        char *e = NULL;
+        long id = strtol(v, &e, 10);
+        if (e != v) {
             saw_any_id = 1;
             if (id == event_id) {
                 count++;
                 if (count == 1 && first_date && dsz > 0) {
-                    /* 本事件的 TimeCreated 在 EventID 之后、下一
-                     * <EventID> 之前；找不到则日期留空（不谎报时间） */
-                    const char *t = strstr(end, "SystemTime=\"");
-                    const char *next_id = strstr(end, "<EventID>");
+                    const char *t = strstr(e, "SystemTime=\"");
+                    const char *next_id = strstr(e, "<EventID");
                     if (t && (!next_id || t < next_id)) {
                         const char *tv = t + strlen("SystemTime=\"");
                         const char *q = strchr(tv, '"');
@@ -260,13 +262,265 @@ int win_wevtutil_count_events(const char *text, long event_id,
                     }
                 }
             }
-            p = end;
+            p = e;
         } else {
-            p = v; /* "<EventID>" 后无数字：跳过本标记，防死循环 */
+            p = v; /* 无数字：跳过本标记，防死循环 */
         }
     }
     if (!saw_any_id) return -1;
     return count;
+}
+
+/* ---- deep10 D 分片纯解析器 ---- */
+static int wu_is_ws(char c) { return c == ' ' || c == '\t'; }
+static char wu_lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+static int wu_starts_ci(const char *s, const char *pfx)
+{
+    while (*pfx) {
+        if (wu_lower(*s) != wu_lower(*pfx)) return 0;
+        s++; pfx++;
+    }
+    return 1;
+}
+static int wu_eq_ci_n(const char *a, size_t alen, const char *b)
+{
+    size_t blen = strlen(b);
+    if (alen != blen) return 0;
+    for (size_t i = 0; i < alen; i++)
+        if (wu_lower(a[i]) != wu_lower(b[i])) return 0;
+    return 1;
+}
+/* 取下一行 [ls,le)（不含 \r\n），推进 *pp；无更多行返回 0 */
+static int wu_next_line(const char **pp, const char **ls, const char **le)
+{
+    const char *p = *pp;
+    if (!*p) return 0;
+    const char *nl = strchr(p, '\n');
+    *ls = p;
+    *le = nl ? nl : p + strlen(p);
+    while (*le > *ls && (*le)[-1] == '\r') (*le)--;
+    *pp = nl ? nl + 1 : *le;
+    return 1;
+}
+static void wu_trim_span(const char **ls, const char **le)
+{
+    while (*ls < *le && wu_is_ws(**ls)) (*ls)++;
+    while (*le > *ls && wu_is_ws((*le)[-1])) (*le)--;
+}
+
+int win_auditpol_subcat_setting(const char *text, const char *subcat)
+{
+    if (!text || !subcat || !*subcat) return -1;
+    size_t slen = strlen(subcat);
+    const char *p = text, *ls, *le;
+    while (wu_next_line(&p, &ls, &le)) {
+        const char *s = ls, *e = le;
+        wu_trim_span(&s, &e);
+        if ((size_t)(e - s) <= slen) continue;
+        if (!wu_eq_ci_n(s, slen, subcat)) continue;
+        if (!wu_is_ws(s[slen])) continue; /* "Logon/Logoff" 类别行不命中 */
+        const char *v = s + slen;
+        while (v < e && wu_is_ws(*v)) v++;
+        size_t vlen = (size_t)(e - v);
+        if (wu_eq_ci_n(v, vlen, "Success") ||
+            wu_eq_ci_n(v, vlen, "Success and Failure")) return 1;
+        if (wu_eq_ci_n(v, vlen, "No Auditing") ||
+            wu_eq_ci_n(v, vlen, "Failure")) return 0;
+        /* 名命中但 Setting 不是已知取值：不猜，继续找（防同名类别行） */
+    }
+    return -1;
+}
+
+int win_reg_output_key_is_child(const char *line, const char *parent)
+{
+    if (!line || !parent) return 0;
+    /* parent 简写归一为 reg.exe 输出全称 */
+    char full[512];
+    const char *rest = parent;
+    const char *hive = NULL;
+    static const struct { const char *abbr, *full; } HIVES[] = {
+        { "HKLM\\", "HKEY_LOCAL_MACHINE\\" },
+        { "HKCU\\", "HKEY_CURRENT_USER\\" },
+        { "HKCR\\", "HKEY_CLASSES_ROOT\\" },
+        { "HKU\\",  "HKEY_USERS\\" },
+        { "HKCC\\", "HKEY_CURRENT_CONFIG\\" },
+        { NULL, NULL }
+    };
+    for (int i = 0; HIVES[i].abbr; i++) {
+        if (wu_starts_ci(parent, HIVES[i].abbr)) {
+            hive = HIVES[i].full;
+            rest = parent + strlen(HIVES[i].abbr);
+            break;
+        }
+    }
+    if (hive) {
+        size_t hl = strlen(hive), rl = strlen(rest);
+        if (hl + rl + 1 > sizeof(full)) return 0;
+        memcpy(full, hive, hl);
+        memcpy(full + hl, rest, rl + 1);
+    } else {
+        size_t pl = strlen(parent);
+        if (pl + 1 > sizeof(full)) return 0;
+        memcpy(full, parent, pl + 1);
+    }
+    size_t flen = strlen(full);
+    while (flen > 0 && full[flen - 1] == '\\') full[--flen] = '\0';
+    const char *s = line, *e = line + strlen(line);
+    wu_trim_span(&s, &e);
+    if ((size_t)(e - s) <= flen) return 0; /* 父键本身或更短：不是子键 */
+    if (!wu_eq_ci_n(s, flen, full)) return 0;
+    return s[flen] == '\\' && s[flen + 1] != '\0';
+}
+
+int win_parse_reg_value_line(const char *line,
+                             char *name, size_t nsz,
+                             char *type, size_t tsz,
+                             char *data, size_t dsz)
+{
+    if (!line) return -1;
+    const char *s = line, *e = line + strlen(line);
+    while (s < e && wu_is_ws(*s)) s++;
+    /* 找列分隔：2+ 空白 + "REG_" + 类型名 + 空白（或行尾）。
+     * 值名可含单个空格（如 "My App"），故不能按首 token 切。 */
+    for (const char *p = s; p < e; p++) {
+        if (!wu_is_ws(*p)) continue;
+        const char *q = p;
+        while (q < e && wu_is_ws(*q)) q++;
+        if (q - p < 2) continue; /* 单空格是值名内部空格 */
+        if (!wu_starts_ci(q, "REG_")) continue;
+        const char *t = q;
+        while (t < e && !wu_is_ws(*t)) t++;
+        /* 类型名形态：REG_ + 大写字母/下划线/数字，至少 REG_X */
+        if (t - q < 5) continue;
+        int tok_ok = 1;
+        for (const char *c = q + 4; c < t; c++) {
+            char ch = *c;
+            if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                  (ch >= '0' && ch <= '9') || ch == '_')) tok_ok = 0;
+        }
+        if (!tok_ok) continue;
+        const char *d = t;
+        while (d < e && wu_is_ws(*d)) d++;
+        if (name && nsz) {
+            size_t len = (size_t)(p - s);
+            if (len >= nsz) len = nsz - 1;
+            memcpy(name, s, len); name[len] = '\0';
+        }
+        if (type && tsz) {
+            size_t len = (size_t)(t - q);
+            if (len >= tsz) len = tsz - 1;
+            memcpy(type, q, len); type[len] = '\0';
+        }
+        if (data && dsz) {
+            size_t len = (size_t)(e - d);
+            if (len >= dsz) len = dsz - 1;
+            memcpy(data, d, len); data[len] = '\0';
+        }
+        return (p > s) ? 0 : -1; /* 值名不能为空 */
+    }
+    return -1;
+}
+
+/* sc qc/query 行首锚定字段取冒号后数字（"START_TYPE : 3 ..."） */
+static int wu_sc_field_num(const char *text, const char *field)
+{
+    if (!text) return -1;
+    size_t flen = strlen(field);
+    const char *p = text, *ls, *le;
+    while (wu_next_line(&p, &ls, &le)) {
+        const char *s = ls, *e = le;
+        wu_trim_span(&s, &e);
+        if ((size_t)(e - s) <= flen) continue;
+        if (!wu_eq_ci_n(s, flen, field)) continue;
+        const char *q = s + flen;
+        while (q < e && wu_is_ws(*q)) q++;
+        if (q >= e || *q != ':') continue;
+        q++;
+        while (q < e && wu_is_ws(*q)) q++;
+        if (q >= e || *q < '0' || *q > '9') return -1;
+        long v = 0;
+        while (q < e && *q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0');
+        return (int)v;
+    }
+    return -1;
+}
+
+int win_sc_start_type(const char *text) { return wu_sc_field_num(text, "START_TYPE"); }
+int win_sc_state(const char *text) { return wu_sc_field_num(text, "STATE"); }
+
+int win_sc_error_is(const char *text, int code)
+{
+    if (!text || code < 0) return 0;
+    char needle[32];
+    snprintf(needle, sizeof(needle), "FAILED %d", code);
+    size_t nlen = strlen(needle);
+    const char *p = text;
+    while ((p = strstr(p, needle)) != NULL) {
+        char after = p[nlen];
+        if (after < '0' || after > '9') return 1; /* 词界：1060 不命中 10601 */
+        p += nlen;
+    }
+    return 0;
+}
+
+int win_secedit_password_complexity(const char *text)
+{
+    if (!text) return -1;
+    static const char KEY[] = "PasswordComplexity";
+    const char *p = text, *ls, *le;
+    while (wu_next_line(&p, &ls, &le)) {
+        const char *s = ls, *e = le;
+        wu_trim_span(&s, &e);
+        if ((size_t)(e - s) <= sizeof(KEY) - 1) continue;
+        if (!wu_eq_ci_n(s, sizeof(KEY) - 1, KEY)) continue;
+        const char *q = s + sizeof(KEY) - 1;
+        while (q < e && wu_is_ws(*q)) q++;
+        if (q >= e || *q != '=') continue;
+        q++;
+        while (q < e && wu_is_ws(*q)) q++;
+        if (q >= e || *q < '0' || *q > '9') return -1;
+        long v = 0;
+        while (q < e && *q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0');
+        return (int)v;
+    }
+    return -1;
+}
+
+int win_sid_is_builtin_account(const char *sid)
+{
+    if (!sid) return 0;
+    const char *dash = strrchr(sid, '-');
+    if (!dash || !dash[1]) return 0;
+    long rid = 0;
+    for (const char *p = dash + 1; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        rid = rid * 10 + (*p - '0');
+        if (rid > 100000) return 0;
+    }
+    return rid == 500 || rid == 501 || rid == 503 || rid == 504;
+}
+
+int win_netsh_state_on(const char *text)
+{
+    if (!text) return -1;
+    const char *p = text, *ls, *le;
+    while (wu_next_line(&p, &ls, &le)) {
+        const char *s = ls, *e = le;
+        wu_trim_span(&s, &e);
+        if ((size_t)(e - s) <= 5) continue;
+        if (!wu_eq_ci_n(s, 5, "State")) continue;
+        if (!wu_is_ws(s[5])) continue;
+        const char *v = s + 5;
+        while (v < e && wu_is_ws(*v)) v++;
+        size_t vlen = (size_t)(e - v);
+        if (wu_eq_ci_n(v, vlen, "ON")) return 1;
+        if (wu_eq_ci_n(v, vlen, "OFF")) return 0;
+        return -1; /* State 行在但值非 ON/OFF（本地化）：保守未知 */
+    }
+    return -1;
 }
 
 /* ---- deep9 P1-3 / 疑似1：裸命令名白名单与参数校验 ---- */
@@ -399,4 +653,58 @@ int win_winrm_address_is_valid(const char *addr)
         if (!ok) return 0;
     }
     return 1;
+}
+
+void win_pipe_unescape(char *s)
+{
+    if (!s) return;
+    char *r = s, *w = s;
+    while (*r) {
+        if (r[0] == '%' && r[1] && r[2]) {
+            char a = r[1], b = r[2];
+            char dec = 0;
+            if (a == '2' && b == '5') dec = '%';
+            else if (a == '7' && (b == 'C' || b == 'c')) dec = '|';
+            else if (a == '0' && (b == 'D' || b == 'd')) dec = '\r';
+            else if (a == '0' && (b == 'A' || b == 'a')) dec = '\n';
+            if (dec) { *w++ = dec; r += 3; continue; }
+        }
+        *w++ = *r++;
+    }
+    *w = '\0';
+}
+
+int win_pipe_field_value(const char *seg, const char *key,
+                         char *out, size_t sz)
+{
+    if (out && sz) out[0] = '\0';
+    if (!seg || !key || !*key) return -1;
+    size_t klen = strlen(key);
+    const char *found = NULL;
+    size_t found_len = 0;
+    const char *p = seg;
+    while (*p) {
+        if (strncasecmp(p, key, klen) == 0 && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            const char *bar = strchr(v, '|');
+            size_t len = bar ? (size_t)(bar - v) : strlen(v);
+            while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
+            found = v;
+            found_len = len;
+            /* 不 break：继续找末次命中（真实字段在尾部，伪造的
+             * 前置字段被覆盖，deep12 B-P2-2） */
+        }
+        const char *bar = strchr(p, '|');
+        if (!bar) break;
+        p = bar + 1;
+    }
+    if (!found) return -1;
+    if (out && sz) {
+        size_t len = found_len;
+        if (len >= sz) len = sz - 1;
+        memcpy(out, found, len);
+        out[len] = '\0';
+        win_pipe_unescape(out);
+    }
+    return 0;
 }

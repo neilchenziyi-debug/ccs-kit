@@ -18,6 +18,12 @@
  * stderr，形如 "schema: <path>: [<section>] <key>: <原因>"）。
  * 失败时调用方不得产出 artifact（cmd_pack 在校验通过前不触碰输出）。 */
 int schema_validate_file(const char *path);
+/* deep11：最近一次校验的警告数（未知 EV/scenario/sshd 键、危险组合）。 */
+int schema_last_warnings(void);
+/* deep11 A-P2-4：EV 键是否在消费方注册表内（含开放形态）。 */
+int schema_ev_known(const char *check, const char *key);
+/* deep11 A-P2-6：画像名合法性（[A-Za-z0-9_-]+ 且非 none）。 */
+int schema_profile_name_valid(const char *name);
 /* 对当前已加载的 cfg 条目做语义校验（path 仅用于错误信息中的定位）。 */
 int schema_validate_loaded(const char *path);
 /* P0-3 运行时校验：对 profile_load_all() 分层加载完成后的合并生效

@@ -55,6 +55,10 @@
 void *xmalloc(size_t n);
 void *xrealloc(void *p, size_t n);
 char *xstrdup(const char *s);
+/* fix/auto --dry-run 全局标记（B-P2-1）：置位后 scan 侧的已知例外写
+ *（users 影子指纹 .shadowfp）只比对不写回，预览不刷新指纹。 */
+void ccs_dry_run_set(int on);
+int ccs_dry_run_active(void);
 char *xstrndup(const char *s, size_t n);
 char *str_fmt(const char *fmt, ...); /* malloc'd, caller free */
 
@@ -80,6 +84,24 @@ void sv_push_dup(struct strvec *sv, const char *s);
 void sv_free(struct strvec *sv);
 
 char *trim(char *s); /* 原地 trim 两端空白，返回 s 内部指针 */
+
+/* 共享布尔解析（2026-12-12m V2：此前 checks_debian/checks_mint 各有一份
+ * parse_bool_val 拷贝且取值不全，Enabled: off 被当启用造成 false PASS）。
+ * 取值集与 apt 一致（大小写不敏感，容忍首尾空白/CR）：
+ *   真：true yes on 1 with enable
+ *   假：false no off 0 without disable
+ * 识别成功返回 1 并写 *out（0/1）；无法识别（含 NULL/空串）返回 0 且
+ * 不写 *out——调用方决定 fail-closed 口径（如 deb822 Enabled 无法识别
+ * 按停用处理、Trusted 无法识别按 trusted 处理），不得默认当真。 */
+int ccs_parse_bool(const char *v, int *out);
+
+/* 后缀仿冒域名判定（2026-12-12m V5）：host 把官方域名 domain 作为完整
+ * 标签序列嵌在非后缀位置时返回 1，如 security.debian.org.evil.example
+ * 对 domain=debian.org。host == domain 或以 .domain 结尾是真官方
+ * （子）域名，返回 0；含官方字样但非完整标签序列（如
+ * debian-mirror.example.com、mydebian.org.evil.example 对 debian.org）
+ * 返回 0，不误伤合法自定义镜像。大小写不敏感；host 尾点容忍。 */
+int ccs_host_lookalike_domain(const char *host, const char *domain);
 int starts_with(const char *s, const char *pfx);
 int ends_with(const char *s, const char *sfx);
 int mkdir_p(const char *path, mode_t mode); /* mkdir -p 语义，0=成功 */

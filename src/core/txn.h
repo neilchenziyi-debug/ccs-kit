@@ -57,6 +57,9 @@ const char *txn_round_dir(const struct txn_round *round);
 struct txn *txn_new(struct txn_round *round, const char *item_id, int dry_run);
 void txn_set_log(struct txn *t, FILE *log);
 int txn_action_count(const struct txn *t);
+/* 本事务是否为 dry-run（fix 据此决定预览排队与真实执行的差异，如
+ * 非 root 真实执行跳过 chown、dry 预览仍列出）。 */
+int txn_is_dry_run(const struct txn *t);
 
 /* ---- FS 动词排队（fix 只排队不执行；返回 0=已排队，-1=参数错误） ---- */
 /* FS_SET：找到首个 token == key 的非注释行整行替换为 line；无则追加。

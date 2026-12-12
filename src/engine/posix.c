@@ -27,7 +27,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <limits.h>
-#if defined(__FreeBSD__)
+#if defined(__FreeBSD__) || defined(__NetBSD__)
 #include <sys/sysctl.h> /* sysctlbyname：eng_self_dir 的 kern.proc_pathname 路线 */
 #endif
 #ifdef __OpenBSD__
@@ -281,8 +281,13 @@ static void close_pipe_pair(int p[2])
     if (p[1] >= 0) close(p[1]);
 }
 
-static EngResult run_argv(const char *const *argv, const char *stdin_data)
+static EngResult run_argv_timeout(const char *const *argv, const char *stdin_data,
+                                  long timeout_ms)
 {
+    /* D11-P1-1：单次超时 = min(调用方预算, 全局上限)，毫秒精度。 */
+    long eff_timeout_ms = g_cmd_timeout_secs * 1000L;
+    if (timeout_ms > 0 && timeout_ms < eff_timeout_ms)
+        eff_timeout_ms = timeout_ms;
     int outp[2] = {-1, -1}, errp[2] = {-1, -1}, inp[2] = {-1, -1}, xpipe[2] = {-1, -1};
     if (pipe(outp) != 0 || pipe(errp) != 0 || pipe(inp) != 0 || pipe(xpipe) != 0) {
         close_pipe_pair(outp);
@@ -363,7 +368,7 @@ static EngResult run_argv(const char *const *argv, const char *stdin_data)
         if (in_open)  { ii = nf; pf[nf].fd = inp[1];  pf[nf].events = POLLOUT; pf[nf].revents = 0; nf++; }
         if (out_open) { oi = nf; pf[nf].fd = outp[0]; pf[nf].events = POLLIN;  pf[nf].revents = 0; nf++; }
         if (err_open) { ei = nf; pf[nf].fd = errp[0]; pf[nf].events = POLLIN;  pf[nf].revents = 0; nf++; }
-        long remain = g_cmd_timeout_secs * 1000L - (now_ms() - t_start);
+        long remain = eff_timeout_ms - (now_ms() - t_start);
         if (remain <= 0) { timed_out = 1; break; }
         int pr = poll(pf, (nfds_t)nf, remain > 60000L ? 60000 : (int)remain);
         if (pr < 0) {
@@ -400,7 +405,7 @@ static EngResult run_argv(const char *const *argv, const char *stdin_data)
             if (w == pid) { reaped_early = 1; break; }
             if (w < 0 && errno != EINTR) { reaped_early = 2; break; } /* 子进程已丢失 */
             if (eng_interrupted()) { interrupted = 1; break; }
-            if (g_cmd_timeout_secs * 1000L - (now_ms() - t_start) <= 0) { timed_out = 1; break; }
+            if (eff_timeout_ms - (now_ms() - t_start) <= 0) { timed_out = 1; break; }
             struct timespec sl = {0, 20L * 1000L * 1000L};
             nanosleep(&sl, NULL);
         }
@@ -447,7 +452,7 @@ static EngResult run_argv(const char *const *argv, const char *stdin_data)
         if (errb.len) sb_add(&errb, "\n");
         char note[128];
         if (interrupted) snprintf(note, sizeof(note), "ccs-audit: interrupted: termination requested; process group killed");
-        else snprintf(note, sizeof(note), "ccs-audit: timeout: command exceeded %ld seconds; process group killed", g_cmd_timeout_secs);
+        else snprintf(note, sizeof(note), "ccs-audit: timeout: command exceeded %ld ms; process group killed", eff_timeout_ms);
         sb_add(&errb, note);
         EngResult r;
         r.rc = -1;
@@ -471,10 +476,21 @@ static EngResult run_argv(const char *const *argv, const char *stdin_data)
     return r;
 }
 
+static EngResult run_argv(const char *const *argv, const char *stdin_data)
+{
+    return run_argv_timeout(argv, stdin_data, 0);
+}
+
 EngResult eng_shell_argv_stdin(const char *argv[], const char *stdin_data)
 {
     if (!argv || !argv[0]) return result_error("eng_shell_argv: empty argv");
     return run_argv((const char *const *)argv, stdin_data);
+}
+
+EngResult eng_shell_argv_timeout_ms(const char *argv[], long timeout_ms)
+{
+    if (!argv || !argv[0]) return result_error("eng_shell_argv: empty argv");
+    return run_argv_timeout((const char *const *)argv, NULL, timeout_ms);
 }
 
 EngResult eng_shell_argv(const char *argv[])
@@ -503,21 +519,40 @@ EngResult eng_shell(const char *cmd)
 /* ---- 文件原语 ---- */
 int eng_read(const char *path, char **buf, size_t *len)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
+    if (!path || !buf) return -1;
+    /* C-P1-3（deep10）：O_NONBLOCK 打开使 FIFO 不在 open 阻塞，
+     * fstat 校验常规文件后清除 NONBLOCK 再读（常规文件 read 不
+     * 阻塞）；/proc/、/sys/ 例外通道允许非常规伪文件，但同样
+     * 非阻塞打开、读时以 poll 守卫防内核伪文件异常阻塞。 */
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); return -1; }
+    int pseudo = strncmp(path, "/proc/", 6) == 0 ||
+                 strncmp(path, "/sys/", 5) == 0;
+    if (!S_ISREG(st.st_mode) && !pseudo) { close(fd); return -1; }
+    if (S_ISREG(st.st_mode) && st.st_size > (off_t)CCS_ENG_MAX_READ_BYTES &&
+        !pseudo) { close(fd); return -1; }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     struct sbuf sb;
     sb_init(&sb);
     char chunk[8192];
-    size_t rd;
     int bad = 0;
-    while ((rd = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+    for (;;) {
+        ssize_t rd = read(fd, chunk, sizeof(chunk));
+        if (rd < 0) {
+            if (errno == EINTR) continue;
+            bad = 1;
+            break;
+        }
+        if (rd == 0) break;
         /* 资源上限：累计超过 CCS_ENG_MAX_READ_BYTES 即失败，不把超大文件
          * 整个读入内存（M6）。 */
-        if (sb.len + rd > CCS_ENG_MAX_READ_BYTES) { bad = 1; break; }
-        sb_addn(&sb, chunk, rd);
+        if (sb.len + (size_t)rd > CCS_ENG_MAX_READ_BYTES) { bad = 1; break; }
+        sb_addn(&sb, chunk, (size_t)rd);
     }
-    if (ferror(f)) bad = 1;
-    fclose(f);
+    close(fd);
     if (bad) { sb_free(&sb); return -1; }
     if (!sb.buf) { sb.buf = xstrdup(""); sb.cap = 1; }
     *buf = sb.buf;
@@ -634,7 +669,7 @@ void eng_listdir_free(char **names, size_t n)
 static const char *g_argv0 = NULL;
 void eng_set_argv0(const char *a0) { g_argv0 = a0; }
 
-#if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__COSMOPOLITAN__)
+#if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__COSMOPOLITAN__)
 /* 从完整路径提取目录写入 out（路径须含 '/'）；0=成功 */
 static int dir_of_path(const char *path, char *out, size_t n)
 {
@@ -692,8 +727,8 @@ int eng_self_dir(char *out, size_t n)
         free(copy);
         return rc;
     }
-#elif defined(__FreeBSD__)
-    /* FreeBSD（及 NetBSD 同名）路线：sysctl kern.proc_pathname */
+#elif defined(__FreeBSD__) || defined(__NetBSD__)
+    /* FreeBSD/NetBSD 路线：sysctl kern.proc_pathname（NetBSD 真机未验证） */
     char path[PATH_MAX];
     size_t len = sizeof(path);
     if (sysctlbyname("kern.proc_pathname", path, &len, NULL, 0) != 0) return -1;
@@ -914,7 +949,9 @@ static void fill_diag(EngResult *diag, EngResult *r)
     r->out = r->err = NULL;
 }
 
-#if defined(__FreeBSD__) || defined(__OpenBSD__)
+/* BSD 服务分派（deep11 C-P1-6）：函数恒编译、按 eng_probe()->os
+ * 运行时分派，APE（无 BSD 编译宏）与原生构建同路；Linux 宿主上
+ * 仅当注入/探测为 BSD 时才走此路。 */
 /* BSD 服务名清洗：剥 ".service" 后缀（容忍 Linux 风格 unit 名） */
 static void bsd_clean_unit(const char *unit, char *buf, size_t n)
 {
@@ -922,24 +959,56 @@ static void bsd_clean_unit(const char *unit, char *buf, size_t n)
     char *dot = strstr(buf, ".service");
     if (dot && dot[strlen(".service")] == '\0') *dot = '\0';
 }
-#endif
 
-#ifdef __FreeBSD__
 /* FreeBSD 分派（设计 §5）：rc.conf/sysrc + service(8)，全部 argv 直传。
  * DISABLE = sysrc <unit>_enable=NO + service stop 的组合步骤；
  * IS_ENABLED 查 sysrc；IS_ACTIVE 用 service status 的 rc；
  * MASK 无原生语义：定死降级为 DISABLE 组合，并在 diag 注明降级；
  * KILL 无 cgroup 等价语义：返回负值注明，不 pkill 全机。 */
-static void fb_var_name(const char *clean, char *buf, size_t n)
+/* FreeBSD rcvar 求真（C-P1-4，建议 8）：优先 `service <unit> rcvar`
+ *（nfsd→nfs_server_enable 等错位由此消除）；查询失败且 rc.d 脚本
+ * 存在时回退例外表/<unit>_enable；脚本不存在返回 -1（服务不存在，
+ * 与已禁用区分）。返回变量个数（≤max）。 */
+static int fb_rcvars(const char *clean, char vars[][128], int max)
 {
-    size_t i = 0;
-    for (; clean[i] && i + 1 < n; i++) {
-        char c = clean[i];
-        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                 (c >= '0' && c <= '9');
-        buf[i] = ok ? c : '_';
+    const char *a[] = {"service", clean, "rcvar", NULL};
+    EngResult r = eng_shell_argv(a);
+    int n = 0;
+    if (r.rc == 0 && r.out) {
+        char *copy = xstrdup(r.out);
+        char *save = NULL;
+        for (char *tok = strtok_r(copy, " \t\r\n", &save); tok && n < max;
+             tok = strtok_r(NULL, " \t\r\n", &save)) {
+            int ok = *tok != '\0';
+            for (const char *c = tok; *c && ok; c++)
+                if (!isalnum((unsigned char)*c) && *c != '_') ok = 0;
+            if (ok) snprintf(vars[n++], 128, "%s", tok);
+        }
+        free(copy);
     }
-    buf[i] = '\0';
+    eng_result_free(&r);
+    if (n > 0) return n;
+    char p1[PATH_MAX], p2[PATH_MAX];
+    snprintf(p1, sizeof(p1), "/etc/rc.d/%s", clean);
+    snprintf(p2, sizeof(p2), "/usr/local/etc/rc.d/%s", clean);
+    if (!eng_exists(p1) && !eng_exists(p2)) return -1;
+    static const struct { const char *svc, *var; } tab[] = {
+        {"nfsd", "nfs_server_enable"}, {"nfsclient", "nfs_client_enable"},
+        {"lockd", "rpc_lockd_enable"}, {"statd", "rpc_statd_enable"},
+        {"nfsv4", "nfsv4_server_enable"}, {NULL, NULL}
+    };
+    for (int i = 0; tab[i].svc; i++)
+        if (strcmp(clean, tab[i].svc) == 0) {
+            snprintf(vars[0], 128, "%s", tab[i].var);
+            return 1;
+        }
+    char base[96];
+    size_t j = 0;
+    for (; clean[j] && j + 1 < sizeof(base); j++)
+        base[j] = isalnum((unsigned char)clean[j]) ? clean[j] : '_';
+    base[j] = '\0';
+    snprintf(vars[0], 128, "%s_enable", base);
+    return 1;
 }
 
 static int fb_step(const char *const *argv, EngResult *diag, int tolerate_rc)
@@ -953,12 +1022,20 @@ static int fb_step(const char *const *argv, EngResult *diag, int tolerate_rc)
 
 static int fb_disable_steps(const char *clean, EngResult *diag)
 {
-    char var[128], kv[192];
-    fb_var_name(clean, var, sizeof(var));
-    snprintf(kv, sizeof(kv), "%s_enable=NO", var);
-    const char *a1[] = {"sysrc", kv, NULL};
-    if (fb_step(a1, diag, 0) != 0) return -1;
-    /* 服务可能未运行：stop 的非零 rc 可容忍，仅 exec 层错误（rc<0）算失败 */
+    char vars[8][128];
+    int nv = fb_rcvars(clean, vars, 8);
+    if (nv < 0) {
+        EngResult e = result_error("eng_service: FreeBSD 服务不存在（service rcvar 失败且无 rc.d 脚本）");
+        fill_diag(diag, &e);
+        return -1;
+    }
+    for (int i = 0; i < nv; i++) {
+        char kv[192];
+        snprintf(kv, sizeof(kv), "%.120s=NO", vars[i]);
+        const char *a1[] = {"sysrc", kv, NULL};
+        if (fb_step(a1, diag, 0) != 0) return -1;
+    }
+    /* 服务可能未运行：stop 的非零 rc 可容忍，仅 exec 层错误算失败 */
     const char *a2[] = {"service", clean, "stop", NULL};
     return fb_step(a2, diag, 1);
 }
@@ -1002,17 +1079,25 @@ static int eng_service_freebsd(EngSvcOp op, const char *unit, EngResult *diag)
         return fb_step(a1, diag, 0);
     }
     case ENGSVC_ENABLE: { /* 仅供失败后逆向恢复服务状态 */
-        char var[128], kv[192];
-        fb_var_name(clean, var, sizeof(var));
-        snprintf(kv, sizeof(kv), "%s_enable=YES", var);
+        char vars[8][128], kv[192];
+        if (fb_rcvars(clean, vars, 8) < 0) {
+            EngResult e = result_error("eng_service: FreeBSD 服务不存在");
+            fill_diag(diag, &e);
+            return -1;
+        }
+        snprintf(kv, sizeof(kv), "%.120s=YES", vars[0]);
         const char *a1[] = {"sysrc", kv, NULL};
         return fb_step(a1, diag, 0);
     }
     case ENGSVC_UNMASK: { /* 仅供失败后逆向恢复服务状态：MASK 降级为 disable+stop，
                              * 其逆向 UNMASK 对应降级为 enable（不拉起服务）。 */
-        char var[128], kv[192];
-        fb_var_name(clean, var, sizeof(var));
-        snprintf(kv, sizeof(kv), "%s_enable=YES", var);
+        char vars[8][128], kv[192];
+        if (fb_rcvars(clean, vars, 8) < 0) {
+            EngResult e = result_error("eng_service: FreeBSD 服务不存在");
+            fill_diag(diag, &e);
+            return -1;
+        }
+        snprintf(kv, sizeof(kv), "%.120s=YES", vars[0]);
         const char *a1[] = {"sysrc", kv, NULL};
         if (fb_step(a1, diag, 0) != 0) return -1;
         if (diag) {
@@ -1037,28 +1122,43 @@ static int eng_service_freebsd(EngSvcOp op, const char *unit, EngResult *diag)
         return -1;
     }
     case ENGSVC_IS_ENABLED: {
-        char var[128], key[160];
-        fb_var_name(clean, var, sizeof(var));
-        snprintf(key, sizeof(key), "%s_enable", var);
-        const char *a[] = {"sysrc", "-n", key, NULL};
-        EngResult r = eng_shell_argv(a);
-        if (r.rc < 0) { fill_diag(diag, &r); return -1; }
-        int enabled = 0;
-        if (r.rc == 0 && r.out) {
-            char *t = trim(r.out);
-            enabled = strcasecmp(t, "YES") == 0 || strcasecmp(t, "TRUE") == 0 ||
-                      strcasecmp(t, "ON") == 0 || strcmp(t, "1") == 0;
+        char vars[8][128];
+        int nv = fb_rcvars(clean, vars, 8);
+        if (nv < 0) {
+            EngResult e = result_error("eng_service: FreeBSD 服务不存在（service rcvar 失败且无 rc.d 脚本）");
+            fill_diag(diag, &e);
+            return -1;
         }
-        eng_result_free(&r);
-        return enabled ? 0 : 1; /* 变量未设/非 YES 一律视为未启用 */
+        for (int i = 0; i < nv; i++) {
+            const char *a[] = {"sysrc", "-n", vars[i], NULL};
+            EngResult r = eng_shell_argv(a);
+            if (r.rc < 0) { fill_diag(diag, &r); return -1; }
+            int enabled = 0;
+            if (r.rc == 0 && r.out) {
+                int b;
+                enabled = ccs_parse_bool(trim(r.out), &b) && b == 1;
+            }
+            eng_result_free(&r);
+            if (enabled) return 0;
+        }
+        return 1;
     }
+    case ENGSVC_IS_MASKED:
+        return 1; /* FreeBSD 无 mask 语义：恒未 masked */
     case ENGSVC_IS_ACTIVE: {
         const char *a[] = {"service", clean, "status", NULL};
         EngResult r = eng_shell_argv(a);
         if (r.rc < 0) { fill_diag(diag, &r); return -1; }
         int active = r.rc == 0;
         eng_result_free(&r);
-        return active ? 0 : 1; /* 不存在/未运行的服务均为"假"而非"错" */
+        if (active) return 0;
+        char vars[8][128];
+        if (fb_rcvars(clean, vars, 8) < 0) {
+            EngResult e = result_error("eng_service: FreeBSD 服务不存在");
+            fill_diag(diag, &e);
+            return -1;
+        }
+        return 1;
     }
     default: {
         EngResult e = result_error("eng_service: unknown op");
@@ -1067,13 +1167,35 @@ static int eng_service_freebsd(EngSvcOp op, const char *unit, EngResult *diag)
     }
     }
 }
-#endif /* __FreeBSD__ */
 
-#ifdef __OpenBSD__
+
 /* OpenBSD 分派（设计 §5）：rcctl(8)，全部 argv 直传。
  * IS_ENABLED 用 rcctl get <unit> status（on/off）；IS_ACTIVE 用
  * rcctl check 的 rc；MASK 同 FreeBSD 定死降级（disable+stop+diag 注明）；
  * KILL 无等价语义，返回负值注明。 */
+/* OpenBSD 服务存在性（C-P1-4）：rcctl ls all 精确匹配，失败回退
+ * /etc/rc.d 脚本存在性。不存在与已禁用必须区分。 */
+static int ob_exists(const char *clean)
+{
+    const char *a[] = {"rcctl", "ls", "all", NULL};
+    EngResult r = eng_shell_argv(a);
+    int found = 0, listed = 0;
+    if (r.rc == 0 && r.out) {
+        listed = 1;
+        char *copy = xstrdup(r.out);
+        char *save = NULL;
+        for (char *tok = strtok_r(copy, " \t\r\n", &save); tok;
+             tok = strtok_r(NULL, " \t\r\n", &save))
+            if (strcmp(tok, clean) == 0) found = 1;
+        free(copy);
+    }
+    eng_result_free(&r);
+    if (listed) return found;
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), "/etc/rc.d/%s", clean);
+    return eng_exists(p);
+}
+
 static int ob_step(const char *verb, const char *clean, EngResult *diag, int tolerate_rc)
 {
     const char *a[] = {"rcctl", verb, clean, NULL};
@@ -1133,15 +1255,27 @@ static int eng_service_openbsd(EngSvcOp op, const char *unit, EngResult *diag)
         return -1;
     }
     case ENGSVC_IS_ENABLED: {
+        if (!ob_exists(clean)) {
+            EngResult e = result_error("eng_service: OpenBSD 服务不存在（rcctl ls all 无此服务）");
+            fill_diag(diag, &e);
+            return -1;
+        }
         const char *a[] = {"rcctl", "get", clean, "status", NULL};
         EngResult r = eng_shell_argv(a);
         if (r.rc < 0) { fill_diag(diag, &r); return -1; }
         int enabled = 0;
-        if (r.rc == 0 && r.out) enabled = strcmp(trim(r.out), "on") == 0;
+        if (r.rc == 0 && r.out) { int b; enabled = ccs_parse_bool(trim(r.out), &b) && b == 1; }
         eng_result_free(&r);
         return enabled ? 0 : 1;
     }
+    case ENGSVC_IS_MASKED:
+        return 1; /* OpenBSD 无 mask 语义：恒未 masked */
     case ENGSVC_IS_ACTIVE: {
+        if (!ob_exists(clean)) {
+            EngResult e = result_error("eng_service: OpenBSD 服务不存在（rcctl ls all 无此服务）");
+            fill_diag(diag, &e);
+            return -1;
+        }
         const char *a[] = {"rcctl", "check", clean, NULL};
         EngResult r = eng_shell_argv(a);
         if (r.rc < 0) { fill_diag(diag, &r); return -1; }
@@ -1156,7 +1290,6 @@ static int eng_service_openbsd(EngSvcOp op, const char *unit, EngResult *diag)
     }
     }
 }
-#endif /* __OpenBSD__ */
 
 /* v2 §3.2：systemctl is-enabled 按 stdout 状态词白名单判定。
  * 启用词元：enabled/enabled-runtime/alias/generated/transient；
@@ -1170,23 +1303,44 @@ static int systemd_enabled_classify(const char *out)
     if (n == 0 || n >= 64) return -1;
     char tok[64];
     memcpy(tok, out, n); tok[n] = '\0';
-    static const char *const yes[] = {"enabled", "enabled-runtime", "alias", "generated", "transient", NULL};
-    static const char *const no[] = {"disabled", "static", "indirect", "not-found", NULL};
+    /* A-P2-3：linked/linked-runtime 为已链接启用形态；bad 为
+     * unit 文件损坏，按未启用 fail-closed。 */
+    static const char *const yes[] = {"enabled", "enabled-runtime", "alias", "generated", "transient", "linked", "linked-runtime", NULL};
+    static const char *const no[] = {"disabled", "static", "indirect", "not-found", "bad", NULL};
     for (int i = 0; yes[i]; i++) if (strcasecmp(tok, yes[i]) == 0) return 0;
     for (int i = 0; no[i]; i++) if (strcasecmp(tok, no[i]) == 0) return 1;
     if (strncasecmp(tok, "masked", 6) == 0 && (tok[6] == '\0' || tok[6] == '-')) return 1;
     return -1;
 }
 
+/* B-P2-4：is-enabled 状态词是否 masked 族：1=masked，0=已知非
+ * masked，-1=白名单外不可判定。 */
+static int systemd_masked_classify(const char *out)
+{
+    while (*out == ' ' || *out == '\t' || *out == '\r' || *out == '\n') out++;
+    size_t n = strlen(out);
+    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t' || out[n - 1] == '\r' || out[n - 1] == '\n')) n--;
+    if (n == 0 || n >= 64) return -1;
+    char tok[64];
+    memcpy(tok, out, n); tok[n] = '\0';
+    if (strncasecmp(tok, "masked", 6) == 0 && (tok[6] == '\0' || tok[6] == '-')) return 1;
+    return systemd_enabled_classify(out) >= 0 ? 0 : -1;
+}
+
 int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
 {
     if (diag) { diag->rc = 0; diag->out = NULL; diag->err = NULL; }
-#if defined(__FreeBSD__)
-    return eng_service_freebsd(op, unit, diag);
-#elif defined(__OpenBSD__)
-    return eng_service_openbsd(op, unit, diag);
-#endif
     const struct eng_platform *p = eng_probe();
+    /* 运行时 OS 分派（C-P1-6）：APE 无 BSD 编译宏也走 BSD 路；
+     * NetBSD 无 engine 服务分派，明确返回负值由 vendor 回退解析
+     * rc.conf（fix 落盘禁用），不冒充 systemd 语义。 */
+    if (p->os == OS_FREEBSD) return eng_service_freebsd(op, unit, diag);
+    if (p->os == OS_OPENBSD) return eng_service_openbsd(op, unit, diag);
+    if (p->os == OS_NETBSD) {
+        EngResult e = result_error("eng_service: NetBSD 无 engine 服务分派（vendor 回退 rc.conf 解析）");
+        fill_diag(diag, &e);
+        return -1;
+    }
     if (p->svc != SVC_SYSTEMD) {
         EngResult e = result_error("eng_service: 当前环境无 systemd（SVC_NONE），不支持服务操作");
         fill_diag(diag, &e);
@@ -1213,6 +1367,7 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
     case ENGSVC_UNMASK:    verb = "unmask"; break; /* 仅供失败后逆向恢复服务状态 */
     case ENGSVC_IS_ACTIVE: verb = "is-active"; query = 1; break;
     case ENGSVC_IS_ENABLED: verb = "is-enabled"; query = 1; break;
+    case ENGSVC_IS_MASKED: verb = "is-enabled"; query = 1; break;
     default: {
         EngResult e = result_error("eng_service: unknown op");
         fill_diag(diag, &e);
@@ -1231,6 +1386,12 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
         if (op == ENGSVC_IS_ENABLED && r.out && *trim(r.out)) {
             int cls = systemd_enabled_classify(r.out);
             if (cls >= 0) { eng_result_free(&r); return cls; }
+            fill_diag(diag, &r);
+            return -1;
+        }
+        if (op == ENGSVC_IS_MASKED && r.out && *trim(r.out)) {
+            int m = systemd_masked_classify(r.out);
+            if (m >= 0) { eng_result_free(&r); return m ? 0 : 1; }
             fill_diag(diag, &r);
             return -1;
         }
@@ -1270,9 +1431,24 @@ static int fw_ufw(EngFwOp op, const char *rule)
     if (op == ENGFW_STATUS) {
         const char *argv[] = {"ufw", "status", NULL};
         EngResult r = eng_shell_argv(argv);
-        if (r.rc < 0) { eng_result_free(&r); return -1; }
-        int active = r.out && strstr(r.out, "Status: active") != NULL;
+        if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+        /* 行首锚定 Status: active，子串/本地化不误判（A-P2-10） */
+        int active = 0, has_status = 0;
+        for (const char *p = r.out; *p; ) {
+            if (strncmp(p, "Status:", 7) == 0) {
+                has_status = 1;
+                const char *v = p + 7;
+                while (*v == ' ' || *v == '\t') v++;
+                if (strncmp(v, "active", 6) == 0 &&
+                    (v[6] == '\0' || v[6] == '\n' || v[6] == '\r' ||
+                     v[6] == ' ' || v[6] == '\t')) active = 1;
+            }
+            const char *nl = strchr(p, '\n');
+            if (!nl) break;
+            p = nl + 1;
+        }
         eng_result_free(&r);
+        if (!has_status) return -1;
         return active ? 0 : 1;
     }
     if (op == ENGFW_ENABLE) {
@@ -1471,7 +1647,7 @@ static int fw_nft(EngFwOp op, const char *rule)
 
 int eng_fw_rule(EngFwOp op, const char *rule)
 {
-#if defined(__FreeBSD__) || defined(__OpenBSD__)
+    if (eng_probe()->os == OS_FREEBSD || eng_probe()->os == OS_OPENBSD) {
     /* pf 分派（M3 定死）：仅 STATUS/ENABLE 经 pfctl 实现；
      * ADD/DEL 的规则载荷抽象（统一格式 vs 平台原生串）尚未定案，
      * 返回负值如实降级，绝不把 pf 原生串当 ufw 串透传。见 docs/bsd.md。 */
@@ -1501,7 +1677,7 @@ int eng_fw_rule(EngFwOp op, const char *rule)
     default:
         return -1;
     }
-#endif
+    }
     const struct eng_platform *p = eng_probe();
     switch (p->fw) {
     case FW_UFW:       return fw_ufw(op, rule);

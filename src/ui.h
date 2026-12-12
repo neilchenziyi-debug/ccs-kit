@@ -15,11 +15,14 @@ void ui_print_findings(const struct check_item *it, const struct findings *f);
 void ui_tip_scan(void);
 void ui_tip_fix_gate(void);
 
-/* 从 stdin 读一行选号（如 "1,3,5"、"all"、空=取消）。
- * idx_out 写入被选中的候选下标（0-based），返回个数；-1=取消/读不到。 */
+/* 从 stdin 读一行选号（如 "1,3,5"、"all"、空=取消）。整串校验：
+ * token 须为完整序号，重复号去重。idx_out 写入被选中的候选下标
+ *（0-based），返回个数；-1=取消/读不到；-2=输入无效（调用方重问）。 */
 int ui_prompt_selection(const char *prompt, int ncand, int *idx_out, int max_out);
+int ui_parse_selection(const char *line, int ncand, int *idx_out, int max_out);
+int ui_answer_is_yes(const char *line);
 
-/* y/N 确认；非 TTY 恒返回 0 */
+/* y/N 确认（只认整串 y/yes）；非 TTY 恒返回 0 */
 int ui_confirm(const char *question);
 
 #endif /* CCS_UI_H */

@@ -3,6 +3,7 @@
 #include "engine/engine.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,53 @@ struct cfg_entry { char *section, *key, *value; int source; };
 static struct cfg_entry *g_entries = NULL;
 static size_t g_n = 0, g_cap = 0;
 static char *g_source = NULL;
+
+/* deep11 A-P2-1：(section,key) 哈希索引。旧 cfg_add_sourced/cfg_get
+ * 全表线性查找，3 万键配置解析呈二次复杂度（validate 约 31s）。
+ * 开放寻址表存条目下标+1（0=空槽）；条目只追加/原地覆写，删除
+ * （ambient 清除）后整表重建。 */
+static size_t *g_hash = NULL;
+static size_t g_hash_cap = 0;
+
+static size_t cfg_hash_key(const char *section, const char *key)
+{
+    size_t h = (size_t)1469598103934665603ULL;
+    const unsigned char *p;
+    for (p = (const unsigned char *)section; *p; p++) { h ^= *p; h *= (size_t)1099511628211ULL; }
+    h ^= 0xffu; h *= (size_t)1099511628211ULL;
+    for (p = (const unsigned char *)key; *p; p++) { h ^= *p; h *= (size_t)1099511628211ULL; }
+    return h;
+}
+
+static void cfg_hash_rebuild(size_t cap)
+{
+    free(g_hash);
+    g_hash = NULL;
+    g_hash_cap = 0;
+    if (cap < 64) cap = 64;
+    g_hash = xmalloc(cap * sizeof(size_t));
+    memset(g_hash, 0, cap * sizeof(size_t));
+    g_hash_cap = cap;
+    for (size_t i = 0; i < g_n; i++) {
+        size_t h = cfg_hash_key(g_entries[i].section, g_entries[i].key) & (cap - 1);
+        while (g_hash[h]) h = (h + 1) & (cap - 1);
+        g_hash[h] = i + 1;
+    }
+}
+
+static long cfg_index_find(const char *section, const char *key)
+{
+    if (!g_hash_cap) return -1;
+    size_t h = cfg_hash_key(section, key) & (g_hash_cap - 1);
+    while (g_hash[h]) {
+        size_t i = g_hash[h] - 1;
+        if (strcmp(g_entries[i].section, section) == 0 &&
+            strcmp(g_entries[i].key, key) == 0)
+            return (long)i;
+        h = (h + 1) & (g_hash_cap - 1);
+    }
+    return -1;
+}
 
 /* ---- M6-B baked-vs-ambient 审计状态（设计 §4.3 第 2 条） ----
  * 由 profile_load_all 的一次分层加载会话填写；cfg_reset() 不清零
@@ -95,22 +143,46 @@ int cfg_entry_source(int i)
     return e ? e->source : -1;
 }
 
-static int str_in_list(char **list, int n, const char *s)
+/* deep11 A-P2-1：字符串集合（开放寻址，借指针不拥有），供
+ * cfg_list_sections/cfg_list_keys 去重，避免 O(n^2)。 */
+struct strset { const char **slots; size_t cap, n; };
+static int strset_add(struct strset *set, const char *s)
 {
-    for (int i = 0; i < n; i++)
-        if (strcmp(list[i], s) == 0) return 1;
-    return 0;
+    if (!set->cap || (set->n + 1) * 10 > set->cap * 7) {
+        size_t ncap = set->cap ? set->cap * 2 : 64;
+        const char **nslots = xmalloc(ncap * sizeof(char *));
+        memset(nslots, 0, ncap * sizeof(char *));
+        for (size_t i = 0; i < set->cap; i++) {
+            if (!set->slots[i]) continue;
+            size_t h = cfg_hash_key("", set->slots[i]) & (ncap - 1);
+            while (nslots[h]) h = (h + 1) & (ncap - 1);
+            nslots[h] = set->slots[i];
+        }
+        free(set->slots);
+        set->slots = nslots;
+        set->cap = ncap;
+    }
+    size_t h = cfg_hash_key("", s) & (set->cap - 1);
+    while (set->slots[h]) {
+        if (strcmp(set->slots[h], s) == 0) return 0;
+        h = (h + 1) & (set->cap - 1);
+    }
+    set->slots[h] = s;
+    set->n++;
+    return 1;
 }
 
 char **cfg_list_sections(int *n)
 {
     char **out = NULL;
     int cnt = 0;
+    struct strset seen = { 0 };
     for (size_t i = 0; i < g_n; i++) {
-        if (str_in_list(out, cnt, g_entries[i].section)) continue;
+        if (!strset_add(&seen, g_entries[i].section)) continue;
         out = xrealloc(out, (size_t)(cnt + 1) * sizeof(char *));
         out[cnt++] = xstrdup(g_entries[i].section);
     }
+    free(seen.slots);
     if (n) *n = cnt;
     return out;
 }
@@ -120,12 +192,14 @@ char **cfg_list_keys(const char *section, int *n)
     char **out = NULL;
     int cnt = 0;
     if (section) {
+        struct strset seen = { 0 };
         for (size_t i = 0; i < g_n; i++) {
             if (strcmp(g_entries[i].section, section) != 0) continue;
-            if (str_in_list(out, cnt, g_entries[i].key)) continue;
+            if (!strset_add(&seen, g_entries[i].key)) continue;
             out = xrealloc(out, (size_t)(cnt + 1) * sizeof(char *));
             out[cnt++] = xstrdup(g_entries[i].key);
         }
+        free(seen.slots);
     }
     if (n) *n = cnt;
     return out;
@@ -133,10 +207,8 @@ char **cfg_list_keys(const char *section, int *n)
 
 int cfg_source_of(const char *section, const char *key)
 {
-    for (size_t i = 0; i < g_n; i++)
-        if (strcmp(g_entries[i].section, section) == 0 && strcmp(g_entries[i].key, key) == 0)
-            return g_entries[i].source;
-    return -1;
+    long i = cfg_index_find(section, key);
+    return i >= 0 ? g_entries[i].source : -1;
 }
 
 void cfg_reset(void)
@@ -149,6 +221,9 @@ void cfg_reset(void)
     free(g_entries);
     g_entries = NULL;
     g_n = g_cap = 0;
+    free(g_hash);
+    g_hash = NULL;
+    g_hash_cap = 0;
     free(g_source);
     g_source = NULL;
 }
@@ -158,22 +233,28 @@ void cfg_reset(void)
  * 覆盖时来源一并更新为后写者的来源。 */
 static void cfg_add_sourced(const char *section, const char *key, const char *value, int source)
 {
-    for (size_t i = 0; i < g_n; i++) {
-        if (strcmp(g_entries[i].section, section) == 0 && strcmp(g_entries[i].key, key) == 0) {
-            free(g_entries[i].value);
-            g_entries[i].value = xstrdup(value);
-            g_entries[i].source = source;
-            return;
-        }
+    long found = cfg_index_find(section, key);
+    if (found >= 0) {
+        free(g_entries[found].value);
+        g_entries[found].value = xstrdup(value);
+        g_entries[found].source = source;
+        return;
     }
     if (g_n == g_cap) {
         g_cap = g_cap ? g_cap * 2 : 32;
         g_entries = xrealloc(g_entries, g_cap * sizeof(struct cfg_entry));
     }
+    if (!g_hash_cap || (g_n + 1) * 10 > g_hash_cap * 7)
+        cfg_hash_rebuild(g_hash_cap ? g_hash_cap * 2 : 64);
     g_entries[g_n].section = xstrdup(section);
     g_entries[g_n].key = xstrdup(key);
     g_entries[g_n].value = xstrdup(value);
     g_entries[g_n].source = source;
+    {
+        size_t h = cfg_hash_key(section, key) & (g_hash_cap - 1);
+        while (g_hash[h]) h = (h + 1) & (g_hash_cap - 1);
+        g_hash[h] = g_n + 1;
+    }
     g_n++;
 }
 
@@ -347,6 +428,9 @@ static int cfg_parse_stream(FILE *f, const char *path, int source)
     char section[128] = "";
     struct cfg_entry *tmp = NULL;
     size_t ntmp = 0, captmp = 0;
+    struct strset dup_seen = { 0 }; /* deep11 A-P2-5 同文件重复键检测 */
+    char **dup_owned = NULL;
+    size_t ndup_owned = 0;
     /* D4-P2-03：文件大小上限（fseek/ftell；不可定位或超限即拒绝。
      * 调用方只传普通文件，fseek 失败按 fail-closed 处理）。 */
     if (fseek(f, 0, SEEK_END) != 0) {
@@ -376,6 +460,27 @@ static int cfg_parse_stream(FILE *f, const char *path, int source)
                     path, lineno, CCS_CONFIG_MAX_LINE_LEN);
             rc = -1; break;
         }
+        /* deep11 A-P2-5：含 NUL 的行整行拒绝（旧实现按 C 串处理，
+         * NUL 后内容不可见，destructive=false\0true 可藏尾）。 */
+        if (memchr(line, '\0', (size_t)llen) != NULL) {
+            fprintf(stderr, "config: %s:%d: 行含 NUL 字节，拒绝加载\n",
+                    path, lineno);
+            rc = -1; break;
+        }
+        /* deep11 建议 1：UTF-8 BOM 自动剥离（Windows 编辑器常见）；
+         * UTF-16 BOM 明确报错，不再给含糊的 key=value 期望。 */
+        if (lineno == 1 && llen >= 3 &&
+            (unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB &&
+            (unsigned char)line[2] == 0xBF) {
+            memmove(line, line + 3, (size_t)llen - 2);
+            llen -= 3;
+        } else if (lineno == 1 && llen >= 2 &&
+                   (((unsigned char)line[0] == 0xFF && (unsigned char)line[1] == 0xFE) ||
+                    ((unsigned char)line[0] == 0xFE && (unsigned char)line[1] == 0xFF))) {
+            fprintf(stderr, "config: %s:%d: 文件为 UTF-16 编码，请另存为 UTF-8\n",
+                    path, lineno);
+            rc = -1; break;
+        }
         char *t = trim(line);
         if (*t == '\0' || *t == '#' || *t == ';') continue;
         if (*t == '[') {
@@ -383,6 +488,17 @@ static int cfg_parse_stream(FILE *f, const char *path, int source)
             if (!close) {
                 fprintf(stderr, "config: %s:%d: 段头缺少 ']'\n", path, lineno);
                 rc = -1; break;
+            }
+            /* deep11 A-P2-5：段头 ']' 后只许空白/注释。旧实现丢弃
+             * 尾随内容，[core] destructive = true junk 会静默丢键。 */
+            {
+                char *rest = trim(close + 1);
+                if (*rest != '\0' && *rest != '#' && *rest != ';') {
+                    fprintf(stderr, "config: %s:%d: 段头 ']' 后有尾随内容：%s"
+                                    "（只许空白或注释；键值请另起一行）\n",
+                            path, lineno, rest);
+                    rc = -1; break;
+                }
             }
             *close = '\0';
             const char *sname = trim(t + 1);
@@ -420,28 +536,45 @@ static int cfg_parse_stream(FILE *f, const char *path, int source)
             fprintf(stderr, "config: %s:%d: 空键名\n", path, lineno);
             rc = -1; break;
         }
-        /* 临时表内同样 last-write-wins（同文件重复键取末行）。 */
+        /* deep11 A-P2-1/A-P2-5：临时表只追加（合并时 cfg_add 按
+         * 哈希 last-write-wins，位置取首次）；同文件重复键至少警告，
+         * [core] 钉值键重复直接拒绝（重复覆写曾可绕过钉值 grep 探针：
+         * 先写 destructive=false 满足探针、后写 true 生效）。 */
         {
-            size_t ti;
-            for (ti = 0; ti < ntmp; ti++)
-                if (strcmp(tmp[ti].section, section) == 0 &&
-                    strcmp(tmp[ti].key, key) == 0) break;
-            if (ti < ntmp) {
-                free(tmp[ti].value);
-                tmp[ti].value = xstrdup(val);
-                tmp[ti].source = source;
-            } else {
-                if (ntmp == captmp) {
-                    captmp = captmp ? captmp * 2 : 32;
-                    tmp = xrealloc(tmp, captmp * sizeof(struct cfg_entry));
+            char *tag = str_fmt("%s\x1f%s", section, key);
+            dup_owned = xrealloc(dup_owned, (ndup_owned + 1) * sizeof(char *));
+            dup_owned[ndup_owned++] = tag;
+            if (!strset_add(&dup_seen, tag)) {
+                static const char *const pinned[] = {
+                    "destructive", "quarantine_enabled", "fix_tier",
+                    "allowed_profiles", "allow_ambient_config",
+                    "auto_fix_authorized", "custom_allow_cmd_empty",
+                    "allow_recursive_delete", "schema_validation",
+                    "output_dir", "local_deb_dir", "disabled_checks",
+                    "custom_checks_file", NULL
+                };
+                int is_pinned = 0;
+                if (strcmp(section, "core") == 0)
+                    for (int pi = 0; pinned[pi]; pi++)
+                        if (strcmp(key, pinned[pi]) == 0) is_pinned = 1;
+                if (is_pinned) {
+                    fprintf(stderr, "config: %s:%d: [core] 钉值键 %s 在同一文件内重复，拒绝加载\n",
+                            path, lineno, key);
+                    rc = -1; break;
                 }
-                tmp[ntmp].section = xstrdup(section);
-                tmp[ntmp].key = xstrdup(key);
-                tmp[ntmp].value = xstrdup(val);
-                tmp[ntmp].source = source;
-                ntmp++;
+                fprintf(stderr, "config: 警告：%s:%d: [%s] %s 在同一文件内重复，后写值生效\n",
+                        path, lineno, section, key);
             }
         }
+        if (ntmp == captmp) {
+            captmp = captmp ? captmp * 2 : 32;
+            tmp = xrealloc(tmp, captmp * sizeof(struct cfg_entry));
+        }
+        tmp[ntmp].section = xstrdup(section);
+        tmp[ntmp].key = xstrdup(key);
+        tmp[ntmp].value = xstrdup(val);
+        tmp[ntmp].source = source;
+        ntmp++;
     }
     /* D4-P2-03：getline 出错与 EOF 无法区分——循环结束后 ferror(f)
      * 为真说明中途读错，半截配置不得当成功加载。 */
@@ -463,6 +596,9 @@ static int cfg_parse_stream(FILE *f, const char *path, int source)
         free(tmp[i].value);
     }
     free(tmp);
+    for (size_t i = 0; i < ndup_owned; i++) free(dup_owned[i]);
+    free(dup_owned);
+    free(dup_seen.slots);
     return rc;
 }
 
@@ -564,6 +700,7 @@ int cfg_load_layered(const char *path, int source)
                 }
             }
             g_n = w;
+            cfg_hash_rebuild(g_hash_cap ? g_hash_cap : 64);
             if (g_ambient_suppressed > 0)
                 fprintf(stderr, "config: baked 配置未显式允许 ambient，"
                                 "已清除 %d 条 ambient 配置（exe 目录//etc），"
@@ -575,8 +712,11 @@ int cfg_load_layered(const char *path, int source)
 
 /* M6-B B4：把出厂 fix_tier 默认表（configs/fix_tier_defaults.conf）
  * 作为 builtin-template 最底层读入生产加载路径。文件与 profiles/
- * 目录平级：先试 <profiles_dir>/../fix_tier_defaults.conf，再试
- * ./configs/fix_tier_defaults.conf；都不存在时静默跳过（靶机上只有
+ * 目录平级：只试 <profiles_dir>/../fix_tier_defaults.conf 与内嵌
+ * /zip 条目（deep11 A-P1-3：删除 ./configs CWD 回退——root 在
+ * 不可信目录运行时 CWD 默认表曾可注入 fix_enabled 且来源伪装
+ * builtin-template；自源码树运行由 exe 旁 ../configs/profiles
+ * 的平级路径覆盖）；都不存在时静默跳过（靶机上只有
  * baked config，没有 configs/ 目录——此时档位表缺失，fix_tier_evaluate
  * 按 fail-closed 缺省（D4-P1-6：未声明项 fix_enabled=0）求值，不再
  * “未声明→缺省启用”兜底）。存在但解析失败返回 -1，与其它 builtin
@@ -596,9 +736,25 @@ int cfg_load_fix_tier_defaults(const char *profiles_dir)
         }
         free(cand);
     }
-    if (eng_exists("./configs/fix_tier_defaults.conf"))
-        return cfg_load_layered("./configs/fix_tier_defaults.conf",
-                                CFG_SRC_BUILTIN_TEMPLATE);
+    /* 合并修正：env/CWD 模板目录无平级默认表时，回落 exe 旁出厂表
+     * （与二进制同信任级），不回落 CWD。源码树布局 exe 在根目录，
+     * configs/ 在 exe 旁；安装布局 exe 在 bin/，configs/ 在 ../。 */
+    {
+        char dir[1024];
+        if (eng_self_dir(dir, sizeof(dir)) == 0) {
+            const char *subs[] = {"configs/fix_tier_defaults.conf",
+                                  "../configs/fix_tier_defaults.conf", NULL};
+            for (int i = 0; subs[i]; i++) {
+                char *cand = str_fmt("%s/%s", dir, subs[i]);
+                if (eng_exists(cand)) {
+                    int rc = cfg_load_layered(cand, CFG_SRC_BUILTIN_TEMPLATE);
+                    free(cand);
+                    return rc;
+                }
+                free(cand);
+            }
+        }
+    }
     if (eng_exists("/zip/fix_tier_defaults.conf"))
         return cfg_load_layered("/zip/fix_tier_defaults.conf",
                                 CFG_SRC_BUILTIN_TEMPLATE);
@@ -922,20 +1078,15 @@ int cfg_load_default_search(const char *explicit_path)
 
 const char *cfg_get(const char *section, const char *key)
 {
-    for (size_t i = 0; i < g_n; i++)
-        if (strcmp(g_entries[i].section, section) == 0 && strcmp(g_entries[i].key, key) == 0)
-            return g_entries[i].value;
-    return NULL;
+    long i = cfg_index_find(section, key);
+    return i >= 0 ? g_entries[i].value : NULL;
 }
 
 int cfg_get_bool(const char *section, const char *key, int def)
 {
     const char *v = cfg_get(section, key);
     if (!v) return def;
-    if (strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0 ||
-        strcasecmp(v, "on") == 0 || strcmp(v, "1") == 0) return 1;
-    if (strcasecmp(v, "false") == 0 || strcasecmp(v, "no") == 0 ||
-        strcasecmp(v, "off") == 0 || strcmp(v, "0") == 0) return 0;
+    { int b; if (ccs_parse_bool(v, &b)) return b; } /* V2：共享取值集 */
     /* P2-25：无法识别的值不得静默回落——告警（每键每值只报一次，
      * 防 scan 多次调用刷屏）并回落默认值。 */
     {
@@ -948,7 +1099,7 @@ int cfg_get_bool(const char *section, const char *key, int def)
             if (strcmp(warned[i], tag) == 0) seen = 1;
         if (!seen) {
             fprintf(stderr, "config: [%s] %s = %s 不是合法布尔值"
-                            "（true/false/yes/no/on/off/1/0），使用默认值 %s\n",
+                            "（true/false/yes/no/on/off/1/0/with/without/enable/disable），使用默认值 %s\n",
                     section, key, v, def ? "true" : "false");
             if (nwarned < 16) snprintf(warned[nwarned++], sizeof(warned[0]), "%s", tag);
         }
@@ -961,7 +1112,13 @@ long cfg_get_int(const char *section, const char *key, long def)
     const char *v = cfg_get(section, key);
     if (!v) return def;
     char *end = NULL;
+    errno = 0;
     long x = strtol(v, &end, 10);
+    if (errno == ERANGE) {
+        fprintf(stderr, "config: [%s] %s = %s 整数溢出，使用默认值 %ld\n",
+                section, key, v, def);
+        return def;
+    }
     if (end == v) return def;
     while (*end == ' ' || *end == '\t') end++;
     if (*end) {
@@ -1000,7 +1157,10 @@ void cfg_free_list(char **list, int n)
     free(list);
 }
 
-/* ---- 默认配置模板（init-config 输出；与代码内默认值保持一致） ---- */
+/* ---- 默认配置模板（init-config 输出；与代码内默认值保持一致） ----
+ * deep11 建议 1：不支持行内注释（值后 #/; 属于值的一部分）；
+ * UTF-8 BOM 自动剥离（cfg_parse_stream）。说明放 C 注释而非模板内
+ * （DEFAULT_CONFIG 字符串已近 4095 字节上限）。 */
 static const char DEFAULT_CONFIG[] =
 "# ccs-audit 配置（INI 风格）。语义继承 mint-audit.conf，语法为新设计。\n"
 "# 类型：bool(true/false) / int / string / list(空格或逗号分隔)。\n"
@@ -1067,7 +1227,7 @@ static const char DEFAULT_CONFIG[] =
 "allowlist_services = ssh sshd cron rsyslog systemd-journald systemd-logind dbus network-manager systemd-udevd\n"
 "\n"
 "[linux.ssh]\n"
-"# authorized_keys 白名单：条目为密钥行子串（注释名或 base64 片段）；空 = 不判定\n"
+"# authorized_keys 白名单：条目为完整 key blob 或 MD5 指纹（可带 MD5: 前缀），注释不参与判定；空 = 不判定\n"
 "authorized_keys_whitelist =\n"
 "# sshd MaxAuthTries 目标上限\n"
 "max_auth_tries = 4\n"
@@ -1170,12 +1330,12 @@ static const char DEFAULT_CONFIG2[] =
 "[bsd.ssh]\n"
 "# sshd MaxAuthTries 目标上限\n"
 "#max_auth_tries = 4\n"
-"# authorized_keys 白名单（密钥行子串）；空 = 不判定\n"
+"# authorized_keys 白名单（完整 key blob 或 MD5 指纹，可带 MD5: 前缀）；空 = 不判定\n"
 "#authorized_keys_whitelist =\n"
 "\n"
 "[bsd.services]\n"
 "# 危险服务禁用清单\n"
-"#deny_services = telnetd ftpd nfsd rpcbind\n"
+"#deny_services = inetd ftpd nfsd rpcbind mountd\n"
 "# 业务白名单：永不禁用的服务\n"
 "#business_allowlist =\n"
 "\n"
@@ -1193,7 +1353,9 @@ static const char DEFAULT_CONFIG2[] =
 "# wheel 组成员清单；空 = 仅报告现状\n"
 "#wheel_members =\n"
 "# 是否删除基线外用户（还需 [core] destructive = true）\n"
-"#remove_unexpected_users = false\n";
+"#remove_unexpected_users = false\n"
+"# 是否摘除 wheel 基线外成员（还需 [core] destructive = true；唯一管理员/当前用户永不摘）\n"
+"#remove_wheel_members = false\n";
 
 /* ---- v1 移植键（语义继承 bash 版 mint-audit.conf；默认值在各检查代码内，
  * 模板中多为注释备查，与 windows/bsd 段风格一致） ---- */
@@ -1205,11 +1367,11 @@ static const char DEFAULT_CONFIG3[] =
 "# 期望管理员清单（admins 与 sudo 组比对；空 = 仅列现状）\n"
 "#expected_admins =\n"
 "# 管理组清单\n"
-"#admin_groups = sudo adm wheel\n"
+"#admin_groups = sudo wheel\n"
 "# 关键组成员基线，格式 user:group（group_members）\n"
 "#required_group_members =\n"
 "# 高权组与允许成员（admins）\n"
-"#powerful_groups = shadow disk docker adm lxd\n"
+"#powerful_groups = shadow disk docker lxd\n"
 "#powerful_groups_members = root\n"
 "# hidden_users 白名单与弱哈希告警（empty_passwd 差集）\n"
 "#hidden_users_whitelist = postgres\n"

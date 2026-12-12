@@ -320,7 +320,7 @@ static const struct cp_cat_entry g_map[] = {
     { "win_wmi_persistence", CAT_MALWARE },       /* WMI 事件订阅持久化 */
     { "win_ifeo_hijack", CAT_MALWARE },           /* IFEO 调试器劫持 / AppInit 注入 */
 
-    /* ---- BSD 27 项（设计文档无 BSD 映射表；按 id 语义就近映射） ----
+    /* ---- BSD 10 项（设计文档无 BSD 映射表；按 id 语义就近映射） ----
      * accounts 类进 User Policy/Password Policy，服务类进 Insecure services，
      * 其余进 Miscellaneous；逐项见注释。 */
     { "bsd_login_conf", CAT_PASSWD },             /* login.conf 口令策略面 */

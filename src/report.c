@@ -118,8 +118,12 @@ int report_write_text(struct report *r, const char *path)
              * 行内 '\n' 须转义，防伪造后续行。 */
             fprintf_term_line(out, "    %s %s\n", status_name(e->f.v[j].status), e->f.v[j].detail);
     }
-    fclose(out);
-    return 0;
+    /* B-P2-13（deep11）：写失败（/dev/full 等）不得报成功——
+     * fflush/ferror/fclose 任一失败即返回 -1，调用方反映到退出码。 */
+    int bad = ferror(out);
+    if (fflush(out) != 0) bad = 1;
+    if (fclose(out) != 0) bad = 1;
+    return bad ? -1 : 0;
 }
 
 static void json_escape(FILE *out, const char *s)
@@ -194,6 +198,23 @@ int report_entry_status(struct report *r, int i)
 {
     if (!r || i < 0 || i >= r->n) return F_PASS;
     return r->v[i].status;
+}
+/* 建议 5（deep11）：diff 内存比对按 finding 展开（与 JSON 契约同
+ * 展开方式），需要逐条 status/detail 访问器。 */
+int report_entry_finding_count(struct report *r, int i)
+{
+    if (!r || i < 0 || i >= r->n) return 0;
+    return r->v[i].f.n;
+}
+int report_entry_finding_status(struct report *r, int i, int j)
+{
+    if (!r || i < 0 || i >= r->n || j < 0 || j >= r->v[i].f.n) return F_PASS;
+    return r->v[i].f.v[j].status;
+}
+const char *report_entry_finding_detail(struct report *r, int i, int j)
+{
+    if (!r || i < 0 || i >= r->n || j < 0 || j >= r->v[i].f.n) return "";
+    return r->v[i].f.v[j].detail;
 }
 
 void report_free(struct report *r)

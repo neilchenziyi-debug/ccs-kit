@@ -104,7 +104,7 @@ static void usage(FILE *out)
         "ccs-audit %s — 跨平台审计加固工具\n"
         "用法：ccs-audit <子命令> [选项]\n"
         "  （无参数）  零参数安全分诊：只读扫描 + checklist + 风险提示；\n"
-        "              stdin 是 TTY 时询问一次是否进入交互式修复（仅 y/Y 进入，\n"
+        "              stdin 是 TTY 时询问一次是否进入交互式修复（仅整串 y/yes 进入，\n"
         "              沿用 fix 的确认流程）；非 TTY 时只扫描、不提示、不修复；\n"
         "              --json 配零参数时只做 JSON 扫描，不提示。绝不自动修复。\n"
         "子命令：\n"
@@ -141,12 +141,12 @@ static void usage(FILE *out)
         "                --bake-marker 同时写入安全分诊标记 ccs-audit.cp：零参数运行即安全分诊\n"
         "                （扫描 + checklist + forensics-first 提示 + 交互式修复入口），绝不自动修复；\n"
         "                一键修复（auto）须由 baked config 显式授权（[core] auto_fix_authorized=true）。\n"
-        "  ff <模式> [目录]  按文件名递归查找（只读）\n"
-        "  recent [小时] [目录]  最近修改文件（只读）\n"
+        "  ff <模式> [目录]  按文件名递归查找（只读；模式为子串匹配，非 glob）\n"
+        "  recent [小时] [目录]  最近修改文件（只读；小时须 1..876000，纯数字目录写 ./24）\n"
         "  listen        列出监听端口（只读）\n"
         "  who           列出登录会话（只读）\n"
         "  user <名>     显示用户与组信息（只读）\n"
-        "  pkgs [模式]   列出已安装软件包（只读）\n"
+        "  pkgs [模式]   列出已安装软件包（只读；模式为子串匹配，非 glob）\n"
         "  forensics <子命令>  取证辅助（只读候选底稿；report 只写显式 --output）：\n"
         "                timeline/users/find-media/search/startup/procs/browser/\n"
         "                logs/decode/report；详见 forensics --help\n"
@@ -165,19 +165,37 @@ static void usage(FILE *out)
         "  --disable id,id   --skip 的别名：该项不参与扫描，但在 checklist 中计数与列明细\n"
         "  --undismiss id,id  本次运行内解除 dismissed 显示态；持久解除请编辑配置\n"
         "                    [overrides] dismissed 入口（M1 不重写配置文件）\n"
-        "  --all       全选：全部检查项参与 scan/fix/auto（忽略 only/skip/disabled 过滤）\n"
+        "  --all       全选：全部检查项参与扫描（忽略 only/profile enabled/disabled 过滤）；\n"
+        "              显式 --skip/--disable/--override/--exclude 仍是人工裁决，fix/auto 仍跳过\n"
         "  --experimental-windows-fix  允许 Windows 真实修复（注册表/策略类修改不可回滚）\n  --allow-cmd-empty-shell  二次确认：允许本次运行执行 custom cmd_empty 的 shell 命令（P1-5）；\n                仅配置 [core] custom_allow_cmd_empty=true 时有效，未给时 cmd_empty 项在 scan 中拒绝执行\n                （记 F_UNSUPPORTED，明细带 [executes shell]）；baked artifact 钉死 custom_allow_cmd_empty=false，\n                本旗标在 baked 下无效果\n  --confirm-recursive-delete  二次确认：允许本次运行执行递归删除/递归权限修改（M2）；\n                仅配置 [core] allow_recursive_delete=true 时有效；隔离开启时（默认 baked）无效果，\n                隔离关闭且缺任一确认时递归操作被拒绝执行\n  --yes       免确认：跳过交互确认并允许高危项（与 --all 分工：--all 管选谁，--yes 管确认）；\n"
         "                undo 时 --yes 允许还原 /etc/passwd、/etc/shadow、系统二进制路径等敏感目标\n"
         "  --undo-allow-unregistered  undo：允许还原 manifest 无记录的镜像/隔离物（默认关闭；启用后该条无 hash/属主校验）\n"
-        "  --dry-run   只列将执行的修复动作，不改系统（fix/auto）；undo 时只列将还原/将拒绝条目，不写盘\n"
+        "  --dry-run   只列将执行的修复动作（fix/auto）：不改系统、不建输出目录、不写修复日志、\n"
+        "              不更新 users 影子指纹（仍取单实例锁、仍初扫；fix 候选含 WARN/UNSUPPORTED，\n"
+        "              auto 只修 FAIL；高危项与真跑同门：非 TTY 无 --yes 时预览也跳过并计未完成）；\n"
+        "              undo 时只列将还原/将拒绝条目，不写盘\n"
+        "  --quiet     抑制 findings 明细/提示/计划动作行；保留 profile 头、checklist、\n"
+        "              被跳过 FAIL 清单与一行汇总（安全可见性，scan/fix/auto 同口径）\n"
         "  --all-safe  fix/auto：仅低风险项\n"
         "  --version  --help\n"
         "说明：选项只在适用子命令上生效，给错子命令（如 scan --platform、\n"
         "scan --dry-run、fix --json）报用法错误退出 2，不静默忽略。\n"
+        "选项语法：--opt value 与 --opt=value 均可；-- 结束选项（其后为位置参数，\n"
+        "以 '-' 开头的路径/模式由此表达）；不做选项缩写。列表选项（--only 等）\n"
+        "重复出现取并集；标量选项重复警告、后值覆盖。空值/空列表报用法错误\n"
+        "（防脚本变量为空时作用域静默放大为全量）。\n"
         "--override/--exclude/--disable/--undismiss 的 id 与 --only/--skip 一样做\n"
         "存在性校验，未知 id 报错退出 1。生效 profile 的 enabled_checks 在无显式 --only\n"
         "时作为 only 集（显式 --only 优先）。fix/auto 跳过 fix_enabled=0 的项\n"
         "（audit-only 永不修复；档位未开放的项注明所属档位）。\n");
+    fprintf(out,
+        "退出码：0 完成且无未处理 FAIL；1 执行/写失败（配置加载失败、输出写失败、\n"
+        "  权限/锁拒绝等）；2 用法错误（未知子命令/选项、缺值、空值、不适用选项、\n"
+        "  多余参数）或未完成（scan 有 FAIL/UNSUPPORTED、fix/auto 有 FAIL 被跳过/\n"
+        "  失败/终扫仍 FAIL、undo 有条目还原失败）。例外：diff-scan 差异退出 1、\n"
+        "  一致 0、用法错误 2（与 diff 同惯例）；forensics/guesser/ff/recent/who 是\n"
+        "  候选/查询工具，完成即 0（发现多少不影响）、执行失败 1、用法错误 2；\n"
+        "  pkgs 模式无匹配退出 1、空模式退出 2；selftest 返回失败断言数。\n");
     fprintf(out,
         "bake-in 优先级（设计 §4.3 第 2 条）：出厂模板 < ambient（exe 目录//etc，仅当 baked\n"
         "config 显式写 [core] allow_ambient_config=true 时参与，否则 baked 加载时清除）\n"
@@ -192,8 +210,12 @@ static char **split_csv(const char *s, int *n)
     char *copy = xstrdup(s);
     struct strvec sv = {0};
     char *save = NULL;
-    for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save))
-        sv_push_dup(&sv, trim(tok));
+    for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        /* B-P1-1：空 token（",,"、"a, ,b"、纯空格）丢弃；整表
+         * 解析出 0 个时由解析层报用法错误，不再静默变全量。 */
+        char *t = trim(tok);
+        if (*t) sv_push_dup(&sv, t);
+    }
     free(copy);
     *n = (int)sv.n;
     return sv.v;
@@ -327,6 +349,20 @@ char **ccs_cli_merge_skip(char **skip, int nskip, char **disable, int ndisable, 
     return out;
 }
 
+/* C-P1-7：显式 --only 与 --skip/--disable 交集判定（纯函数，
+ * 供自检 extern）。矛盾项仍须判定状态：FAIL/UNSUPPORTED 计
+ * 未完成（rc=2），与 --override/--exclude 交集口径一致；
+ * 无 --only 的单纯 --skip 保持 rc=0 契约。 */
+int ccs_cli_only_skip_contradiction(char **only, int nonly,
+                                    char **skip, int nskip,
+                                    char **disable, int ndisable,
+                                    const char *id)
+{
+    if (!id || nonly <= 0) return 0;
+    if (!cli_list_has(only, nonly, id)) return 0;
+    return cli_list_has(skip, nskip, id) ||
+           cli_list_has(disable, ndisable, id);
+}
 /* fix/auto 跳过判定：返回 1=跳过（原因写入 reason，总以 NUL 结尾），0=可修复。
  * 顺序：已禁用（CP_DISABLED——显式 --disable/[core] disabled_checks/
  * profile disabled 均跳过，即使 --all 也不修复）→ 人工裁决
@@ -383,13 +419,30 @@ int ccs_cli_fix_skip(const char *check_id, int findings_status, char *reason, si
 }
 
 /* 零参数分诊判定（纯函数）：--json → 只扫描；stdin 非 TTY → 只扫描；
- * 否则仅当 answer 首字符为 y/Y 时进入修复。answer 为 NULL 视为未回答。 */
+ * 否则仅当 answer 整串为 y/yes（大小写不敏感、容忍两端空白）时
+ * 进入修复（建议 4 deep11："yolo" 不再算同意）。NULL 视为未回答。 */
 int ccs_zero_arg_should_fix(int json, int stdin_is_tty, const char *answer)
 {
     if (json) return 0;
     if (!stdin_is_tty) return 0;
-    if (!answer || !*answer) return 0;
-    return answer[0] == 'y' || answer[0] == 'Y';
+    if (!answer) return 0;
+    char buf[16];
+    size_t n = 0;
+    const char *p = answer;
+    while (*p == ' ' || *p == '\t') p++;
+    while (p[n] && p[n] != '\n' && p[n] != '\r' && p[n] != ' ' && p[n] != '\t') {
+        if (n >= sizeof(buf) - 1) return 0;
+        buf[n] = p[n];
+        n++;
+    }
+    buf[n] = '\0';
+    /* 尾随非空白垃圾（如 "y please"）不算确认 */
+    const char *q = p + n;
+    while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+    if (*q) return 0;
+    return strcmp(buf, "y") == 0 || strcmp(buf, "Y") == 0 ||
+           strcmp(buf, "yes") == 0 || strcmp(buf, "YES") == 0 ||
+           strcmp(buf, "Yes") == 0;
 }
 
 /* 配置加载 + profile 生效 + registry 过滤 + CLI 裁决集接线（真实入口，
@@ -403,19 +456,19 @@ int ccs_cli_load_config(const char *config_path, const char *profile,
 {
     /* “未找到配置文件”提示沿用 v2 语义（见 config_file_found）。 */
     if (!config_file_found(config_path) && !quiet && !json)
-        fprintf(stderr, "（未找到配置文件，使用内置默认）\n");
+        fprintf_term(stderr, "（未找到配置文件，使用内置默认）\n");
     /* profile 二阶段加载替代 v2 的 cfg_load_default_search：显式 --profile
      * 不存在时 profile_load_all 返回 -1（已打印原因）；零匹配回落 generic、
      * 无 generic 则“无 profile”，与 v2 一致。 */
     if (profile_load_all(config_path, profile) != 0) {
-        fprintf(stderr, "配置加载失败\n");
+        fprintf_term(stderr, "配置加载失败\n");
         return -1;
     }
     /* 子进程执行超时（高-2）：[core] cmd_timeout_secs，默认 60 秒。
      * <=0 不是「不限时」——必须有上限，回落 60 并警告。 */
     long cto = cfg_get_int("core", "cmd_timeout_secs", 60);
     if (cto <= 0) {
-        fprintf(stderr, "config: [core] cmd_timeout_secs=%ld 无效（须为正整数），回落默认 60 秒\n", cto);
+        fprintf_term(stderr, "config: [core] cmd_timeout_secs=%ld 无效（须为正整数），回落默认 60 秒\n", cto);
         cto = 60;
     }
     eng_set_cmd_timeout(cto);
@@ -466,7 +519,7 @@ int ccs_cli_load_config(const char *config_path, const char *profile,
     if (!cf) cf = cfg_get("core", "custom_checks_file");
     if (cf && *cf) {
         if (!cfg_privileged_file_trust_ok(cf)) {
-            fprintf(stderr, "自定义检查项文件不满足信任边界，拒绝加载：%s\n", cf);
+            fprintf_term_line(stderr, "自定义检查项文件不满足信任边界，拒绝加载：%s\n", cf);
             return -1;
         }
         custom_set_cmd_empty_allowed(cfg_get_bool("core", "custom_allow_cmd_empty", 0));
@@ -476,14 +529,14 @@ int ccs_cli_load_config(const char *config_path, const char *profile,
          * custom.c CT_CMD_EMPTY），此处先明示，避免操作者误以为会执行。 */
         if (cfg_get_bool("core", "custom_allow_cmd_empty", 0) &&
             !custom_cmd_empty_confirmed())
-            fprintf(stderr, "注意：cmd_empty 已在配置中启用，但本次运行未给 --allow-cmd-empty-shell，scan 时将拒绝执行 shell（[executes shell] 项记为 unsupported）。\n");
-        fprintf(stderr, "警告：自定义检查项可修改系统；cmd_empty 会以当前权限执行 shell 命令。加载前请确认 %s 来源可信。\n", cf);
+            fprintf_term(stderr, "注意：cmd_empty 已在配置中启用，但本次运行未给 --allow-cmd-empty-shell，scan 时将拒绝执行 shell（[executes shell] 项记为 unsupported）。\n");
+        fprintf_term_line(stderr, "警告：自定义检查项可修改系统；cmd_empty 会以当前权限执行 shell 命令。加载前请确认 %s 来源可信。\n", cf);
         if (custom_load_file(cf) != 0) {
-            fprintf(stderr, "自定义检查项加载失败：%s\n", cf);
+            fprintf_term_line(stderr, "自定义检查项加载失败：%s\n", cf);
             return -1;
         }
         if (!quiet && !json)
-            fprintf(stderr, "（已加载 %d 个自定义检查项）\n", custom_checks_count());
+            fprintf_term(stderr, "（已加载 %d 个自定义检查项）\n", custom_checks_count());
     }
     /* --only/--skip/--override/--exclude/--disable/--undismiss 里的 id 必须存在：
      * 拼错一个字母会让 scan 空跑并以 0 退出，无人值守时等于"全部通过"的假象。
@@ -501,13 +554,34 @@ int ccs_cli_load_config(const char *config_path, const char *profile,
         for (int g = 0; g < 6; g++) {
             for (int i = 0; i < groups[g].n; i++) {
                 if (!ccs_cli_id_known(groups[g].ids[i])) {
-                    fprintf(stderr, "ccs-audit：%s 中的检查项 id 不存在：%s（可用 list-checks 查看）\n",
+                    fprintf_term_line(stderr, "ccs-audit：%s 中的检查项 id 不存在：%s（可用 list-checks 查看）\n",
                             groups[g].label, groups[g].ids[i]);
                     unknown++;
                 }
             }
         }
         if (unknown) return -1;
+    }
+    /* B-P2-11（deep11）：矛盾组合明示，不静默。--only 与
+     * --skip/--disable/--override/--exclude 交集：该项被裁决挡住
+     *（scan 列 DISABLED/裁决态、fix 跳过）；--all 与 only/裁决集
+     * 同给：only 被忽略、裁决集对 fix 仍生效（见 --help）。 */
+    {
+        struct { char **ids; int n; const char *label; } contra[4] = {
+            { skip, nskip, "--skip" }, { disable, n_dis, "--disable" },
+            { overridden, n_over, "--override" }, { excluded, n_exc, "--exclude" },
+        };
+        for (int g = 0; g < 4; g++)
+            for (int i = 0; i < nonly; i++)
+                if (cli_list_has(contra[g].ids, contra[g].n, only[i]))
+                    fprintf_term_line(stderr, "警告：%s 同时出现在 --only 与 %s 中，"
+                                              "人工裁决优先，本次不修复该项\n",
+                                      only[i], contra[g].label);
+        if (g_all_flag && nonly > 0)
+            fprintf_term(stderr, "警告：--all 与 --only 同给，--only 被忽略（全部检查项参与扫描）\n");
+        if (g_all_flag && (nskip > 0 || n_dis > 0 || n_over > 0 || n_exc > 0))
+            fprintf_term(stderr, "警告：--all 下显式 --skip/--disable/--override/--exclude 仍为人工裁决，"
+                                 "scan 照常列出、fix/auto 仍跳过（被跳过的 FAIL 计未完成）\n");
     }
     /* CLI 裁决集交给报告层（显示侧）：overridden/excluded 与 disabled 分别传入；
      * undismissed 只影响本次运行的 dismissed 显示态。显示侧 disabled 全集为
@@ -573,7 +647,7 @@ static int report_na_scope(const struct options *opt, const char *action)
         if (!ccs_cli_id_known(id)) continue;  /* 未知 id 已在 load 报错 */
         if (id_in_disabled_union(opt, id)) continue;
         const char *home = ccs_cli_id_platform(id);
-        fprintf(stderr, "[%s] 本平台不适用：%s 检查项，当前平台 %s，未%s\n",
+        fprintf_term_line(stderr, "[%s] 本平台不适用：%s 检查项，当前平台 %s，未%s\n",
                 id, home ? home : "其他平台",
                 eng_os_name(eng_probe()->os), action);
         na++;
@@ -581,6 +655,35 @@ static int report_na_scope(const struct options *opt, const char *action)
     return na;
 }
 
+/* C-P1-7：矛盾交集项实际 scan 判定，FAIL/UNSUPPORTED 计数
+ * 并逐条明示。只查本机项；--all 时 only 被忽略不计。 */
+static int report_only_skip_contradiction(const struct options *opt,
+                                          const char *action)
+{
+    if (g_all_flag || opt->nonly <= 0) return 0;
+    int bad = 0;
+    int nall = 0;
+    const struct check_item *all = registry_all(&nall);
+    for (int i = 0; i < nall; i++) {
+        if (!ccs_cli_only_skip_contradiction(opt->only, opt->nonly,
+                                             opt->skip, opt->nskip,
+                                             opt->disable, opt->ndisable,
+                                             all[i].id))
+            continue;
+        struct findings f = {0};
+        all[i].scan(&f);
+        int st = findings_status(&f);
+        findings_free(&f);
+        if (st == F_FAIL || st == F_UNSUPPORTED) {
+            fprintf_term_line(stderr,
+                "[%s] --only 与 --skip/--disable 矛盾：该项判定为 %s，"
+                "本次未%s，计未完成\n",
+                all[i].id, st == F_FAIL ? "FAIL" : "UNSUPPORTED", action);
+            bad++;
+        }
+    }
+    return bad;
+}
 /* scope 是否全部不适用（无本机可执行项）：fix/auto 据此决定
  * 直接退出 2 还是混合处理。na>0 且 collect_selected 为 0 时
  * 全部不适用（collect 为 0 也可能因全部被 skip/disable，此时
@@ -654,11 +757,11 @@ static int acquire_instance_lock(void)
     if (g_instance_lock_fd >= 0) return 0; /* 本进程已持有 */
     int fd = ccs_instance_lock();
     if (fd == -1) {
-        fprintf(stderr, "ccs-audit：已有另一个 ccs-audit 实例正在运行（单实例锁被持有），请等其结束后再试。\n");
+        fprintf_term(stderr, "ccs-audit：已有另一个 ccs-audit 实例正在运行（单实例锁被持有），请等其结束后再试。\n");
         return -1;
     }
     if (fd < 0) {
-        fprintf(stderr, "ccs-audit：无法建立可信的单实例锁（锁目录/文件属主或权限不可信，或无法创建）。"
+        fprintf_term(stderr, "ccs-audit：无法建立可信的单实例锁（锁目录/文件属主或权限不可信，或无法创建）。"
                         "root 用 /run/ccs-audit，非 root 用 $XDG_RUNTIME_DIR 或 /tmp/ccs-audit-<uid>；"
                         "请检查是否被他人预置同名目录/链接。\n");
         return -1;
@@ -687,7 +790,7 @@ static int ensure_out_dir(void)
     /* D4-P2-12：只验末级会漏中间分量的预置符号链接（linkdir/out → 写进
      * 他处）；建目录后逐段 openat 复验整条路径。 */
     if (!path_components_nofollow_ok(d)) {
-        fprintf(stderr, "ccs-audit：拒绝使用输出目录 %s：路径中间分量存在符号链接、"
+        fprintf_term_line(stderr, "ccs-audit：拒绝使用输出目录 %s：路径中间分量存在符号链接、"
                         "不存在或不是目录\n", d);
         return -1;
     }
@@ -695,7 +798,7 @@ static int ensure_out_dir(void)
     struct stat st;
     if (lstat(d, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
         (st.st_mode & 022)) {
-        fprintf(stderr, "ccs-audit：拒绝使用输出目录 %s：须为属主是当前用户、非符号链接、"
+        fprintf_term_line(stderr, "ccs-audit：拒绝使用输出目录 %s：须为属主是当前用户、非符号链接、"
                         "非组/他人可写的目录（可用 [core] output_dir 另行指定）\n", d);
         return -1;
     }
@@ -705,7 +808,7 @@ static int ensure_out_dir(void)
     DWORD attr = GetFileAttributesA(d);
     if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) ||
         (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        fprintf(stderr, "ccs-audit：拒绝使用输出目录 %s：不是目录或是符号链接/junction\n", d);
+        fprintf_term_line(stderr, "ccs-audit：拒绝使用输出目录 %s：不是目录或是符号链接/junction\n", d);
         return -1;
     }
 #endif
@@ -727,21 +830,19 @@ static int unsupported_platform_error(const char *action, const char *hint)
 {
     const struct eng_platform *p = eng_probe();
     if (p->host_windows_no_engine) {
-        fprintf(stderr,
-                "ccs-audit：检测到 Windows 宿主，但本构建不含原生 Windows 引擎：\n"
+        fprintf_term(stderr, "ccs-audit：检测到 Windows 宿主，但本构建不含原生 Windows 引擎：\n"
                 "本文件是 POSIX-only 的 Cosmopolitan APE（Windows 引擎只在 MinGW 原生构建中提供），\n"
                 "无法执行 Windows 检查，拒绝%s。\n"
                 "请改用 MinGW 原生构建的 ccs-audit（目标平台：Windows Server 2022 / Mint 21 / Debian 12；\n"
                 "MinGW 原生构建与 Windows 真机运行均未在本机验证，见发布清单）。\n",
                 action);
     } else {
-        fprintf(stderr,
-                "ccs-audit：不支持的平台（%s）：本工具仅支持 Linux / Windows / BSD，\n"
+        fprintf_term(stderr, "ccs-audit：不支持的平台（%s）：本工具仅支持 Linux / Windows / BSD，\n"
                 "当前平台无对应检查表，拒绝%s（避免在不支持平台上输出误导性结果）。\n"
                 "如需支持该平台，应建立独立 vendor 表，而非复用 Linux 表。\n",
                 eng_os_name(p->os), action);
     }
-    if (hint) fprintf(stderr, "%s\n", hint);
+    if (hint) fprintf_term_line(stderr, "%s\n", hint);
     return 1;
 }
 
@@ -803,6 +904,17 @@ static int cmd_scan(const struct options *opt)
             findings_add(&df, F_DISABLED, "已禁用，未扫描");
             report_add(rep, &all[i], &df);
             findings_free(&df);
+            /* C-P1-7：矛盾交集项实际判定，FAIL 计 any_fail。 */
+            if (ccs_cli_only_skip_contradiction(opt->only, opt->nonly,
+                                                opt->skip, opt->nskip,
+                                                opt->disable, opt->ndisable,
+                                                all[i].id)) {
+                struct findings cf = {0};
+                all[i].scan(&cf);
+                int cst = findings_status(&cf);
+                findings_free(&cf);
+                if (cst == F_FAIL || cst == F_UNSUPPORTED) any_fail = 1;
+            }
         }
     }
     /* A6（deep8）：显式请求（--only，或无显式 --only 时 profile
@@ -852,11 +964,15 @@ static int cmd_scan(const struct options *opt)
     timestamp(ts, sizeof(ts));
     if (ensure_out_dir() != 0) return 1;
     char *rpath = str_fmt("%s/report-%s.txt", report_output_dir(), ts);
+    int report_failed = 0;
     if (report_write_text(rep, rpath) == 0) {
-        if (opt->json) fprintf(stderr, "报告：%s\n", rpath);
-        else if (!opt->quiet) printf("报告：%s\n", rpath);
+        if (opt->json) fprintf_term_line(stderr, "报告：%s\n", rpath);
+        else if (!opt->quiet) fprintf_term_line(stdout, "报告：%s\n", rpath);
     } else {
-        fprintf(stderr, "警告：报告写入失败：%s\n", rpath);
+        /* B-P2-13：报告写失败反映到退出码（无 FAIL 时 rc=1；
+         * 有 FAIL 时保留 2）。 */
+        fprintf_term_line(stderr, "警告：报告写入失败：%s\n", rpath);
+        report_failed = 1;
     }
     free(rpath);
     if (opt->json) report_print_json(rep, stdout);
@@ -865,7 +981,8 @@ static int cmd_scan(const struct options *opt)
     free(na_items); /* A6：合成条目数组（report_add 只存指针） */
     free(sel);
     facts_cached_release(); /* M6-B B4：生产扫描结束释放 facts 缓存 */
-    return any_fail ? 2 : 0;
+    if (any_fail) return 2;
+    return report_failed ? 1 : 0;
 }
 
 /* forensics 子命令族：与 scan 相同的单实例锁（先取锁再执行）；
@@ -911,16 +1028,16 @@ static int cmd_show_config(const struct options *opt)
     /* M6-B B3：profile_show_config 已覆盖 fix_tier/逐项来源/selected_profile/
      * detect/三类裁决集/schema 版本与秘密脱敏；此处只补它不覆盖的 bake-in
      * 层标注（标记存在性、ambient 清除计数、一键修复授权），不重构原输出。 */
-    printf("bake_marker: %s\n",
+    fprintf_term_line(stdout, "bake_marker: %s\n",
            baked_marker_present() ? "present (/zip/ccs-audit.cp)" : "absent");
-    printf("baked_config: %s\n",
+    fprintf_term_line(stdout, "baked_config: %s\n",
            baked_config_present() ? "present (/zip/ccs-audit.conf)" : "absent");
     if (cfg_baked_loaded()) {
         int asrc = cfg_source_of("core", "allow_ambient_config");
-        printf("allow_ambient_config: %s (source: %s)\n",
+        fprintf_term_line(stdout, "allow_ambient_config: %s (source: %s)\n",
                cfg_get_bool("core", "allow_ambient_config", 0) ? "true" : "false",
                asrc >= 0 ? cfg_source_name(asrc) : "-");
-        printf("ambient_allowed_by_baked: %s\n",
+        fprintf_term_line(stdout, "ambient_allowed_by_baked: %s\n",
                cfg_ambient_allowed_by_baked() ? "yes" : "no");
         printf("ambient_suppressed_keys: %d\n", cfg_ambient_suppressed_count());
     } else {
@@ -930,7 +1047,7 @@ static int cmd_show_config(const struct options *opt)
     }
     {
         int asrc = cfg_source_of("core", "auto_fix_authorized");
-        printf("auto_fix_authorized: %s (source: %s)\n",
+        fprintf_term_line(stdout, "auto_fix_authorized: %s (source: %s)\n",
                cfg_get_bool("core", "auto_fix_authorized", 0) ? "true" : "false",
                asrc >= 0 ? cfg_source_name(asrc) : "-");
     }
@@ -971,7 +1088,7 @@ static void triage_post_fix_verify(const struct options *opt)
         memset(&f, 0, sizeof(f));
         it->scan(&f);
         st = findings_status(&f);
-        printf("  %-22s %s\n", it->id, st == F_PASS ? "PASS" : status_name(st));
+        fprintf_term_line(stdout, "  %-22s %s\n", it->id, st == F_PASS ? "PASS" : status_name(st));
         if (st == F_PASS) n_ok++;
         else n_bad++;
         findings_free(&f);
@@ -1044,10 +1161,10 @@ static int windows_fix_guard(const struct options *opt)
     if (opt->dry_run) return 0;
     if (eng_probe()->os != OS_WINDOWS) return 0;
     if (opt->exp_win_fix) {
-        fprintf(stderr, "警告：Windows 修复为 experimental——注册表/策略/防火墙类修改不可还原、不可 undo。\n");
+        fprintf_term(stderr, "警告：Windows 修复为 experimental——注册表/策略/防火墙类修改不可还原、不可 undo。\n");
         return 0;
     }
-    fprintf(stderr, "ccs-audit：Windows 真实修复默认禁用：注册表/策略类修改尚无文件级快照，失败无法还原、undo 无法还原。\n"
+    fprintf_term(stderr, "ccs-audit：Windows 真实修复默认禁用：注册表/策略类修改尚无文件级快照，失败无法还原、undo 无法还原。\n"
                     "只读预览用 --dry-run；确认接受不可还原的风险后加 --experimental-windows-fix。\n");
     return -1;
 }
@@ -1068,9 +1185,9 @@ static void skipped_fail_add(struct skipped_fail **arr, int *n, int *cap,
 static void skipped_fail_print_free(struct skipped_fail *arr, int n)
 {
     if (n > 0) {
-        printf("注意：以下 %d 个 FAIL 项被跳过、未修复：\n", n);
+        printf("注意：以下 %d 个 FAIL/UNSUPPORTED 项被跳过、未修复（本轮计未完成，退出 2）：\n", n);
         for (int i = 0; i < n; i++)
-            printf("  [%s] %s\n", arr[i].id, arr[i].reason);
+            fprintf_term_line(stdout, "  [%s] %s\n", arr[i].id, arr[i].reason);
     }
     for (int i = 0; i < n; i++) { free(arr[i].id); free(arr[i].reason); }
     free(arr);
@@ -1087,12 +1204,17 @@ static int cmd_fix(const struct options *opt)
      * 不再“没有需要修复的项”空跑退出 0。混合 scope 继续处理
      * 本机项，整轮退出码带 na_scope 计 2。 */
     int na_scope = report_na_scope(opt, "修复");
+    int contra_bad = report_only_skip_contradiction(opt, "修复");
     if (na_scope_all(opt, na_scope)) return 2;
     g_fix_committed = 0; /* 本轮提交计数清零（零参数分诊的修复后验证据此判断） */
-    ensure_out_dir();
+    /* B-P2-1（deep11）：dry-run 不建输出目录、不更新影子指纹，
+     * 也不依赖输出目录可写（旧实现先 ensure 忽略结果、扫完后
+     * ensure 致命 rc=1 无计划）。真跑在门禁后、初扫前 ensure，
+     * 失败早退不空扫。 */
+    if (opt->dry_run) ccs_dry_run_set(1);
     int is_tty = isatty(STDIN_FILENO);
     if (!opt->dry_run && !opt->yes && !opt->all_safe && opt->nonly == 0 && !is_tty) {
-        fprintf(stderr, "fix：非 TTY 且未给 --yes/--all-safe/--only，拒绝进入修复（防误操作）\n");
+        fprintf_term(stderr, "fix：非 TTY 且未给 --yes/--all-safe/--only，拒绝进入修复（防误操作）\n");
         return 1;
     }
     if (!opt->dry_run && geteuid() != 0) {
@@ -1100,16 +1222,18 @@ static int cmd_fix(const struct options *opt)
         /* D4-P2-35：提权预检——Windows 上 geteuid() 即 ccs_geteuid()，
          * 已提权时为 0（TokenElevation，见 compat.c win_elevated），
          * 非提权到此即拒绝（不逐项部分成功/部分失败）。 */
-        fprintf(stderr, "fix：需要以管理员身份（提权）运行，当前未提权。请右键“以管理员身份运行”后重跑。只读预览可用 --dry-run。\n");
+        fprintf_term(stderr, "fix：需要以管理员身份（提权）运行，当前未提权。请右键“以管理员身份运行”后重跑。只读预览可用 --dry-run。\n");
 #else
-        fprintf(stderr, "fix：需要 root 权限执行修复（当前 euid=%d）。只读预览可用 --dry-run。\n", (int)geteuid());
+        fprintf_term(stderr, "fix：需要 root 权限执行修复（当前 euid=%d）。只读预览可用 --dry-run。\n", (int)geteuid());
 #endif
         return 1;
     }
+    if (!opt->dry_run && ensure_out_dir() != 0) return 1;
     ui_tip_fix_gate();
     const struct check_item **sel = NULL;
     int n = collect_selected(&sel);
-    /* 先全量扫描，候选 = FAIL/WARN/UNSUPPORTED 的项 */
+    /* 先全量扫描，候选 = FAIL/WARN/UNSUPPORTED 的项（auto 只修
+     * FAIL——口径差异已在 --help/dry-run 头注明，B-P2-2） */
     struct fix_candidate *cands = xmalloc((size_t)(n > 0 ? n : 1) * sizeof(struct fix_candidate));
     int ncand = 0;
     for (int i = 0; i < n; i++) {
@@ -1128,7 +1252,7 @@ static int cmd_fix(const struct options *opt)
         if (!opt->quiet) printf("没有需要修复的项。\n");
         free(cands);
         facts_cached_release(); /* 初扫已跑，释放在此补上 */
-        return na_scope ? 2 : 0;
+        return (na_scope || contra_bad) ? 2 : 0;
     }
     /* 依赖序排序 */
     {
@@ -1153,44 +1277,62 @@ static int cmd_fix(const struct options *opt)
         if (!opt->quiet) {
             printf("可修复项：\n");
             for (int i = 0; i < ncand; i++)
-                printf("  %d. %s（%s）[%s]\n", i + 1, cands[i].it->name, cands[i].it->id,
+                fprintf_term_line(stdout, "  %d. %s（%s）[%s]\n", i + 1, cands[i].it->name, cands[i].it->id,
                        status_name(cands[i].status));
         }
-        int idx[256];
-        int got = ui_prompt_selection("输入要修复的序号（逗号分隔，all=全部，回车=取消）：",
-                                      ncand, idx, 256);
+        int *idx = xmalloc((size_t)ncand * sizeof(int));
+        int got = -2;
+        /* 建议 4：无效输入重问（最多 3 次），不再静默忽略。 */
+        for (int attempt = 0; attempt < 3 && got == -2; attempt++)
+            got = ui_prompt_selection("输入要修复的序号（逗号分隔，all=全部，回车=取消）：",
+                                      ncand, idx, ncand);
+        if (got == -2) {
+            printf("选择无效次数过多，已取消。\n");
+            free(idx);
+            for (int i = 0; i < ncand; i++) findings_free(&cands[i].f);
+            free(cands); free(chosen);
+            facts_cached_release();
+            return (na_scope || contra_bad) ? 2 : 0;
+        }
         if (got <= 0) {
+            free(idx);
             printf("已取消。\n");
             for (int i = 0; i < ncand; i++) findings_free(&cands[i].f);
             free(cands); free(chosen);
             facts_cached_release(); /* 初扫已跑，释放在此补上 */
-            return na_scope ? 2 : 0;
+            return (na_scope || contra_bad) ? 2 : 0;
         }
         for (int i = 0; i < got; i++) chosen[nchosen++] = idx[i];
+        free(idx);
+        if (got < ncand && !opt->quiet)
+            printf("注意：未选中的 %d 项本次不修复。\n", ncand - got);
     } else {
         for (int i = 0; i < ncand; i++) chosen[nchosen++] = i;
     }
 
-    /* 备份目录与修复日志 */
+    /* 备份目录与修复日志（dry-run 不建输出目录/日志，B-P2-1） */
     char ts[64];
     timestamp(ts, sizeof(ts));
-    if (ensure_out_dir() != 0) { facts_cached_release(); return 1; }
     char *logpath = str_fmt("%s/fix-%s.log", report_output_dir(), ts);
     /* D4-P2-16：裸 fopen("w") 会跟随符号链接/截断硬链接目标；改走
      * ccs_fopen_nofollow（nofollow + unlink 后 O_EXCL 重建）；失败则
      * 回落 stderr 并告警（日志名含 PID 时间戳，正常不应已存在）。 */
     /* P2-47（deep9）：dry-run 计划打到 stdout，不再建一个 0 字节
      * 空日志文件冒充修复日志；汇总明示 dry-run 不写日志。 */
-    FILE *logf = opt->dry_run ? stdout : ccs_fopen_nofollow(logpath, 0);
+    /* B-P2-12：--quiet 时 dry-run 计划动作行不打（log 丢弃）。 */
+    FILE *quiet_sink = NULL;
+    if (opt->dry_run && opt->quiet) quiet_sink = tmpfile();
+    FILE *logf = opt->dry_run ? (quiet_sink ? quiet_sink : stdout)
+                              : ccs_fopen_nofollow(logpath, 0);
     if (!logf) {
-        fprintf(stderr, "fix：警告：无法写入修复日志 %s（已回落到 stderr）\n", logpath);
+        fprintf_term_line(stderr, "fix：警告：无法写入修复日志 %s（已回落到 stderr）\n", logpath);
         logf = stderr;
     }
     char *backup_dir = NULL;
     if (!opt->dry_run) {
         backup_dir = default_backup_dir(ts);
     }
-    struct txn_round *round = txn_round_begin(backup_dir, opt->dry_run ? stdout : logf);
+    struct txn_round *round = txn_round_begin(backup_dir, logf);
 #ifdef _WIN32
     /* D4-P2-31：Windows 用 SetConsoleCtrlHandler（见上 fix_on_ctrl）。 */
     int sig_installed = !opt->dry_run ? fix_signals_install_win() : 0;
@@ -1202,10 +1344,28 @@ static int cmd_fix(const struct options *opt)
 #endif
 
     int failed = 0, done = 0, skipped = 0, rollback_incomplete = 0; /* A10：回滚未完全成功的项数 */
+    int planned = 0; /* B-P1-3：dry-run 计划数，不称“成功” */
+    int noaction = 0; /* C-P2-5：dry-run 0 动作项数 */
     struct skipped_fail *skip_fails = NULL;
     int nskip_fails = 0, capskip_fails = 0;
-    if (opt->dry_run)
-        printf("fix --dry-run：将修复项与动作清单（不改系统；逐项以 [id] 标注归属，"
+    /* B-P1-3：--all-safe 未选中的 FAIL/UNSUPPORTED 计被跳过
+     *（旧行为静默不选、汇总不提、rc=0）。交互未选中是用户
+     * 明确选择，不在此计（上方已明示）。 */
+    if (opt->all_safe) {
+        for (int i = 0; i < ncand; i++) {
+            int picked = 0;
+            for (int j = 0; j < nchosen; j++) if (chosen[j] == i) picked = 1;
+            if (!picked && (cands[i].status == F_FAIL ||
+                            cands[i].status == F_UNSUPPORTED)) {
+                skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails,
+                                 cands[i].it->id, "--all-safe 仅低风险项，本项未修复");
+                skipped++;
+            }
+        }
+    }
+    if (opt->dry_run && !opt->quiet)
+        printf("fix --dry-run：将修复项与动作清单（不改系统、不建输出目录、不更新影子指纹；"
+               "候选含 WARN/UNSUPPORTED，auto 只修 FAIL；逐项以 [id] 标注归属，"
                "不同检查项可能排队相同幂等动作，重复出现属预期）：\n");
     for (int ci = 0; ci < nchosen; ci++) {
         const struct check_item *it = cands[chosen[ci]].it;
@@ -1215,8 +1375,9 @@ static int cmd_fix(const struct options *opt)
         {
             char reason[256];
             if (ccs_cli_fix_skip(it->id, cands[chosen[ci]].status, reason, sizeof(reason))) {
-                printf("[%s] 跳过修复（%s）\n", it->id, reason);
-                if (cands[chosen[ci]].status == F_FAIL)
+                if (!opt->quiet) fprintf_term_line(stdout, "[%s] 跳过修复（%s）\n", it->id, reason);
+                if (cands[chosen[ci]].status == F_FAIL ||
+                    cands[chosen[ci]].status == F_UNSUPPORTED)
                     skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails, it->id, reason);
                 skipped++;
                 continue;
@@ -1225,50 +1386,92 @@ static int cmd_fix(const struct options *opt)
         /* 高危二次确认在 main/ui 层执行（不在 fix 内） */
         /* H2：--only 只表示"选谁"，不隐含"确认高危"。高危项必须有 --yes，或在 TTY 下
          * 逐项人工确认；非 TTY 且无 --yes → 一律跳过（与 help 中 --yes 的语义一致）。 */
-        if (!opt->dry_run && it->risk == RISK_HIGH && !opt->yes) {
+        /* B-P2-2：dry-run 预览与真跑同门——非 TTY 无 --yes 时
+         * 预览也跳过高危项（想看计划加 --yes --dry-run）；TTY
+         * 预览出计划并注明真跑须确认。B-P1-3：被跳过的
+         * FAIL/UNSUPPORTED 进清单并使整轮退出 2。 */
+        if (it->risk == RISK_HIGH && !opt->yes) {
             if (!is_tty) {
-                fprintf(stderr, "[%s] 高危项：非 TTY 且未给 --yes，跳过（需 --yes 才允许高危修复）\n", it->id);
+                fprintf_term_line(stderr, "[%s] 高危项：非 TTY 且未给 --yes，跳过（需 --yes 才允许高危修复）\n", it->id);
+                if (cands[chosen[ci]].status == F_FAIL ||
+                    cands[chosen[ci]].status == F_UNSUPPORTED)
+                    skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails,
+                                     it->id, "高危项非 TTY 且未给 --yes");
                 skipped++;
                 continue;
             }
-            char *q = str_fmt("高危项 %s（%s），确认修复？", it->name, it->id);
-            int ok = ui_confirm(q);
-            free(q);
-            if (!ok) { skipped++; continue; }
+            if (opt->dry_run) {
+                if (!opt->quiet)
+                    fprintf_term_line(stdout, "[%s] 高危项：真跑时须逐项确认（或 --yes）\n", it->id);
+            } else {
+                char *q = str_fmt("高危项 %s（%s），确认修复？", it->name, it->id);
+                int ok = ui_confirm(q);
+                free(q);
+                if (!ok) {
+                    if (cands[chosen[ci]].status == F_FAIL ||
+                        cands[chosen[ci]].status == F_UNSUPPORTED)
+                        skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails,
+                                         it->id, "高危项未获确认");
+                    skipped++;
+                    continue;
+                }
+            }
         }
         /* P2-47：可执行项计划段补 [id] 归属标题（旧输出只有动作行，
          * 无法机械核对 FAIL 项与动作的一一对应）。 */
-        if (opt->dry_run) printf("[%s] dry-run 计划（%s）：\n", it->id, it->name);
+        if (opt->dry_run && !opt->quiet) {
+            char *safe_name = sanitize_terminal_line(it->name);
+            fprintf_term_line(stdout, "[%s] dry-run 计划（%s）：\n", it->id, safe_name ? safe_name : "");
+            free(safe_name);
+        }
         struct txn *t = txn_new(round, it->id, opt->dry_run);
         if (!t) {
-            fprintf(stderr, "[%s] 文件级快照目录创建失败（fail-hard），本项计失败\n", it->id);
-            if (logf != stderr) fprintf(logf, "[%s] txn_new fail-hard\n", it->id);
+            fprintf_term_line(stderr, "[%s] 文件级快照目录创建失败（fail-hard），本项计失败\n", it->id);
+            if (logf != stderr) fprintf_term_line(logf, "[%s] txn_new fail-hard\n", it->id);
             failed++;
             continue;
         }
-        if (opt->dry_run) txn_set_log(t, stdout);
+        if (opt->dry_run) txn_set_log(t, logf);
         ccs_fix_skip_reason_clear();
         int fr = it->fix(t);
         if (fr == 2) {
             const char *reason = ccs_fix_skip_reason();
             if (!opt->quiet)
-                printf("[%s] 跳过（%s）\n", it->id,
+                fprintf_term_line(stdout, "[%s] 跳过（%s）\n", it->id,
                        reason ? reason : "前置条件不适用");
-            if (cands[chosen[ci]].status == F_FAIL)
+            if (cands[chosen[ci]].status == F_FAIL ||
+                cands[chosen[ci]].status == F_UNSUPPORTED)
                 skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails, it->id, reason);
             skipped++;
             txn_free(t);
             continue;
         }
         if (fr != 0) {
-            fprintf(stderr, "[%s] fix 排队失败\n", it->id);
+            fprintf_term_line(stderr, "[%s] fix 排队失败\n", it->id);
             failed++;
             txn_free(t);
             continue;
         }
         if (txn_action_count(t) == 0) {
-            if (!opt->quiet) printf("[%s] 无需动作\n", it->id);
-            done++;
+            /* C-P2-5：0 动作不等于成功，复扫判定（dry-run 单列
+             * 无动作计数，汇总明示）。 */
+            if (opt->dry_run) {
+                noaction++;
+                if (!opt->quiet)
+                    fprintf_term_line(stdout, "[%s] 无动作（fix 未排队任何动作）\n", it->id);
+            } else {
+                struct findings rf0 = {0};
+                it->scan(&rf0);
+                int rst0 = findings_status(&rf0);
+                findings_free(&rf0);
+                if (rst0 == F_FAIL || rst0 == F_UNSUPPORTED) {
+                    fprintf_term_line(stderr, "[%s] fix 无动作且复扫仍未通过，计失败\n", it->id);
+                    failed++;
+                } else {
+                    if (!opt->quiet) fprintf_term_line(stdout, "[%s] 无需动作\n", it->id);
+                    done++;
+                }
+            }
             txn_free(t);
             continue;
         }
@@ -1278,15 +1481,15 @@ static int cmd_fix(const struct options *opt)
         const char *rb_snap = txn_last_rollback_snap_dir(t);
         char *rb_snap_copy = rb_snap ? xstrdup(rb_snap) : NULL;
         txn_free(t);
-        if (opt->dry_run) { done++; free(rb_snap_copy); continue; }
+        if (opt->dry_run) { planned++; free(rb_snap_copy); continue; }
         if (crc != 0) {
             if (rb_bad > 0) {
                 /* 回滚未完全成功：不得宣称“已按文件级快照还原本项”。 */
-                fprintf(stderr, "[%s] 修复失败，回滚未完全成功（%d 个文件还原失败），快照已保留：%s，请用 undo 手工还原\n",
+                fprintf_term_line(stderr, "[%s] 修复失败，回滚未完全成功（%d 个文件还原失败），快照已保留：%s，请用 undo 手工还原\n",
                         it->id, rb_bad, rb_snap_copy ? rb_snap_copy : "(无)");
                 rollback_incomplete++;
             } else {
-                fprintf(stderr, "[%s] 修复失败，已按文件级快照还原本项\n", it->id);
+                fprintf_term_line(stderr, "[%s] 修复失败，已按文件级快照还原本项\n", it->id);
             }
             failed++;
             free(rb_snap_copy);
@@ -1300,10 +1503,10 @@ static int cmd_fix(const struct options *opt)
         int rst = findings_status(&rf);
         findings_free(&rf);
         if (rst == F_FAIL || rst == F_UNSUPPORTED) {
-            fprintf(stderr, "[%s] 复扫仍未通过，计失败\n", it->id);
+            fprintf_term_line(stderr, "[%s] 复扫仍未通过，计失败\n", it->id);
             failed++;
         } else {
-            if (!opt->quiet) printf("[%s] 修复完成并复扫通过\n", it->id);
+            if (!opt->quiet) fprintf_term_line(stdout, "[%s] 修复完成并复扫通过\n", it->id);
             done++;
         }
     }
@@ -1314,26 +1517,33 @@ static int cmd_fix(const struct options *opt)
 #endif
     txn_round_end(round);
     if (!opt->dry_run && logf != stderr) fclose(logf);
-    if (!opt->quiet) {
+    if (quiet_sink) fclose(quiet_sink);
+    /* B-P2-12：汇总一行与被跳过清单在 --quiet 下也保留。 */
+    if (opt->dry_run)
+        printf("修复汇总（dry-run，未执行）：将修复 %d，无动作 %d，跳过 %d，失败 %d\n",
+               planned, noaction, skipped, failed);
+    else
         printf("修复汇总：成功 %d，跳过 %d，失败 %d\n", done, skipped, failed);
-        skipped_fail_print_free(skip_fails, nskip_fails);
-        skip_fails = NULL;
+    skipped_fail_print_free(skip_fails, nskip_fails);
+    skip_fails = NULL;
+    if (!opt->quiet) {
         if (rollback_incomplete > 0)
             printf("注意：%d 项回滚未完全成功，快照已保留（见上文），须用 undo 手工还原\n", rollback_incomplete);
         if (opt->dry_run)
             printf("修复日志：（dry-run 不写日志，逐项计划见上方 [id] 段）\n");
         else
-            printf("修复日志：%s\n", logpath);
-        if (backup_dir) printf("备份目录：%s（可用 undo 还原）\n", backup_dir);
+            fprintf_term_line(stdout, "修复日志：%s\n", logpath);
+        if (backup_dir) fprintf_term_line(stdout, "备份目录：%s（可用 undo 还原）\n", backup_dir);
     }
-    if (skip_fails) skipped_fail_print_free(skip_fails, nskip_fails);
     for (int i = 0; i < ncand; i++) findings_free(&cands[i].f);
     free(cands);
     free(chosen);
     free(logpath);
     free(backup_dir);
     facts_cached_release(); /* M6-B B4：生产修复结束释放 facts 缓存 */
-    return (failed || na_scope) ? 2 : 0; /* P1-1 */
+    /* B-P1-3：有 FAIL/UNSUPPORTED 被跳过 = 未完成，退出 2
+     *（旧行为 skipped 不参与退出码，脚本假成功）。 */
+    return (failed || na_scope || contra_bad || nskip_fails > 0) ? 2 : 0;
 }
 
 
@@ -1350,6 +1560,7 @@ static int cmd_auto(const struct options *opt)
     /* P1-1：跨平台 scope 同 cmd_fix 口径（全部不适用退出 2 不空跑，
      * 混合 scope 整轮退出 2）。 */
     int na_scope = report_na_scope(opt, "修复");
+    int contra_bad = report_only_skip_contradiction(opt, "修复");
     if (na_scope_all(opt, na_scope)) return 2;
     /* M6-B B1：一键修复只能由 baked config 显式授权（设计 §4.3 第 5 条）。
      * 仅当运行的是 baked artifact（本次加载含 /zip 内嵌配置）时设门；
@@ -1361,32 +1572,34 @@ static int cmd_auto(const struct options *opt)
         int ok = cfg_get_bool("core", "auto_fix_authorized", 0) &&
                  (asrc == CFG_SRC_BAKED || asrc == CFG_SRC_EXPLICIT);
         if (!ok) {
-            fprintf(stderr, "auto：baked artifact 未显式授权一键修复：须在 baked config"
+            fprintf_term_line(stderr, "auto：baked artifact 未显式授权一键修复：须在 baked config"
                             "（或显式 --config）中写 [core] auto_fix_authorized = true；"
                             "当前值来源：%s。只读预览可用 auto --dry-run；"
                             "交互式修复请用零参数分诊或 fix。\n",
                     asrc >= 0 ? cfg_source_name(asrc) : "(未设置)");
             return 1;
         }
-        fprintf(stderr, "auto：一键修复已由 baked config 显式授权（来源：%s），"
+        fprintf_term_line(stderr, "auto：一键修复已由 baked config 显式授权（来源：%s），"
                         "仍受 destructive/quarantine/保留白名单约束。\n",
                 cfg_source_name(asrc));
     }
-    ensure_out_dir();
+    /* B-P2-1：dry-run 不建输出目录/不更新影子指纹（同 cmd_fix）。 */
+    if (opt->dry_run) ccs_dry_run_set(1);
     int is_tty = isatty(STDIN_FILENO);
     if (!opt->dry_run && !opt->yes && !is_tty) {
-        fprintf(stderr, "auto：非 TTY 且未给 --yes，拒绝真实修复（可用 --dry-run 预览）\n");
+        fprintf_term(stderr, "auto：非 TTY 且未给 --yes，拒绝真实修复（可用 --dry-run 预览）\n");
         return 1;
     }
     if (!opt->dry_run && geteuid() != 0) {
 #ifdef _WIN32
         /* D4-P2-35：提权预检（与 cmd_fix 同口径，见该处注释）。 */
-        fprintf(stderr, "auto：需要以管理员身份（提权）运行，当前未提权。请右键“以管理员身份运行”后重跑。只读预览可用 --dry-run。\n");
+        fprintf_term(stderr, "auto：需要以管理员身份（提权）运行，当前未提权。请右键“以管理员身份运行”后重跑。只读预览可用 --dry-run。\n");
 #else
-        fprintf(stderr, "auto：需要 root 权限执行修复（当前 euid=%d）。只读预览可用 --dry-run。\n", (int)geteuid());
+        fprintf_term(stderr, "auto：需要 root 权限执行修复（当前 euid=%d）。只读预览可用 --dry-run。\n", (int)geteuid());
 #endif
         return 1;
     }
+    if (!opt->dry_run && ensure_out_dir() != 0) return 1;
     const struct check_item **sel = NULL;
     int n = collect_selected(&sel);
     /* 初扫 */
@@ -1401,17 +1614,21 @@ static int cmd_auto(const struct options *opt)
         if (findings_status(&f) == F_FAIL) fails[nfail++] = sel[i];
         findings_free(&f);
     }
-    printf("auto：初扫完成，共 %d 项，其中 FAIL %d 项\n", n, nfail);
+    if (!opt->quiet)
+        printf("auto：初扫完成，共 %d 项，其中 FAIL %d 项\n", n, nfail);
     /* 依赖序 */
     qsort(fails, (size_t)nfail, sizeof(void *), cmp_fix_order);
     char ts[64];
     timestamp(ts, sizeof(ts));
-    if (ensure_out_dir() != 0) { facts_cached_release(); return 1; }
     char *logpath = str_fmt("%s/fix-%s.log", report_output_dir(), ts);
-    /* D4-P2-16：同 cmd_fix，裸 fopen("w") 改走 ccs_fopen_nofollow。 */
-    FILE *logf = opt->dry_run ? stdout : ccs_fopen_nofollow(logpath, 0);
+    /* D4-P2-16：同 cmd_fix，裸 fopen("w") 改走 ccs_fopen_nofollow。
+     * B-P2-12：--quiet 时 dry-run 计划动作行丢弃。 */
+    FILE *quiet_sink = NULL;
+    if (opt->dry_run && opt->quiet) quiet_sink = tmpfile();
+    FILE *logf = opt->dry_run ? (quiet_sink ? quiet_sink : stdout)
+                              : ccs_fopen_nofollow(logpath, 0);
     if (!logf) {
-        fprintf(stderr, "auto：警告：无法写入修复日志 %s（已回落到 stderr）\n", logpath);
+        fprintf_term_line(stderr, "auto：警告：无法写入修复日志 %s（已回落到 stderr）\n", logpath);
         logf = stderr;
     }
     char *backup_dir = NULL;
@@ -1428,10 +1645,13 @@ static int cmd_auto(const struct options *opt)
     eng_interrupt_reset();
 #endif
     int done = 0, skipped = 0, failed = 0, rollback_incomplete = 0; /* A10：回滚未完全成功的项数 */
+    int planned = 0; /* B-P1-3：dry-run 计划数 */
+    int noaction = 0; /* C-P2-5：dry-run 0 动作项数 */
     struct skipped_fail *skip_fails = NULL;
     int nskip_fails = 0, capskip_fails = 0;
-    if (opt->dry_run)
-        printf("auto --dry-run：将修复项与动作清单（不改系统；逐项以 [id] 标注归属，"
+    if (opt->dry_run && !opt->quiet)
+        printf("auto --dry-run：将修复项与动作清单（不改系统、不建输出目录、不更新影子指纹；"
+               "auto 只修 FAIL，fix 候选另含 WARN/UNSUPPORTED；逐项以 [id] 标注归属，"
                "不同检查项可能排队相同幂等动作，重复出现属预期；dry-run 不写修复日志）：\n");
     for (int i = 0; i < nfail; i++) {
         const struct check_item *it = fails[i];
@@ -1439,7 +1659,7 @@ static int cmd_auto(const struct options *opt)
         {
             char reason[256];
             if (ccs_cli_fix_skip(it->id, F_FAIL, reason, sizeof(reason))) {
-                printf("[%s] 跳过修复（%s）\n", it->id, reason);
+                if (!opt->quiet) fprintf_term_line(stdout, "[%s] 跳过修复（%s）\n", it->id, reason);
                 skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails, it->id, reason);
                 skipped++;
                 continue;
@@ -1448,49 +1668,88 @@ static int cmd_auto(const struct options *opt)
         /* P2-2：auto --all-safe 与 fix 对齐——仅低风险项，其余跳过
          * 并注明（旧行为静默忽略 --all-safe 全量修）。 */
         if (opt->all_safe && it->risk != RISK_LOW) {
-            printf("[%s] 跳过（--all-safe 仅低风险项，本项风险 %s）：%s\n",
-                   it->id, risk_name(it->risk), it->name);
+            if (!opt->quiet) {
+                char *safe_name = sanitize_terminal_line(it->name);
+                fprintf_term_line(stdout, "[%s] 跳过（--all-safe 仅低风险项，本项风险 %s）：%s\n",
+                       it->id, risk_name(it->risk), safe_name ? safe_name : "");
+                free(safe_name);
+            }
+            /* B-P1-3：all-safe 跳过的 FAIL 计未完成。 */
+            skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails,
+                             it->id, "--all-safe 仅低风险项，本项未修复");
             skipped++;
             continue;
         }
         if (it->risk == RISK_HIGH && !opt->yes) {
-            printf("[%s] 跳过高危项（无 --yes）：%s\n", it->id, it->name);
+            if (!opt->quiet) {
+                char *safe_name = sanitize_terminal_line(it->name);
+                fprintf_term_line(stdout, "[%s] 跳过高危项（无 --yes）：%s\n", it->id,
+                       safe_name ? safe_name : "");
+                free(safe_name);
+            }
             skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails, it->id,
                              "高危项无 --yes 确认");
             skipped++;
             continue;
         }
-        if (opt->dry_run) printf("[%s] dry-run 计划（%s）：\n", it->id, it->name);
+        if (opt->dry_run && !opt->quiet) {
+            char *safe_name = sanitize_terminal_line(it->name);
+            fprintf_term_line(stdout, "[%s] dry-run 计划（%s）：\n", it->id, safe_name ? safe_name : "");
+            free(safe_name);
+        }
         struct txn *t = txn_new(round, it->id, opt->dry_run);
-        if (!t) { fprintf(stderr, "[%s] 本项快照创建失败，计失败\n", it->id); failed++; continue; }
-        if (opt->dry_run) txn_set_log(t, stdout);
+        if (!t) { fprintf_term_line(stderr, "[%s] 本项快照创建失败，计失败\n", it->id); failed++; continue; }
+        if (opt->dry_run) txn_set_log(t, logf);
         ccs_fix_skip_reason_clear();
         int fr = it->fix(t);
         if (fr == 2) {
             const char *reason = ccs_fix_skip_reason();
-            printf("[%s] 跳过（%s）\n", it->id, reason ? reason : "前置条件不适用");
+            if (!opt->quiet)
+                fprintf_term_line(stdout, "[%s] 跳过（%s）\n", it->id, reason ? reason : "前置条件不适用");
             skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails, it->id, reason);
             skipped++;
             txn_free(t);
             continue;
         }
-        if (fr != 0) { fprintf(stderr, "[%s] fix 排队失败\n", it->id); failed++; txn_free(t); continue; }
-        if (txn_action_count(t) == 0) { printf("[%s] 无需动作\n", it->id); done++; txn_free(t); continue; }
+        if (fr != 0) { fprintf_term_line(stderr, "[%s] fix 排队失败\n", it->id); failed++; txn_free(t); continue; }
+        if (txn_action_count(t) == 0) {
+            /* C-P2-5：0 动作不等于成功，复扫判定（dry-run 单列
+             * 无动作计数，汇总明示）。 */
+            if (opt->dry_run) {
+                noaction++;
+                if (!opt->quiet)
+                    fprintf_term_line(stdout, "[%s] 无动作（fix 未排队任何动作）\n", it->id);
+            } else {
+                struct findings rf0 = {0};
+                it->scan(&rf0);
+                int rst0 = findings_status(&rf0);
+                findings_free(&rf0);
+                if (rst0 == F_FAIL || rst0 == F_UNSUPPORTED) {
+                    fprintf_term_line(stderr, "[%s] fix 无动作且复扫仍未通过，计失败\n", it->id);
+                    failed++;
+                } else {
+                    if (!opt->quiet) fprintf_term_line(stdout, "[%s] 无需动作\n", it->id);
+                    done++;
+                }
+            }
+            txn_free(t);
+            continue;
+        }
         int crc = txn_commit(t);
         /* A10：回滚结果须在 txn_free 前取回（快照路径指针归 txn 所有）。 */
         int rb_bad = txn_last_rollback_bad(t);
         const char *rb_snap = txn_last_rollback_snap_dir(t);
         char *rb_snap_copy = rb_snap ? xstrdup(rb_snap) : NULL;
         txn_free(t);
-        if (opt->dry_run) { done++; free(rb_snap_copy); continue; }
+        if (opt->dry_run) { planned++; free(rb_snap_copy); continue; }
         if (crc != 0) {
             if (rb_bad > 0) {
                 /* 回滚未完全成功：不得宣称“已按文件级快照还原本项”。 */
-                fprintf(stderr, "[%s] 修复失败，回滚未完全成功（%d 个文件还原失败），快照已保留：%s，请用 undo 手工还原\n",
+                fprintf_term_line(stderr, "[%s] 修复失败，回滚未完全成功（%d 个文件还原失败），快照已保留：%s，请用 undo 手工还原\n",
                         it->id, rb_bad, rb_snap_copy ? rb_snap_copy : "(无)");
                 rollback_incomplete++;
             } else {
-                fprintf(stderr, "[%s] 修复失败，已按文件级快照还原本项\n", it->id);
+                fprintf_term_line(stderr, "[%s] 修复失败，已按文件级快照还原本项\n", it->id);
             }
             failed++;
             free(rb_snap_copy);
@@ -1502,10 +1761,10 @@ static int cmd_auto(const struct options *opt)
         int rst = findings_status(&rf);
         findings_free(&rf);
         if (rst == F_FAIL || rst == F_UNSUPPORTED) {
-            fprintf(stderr, "[%s] 复扫仍未通过，计失败\n", it->id);
+            fprintf_term_line(stderr, "[%s] 复扫仍未通过，计失败\n", it->id);
             failed++;
         } else {
-            if (!opt->quiet) printf("[%s] 修复完成并复扫通过\n", it->id);
+            if (!opt->quiet) fprintf_term_line(stdout, "[%s] 修复完成并复扫通过\n", it->id);
             done++;
         }
     }
@@ -1516,21 +1775,34 @@ static int cmd_auto(const struct options *opt)
 #endif
     txn_round_end(round);
     if (!opt->dry_run && logf != stderr) fclose(logf);
-    /* 终扫 + 差异汇总 */
+    if (quiet_sink) fclose(quiet_sink);
+    /* 终扫 + 差异汇总。B-P1-3：终扫仍 FAIL 计数，
+     * 参与退出码（旧行为终扫结果从不计数）。dry-run 终扫即初扫
+     * 状态，不据此判未完成（计划/跳过已另行计数）。 */
     struct report *after = report_new();
+    int final_bad = 0;
     for (int i = 0; i < n; i++) {
         struct findings f = {0};
         sel[i]->scan(&f);
         report_add(after, sel[i], &f);
+        int st = findings_status(&f);
+        if (st == F_FAIL) final_bad++; /* UNSUPPORTED 非 auto 候选，不计 */
         findings_free(&f);
     }
-    printf("auto：修复汇总：成功 %d，跳过 %d，失败 %d\n", done, skipped, failed);
+    if (opt->dry_run)
+        printf("auto：修复汇总（dry-run，未执行）：将修复 %d，无动作 %d，跳过 %d，失败 %d\n",
+               planned, noaction, skipped, failed);
+    else
+        printf("auto：修复汇总：成功 %d，跳过 %d，失败 %d，终扫仍未通过 %d\n",
+               done, skipped, failed, final_bad);
     skipped_fail_print_free(skip_fails, nskip_fails);
-    if (rollback_incomplete > 0)
-        printf("auto：注意：%d 项回滚未完全成功，快照已保留（见上文），须用 undo 手工还原\n", rollback_incomplete);
-    if (backup_dir) printf("备份目录：%s（可用 undo 还原）\n", backup_dir);
-    printf("auto：初扫/终扫差异：\n");
-    diff_reports(before, after, stdout);
+    if (!opt->quiet) {
+        if (rollback_incomplete > 0)
+            printf("auto：注意：%d 项回滚未完全成功，快照已保留（见上文），须用 undo 手工还原\n", rollback_incomplete);
+        if (backup_dir) fprintf_term_line(stdout, "备份目录：%s（可用 undo 还原）\n", backup_dir);
+        printf("auto：初扫/终扫差异：\n");
+        diff_reports(before, after, stdout);
+    }
     report_free(before);
     report_free(after);
     free(fails);
@@ -1538,7 +1810,10 @@ static int cmd_auto(const struct options *opt)
     free(logpath);
     free(backup_dir);
     facts_cached_release(); /* M6-B B4：生产 auto 结束释放 facts 缓存 */
-    return (failed || na_scope) ? 2 : 0; /* P1-1 */
+    /* B-P1-3：跳过 FAIL/失败/终扫仍 FAIL 均未完成，退出 2。 */
+    if (failed || na_scope || contra_bad || nskip_fails > 0) return 2;
+    if (!opt->dry_run && final_bad > 0) return 2;
+    return 0;
 }
 
 /* ---- pack（§8，真实实现）：把配置嵌入当前 APE 副本的 /zip。
@@ -1648,16 +1923,17 @@ static const char *pack_def_inherits(struct pack_profile_def *defs, int n, const
     return NULL;
 }
 
-/* 在候选目录里找 <name>.conf：baked conf 所在目录 →
- * CCS_AUDIT_PROFILES_DIR（与 profile_builtin_dir 同口径的显式意图）
- * → ./configs/profiles。 */
+/* 在候选目录里找 <name>.conf（deep11 A-P1-3：删除 ./configs CWD
+ * 回退——不可信目录 pack 时链模板曾可被 CWD 版本替换并烘焙抬升
+ * 信任）：baked conf 所在目录的 profiles/ 子目录 → baked conf
+ * 所在目录 → CCS_AUDIT_PROFILES_DIR（显式意图）。 */
 static char *pack_find_profile_file(const char *name, const char *conf_dir)
 {
     const char *env = getenv("CCS_AUDIT_PROFILES_DIR");
     char *cands[3];
-    cands[0] = str_fmt("%s/%s.conf", conf_dir, name);
-    cands[1] = env && *env ? str_fmt("%s/%s.conf", env, name) : NULL;
-    cands[2] = str_fmt("./configs/profiles/%s.conf", name);
+    cands[0] = str_fmt("%s/profiles/%s.conf", conf_dir, name);
+    cands[1] = str_fmt("%s/%s.conf", conf_dir, name);
+    cands[2] = env && *env ? str_fmt("%s/%s.conf", env, name) : NULL;
     char *found = NULL;
     for (int i = 0; i < 3; i++) {
         if (!cands[i]) continue;
@@ -1667,15 +1943,15 @@ static char *pack_find_profile_file(const char *name, const char *conf_dir)
     return found;
 }
 
-/* 找 fix_tier_defaults.conf：baked conf 所在目录的父级 → env 模板目录
- * 的父级 → ./configs/fix_tier_defaults.conf。 */
+/* 找 fix_tier_defaults.conf：baked conf 所在目录 → 其父级 → env
+ * 模板目录的父级（deep11 A-P1-3：无 CWD 回退）。 */
 static char *pack_find_defaults_file(const char *conf_dir)
 {
     const char *env = getenv("CCS_AUDIT_PROFILES_DIR");
     char *cands[3];
-    cands[0] = str_fmt("%s/../fix_tier_defaults.conf", conf_dir);
-    cands[1] = env && *env ? str_fmt("%s/../fix_tier_defaults.conf", env) : NULL;
-    cands[2] = xstrdup("./configs/fix_tier_defaults.conf");
+    cands[0] = str_fmt("%s/fix_tier_defaults.conf", conf_dir);
+    cands[1] = str_fmt("%s/../fix_tier_defaults.conf", conf_dir);
+    cands[2] = env && *env ? str_fmt("%s/../fix_tier_defaults.conf", env) : NULL;
     char *found = NULL;
     for (int i = 0; i < 3; i++) {
         if (!cands[i]) continue;
@@ -1683,6 +1959,30 @@ static char *pack_find_defaults_file(const char *conf_dir)
     }
     for (int i = 0; i < 3; i++) free(cands[i]);
     return found;
+}
+
+/* deep11 A-P2-9：文件内容指纹（FNV-1a 64 + 大小）。resolve 校验
+ * 通过时记录，embed 拷贝后回读 staged 副本比对，校验-拷贝之间
+ * 文件被替换（或符号链接指向变化）即拒绝。 */
+static int pack_file_fingerprint(const char *path, unsigned long long *hash_out,
+                                 long *size_out)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    unsigned long long h = 1469598103934665603ULL;
+    long size = 0;
+    unsigned char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        for (size_t i = 0; i < n; i++) { h ^= buf[i]; h *= 1099511628211ULL; }
+        size += (long)n;
+    }
+    int bad = ferror(f);
+    fclose(f);
+    if (bad) return -1;
+    *hash_out = h;
+    *size_out = size;
+    return 0;
 }
 
 /* 零匹配回落画像名（与 profile.c 选择器回落目标同名，见
@@ -1703,6 +2003,15 @@ struct pack_embed_set {
      * resolve 失败时仍保留，供调用方区分 INCOMPLETE 与 schema 失败。 */
     int defaults_missing; /* fix_tier_defaults.conf 未找到 */
     int fallback_missing; /* generic 未由 baked/链提供且磁盘上无 generic.conf */
+    /* deep11 A-P2-9 内容指纹（resolve 成功时填，embed 时回读比对）。 */
+    unsigned long long conf_fnv;
+    long conf_size;
+    unsigned long long defaults_fnv;
+    long defaults_size;
+    unsigned long long fallback_fnv;
+    long fallback_size;
+    unsigned long long *chain_fnv;
+    long *chain_size;
 };
 
 static void pack_free_embed_set(struct pack_embed_set *set);
@@ -1743,7 +2052,7 @@ static int pack_resolve_embed_set(const char *conf, struct pack_embed_set *set,
     /* ---- 第 1 段：发现链（纯解析） ---- */
     cfg_reset();
     if (cfg_load(conf) != 0) {
-        fprintf(stderr, "pack：配置文件解析失败：%s\n", conf);
+        fprintf_term_line(stderr, "pack：配置文件解析失败：%s\n", conf);
         goto out;
     }
     pack_collect_defs(&defs, &ndefs);
@@ -1769,12 +2078,19 @@ static int pack_resolve_embed_set(const char *conf, struct pack_embed_set *set,
         if (fb_file) {
             cfg_reset();
             if (cfg_load(fb_file) != 0) {
-                fprintf(stderr, "pack：回落画像解析失败：%s\n", fb_file);
+                fprintf_term_line(stderr, "pack：回落画像解析失败：%s\n", fb_file);
                 goto out;
             }
             struct pack_profile_def *fdefs = NULL;
             int nfdefs = 0;
             pack_collect_defs(&fdefs, &nfdefs);
+            /* deep11 A-P1-2：回落文件只许定义 generic 本身。 */
+            if (nfdefs != 1 || strcmp(fdefs[0].name, PACK_FALLBACK_PROFILE) != 0) {
+                fprintf(stderr, "pack：回落画像文件 %s 须恰定义 [profiles.%s]，拒绝 bake\n",
+                        fb_file, PACK_FALLBACK_PROFILE);
+                pack_free_defs(fdefs, nfdefs);
+                goto out;
+            }
             for (int j = 0; j < nfdefs; j++) {
                 int dup = 0;
                 for (int k = 0; k < ndefs; k++)
@@ -1805,7 +2121,7 @@ static int pack_resolve_embed_set(const char *conf, struct pack_embed_set *set,
             const char *parent = pack_def_inherits(defs, ndefs, cur);
             if (!parent) break;
             if (pack_strlist_has(seen, nseen, parent)) {
-                fprintf(stderr, "pack：继承成环：%s -> %s，拒绝 bake\n", cur, parent);
+                fprintf_term_line(stderr, "pack：继承成环：%s -> %s，拒绝 bake\n", cur, parent);
                 pack_strlist_free(seen, nseen);
                 goto out;
             }
@@ -1816,21 +2132,21 @@ static int pack_resolve_embed_set(const char *conf, struct pack_embed_set *set,
             if (known) { cur = parent; continue; }
             char *file = pack_find_profile_file(parent, conf_dir);
             if (!file) {
-                fprintf(stderr, "pack：父 profile %s 未找到对应的模板文件"
-                                "（%s/%s.conf 与 ./configs/profiles/%s.conf 均不存在），"
-                                "拒绝 bake\n", parent, conf_dir, parent, parent);
+                fprintf_term_line(stderr, "pack：父 profile %s 未找到对应的模板文件"
+                                "（%s/profiles/%s.conf 与 %s/%s.conf 均不存在），"
+                                "拒绝 bake\n", parent, conf_dir, parent, conf_dir, parent);
                 pack_strlist_free(seen, nseen);
                 goto out;
             }
             if (set->n_chain >= 32) {
-                fprintf(stderr, "pack：继承链父模板过多（>32），拒绝 bake\n");
+                fprintf_term(stderr, "pack：继承链父模板过多（>32），拒绝 bake\n");
                 free(file);
                 pack_strlist_free(seen, nseen);
                 goto out;
             }
             cfg_reset();
             if (cfg_load(file) != 0) {
-                fprintf(stderr, "pack：链上父模板解析失败：%s\n", file);
+                fprintf_term_line(stderr, "pack：链上父模板解析失败：%s\n", file);
                 free(file);
                 pack_strlist_free(seen, nseen);
                 goto out;
@@ -1839,6 +2155,16 @@ static int pack_resolve_embed_set(const char *conf, struct pack_embed_set *set,
             struct pack_profile_def *fdefs = NULL;
             int nfdefs = 0;
             pack_collect_defs(&fdefs, &nfdefs);
+            /* deep11 A-P1-2：链上文件只许定义其文件名对应的父画像；
+             * 另定义子画像段曾可在运行时 zip 回落时覆盖 baked 定义。 */
+            if (nfdefs != 1 || strcmp(fdefs[0].name, parent) != 0) {
+                fprintf(stderr, "pack：链上父模板 %s 须恰定义 [profiles.%s]"
+                                "（一文件一画像），拒绝 bake\n", file, parent);
+                pack_free_defs(fdefs, nfdefs);
+                free(file);
+                pack_strlist_free(seen, nseen);
+                goto out;
+            }
             for (int j = 0; j < nfdefs; j++) {
                 /* P1-1：链上文件若定义了 generic，回落画像已有提供者，
                  * 不再单独嵌入 generic.conf（避免同一画像两份定义）。 */
@@ -1878,9 +2204,9 @@ static int pack_resolve_embed_set(const char *conf, struct pack_embed_set *set,
         else {
             set->defaults_missing = 1;
             if (!allow_incomplete) {
-                fprintf(stderr, "pack：未找到 fix_tier_defaults.conf（关键嵌入件，缺省拒绝 bake）\n");
+                fprintf_term(stderr, "pack：未找到 fix_tier_defaults.conf（关键嵌入件，缺省拒绝 bake）\n");
             } else {
-                fprintf(stderr, "pack：警告：未找到 fix_tier_defaults.conf，未嵌入默认表；"
+                fprintf_term(stderr, "pack：警告：未找到 fix_tier_defaults.conf，未嵌入默认表；"
                                 "已用 --allow-incomplete-artifact 显式放行不完整 artifact，"
                                 "靶机上无档位表时 fix_tier_evaluate 按 fail-closed 缺省求值"
                                 "（未声明项 fix_enabled=0）\n");
@@ -1901,10 +2227,10 @@ static int pack_resolve_embed_set(const char *conf, struct pack_embed_set *set,
         } else {
             set->fallback_missing = 1;
             if (!allow_incomplete) {
-                fprintf(stderr, "pack：未找到零匹配回落画像 %s.conf（关键嵌入件，缺省拒绝 bake）\n",
+                fprintf_term_line(stderr, "pack：未找到零匹配回落画像 %s.conf（关键嵌入件，缺省拒绝 bake）\n",
                         PACK_FALLBACK_PROFILE);
             } else {
-                fprintf(stderr, "pack：警告：未找到零匹配回落画像 %s.conf，未嵌入；"
+                fprintf_term_line(stderr, "pack：警告：未找到零匹配回落画像 %s.conf，未嵌入；"
                                 "已用 --allow-incomplete-artifact 显式放行不完整 artifact，"
                                 "零匹配时将回落为“无 profile”\n", PACK_FALLBACK_PROFILE);
             }
@@ -1928,12 +2254,12 @@ static int pack_resolve_embed_set(const char *conf, struct pack_embed_set *set,
              *  artifact；只对“从未存在过”的画像（如 ghost）保持拒绝。 */
             if (allow_incomplete && set->fallback_missing &&
                 strcmp(allow[i], PACK_FALLBACK_PROFILE) == 0) {
-                fprintf(stderr, "pack：警告：allowed_profiles 声称包含画像 %s，"
+                fprintf_term_line(stderr, "pack：警告：allowed_profiles 声称包含画像 %s，"
                                 "但回落画像文件缺失；已用 --allow-incomplete-artifact "
                                 "显式放行不完整 artifact（零匹配时无该画像）\n", allow[i]);
                 continue;
             }
-            fprintf(stderr, "pack：allowed_profiles 声称包含画像 %s，但嵌入集里"
+            fprintf_term_line(stderr, "pack：allowed_profiles 声称包含画像 %s，但嵌入集里"
                             "没有它的定义（baked 配置/继承链/回落画像均未提供），拒绝 bake\n",
                     allow[i]);
             goto out;
@@ -1943,7 +2269,7 @@ static int pack_resolve_embed_set(const char *conf, struct pack_embed_set *set,
      * 放在 allowed 一致性校验之后：白名单声称 generic 但文件缺失时
      * P1-1 的 allowed 报错已优先；此处一次列出全部缺件。 */
     if ((set->defaults_missing || set->fallback_missing) && !allow_incomplete) {
-        fprintf(stderr, "pack：缺关键嵌入件（%s%s%s），拒绝 bake："
+        fprintf_term_line(stderr, "pack：缺关键嵌入件（%s%s%s），拒绝 bake："
                         "缺省 fail-closed，如确需不完整 artifact，请显式加 --allow-incomplete-artifact\n",
                 set->defaults_missing ? "fix_tier_defaults.conf" : "",
                 (set->defaults_missing && set->fallback_missing) ? "、" : "",
@@ -1956,14 +2282,14 @@ static int pack_resolve_embed_set(const char *conf, struct pack_embed_set *set,
      * 的非 profiles 段会覆盖 baked 同名键。任一链文件失败即整体拒绝。 */
     for (int i = 0; i < set->n_chain; i++)
         if (schema_validate_profiles_only(set->chain_files[i]) != 0) {
-            fprintf(stderr, "pack：链上父模板含非 profiles 段：%s，拒绝 bake\n",
+            fprintf_term_line(stderr, "pack：链上父模板含非 profiles 段：%s，拒绝 bake\n",
                     set->chain_files[i]);
             goto out;
         }
     /* P1-1：回落画像同样强制 profiles-only（与链上父模板同口径；
      * /zip 回落加载在 baked 层之后，非 profiles 段会覆盖 baked 键）。 */
     if (set->fallback_path && schema_validate_profiles_only(set->fallback_path) != 0) {
-        fprintf(stderr, "pack：回落画像含非 profiles 段：%s，拒绝 bake\n",
+        fprintf_term_line(stderr, "pack：回落画像含非 profiles 段：%s，拒绝 bake\n",
                 set->fallback_path);
         goto out;
     }
@@ -1973,20 +2299,20 @@ static int pack_resolve_embed_set(const char *conf, struct pack_embed_set *set,
         if (schema_validate_file(conf) != 0) bad = 1;
         for (int i = 0; i < set->n_chain && !bad; i++)
             if (schema_validate_file(set->chain_files[i]) != 0) {
-                fprintf(stderr, "pack：链上父模板 schema 校验失败：%s\n", set->chain_files[i]);
+                fprintf_term_line(stderr, "pack：链上父模板 schema 校验失败：%s\n", set->chain_files[i]);
                 bad = 1;
             }
         if (!bad && set->fallback_path && schema_validate_file(set->fallback_path) != 0) {
-            fprintf(stderr, "pack：回落画像 schema 校验失败：%s\n", set->fallback_path);
+            fprintf_term_line(stderr, "pack：回落画像 schema 校验失败：%s\n", set->fallback_path);
             bad = 1;
         }
         if (!bad && set->defaults_path && schema_validate_file(set->defaults_path) != 0) {
-            fprintf(stderr, "pack：fix_tier_defaults.conf schema 校验失败：%s\n", set->defaults_path);
+            fprintf_term_line(stderr, "pack：fix_tier_defaults.conf schema 校验失败：%s\n", set->defaults_path);
             bad = 1;
         }
         if (!bad) { rc = 0; goto out; }
         /* ---- 第 3 段：合并复核（仅当逐文件校验失败时） ---- */
-        fprintf(stderr, "pack：逐文件校验未通过，改用合并校验复核（跨文件继承可见性）\n");
+        fprintf_term(stderr, "pack：逐文件校验未通过，改用合并校验复核（跨文件继承可见性）\n");
         /* 疑似 8（deep9，动态确认）：合并复核此前忽略全部 cfg_load
          * 返回值——畸形 fix_tier_defaults.conf（有效前缀 + 坏行）的
          * 部分条目进 store 后合并校验照样通过，截断配置被烘焙。
@@ -1996,13 +2322,16 @@ static int pack_resolve_embed_set(const char *conf, struct pack_embed_set *set,
         /* P2-24：合并校验必须检查 cfg_load 返回值——任一文件解析
          * 失败即拒绝，不得用截断配置通过 schema 校验后 bake。 */
         int load_bad = 0;
+        /* deep11 A-P1-2：合并复核按运行时真实层序——默认表（最低）
+         * → baked conf → zip 回落链/回落画像（后写胜）。旧序 baked
+         * 最后，链上坏值被 baked 同名键掩盖过检、运行时却生效。 */
         if (set->defaults_path && cfg_load(set->defaults_path) != 0) load_bad = 1;
+        if (!load_bad && cfg_load(conf) != 0) load_bad = 1;
         for (int i = 0; i < set->n_chain && !load_bad; i++)
             if (cfg_load(set->chain_files[i]) != 0) load_bad = 1;
         if (!load_bad && set->fallback_path && cfg_load(set->fallback_path) != 0) load_bad = 1;
-        if (!load_bad && cfg_load(conf) != 0) load_bad = 1;
         if (load_bad) {
-            fprintf(stderr, "pack：合并校验时配置文件解析失败，拒绝 bake\n");
+            fprintf_term(stderr, "pack：合并校验时配置文件解析失败，拒绝 bake\n");
             goto out;
         }
         char *label = str_fmt("pack-merged:%s", conf);
@@ -2012,10 +2341,31 @@ static int pack_resolve_embed_set(const char *conf, struct pack_embed_set *set,
             printf("pack：合并校验通过（逐文件失败属跨文件继承可见性问题），继续 bake\n");
             rc = 0;
         } else {
-            fprintf(stderr, "pack：合并校验仍失败，拒绝 bake\n");
+            fprintf_term(stderr, "pack：合并校验仍失败，拒绝 bake\n");
         }
     }
 out:
+    if (rc == 0) {
+        /* deep11 A-P2-9：记录校验时内容指纹，embed 回读比对。 */
+        int fp_bad = pack_file_fingerprint(conf, &set->conf_fnv, &set->conf_size) != 0;
+        if (!fp_bad && set->defaults_path)
+            fp_bad = pack_file_fingerprint(set->defaults_path,
+                                           &set->defaults_fnv, &set->defaults_size) != 0;
+        if (!fp_bad && set->fallback_path)
+            fp_bad = pack_file_fingerprint(set->fallback_path,
+                                           &set->fallback_fnv, &set->fallback_size) != 0;
+        if (!fp_bad && set->n_chain > 0) {
+            set->chain_fnv = xmalloc((size_t)set->n_chain * sizeof(unsigned long long));
+            set->chain_size = xmalloc((size_t)set->n_chain * sizeof(long));
+            for (int i = 0; i < set->n_chain && !fp_bad; i++)
+                fp_bad = pack_file_fingerprint(set->chain_files[i],
+                                               &set->chain_fnv[i], &set->chain_size[i]) != 0;
+        }
+        if (fp_bad) {
+            fprintf(stderr, "pack：读取嵌入集文件失败（指纹），拒绝 bake\n");
+            rc = -1;
+        }
+    }
     pack_strlist_free(queue, nqueue);
     pack_strlist_free(allow, nallow);
     free(fb_file);
@@ -2041,6 +2391,8 @@ static void pack_free_embed_set(struct pack_embed_set *set)
     free(set->defaults_path);
     free(set->fallback_path);
     free(set->fallback_entry);
+    free(set->chain_fnv);
+    free(set->chain_size);
     memset(set, 0, sizeof(*set));
 }
 
@@ -2051,6 +2403,43 @@ static void pack_free_embed_set(struct pack_embed_set *set)
  * 返回条目数；zipinfo 不可用/失败时返回 -1（fail-closed，调用方按失败
  * 处理，绝不静默退回 substring 方案）。非 static，供自检直接断言；
  * 定义在 __COSMOPOLITAN__ guard 之外，原生构建也可链接调用。 */
+/* C-P2-6：zip 条目名归一化（./x、x/../y 别名路径）。按 / 切分
+ * 处理 . 与 ..；.. 逃逸根时保留 ../ 前缀（不与内嵌类混同）。
+ * 返回 malloc 串。非 static 供自检断言。 */
+char *ccs_zip_entry_normalize(const char *name)
+{
+    if (!name) return xstrdup("");
+    char *copy = xstrdup(name);
+    char **parts = NULL;
+    int np = 0, cap = 0, escape = 0;
+    char *save = NULL;
+    for (char *tk = strtok_r(copy, "/", &save); tk;
+         tk = strtok_r(NULL, "/", &save)) {
+        if (strcmp(tk, ".") == 0) continue;
+        if (strcmp(tk, "..") == 0) {
+            if (np > 0) { free(parts[--np]); }
+            else escape++;
+            continue;
+        }
+        if (np == cap) {
+            cap = cap ? cap * 2 : 8;
+            parts = xrealloc(parts, (size_t)cap * sizeof(char *));
+        }
+        parts[np++] = xstrdup(tk);
+    }
+    free(copy);
+    struct sbuf sb;
+    sb_init(&sb);
+    for (int i = 0; i < escape; i++) sb_add(&sb, "../");
+    for (int i = 0; i < np; i++) {
+        if (i) sb_add(&sb, "/");
+        sb_add(&sb, parts[i]);
+        free(parts[i]);
+    }
+    free(parts);
+    if (!sb.buf) return xstrdup("");
+    return sb.buf;
+}
 int count_zip_entries(const char *zip_path, const char *needle)
 {
     if (!zip_path || !needle || !*needle) return -1;
@@ -2058,16 +2447,92 @@ int count_zip_entries(const char *zip_path, const char *needle)
     EngResult r = eng_shell_argv(av);
     if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
     int cnt = 0;
+    char *needle_n = ccs_zip_entry_normalize(needle);
     const char *p = r.out;
     while (*p) {
         const char *eol = strchr(p, '\n');
         size_t len = eol ? (size_t)(eol - p) : strlen(p);
-        if (len == strlen(needle) && strncmp(p, needle, len) == 0) cnt++;
+        while (len && p[len - 1] == '\r') len--;
+        char *entry = xstrndup(p, len);
+        char *entry_n = ccs_zip_entry_normalize(entry);
+        if (strcmp(entry_n, needle_n) == 0) cnt++;
+        free(entry);
+        free(entry_n);
         if (!eol) break;
         p = eol + 1;
     }
+    free(needle_n);
     eng_result_free(&r);
     return cnt;
+}
+
+/* deep11 A-P2-9：清陈旧内嵌条目。以带 marker 的 baked artifact
+ * 为母本 pack 且不加 --bake-marker 时，旧 ccs-audit.cp 与旧
+ * profiles 模板曾残留，产物仍呈 bake_marker present / 旧画像
+ * 可回落。keep 为本次将嵌入的条目名集；内嵌类条目（ccs-audit.conf、
+ * ccs-audit.cp、fix_tier_defaults.conf、profiles/<单名>.conf）不在
+ * keep 内即 zip -d 删除。条目名含 zip 通配字符时拒绝（zip -d 按
+ * 模式匹配，通配名可能误删）。非 static 供自检断言。0=成功。 */
+int pack_purge_stale_entries(const char *zip_path, const char *const *keep, int nkeep)
+{
+    const char *av[] = { "zipinfo", "-1", zip_path, NULL };
+    EngResult r = eng_shell_argv(av);
+    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    char *copy = xstrdup(r.out);
+    eng_result_free(&r);
+    int rc = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(copy, "\n", &save); line && rc == 0;
+         line = strtok_r(NULL, "\n", &save)) {
+        size_t len = strlen(line);
+        if (len && line[len - 1] == '\r') line[--len] = '\0';
+        /* C-P2-6：别名路径（./profiles/x.conf、x/../profiles/x.conf）
+         * 按归一化名判定内嵌类；删除仍用原名。 */
+        char *norm = ccs_zip_entry_normalize(line);
+        size_t nlen = strlen(norm);
+        int embedded = strcmp(norm, "ccs-audit.conf") == 0 ||
+                       strcmp(norm, "ccs-audit.cp") == 0 ||
+                       strcmp(norm, "fix_tier_defaults.conf") == 0 ||
+                       (strncmp(norm, "profiles/", 9) == 0 &&
+                        strchr(norm + 9, '/') == NULL &&
+                        nlen > 14 && strcmp(norm + nlen - 5, ".conf") == 0);
+        if (!embedded) { free(norm); continue; }
+        int kept = 0;
+        for (int i = 0; i < nkeep; i++) {
+            char *kn = ccs_zip_entry_normalize(keep[i]);
+            if (strcmp(kn, norm) == 0 && strcmp(keep[i], line) == 0) kept = 1;
+            free(kn);
+        }
+        free(norm);
+        if (kept) continue;
+        if (strpbrk(line, "*?\\[") != NULL) {
+            fprintf(stderr, "pack：内嵌条目名含通配字符，拒绝清理：%s\n", line);
+            rc = -1;
+            break;
+        }
+        const char *dv[] = { "zip", "-d", zip_path, line, NULL };
+        EngResult dr = eng_shell_argv(dv);
+        int ok = dr.rc == 0;
+        eng_result_free(&dr);
+        if (!ok) {
+            fprintf(stderr, "pack：删除陈旧内嵌条目 %s 失败\n", line);
+            rc = -1;
+        }
+    }
+    free(copy);
+    return rc;
+}
+
+/* deep11 A-P2-9：两路径是否同一文件（dev+ino；任一不存在为否）。 */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
+static int pack_same_file(const char *a, const char *b)
+{
+    struct stat sa, sb;
+    if (!a || !b) return 0;
+    if (stat(a, &sa) != 0 || stat(b, &sb) != 0) return 0;
+    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
 }
 
 /* ---- H1 pack 输出安全（审查 §H1，2026-12-06 分片 D） ----
@@ -2082,7 +2547,7 @@ int count_zip_entries(const char *zip_path, const char *needle)
  * set 上任一 missing 标记置位时调用；不置位时不调用。 */
 static void pack_print_incomplete(const struct pack_embed_set *set)
 {
-    fprintf(stderr, "pack：校验未通过：INCOMPLETE（缺关键嵌入件：%s%s%s；"
+    fprintf_term_line(stderr, "pack：校验未通过：INCOMPLETE（缺关键嵌入件：%s%s%s；"
                     "默认 fail-closed，如确需不完整 artifact 请用 pack --allow-incomplete-artifact 产出，"
                     "validate-only 仍判为不完整）\n",
             set->defaults_missing ? "fix_tier_defaults.conf" : "",
@@ -2138,23 +2603,23 @@ int pack_check_out_parent_trusted(const char *outp)
     char *parent = pack_dirname(outp);
     int rc = -1;
     if (!parent) {
-        fprintf(stderr, "pack：拒绝写入输出 %s：无法确定父目录\n", outp ? outp : "(null)");
+        fprintf_term_line(stderr, "pack：拒绝写入输出 %s：无法确定父目录\n", outp ? outp : "(null)");
         return -1;
     }
 #ifndef _WIN32
     struct stat st;
     if (lstat(parent, &st) != 0) {
-        fprintf(stderr, "pack：拒绝写入输出 %s：父目录 %s 不存在或不可访问\n", outp, parent);
+        fprintf_term_line(stderr, "pack：拒绝写入输出 %s：父目录 %s 不存在或不可访问\n", outp, parent);
         goto done;
     }
     /* D4-P2-13：父路径中间分量逐段 openat 复验。 */
     if (!path_components_nofollow_ok(parent)) {
-        fprintf(stderr, "pack：拒绝写入输出 %s：父路径 %s 中间分量存在符号链接、"
+        fprintf_term_line(stderr, "pack：拒绝写入输出 %s：父路径 %s 中间分量存在符号链接、"
                         "不存在或不是目录\n", outp, parent);
         goto done;
     }
     if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
-        fprintf(stderr, "pack：拒绝写入输出 %s：父目录 %s 须为属主是当前用户、非符号链接的目录\n",
+        fprintf_term_line(stderr, "pack：拒绝写入输出 %s：父目录 %s 须为属主是当前用户、非符号链接的目录\n",
                 outp, parent);
         goto done;
     }
@@ -2166,7 +2631,7 @@ int pack_check_out_parent_trusted(const char *outp)
                   pack_gid_is_private(st.st_gid);
     }
     if (!mode_ok) {
-        fprintf(stderr, "pack：拒绝写入输出 %s：父目录 %s 模式 %03o 不可信：须为非组/他人可写"
+        fprintf_term_line(stderr, "pack：拒绝写入输出 %s：父目录 %s 模式 %03o 不可信：须为非组/他人可写"
                         "（或 0770 单用户目录）；可用 chmod 755 %s 修复，或改用可信父目录\n",
                 outp, parent, st.st_mode & 0777, parent);
         goto done;
@@ -2178,7 +2643,7 @@ int pack_check_out_parent_trusted(const char *outp)
     DWORD attr = GetFileAttributesA(parent);
     if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) ||
         (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        fprintf(stderr, "pack：拒绝写入输出 %s：父目录 %s 不是可信目录（不存在、非目录或是符号链接/junction）\n",
+        fprintf_term_line(stderr, "pack：拒绝写入输出 %s：父目录 %s 不是可信目录（不存在、非目录或是符号链接/junction）\n",
                 outp, parent);
         goto done;
     }
@@ -2197,24 +2662,24 @@ done:
 int pack_check_out_target_nofollow(const char *outp)
 {
     if (!outp || !*outp) {
-        fprintf(stderr, "pack：拒绝写入输出：输出路径为空\n");
+        fprintf_term(stderr, "pack：拒绝写入输出：输出路径为空\n");
         return -1;
     }
 #ifndef _WIN32
     struct stat st;
     if (lstat(outp, &st) != 0) {
         if (errno == ENOENT) return 0;
-        fprintf(stderr, "pack：无法检查输出路径：%s\n", outp);
+        fprintf_term_line(stderr, "pack：无法检查输出路径：%s\n", outp);
         return -1;
     }
     if (S_ISLNK(st.st_mode)) {
-        fprintf(stderr, "pack：拒绝写入输出路径（符号链接）：%s\n"
+        fprintf_term(stderr, "pack：拒绝写入输出路径（符号链接）：%s\n"
                         "（pack 不跟随符号链接；请删除该链接或改用其他输出路径，"
                         "不存在 --force 覆盖 symlink 的选项）\n", outp);
         return -1;
     }
     if (!S_ISREG(st.st_mode)) {
-        fprintf(stderr, "pack：拒绝写入输出路径（不是常规文件）：%s\n", outp);
+        fprintf_term_line(stderr, "pack：拒绝写入输出路径（不是常规文件）：%s\n", outp);
         return -1;
     }
     return 0;
@@ -2222,13 +2687,13 @@ int pack_check_out_target_nofollow(const char *outp)
     DWORD attr = GetFileAttributesA(outp);
     if (attr == INVALID_FILE_ATTRIBUTES) return 0; /* 不存在 */
     if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
-        fprintf(stderr, "pack：拒绝写入输出路径（符号链接/junction）：%s\n"
+        fprintf_term(stderr, "pack：拒绝写入输出路径（符号链接/junction）：%s\n"
                         "（pack 不跟随符号链接；请删除该链接或改用其他输出路径，"
                         "不存在 --force 覆盖 symlink 的选项）\n", outp);
         return -1;
     }
     if (attr & FILE_ATTRIBUTE_DIRECTORY) {
-        fprintf(stderr, "pack：拒绝写入输出路径（不是常规文件）：%s\n", outp);
+        fprintf_term_line(stderr, "pack：拒绝写入输出路径（不是常规文件）：%s\n", outp);
         return -1;
     }
     return 0;
@@ -2244,27 +2709,27 @@ int pack_check_out_target_nofollow(const char *outp)
 int pack_chmod_temp(const char *workp, unsigned mode)
 {
     if (!workp || !*workp) {
-        fprintf(stderr, "pack：无法设置临时文件模式：路径为空\n");
+        fprintf_term(stderr, "pack：无法设置临时文件模式：路径为空\n");
         return -1;
     }
 #ifndef _WIN32
     int fd = open(workp, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ELOOP)
-            fprintf(stderr, "pack：拒绝设置临时文件模式（符号链接）：%s\n", workp);
+            fprintf_term_line(stderr, "pack：拒绝设置临时文件模式（符号链接）：%s\n", workp);
         else
-            fprintf(stderr, "pack：无法打开临时文件设置模式：%s\n", workp);
+            fprintf_term_line(stderr, "pack：无法打开临时文件设置模式：%s\n", workp);
         return -1;
     }
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
         close(fd);
-        fprintf(stderr, "pack：拒绝设置临时文件模式（不是常规文件，或存在硬链接）：%s\n", workp);
+        fprintf_term_line(stderr, "pack：拒绝设置临时文件模式（不是常规文件，或存在硬链接）：%s\n", workp);
         return -1;
     }
     if (fchmod(fd, (mode_t)mode) != 0) {
         close(fd);
-        fprintf(stderr, "pack：设置临时文件模式失败：%s\n", workp);
+        fprintf_term_line(stderr, "pack：设置临时文件模式失败：%s\n", workp);
         return -1;
     }
     close(fd);
@@ -2275,7 +2740,7 @@ int pack_chmod_temp(const char *workp, unsigned mode)
     (void)mode;
     DWORD attr = GetFileAttributesA(workp);
     if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        fprintf(stderr, "pack：拒绝设置临时文件模式（符号链接或不存在）：%s\n", workp);
+        fprintf_term_line(stderr, "pack：拒绝设置临时文件模式（符号链接或不存在）：%s\n", workp);
         return -1;
     }
     return 0;
@@ -2293,18 +2758,18 @@ int pack_make_out_temp(const char *outp, char *tmp_out, size_t cap)
     int n;
     int fd;
     if (!parent) {
-        fprintf(stderr, "pack：无法确定输出父目录：%s\n", outp ? outp : "(null)");
+        fprintf_term_line(stderr, "pack：无法确定输出父目录：%s\n", outp ? outp : "(null)");
         return -1;
     }
     n = snprintf(tmp_out, cap, "%s/.ccs-audit-pack-XXXXXX", parent);
     free(parent);
     if (n < 0 || (size_t)n >= cap) {
-        fprintf(stderr, "pack：输出路径过长，无法创建临时文件：%s\n", outp);
+        fprintf_term_line(stderr, "pack：输出路径过长，无法创建临时文件：%s\n", outp);
         return -1;
     }
     fd = mkstemp(tmp_out);
     if (fd < 0) {
-        fprintf(stderr, "pack：无法在输出父目录创建临时文件：%s\n", tmp_out);
+        fprintf_term_line(stderr, "pack：无法在输出父目录创建临时文件：%s\n", tmp_out);
         return -1;
     }
     close(fd);
@@ -2380,7 +2845,7 @@ static int pack_embed_extra(const char *outp, const struct pack_embed_set *set)
     if (outp[0] == '/') out_abs = xstrdup(outp);
     else {
         char cwd[4096];
-        if (!getcwd(cwd, sizeof(cwd))) { fprintf(stderr, "pack：getcwd 失败\n"); free(prof_files); free(prof_entries); return -1; }
+        if (!getcwd(cwd, sizeof(cwd))) { fprintf_term(stderr, "pack：getcwd 失败\n"); free(prof_files); free(prof_entries); return -1; }
         out_abs = str_fmt("%s/%s", cwd, outp);
     }
     /* D5-P1-9：缺件时删陈旧条目——输出从自复制起步，pack-from-baked 时
@@ -2393,39 +2858,39 @@ static int pack_embed_extra(const char *outp, const struct pack_embed_set *set)
      * 提早返回之前执行（无链可嵌时缺件同样可能残留旧条目）。 */
     if (set->defaults_missing) {
         int c = count_zip_entries(out_abs, "fix_tier_defaults.conf");
-        if (c < 0) { fprintf(stderr, "pack：读 artifact 条目失败（zipinfo）\n"); free(prof_files); free(prof_entries); free(out_abs); return -1; }
+        if (c < 0) { fprintf_term(stderr, "pack：读 artifact 条目失败（zipinfo）\n"); free(prof_files); free(prof_entries); free(out_abs); return -1; }
         if (c > 0) {
             const char *dv[] = { "zip", "-d", out_abs, "fix_tier_defaults.conf", NULL };
             EngResult dr = eng_shell_argv(dv);
             int ok = dr.rc == 0;
             eng_result_free(&dr);
-            if (!ok) { fprintf(stderr, "pack：删除旧 fix_tier_defaults.conf 条目失败\n"); free(prof_files); free(prof_entries); free(out_abs); return -1; }
+            if (!ok) { fprintf_term(stderr, "pack：删除旧 fix_tier_defaults.conf 条目失败\n"); free(prof_files); free(prof_entries); free(out_abs); return -1; }
         }
     }
     if (set->fallback_missing) {
         int c = count_zip_entries(out_abs, "profiles/generic.conf");
-        if (c < 0) { fprintf(stderr, "pack：读 artifact 条目失败（zipinfo）\n"); free(prof_files); free(prof_entries); free(out_abs); return -1; }
+        if (c < 0) { fprintf_term(stderr, "pack：读 artifact 条目失败（zipinfo）\n"); free(prof_files); free(prof_entries); free(out_abs); return -1; }
         if (c > 0) {
             const char *dv[] = { "zip", "-d", out_abs, "profiles/generic.conf", NULL };
             EngResult dr = eng_shell_argv(dv);
             int ok = dr.rc == 0;
             eng_result_free(&dr);
-            if (!ok) { fprintf(stderr, "pack：删除旧 profiles/generic.conf 条目失败\n"); free(prof_files); free(prof_entries); free(out_abs); return -1; }
+            if (!ok) { fprintf_term(stderr, "pack：删除旧 profiles/generic.conf 条目失败\n"); free(prof_files); free(prof_entries); free(out_abs); return -1; }
         }
     }
     if (nent == 0) { free(prof_files); free(prof_entries); free(out_abs); return 0; }
     char stage[4096];
-    if (pack_mkdtemp("ccs-pack-stage", stage, sizeof(stage)) != 0) { fprintf(stderr, "pack：mkdtemp 失败\n"); free(prof_files); free(prof_entries); free(out_abs); return -1; }
+    if (pack_mkdtemp("ccs-pack-stage", stage, sizeof(stage)) != 0) { fprintf_term(stderr, "pack：mkdtemp 失败\n"); free(prof_files); free(prof_entries); free(out_abs); return -1; }
     int rc = -1;
     char *profdir = str_fmt("%s/profiles", stage);
-    if (mkdir(profdir, 0755) != 0) { fprintf(stderr, "pack：mkdir %s 失败\n", profdir); goto done; }
+    if (mkdir(profdir, 0755) != 0) { fprintf_term_line(stderr, "pack：mkdir %s 失败\n", profdir); goto done; }
     for (int i = 0; i < n_prof; i++) {
         char *dst = str_fmt("%s/%s", profdir, pack_basename(prof_files[i]));
         const char *av[] = { "cp", prof_files[i], dst, NULL };
         EngResult r = eng_shell_argv(av);
         int ok = r.rc == 0;
         eng_result_free(&r);
-        if (!ok) { fprintf(stderr, "pack：拷贝链上模板/回落画像失败：%s\n", prof_files[i]); free(dst); goto done; }
+        if (!ok) { fprintf_term_line(stderr, "pack：拷贝链上模板/回落画像失败：%s\n", prof_files[i]); free(dst); goto done; }
         free(dst);
     }
     if (set->defaults_path) {
@@ -2434,38 +2899,67 @@ static int pack_embed_extra(const char *outp, const struct pack_embed_set *set)
         EngResult r = eng_shell_argv(av);
         int ok = r.rc == 0;
         eng_result_free(&r);
-        if (!ok) { fprintf(stderr, "pack：拷贝默认表失败\n"); free(dst); goto done; }
+        if (!ok) { fprintf_term(stderr, "pack：拷贝默认表失败\n"); free(dst); goto done; }
         free(dst);
+    }
+    /* deep11 A-P2-9：staged 副本回读指纹与校验时一致才 zip。 */
+    for (int i = 0; i < n_prof; i++) {
+        char *dst = str_fmt("%s/%s", profdir, pack_basename(prof_files[i]));
+        unsigned long long h = 0;
+        long sz = 0;
+        unsigned long long want_h = i < set->n_chain ? set->chain_fnv[i]
+                                                     : set->fallback_fnv;
+        long want_sz = i < set->n_chain ? set->chain_size[i] : set->fallback_size;
+        int bad = pack_file_fingerprint(dst, &h, &sz) != 0 ||
+                  h != want_h || sz != want_sz;
+        free(dst);
+        if (bad) {
+            fprintf(stderr, "pack：%s 内容在校验后发生变化，拒绝 bake\n",
+                    prof_files[i]);
+            goto done;
+        }
+    }
+    if (set->defaults_path) {
+        char *dst = str_fmt("%s/fix_tier_defaults.conf", stage);
+        unsigned long long h = 0;
+        long sz = 0;
+        int bad = pack_file_fingerprint(dst, &h, &sz) != 0 ||
+                  h != set->defaults_fnv || sz != set->defaults_size;
+        free(dst);
+        if (bad) {
+            fprintf(stderr, "pack：fix_tier_defaults.conf 内容在校验后发生变化，拒绝 bake\n");
+            goto done;
+        }
     }
     /* 旧同名条目先删（幂等关键；逐条 zipinfo -1 精确计数，-1 即 fail-closed）。 */
     for (int i = 0; i < n_prof; i++) {
         int c = count_zip_entries(out_abs, prof_entries[i]);
-        if (c < 0) { fprintf(stderr, "pack：读 artifact 条目失败（zipinfo）\n"); goto done; }
+        if (c < 0) { fprintf_term(stderr, "pack：读 artifact 条目失败（zipinfo）\n"); goto done; }
         if (c > 0) {
             const char *dv[] = { "zip", "-d", out_abs, prof_entries[i], NULL };
             EngResult dr = eng_shell_argv(dv);
             int ok = dr.rc == 0;
             eng_result_free(&dr);
-            if (!ok) { fprintf(stderr, "pack：删除旧 %s 条目失败\n", prof_entries[i]); goto done; }
+            if (!ok) { fprintf_term_line(stderr, "pack：删除旧 %s 条目失败\n", prof_entries[i]); goto done; }
         }
     }
     if (set->defaults_path) {
         int c = count_zip_entries(out_abs, "fix_tier_defaults.conf");
-        if (c < 0) { fprintf(stderr, "pack：读 artifact 条目失败（zipinfo）\n"); goto done; }
+        if (c < 0) { fprintf_term(stderr, "pack：读 artifact 条目失败（zipinfo）\n"); goto done; }
         if (c > 0) {
             const char *dv[] = { "zip", "-d", out_abs, "fix_tier_defaults.conf", NULL };
             EngResult dr = eng_shell_argv(dv);
             int ok = dr.rc == 0;
             eng_result_free(&dr);
-            if (!ok) { fprintf(stderr, "pack：删除旧 fix_tier_defaults.conf 条目失败\n"); goto done; }
+            if (!ok) { fprintf_term(stderr, "pack：删除旧 fix_tier_defaults.conf 条目失败\n"); goto done; }
         }
     }
     /* 在 staging 目录内以相对路径 zip 加入（条目即 profiles/... 与
      * fix_tier_defaults.conf）。 */
     {
         char orig[4096];
-        if (!getcwd(orig, sizeof(orig))) { fprintf(stderr, "pack：getcwd 失败\n"); goto done; }
-        if (chdir(stage) != 0) { fprintf(stderr, "pack：chdir %s 失败\n", stage); goto done; }
+        if (!getcwd(orig, sizeof(orig))) { fprintf_term(stderr, "pack：getcwd 失败\n"); goto done; }
+        if (chdir(stage) != 0) { fprintf_term_line(stderr, "pack：chdir %s 失败\n", stage); goto done; }
         const char **av = xmalloc((size_t)(nent + 3) * sizeof(char *));
         av[0] = "zip";
         av[1] = out_abs;
@@ -2475,10 +2969,10 @@ static int pack_embed_extra(const char *outp, const struct pack_embed_set *set)
         av[k] = NULL;
         EngResult r = eng_shell_argv(av);
         int ok = r.rc == 0;
-        if (!ok && r.err) fprintf(stderr, "pack：zip 加入链上模板/回落画像/默认表失败：%s\n", r.err);
+        if (!ok && r.err) fprintf_term_line(stderr, "pack：zip 加入链上模板/回落画像/默认表失败：%s\n", r.err);
         eng_result_free(&r);
         free(av);
-        if (chdir(orig) != 0) { fprintf(stderr, "pack：chdir 回原目录失败\n"); goto done; }
+        if (chdir(orig) != 0) { fprintf_term(stderr, "pack：chdir 回原目录失败\n"); goto done; }
         if (!ok) goto done;
     }
     /* 校验：每个新条目恰好一条（zipinfo -1 精确计数）。 */
@@ -2487,7 +2981,7 @@ static int pack_embed_extra(const char *outp, const struct pack_embed_set *set)
         for (int i = 0; i < n_prof; i++) {
             int c = count_zip_entries(out_abs, prof_entries[i]);
             if (c != 1) {
-                fprintf(stderr, "pack：校验失败：%s 条目数 = %d（期望 1）\n",
+                fprintf_term_line(stderr, "pack：校验失败：%s 条目数 = %d（期望 1）\n",
                         prof_entries[i], c);
                 bad = 1;
             }
@@ -2495,7 +2989,7 @@ static int pack_embed_extra(const char *outp, const struct pack_embed_set *set)
         if (set->defaults_path) {
             int c = count_zip_entries(out_abs, "fix_tier_defaults.conf");
             if (c != 1) {
-                fprintf(stderr, "pack：校验失败：fix_tier_defaults.conf 条目数 = %d（期望 1）\n", c);
+                fprintf_term(stderr, "pack：校验失败：fix_tier_defaults.conf 条目数 = %d（期望 1）\n", c);
                 bad = 1;
             }
         }
@@ -2519,24 +3013,34 @@ static int cmd_pack(const struct options *opt)
      * M6-B2：校验整套嵌入集（baked conf + 继承链父模板 + 默认表），
      * 任一失败即整体失败。 */
     if (opt->pack_validate_only) {
+        /* B-P2-14：validate-only 下 -o/--bake-marker 无语义，
+         * 报错不静默忽略。 */
+        if (opt->seen & (OB(OB_PACK_OUT) | OB(OB_BAKE_MARKER))) {
+            fprintf_term(stderr, "pack：--validate-only 只做校验，-o/--bake-marker "
+                                 "在此模式下不生效，拒绝静默忽略\n");
+            return 2;
+        }
         if (opt->npos < 1) {
-            fprintf(stderr, "pack：用法 pack <配置路径> --validate-only\n");
+            fprintf_term(stderr, "pack：用法 pack <配置路径> --validate-only\n");
             return 2;
         }
         {
             const char *conf = opt->pos[0];
             if (!eng_exists(conf)) {
-                fprintf(stderr, "pack：配置文件不存在：%s\n", conf);
+                fprintf_term_line(stderr, "pack：配置文件不存在：%s\n", conf);
                 return 1;
             }
             struct pack_embed_set set;
             if (pack_resolve_embed_set(conf, &set, opt->pack_allow_incomplete_artifact) != 0) {
                 if (set.defaults_missing || set.fallback_missing) {
                     /* M1：缺关键嵌入件——resolve 已 fail-closed，validate-only
-                     * 再以 INCOMPLETE 标明（非 schema 失败）。 */
+                     * 再以 INCOMPLETE 标明（非 schema 失败）。
+                     * C-建议-1：缺件不得掩盖 schema 错误，双报。 */
                     pack_print_incomplete(&set);
+                    if (schema_validate_file(conf) != 0)
+                        fprintf_term(stderr, "pack：另：配置文件 schema 校验亦失败：%s\n", conf);
                 } else {
-                    fprintf(stderr, "pack：schema 校验失败，未嵌入配置（未产出 artifact）\n");
+                    fprintf_term(stderr, "pack：schema 校验失败，未嵌入配置（未产出 artifact）\n");
                 }
                 pack_free_embed_set(&set);
                 return 1;
@@ -2548,7 +3052,7 @@ static int cmd_pack(const struct options *opt)
                 pack_free_embed_set(&set);
                 return 1;
             }
-            printf("pack：校验通过：%s（继承链父模板 %d 个%s%s）\n", conf, set.n_chain,
+            fprintf_term_line(stdout, "pack：校验通过：%s（继承链父模板 %d 个%s%s）\n", conf, set.n_chain,
                    set.fallback_path ? "，含回落画像 generic" :
                    set.fallback_provided ? "，回落画像 generic 已提供（baked 配置/继承链）" : "，无回落画像 generic",
                    set.defaults_path ? "，含 fix_tier_defaults.conf" : "，无 fix_tier_defaults.conf");
@@ -2557,17 +3061,21 @@ static int cmd_pack(const struct options *opt)
         }
     }
 #ifndef __COSMOPOLITAN__
-    (void)opt;
-    fprintf(stderr, "pack：需要 cosmocc 构建的 APE 产物（make cosmo）；当前为原生构建，无法内嵌 /zip 配置。\n");
+    /* B-P2-14：无参先报用法错误 rc=2，再报 APE 形态错误。 */
+    if (opt->npos < 1) {
+        fprintf_term(stderr, "pack：用法 pack <配置路径> [-o 输出]\n");
+        return 2;
+    }
+    fprintf_term(stderr, "pack：需要 cosmocc 构建的 APE 产物（make cosmo）；当前为原生构建，无法内嵌 /zip 配置。\n");
     return 1;
 #else
     if (opt->npos < 1) {
-        fprintf(stderr, "pack：用法 pack <配置路径> [-o 输出]\n");
+        fprintf_term(stderr, "pack：用法 pack <配置路径> [-o 输出]\n");
         return 2;
     }
     const char *conf = opt->pos[0];
     if (!eng_exists(conf)) {
-        fprintf(stderr, "pack：配置文件不存在：%s\n", conf);
+        fprintf_term_line(stderr, "pack：配置文件不存在：%s\n", conf);
         return 1;
     }
     /* M6-A schema validation 前置：失败时不触碰输出、不产出 artifact。
@@ -2578,7 +3086,7 @@ static int cmd_pack(const struct options *opt)
             /* M1：缺关键嵌入件——resolve 已 fail-closed，此处只标明原因。 */
             pack_print_incomplete(&embed);
         } else {
-            fprintf(stderr, "pack：schema 校验失败，未嵌入配置（未产出 artifact）\n");
+            fprintf_term(stderr, "pack：schema 校验失败，未嵌入配置（未产出 artifact）\n");
         }
         pack_free_embed_set(&embed);
         return 1;
@@ -2601,7 +3109,7 @@ static int cmd_pack(const struct options *opt)
 #endif
         char dir[1024];
         if (eng_self_dir(dir, sizeof(dir)) != 0) {
-            fprintf(stderr, "pack：无法确定自身路径\n");
+            fprintf_term(stderr, "pack：无法确定自身路径\n");
             pack_free_embed_set(&embed);
             return 1;
         }
@@ -2611,6 +3119,20 @@ static int cmd_pack(const struct options *opt)
     /* H1（审查 §H1）：先验父目录与目标，再以父目录内 mkstemp 临时文件
      * 承接全部写操作，写完校验后 rename 到目标。失败只删临时文件，
      * 既有目标（常规文件）原样保留；符号链接目标直接拒绝。 */
+    /* deep11 A-P2-9：输出不得与输入/自身同文件（别名守卫）。 */
+    if (pack_same_file(outp, conf) || pack_same_file(outp, selfpath) ||
+        pack_same_file(outp, embed.defaults_path) ||
+        pack_same_file(outp, embed.fallback_path)) {
+        fprintf(stderr, "pack：输出路径与配置/自身/嵌入件是同一文件，拒绝\n");
+        pack_free_embed_set(&embed);
+        return 1;
+    }
+    for (int i = 0; i < embed.n_chain; i++)
+        if (pack_same_file(outp, embed.chain_files[i])) {
+            fprintf(stderr, "pack：输出路径与链上模板是同一文件，拒绝\n");
+            pack_free_embed_set(&embed);
+            return 1;
+        }
     if (pack_check_out_parent_trusted(outp) != 0) { pack_free_embed_set(&embed); return 1; }
     if (pack_check_out_target_nofollow(outp) != 0) { pack_free_embed_set(&embed); return 1; }
     char workp[4096];
@@ -2621,45 +3143,74 @@ static int cmd_pack(const struct options *opt)
         const char *av[] = {"cp", selfpath, workp, NULL};
         EngResult r = eng_shell_argv(av);
         int ok = r.rc == 0;
-        if (!ok && r.err) fprintf(stderr, "pack：拷贝自身失败：%s\n", r.err);
+        if (!ok && r.err) fprintf_term_line(stderr, "pack：拷贝自身失败：%s\n", r.err);
         eng_result_free(&r);
         if (!ok) { unlink(workp); return 1; }
     }
     /* D4-P2-21：按路径 chmod(workp) 改 fchmod 到已打开的 fd（见
      * pack_chmod_temp），防临时文件被换链后跟随。 */
     if (pack_chmod_temp(workp, 0755) != 0) { unlink(workp); return 1; }
+    /* deep11 A-P2-9：先清全部陈旧内嵌条目（不在本次嵌入集内的
+     * 旧 marker/旧 profiles/旧默认表），再走既有同名替换流程。 */
+    {
+        const char **keep = xmalloc((size_t)(embed.n_chain + 4) * sizeof(char *)); /* conf+chain+fallback+defaults+marker */
+        int nk = 0;
+        keep[nk++] = "ccs-audit.conf";
+        for (int i = 0; i < embed.n_chain; i++) keep[nk++] = embed.chain_entries[i];
+        if (embed.fallback_entry) keep[nk++] = embed.fallback_entry;
+        if (embed.defaults_path) keep[nk++] = "fix_tier_defaults.conf";
+        if (opt->pack_bake_marker) keep[nk++] = "ccs-audit.cp";
+        int prc = pack_purge_stale_entries(workp, keep, nk);
+        free(keep);
+        if (prc != 0) {
+            fprintf(stderr, "pack：清理陈旧内嵌条目失败\n");
+            pack_free_embed_set(&embed);
+            unlink(workp);
+            return 1;
+        }
+    }
     /* 已有条目先删（幂等关键；zipinfo -1 精确计数，-1 即 fail-closed）。
      * 临时文件从自复制起步：全新构建的自复制本无旧条目（计数 0 即跳过），
      * 但 pack-from-packed 时自复制已带旧条目，仍须先删再加。 */
     {
         int c = count_zip_entries(workp, "ccs-audit.conf");
-        if (c < 0) { fprintf(stderr, "pack：读 artifact 条目失败（zipinfo）\n"); unlink(workp); return 1; }
+        if (c < 0) { fprintf_term(stderr, "pack：读 artifact 条目失败（zipinfo）\n"); unlink(workp); return 1; }
         if (c > 0) {
             const char *dv[] = {"zip", "-d", workp, "ccs-audit.conf", NULL};
             EngResult dr = eng_shell_argv(dv);
             int ok = dr.rc == 0;
             eng_result_free(&dr);
-            if (!ok) { fprintf(stderr, "pack：删除旧 ccs-audit.conf 条目失败\n"); unlink(workp); return 1; }
+            if (!ok) { fprintf_term(stderr, "pack：删除旧 ccs-audit.conf 条目失败\n"); unlink(workp); return 1; }
         }
     }
     /* conf 拷成临时名 ccs-audit.conf 后 zip -j 加入 */
     char tmpl[4096];
     /* P2-33：此处失败须删已建的临时输出 workp（旧代码漏删，残留
      * 一份完整自复制二进制在输出父目录）。 */
-    if (pack_mkdtemp("ccs-pack", tmpl, sizeof(tmpl)) != 0) { fprintf(stderr, "pack：mkdtemp 失败\n"); unlink(workp); return 1; }
+    if (pack_mkdtemp("ccs-pack", tmpl, sizeof(tmpl)) != 0) { fprintf_term(stderr, "pack：mkdtemp 失败\n"); unlink(workp); return 1; }
     char *tmpconf = str_fmt("%s/ccs-audit.conf", tmpl);
     {
         const char *av[] = {"cp", conf, tmpconf, NULL};
         EngResult r = eng_shell_argv(av);
         int ok = r.rc == 0;
         eng_result_free(&r);
-        if (!ok) { fprintf(stderr, "pack：拷贝配置失败\n"); free(tmpconf); rm_rf(tmpl); unlink(workp); return 1; }
+        if (!ok) { fprintf_term(stderr, "pack：拷贝配置失败\n"); free(tmpconf); rm_rf(tmpl); unlink(workp); return 1; }
+    }
+    {
+        /* deep11 A-P2-9：tmpconf 回读指纹与校验时一致才 zip。 */
+        unsigned long long h = 0;
+        long sz = 0;
+        if (pack_file_fingerprint(tmpconf, &h, &sz) != 0 ||
+            h != embed.conf_fnv || sz != embed.conf_size) {
+            fprintf(stderr, "pack：配置内容在校验后发生变化，拒绝 bake\n");
+            free(tmpconf); rm_rf(tmpl); unlink(workp); return 1;
+        }
     }
     {
         const char *av[] = {"zip", "-j", workp, tmpconf, NULL};
         EngResult r = eng_shell_argv(av);
         int ok = r.rc == 0;
-        if (!ok && r.err) fprintf(stderr, "pack：zip 加入失败：%s\n", r.err);
+        if (!ok && r.err) fprintf_term_line(stderr, "pack：zip 加入失败：%s\n", r.err);
         eng_result_free(&r);
         if (!ok) { free(tmpconf); rm_rf(tmpl); unlink(workp); return 1; }
     }
@@ -2669,7 +3220,7 @@ static int cmd_pack(const struct options *opt)
     {
         int cnt = count_zip_entries(workp, "ccs-audit.conf");
         if (cnt != 1) {
-            fprintf(stderr, "pack：校验失败：ccs-audit.conf 条目数 = %d（期望 1）\n", cnt);
+            fprintf_term(stderr, "pack：校验失败：ccs-audit.conf 条目数 = %d（期望 1）\n", cnt);
             unlink(workp);
             return 1;
         }
@@ -2680,19 +3231,19 @@ static int cmd_pack(const struct options *opt)
      * artifact 还不在目标路径，提前报成功是假话。 */
     /* M6-B2：追加嵌入继承链父模板 + 回落画像（P1-1）+ 默认表；任一步失败删临时文件。 */
     if (pack_embed_extra(workp, &embed) != 0) {
-        fprintf(stderr, "pack：嵌入继承链/回落画像/默认表失败，未产出可用 artifact\n");
+        fprintf_term(stderr, "pack：嵌入继承链/回落画像/默认表失败，未产出可用 artifact\n");
         pack_free_embed_set(&embed);
         unlink(workp);
         return 1;
     }
     for (int i = 0; i < embed.n_chain; i++)
-        printf("pack：已嵌入链上父模板 %s（/zip/%s）\n",
+        fprintf_term_line(stdout, "pack：已嵌入链上父模板 %s（/zip/%s）\n",
                embed.chain_files[i], embed.chain_entries[i]);
     if (embed.fallback_path)
-        printf("pack：已嵌入零匹配回落画像 %s（/zip/%s）\n",
+        fprintf_term_line(stdout, "pack：已嵌入零匹配回落画像 %s（/zip/%s）\n",
                embed.fallback_path, embed.fallback_entry);
     if (embed.defaults_path)
-        printf("pack：已嵌入默认表 %s（/zip/fix_tier_defaults.conf）\n", embed.defaults_path);
+        fprintf_term_line(stdout, "pack：已嵌入默认表 %s（/zip/fix_tier_defaults.conf）\n", embed.defaults_path);
     /* M1：--allow-incomplete-artifact 放行时缺件标记已在 resolve 里警告过；
      * 最终成功行再注明一次（embed 释放前记下缺了哪件）。 */
     int incomplete = embed.defaults_missing || embed.fallback_missing;
@@ -2708,10 +3259,10 @@ static int cmd_pack(const struct options *opt)
         char mtmpl[4096];
         char *tmpmark = NULL;
         FILE *mf = NULL;
-        if (pack_mkdtemp("ccs-marker", mtmpl, sizeof(mtmpl)) != 0) { fprintf(stderr, "pack：mkdtemp 失败\n"); unlink(workp); return 1; }
+        if (pack_mkdtemp("ccs-marker", mtmpl, sizeof(mtmpl)) != 0) { fprintf_term(stderr, "pack：mkdtemp 失败\n"); unlink(workp); return 1; }
         tmpmark = str_fmt("%s/ccs-audit.cp", mtmpl);
         mf = fopen(tmpmark, "w");
-        if (!mf) { fprintf(stderr, "pack：无法写标记临时文件\n"); free(tmpmark); rm_rf(mtmpl); unlink(workp); return 1; }
+        if (!mf) { fprintf_term(stderr, "pack：无法写标记临时文件\n"); free(tmpmark); rm_rf(mtmpl); unlink(workp); return 1; }
         fprintf(mf,
                 "ccs-audit-cp-triage-marker v1\n"
                 "schema_version: %s\n"
@@ -2721,20 +3272,20 @@ static int cmd_pack(const struct options *opt)
         fclose(mf);
         {
             int c = count_zip_entries(workp, "ccs-audit.cp");
-            if (c < 0) { fprintf(stderr, "pack：读 artifact 条目失败（zipinfo）\n"); free(tmpmark); rm_rf(mtmpl); unlink(workp); return 1; }
+            if (c < 0) { fprintf_term(stderr, "pack：读 artifact 条目失败（zipinfo）\n"); free(tmpmark); rm_rf(mtmpl); unlink(workp); return 1; }
             if (c > 0) {
                 const char *dv[] = {"zip", "-d", workp, "ccs-audit.cp", NULL};
                 EngResult dr = eng_shell_argv(dv);
                 int ok = dr.rc == 0;
                 eng_result_free(&dr);
-                if (!ok) { fprintf(stderr, "pack：删除旧 ccs-audit.cp 条目失败\n"); free(tmpmark); rm_rf(mtmpl); unlink(workp); return 1; }
+                if (!ok) { fprintf_term(stderr, "pack：删除旧 ccs-audit.cp 条目失败\n"); free(tmpmark); rm_rf(mtmpl); unlink(workp); return 1; }
             }
         }
         {
             const char *av[] = {"zip", "-j", workp, tmpmark, NULL};
             EngResult r = eng_shell_argv(av);
             int ok = r.rc == 0;
-            if (!ok && r.err) fprintf(stderr, "pack：zip 加入标记失败：%s\n", r.err);
+            if (!ok && r.err) fprintf_term_line(stderr, "pack：zip 加入标记失败：%s\n", r.err);
             eng_result_free(&r);
             if (!ok) { free(tmpmark); rm_rf(mtmpl); unlink(workp); return 1; }
         }
@@ -2743,7 +3294,7 @@ static int cmd_pack(const struct options *opt)
         {
             int cnt = count_zip_entries(workp, "ccs-audit.cp");
             if (cnt != 1) {
-                fprintf(stderr, "pack：校验失败：ccs-audit.cp 条目数 = %d（期望 1）\n", cnt);
+                fprintf_term(stderr, "pack：校验失败：ccs-audit.cp 条目数 = %d（期望 1）\n", cnt);
                 unlink(workp);
                 return 1;
             }
@@ -2758,16 +3309,16 @@ static int cmd_pack(const struct options *opt)
      * 文件是原子替换，不跟随符号链接。 */
     if (pack_check_out_target_nofollow(outp) != 0) { unlink(workp); return 1; }
     if (rename(workp, outp) != 0) {
-        fprintf(stderr, "pack：rename 临时文件到输出失败：%s\n", outp);
+        fprintf_term_line(stderr, "pack：rename 临时文件到输出失败：%s\n", outp);
         unlink(workp);
         return 1;
     }
     /* D4-P2-21：删掉 rename 后 chmod(outp, 0755)——目标在 rename 后被换
      * 成链接的瞬间它会跟随；模式已在 rename 前经 pack_chmod_temp
      *（fchmod 到临时文件 fd）设好，rename 后模式随 inode 一起过去。 */
-    printf("pack：已把 %s 嵌入 %s（/zip/ccs-audit.conf，校验通过）\n", conf, outp);
+    fprintf_term_line(stdout, "pack：已把 %s 嵌入 %s（/zip/ccs-audit.conf，校验通过）\n", conf, outp);
     if (incomplete)
-        printf("pack：注意：本次 artifact 不完整（缺 %s%s%s），仅因 --allow-incomplete-artifact 显式放行而产出\n",
+        fprintf_term_line(stdout, "pack：注意：本次 artifact 不完整（缺 %s%s%s），仅因 --allow-incomplete-artifact 显式放行而产出\n",
                miss_dflt ? "fix_tier_defaults.conf" : "",
                (miss_dflt && miss_fb) ? "、" : "",
                miss_fb ? "profiles/generic.conf" : "");
@@ -2777,38 +3328,82 @@ static int cmd_pack(const struct options *opt)
 
 static void print_checks_table(const struct check_item *all, int n)
 {
-    printf("%-22s %-24s %-12s %-6s %s\n", "ID", "名称", "分组", "风险", "修复序");
-    for (int i = 0; i < n; i++)
-        printf("%-22s %-24s %-12s %-6s %d\n", all[i].id, all[i].name, all[i].group,
+    fprintf_term_line(stdout, "%-22s %-24s %-12s %-6s %s\n", "ID", "名称", "分组", "风险", "修复序");
+    for (int i = 0; i < n; i++) {
+        /* B-P2-5：custom 项 name/id/group 单行净化。 */
+        char *sid = sanitize_terminal_line(all[i].id);
+        char *sname = sanitize_terminal_line(all[i].name);
+        char *sgrp = sanitize_terminal_line(all[i].group);
+        printf("%-22s %-24s %-12s %-6s %d\n", sid ? sid : "",
+               sname ? sname : "", sgrp ? sgrp : "",
                risk_name(all[i].risk), registry_fix_order_index(all[i].id));
+        free(sid); free(sname); free(sgrp);
+    }
     printf("共 %d 项\n", n);
 }
 
 static int cmd_list_checks(const struct options *opt)
 {
-    if (opt->platform) {
-        if (strcmp(opt->platform, "all") == 0) {
-            const char *plats[3] = {"linux", "windows", "bsd"};
-            for (int i = 0; i < 3; i++) {
-                int n = 0;
-                const struct check_item *all = registry_platform_all(plats[i], &n);
-                printf("== 平台 %s（%d 项） ==\n", plats[i], n);
-                print_checks_table(all, n);
-            }
-            return 0;
+    /* B-P2-3（deep11）：显式 --config/--custom-checks 加载失败
+     * 一律 rc=1（旧行为打印错误后照常列项 rc=0，--platform all
+     * 更静默忽略两者且不加载 custom）。三条路径统一先加载：
+     * 显式 config 失败、ambient 配置解析失败（rc<0）、custom
+     * 加载失败都 fail-closed；无配置文件（rc=1 且未显式指定）
+     * 才用内置默认。 */
+    if (opt->platform && strcmp(opt->platform, "linux") != 0 &&
+        strcmp(opt->platform, "windows") != 0 &&
+        strcmp(opt->platform, "bsd") != 0 &&
+        strcmp(opt->platform, "all") != 0) {
+        fprintf_term(stderr, "list-checks：--platform 仅支持 linux|windows|bsd|all\n");
+        return 2;
+    }
+    if (!opt->platform && !registry_platform_supported())
+        return unsupported_platform_error("列出默认检查项",
+                "可用 list-checks --platform linux|windows|bsd|all 查看指名平台的检查表。");
+    if (opt->custom_checks) {
+        if (custom_load_file(opt->custom_checks) != 0) {
+            fprintf_term_line(stderr, "list-checks：自定义检查项加载失败：%s\n",
+                              opt->custom_checks);
+            return 1;
         }
-        if (strcmp(opt->platform, "linux") != 0 && strcmp(opt->platform, "windows") != 0 &&
-            strcmp(opt->platform, "bsd") != 0) {
-            fprintf(stderr, "list-checks：--platform 仅支持 linux|windows|bsd|all\n");
-            return 2;
+        /* 显式 custom 时仍须校验显式 config 可加载（不静默忽略） */
+        if (opt->config_path && cfg_load_default_search(opt->config_path) != 0) {
+            fprintf_term_line(stderr, "list-checks：配置文件加载失败：%s\n",
+                              opt->config_path);
+            return 1;
         }
-        /* 3.2：--platform 也要加载 custom（否则用户误以为 custom 未注册） */
-        if (opt->custom_checks) {
-            if (custom_load_file(opt->custom_checks) != 0) return 1;
-        } else if (cfg_load_default_search(opt->config_path) == 0) {
+    } else {
+        int crc = cfg_load_default_search(opt->config_path);
+        if (crc < 0 || (opt->config_path && crc != 0)) {
+            fprintf_term_line(stderr, "list-checks：配置文件加载失败：%s\n",
+                              opt->config_path ? opt->config_path : "(ambient)");
+            return 1;
+        }
+        if (crc == 0) {
             const char *cf = cfg_get("core", "custom_checks_file");
-            if (cf && *cf && custom_load_file(cf) != 0) return 1;
+            if (cf && *cf && custom_load_file(cf) != 0) {
+                fprintf_term_line(stderr, "list-checks：自定义检查项加载失败：%s\n", cf);
+                return 1;
+            }
         }
+    }
+    if (opt->platform && strcmp(opt->platform, "all") == 0) {
+        const char *plats[3] = {"linux", "windows", "bsd"};
+        for (int i = 0; i < 3; i++) {
+            int n = 0;
+            const struct check_item *all = registry_platform_all(plats[i], &n);
+            fprintf_term_line(stdout, "== 平台 %s（%d 项） ==\n", plats[i], n);
+            print_checks_table(all, n);
+        }
+        int cn = 0;
+        const struct check_item *cust = custom_checks_items(&cn);
+        if (cn > 0) {
+            printf("\n自定义检查项（custom，与平台无关）：\n");
+            print_checks_table(cust, cn);
+        }
+        return 0;
+    }
+    if (opt->platform) {
         int n = 0;
         const struct check_item *all = registry_platform_all(opt->platform, &n);
         print_checks_table(all, n);
@@ -2819,19 +3414,6 @@ static int cmd_list_checks(const struct options *opt)
             print_checks_table(cust, cn);
         }
         return 0;
-    }
-    /* 默认：当前平台 + 已加载的 custom（尽力加载配置，缺失不算错误）。
-     * P0-4：不支持的平台 fail-closed（与 cmd_scan 同款门禁；显式
-     * --platform linux|windows|bsd|all 列的是指名 vendor 表（文档性质），
-     * 不受本门禁影响，只默认路径按宿主平台选表才需要门禁）。 */
-    if (!registry_platform_supported())
-        return unsupported_platform_error("列出默认检查项",
-                "可用 list-checks --platform linux|windows|bsd|all 查看指名平台的检查表。");
-    if (opt->custom_checks) {
-        if (custom_load_file(opt->custom_checks) != 0) return 1;
-    } else if (cfg_load_default_search(opt->config_path) == 0) {
-        const char *cf = cfg_get("core", "custom_checks_file");
-        if (cf && *cf && custom_load_file(cf) != 0) return 1;
     }
     int n = 0;
     const struct check_item *all = registry_all(&n);
@@ -2851,18 +3433,18 @@ static int cmd_init_config(const char *path)
         if (errno == EEXIST) {
             struct stat st;
             if (lstat(target, &st) == 0 && S_ISLNK(st.st_mode))
-                fprintf(stderr, "init-config：拒绝写入 %s：符号链接，不跟随\n", target);
+                fprintf_term_line(stderr, "init-config：拒绝写入 %s：符号链接，不跟随\n", target);
             else
-                fprintf(stderr, "init-config：%s 已存在，不覆盖\n", target);
+                fprintf_term_line(stderr, "init-config：%s 已存在，不覆盖\n", target);
         } else {
-            fprintf(stderr, "init-config：无法写入 %s\n", target);
+            fprintf_term_line(stderr, "init-config：无法写入 %s\n", target);
         }
         return 1;
     }
     FILE *f = fdopen(fd, "w");
     if (!f) {
         close(fd);
-        fprintf(stderr, "init-config：无法写入 %s\n", target);
+        fprintf_term_line(stderr, "init-config：无法写入 %s\n", target);
         return 1;
     }
 #else
@@ -2870,20 +3452,32 @@ static int cmd_init_config(const char *path)
     DWORD attr = GetFileAttributesA(target);
     if (attr != INVALID_FILE_ATTRIBUTES) {
         if (attr & FILE_ATTRIBUTE_REPARSE_POINT)
-            fprintf(stderr, "init-config：拒绝写入 %s：符号链接，不跟随\n", target);
+            fprintf_term_line(stderr, "init-config：拒绝写入 %s：符号链接，不跟随\n", target);
         else
-            fprintf(stderr, "init-config：%s 已存在，不覆盖\n", target);
+            fprintf_term_line(stderr, "init-config：%s 已存在，不覆盖\n", target);
         return 1;
     }
     FILE *f = fopen(target, "wx");
     if (!f) {
-        fprintf(stderr, "init-config：无法写入 %s\n", target);
+        fprintf_term_line(stderr, "init-config：无法写入 %s\n", target);
         return 1;
     }
 #endif
     cfg_write_default(f);
-    fclose(f);
-    printf("默认配置已生成：%s\n", target);
+    /* B-P2-13：写/关失败不报“已生成”，删掉半成品。 */
+    int bad = ferror(f);
+    if (fflush(f) != 0) bad = 1;
+    if (fclose(f) != 0) bad = 1;
+    if (bad) {
+#ifndef _WIN32
+        unlink(target);
+#else
+        remove(target);
+#endif
+        fprintf_term_line(stderr, "init-config：写入失败：%s\n", target);
+        return 1;
+    }
+    fprintf_term_line(stdout, "默认配置已生成：%s\n", target);
     return 0;
 }
 
@@ -2900,12 +3494,12 @@ static int cmd_undo(const char *backup_dir, char **paths, int npaths, const stru
      * 此处先验以便早报错。 */
     struct stat st;
     if (lstat(backup_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        fprintf(stderr, "undo：备份目录不存在：%s\n", backup_dir);
+        fprintf_term_line(stderr, "undo：备份目录不存在：%s\n", backup_dir);
         return 1;
     }
 #ifndef _WIN32
     if (st.st_uid != geteuid() || (st.st_mode & 022)) {
-        fprintf(stderr, "undo：拒绝使用备份目录 %s：须为属主是当前用户、非符号链接、"
+        fprintf_term_line(stderr, "undo：拒绝使用备份目录 %s：须为属主是当前用户、非符号链接、"
                         "非组/他人可写的目录\n", backup_dir);
         return 1;
     }
@@ -2914,7 +3508,7 @@ static int cmd_undo(const char *backup_dir, char **paths, int npaths, const stru
         DWORD attr = GetFileAttributesA(backup_dir);
         if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) ||
             (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-            fprintf(stderr, "undo：拒绝使用备份目录 %s：不是目录或是符号链接/junction\n", backup_dir);
+            fprintf_term_line(stderr, "undo：拒绝使用备份目录 %s：不是目录或是符号链接/junction\n", backup_dir);
             return 1;
         }
     }
@@ -2960,15 +3554,21 @@ static void options_free(struct options *opt)
         opt->disable = opt->undismiss = NULL;
 }
 
-/* 同一选项给两次时先释旧向量再覆盖，避免首个向量泄漏。 */
-static void replace_strvec(char ***dst, int *n, const char *s)
+/* B-P1-6（deep11）：列表选项重复出现取并集（去重），不再只保留
+ * 最后一次静默缩小作用域。脚本分段拼 --only a --only b 即 a∪b。 */
+/* 返回本次解析出的 id 数（去重前）；0 表示空列表，每次出现都
+ * 须由解析层报错——先前已有 id 时也不能把空列表当重复吞掉。 */
+static int merge_strvec(char ***dst, int *n, const char *s)
 {
-    if (*dst) {
-        for (int i = 0; i < *n; i++) free((*dst)[i]);
-        free(*dst);
-        *dst = NULL;
+    int add_n = 0;
+    char **add = split_csv(s, &add_n);
+    for (int i = 0; i < add_n; i++) {
+        if (cli_list_has(*dst, *n, add[i])) { free(add[i]); continue; }
+        *dst = xrealloc(*dst, (size_t)(*n + 1) * sizeof(char *));
+        (*dst)[(*n)++] = add[i];
     }
-    *dst = split_csv(s, n);
+    free(add);
+    return add_n;
 }
 
 /* P1-2/P2-1/P2-2（deep9）：“解析了但不用”全量 sweep 处置表。
@@ -3059,14 +3659,70 @@ int ccs_cli_validate_options(const char *cmd, unsigned seen)
     if (!bad) return 0;
     for (int i = 0; i < OB_COUNT; i++)
         if (bad & OB(i))
-            fprintf(stderr, "ccs-audit：选项 %s 对子命令 %s 不生效，拒绝静默忽略"
+            fprintf_term_line(stderr, "ccs-audit：选项 %s 对子命令 %s 不生效，拒绝静默忽略"
                             "（见 --help 各选项适用范围）\n",
                     k_opt_names[i],
                     strcmp(cmd, "__triage__") == 0 ? "（零参数分诊）" : cmd);
     return 2;
 }
 
-int main(int argc, char **argv)
+/* B-P1-1/B-P1-6/B-P2-7/B-P2-8（deep11）：主解析器口径——
+ *  - 列表选项重复出现取并集（旧 replace_strvec 只剩最后一个，
+ *    作用域静默缩小）；标量重复警告、后值覆盖；
+ *  - 空值（--only ""/","/" "、--profile "" 等）一律用法错误 rc=2
+ *    （旧空 only 静默变全量作用域，fix 时即全量修复）；
+ *  - 值选项支持 --opt=value；-- 结束选项（其后皆位置参数，
+ *    以 '-' 开头的路径/模式由此表达）；不做选项缩写；
+ *  - 值不得吞已知选项（--config --json 报缺值，不把 --json 当路径）；
+ *  - -h/--help/--version 在任意位置识别，但不短路：后续未知选项/
+ *    多余参数仍报错（旧 scan --version --bogus rc=0 吞错误）；
+ *  - 未知子命令/未知选项/多余参数统一用法错误 rc=2（B-P2-9）。 */
+static const struct { const char *name; int bit; } k_main_value_opts[] = {
+    { "--config", OB_CONFIG }, { "--profile", OB_PROFILE },
+    { "--custom-checks", OB_CUSTOM_CHECKS }, { "--platform", OB_PLATFORM },
+    { "-o", OB_PACK_OUT }, { "--only", OB_ONLY }, { "--skip", OB_SKIP },
+    { "--override", OB_OVERRIDE }, { "--exclude", OB_EXCLUDE },
+    { "--disable", OB_DISABLE }, { "--undismiss", OB_UNDISMISS },
+    { NULL, 0 }
+};
+static const struct { const char *name; int bit; } k_main_flag_opts[] = {
+    { "--show-config", OB_SHOW_CONFIG }, { "--json", OB_JSON },
+    { "--quiet", OB_QUIET }, { "--no-color", OB_NO_COLOR },
+    { "--yes", OB_YES }, { "--experimental-windows-fix", OB_EXP_WIN },
+    { "--allow-cmd-empty-shell", OB_ALLOW_CMD_EMPTY },
+    { "--confirm-recursive-delete", OB_CONFIRM_RECURSIVE },
+    { "--all", OB_ALL }, { "--dry-run", OB_DRY_RUN },
+    { "--all-safe", OB_ALL_SAFE },
+    { "--validate-only", OB_VALIDATE_ONLY },
+    { "--bake-marker", OB_BAKE_MARKER },
+    { "--allow-incomplete-artifact", OB_ALLOW_INCOMPLETE },
+    { "--undo-allow-unregistered", OB_UNDO_ALLOW_UNREGISTERED },
+    { NULL, 0 }
+};
+static int main_is_known_opt(const char *a)
+{
+    if (!a) return 0;
+    for (int i = 0; k_main_value_opts[i].name; i++)
+        if (strcmp(a, k_main_value_opts[i].name) == 0) return 1;
+    for (int i = 0; k_main_flag_opts[i].name; i++)
+        if (strcmp(a, k_main_flag_opts[i].name) == 0) return 1;
+    return strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0 ||
+           strcmp(a, "--version") == 0 || strcmp(a, "--") == 0;
+}
+static int main_is_known_cmd(const char *cmd)
+{
+    static const char *const cmds[] = {
+        "scan", "show-config", "fix", "auto", "list-checks", "init-config",
+        "selftest", "selftest-runtime", "selftest-source", "undo",
+        "diff-scan", "pack", "ff", "recent", "listen", "who", "user",
+        "pkgs", "forensics", "guesser", "__triage__", NULL
+    };
+    for (int i = 0; cmds[i]; i++)
+        if (strcmp(cmd, cmds[i]) == 0) return 1;
+    return 0;
+}
+
+static int main_run(int argc, char **argv)
 {
     /* 注意：全程序不调用 setlocale —— C locale 锁定是 §3 正则方言规定的前提 */
     eng_set_argv0(argc > 0 ? argv[0] : NULL); /* OpenBSD eng_self_dir 回退依赖 */
@@ -3074,9 +3730,7 @@ int main(int argc, char **argv)
     /* D4-S7：TMPDIR 影响 forensics/guesser 的 tmpfile()——不可信的 TMPDIR
      *（不存在/非目录/非属主/组或他人可写）会让临时文件落进攻击者控制的
      * 目录；启动时即 unset，tmpfile() 回落到 /tmp。
-     * P2-32（deep9）：TMPDIR 恰为 /tmp（或 /tmp/）时静默 unset——
-     * 回落目标就是 /tmp，行为不变，旧警告“已忽略，改用 /tmp”
-     * 自相矛盾、只制造噪声。其他不可信 TMPDIR 照常警告。 */
+     * P2-32（deep9）：TMPDIR 恰为 /tmp（或 /tmp/）时静默 unset。 */
     {
         const char *td = getenv("TMPDIR");
         if (td && (strcmp(td, "/tmp") == 0 || strcmp(td, "/tmp/") == 0))
@@ -3085,7 +3739,8 @@ int main(int argc, char **argv)
             struct stat st;
             if (lstat(td, &st) != 0 || !S_ISDIR(st.st_mode) ||
                 st.st_uid != geteuid() || (st.st_mode & 022)) {
-                fprintf(stderr, "ccs-audit：警告：TMPDIR %s 不可信（须为属主是当前用户、"
+                /* B-P2-5：TMPDIR 值走单行净化，不裸打印。 */
+                fprintf_term_line(stderr, "ccs-audit：警告：TMPDIR %s 不可信（须为属主是当前用户、"
                                 "非符号链接、非组/他人可写的目录），已忽略，临时文件改用 /tmp\n", td);
                 unsetenv("TMPDIR");
             }
@@ -3102,11 +3757,9 @@ int main(int argc, char **argv)
     }
     const char *cmd = argv[1];
     if (registry_check_unique_ids() != 0) return 1; /* 检查项 id 重复 = 内部错误，fail-fast */
-    if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) { usage(stdout); return 0; }
-    if (strcmp(cmd, "--version") == 0) { printf("ccs-audit %s\n", CCS_VERSION); return 0; }
     /* 仅标志、无子命令（如 ./ccs-audit --json）：同样走零参数分诊，
      * 标志照常解析（--json 配零参数只做 JSON 扫描，不提示）。 */
-    int triage_mode = (cmd[0] == '-');
+    int triage_mode = (cmd[0] == '-' && cmd[1] != '\0');
     if (triage_mode) cmd = "__triage__";
 
     /* forensics：选项由 forensics_cmd 自行解析，不走通用选项循环 */
@@ -3123,80 +3776,185 @@ int main(int argc, char **argv)
     const char *undo_dir = NULL;
     char **undo_paths = NULL;
     int nundo = 0;
-    /* 分片 A：单一出口——以下所有 return 均改为 rc = …; goto out，
-     * out 处统一 options_free(&opt) + free(undo_paths)。 */
+    int help = 0, version = 0, end_opts = 0;
     int rc = 1;
 
-    /* 仅标志模式（triage_mode）下 argv[1] 本身就是标志，循环从 1 开始；
-     * 有子命令时 argv[1] 是子命令，从 2 开始。 */
     for (int i = triage_mode ? 1 : 2; i < argc; i++) {
         const char *a = argv[i];
-        if (strcmp(a, "--config") == 0 && i + 1 < argc) { opt.config_path = argv[++i]; opt.seen |= OB(OB_CONFIG); }
-        else if (strcmp(a, "--profile") == 0 && i + 1 < argc) { opt.profile = argv[++i]; opt.seen |= OB(OB_PROFILE); }
-        else if (strcmp(a, "--show-config") == 0) { opt.show_config = 1; opt.seen |= OB(OB_SHOW_CONFIG); }
-        else if (strcmp(a, "--json") == 0) { opt.json = 1; opt.seen |= OB(OB_JSON); }
-        else if (strcmp(a, "--quiet") == 0) { opt.quiet = 1; opt.seen |= OB(OB_QUIET); }
-        else if (strcmp(a, "--no-color") == 0) { opt.no_color = 1; opt.seen |= OB(OB_NO_COLOR); }
-        else if (strcmp(a, "--yes") == 0) { opt.yes = 1; opt.seen |= OB(OB_YES); }
-        else if (strcmp(a, "--experimental-windows-fix") == 0) { opt.exp_win_fix = 1; opt.seen |= OB(OB_EXP_WIN); }
-        else if (strcmp(a, "--allow-cmd-empty-shell") == 0) { opt.allow_cmd_empty_shell = 1; opt.seen |= OB(OB_ALLOW_CMD_EMPTY); }
-        else if (strcmp(a, "--confirm-recursive-delete") == 0) { opt.confirm_recursive_delete = 1; opt.seen |= OB(OB_CONFIRM_RECURSIVE); }
-        else if (strcmp(a, "--all") == 0) { opt.all_flag = 1; g_all_flag = 1; opt.seen |= OB(OB_ALL); }
-        else if (strcmp(a, "--dry-run") == 0) { opt.dry_run = 1; opt.seen |= OB(OB_DRY_RUN); }
-        else if (strcmp(a, "--all-safe") == 0) { opt.all_safe = 1; opt.seen |= OB(OB_ALL_SAFE); }
-        else if (strcmp(a, "--custom-checks") == 0 && i + 1 < argc) { opt.custom_checks = argv[++i]; opt.seen |= OB(OB_CUSTOM_CHECKS); }
-        else if (strcmp(a, "--platform") == 0 && i + 1 < argc) { opt.platform = argv[++i]; opt.seen |= OB(OB_PLATFORM); }
-        else if (strcmp(a, "-o") == 0 && i + 1 < argc) { opt.pack_out = argv[++i]; opt.seen |= OB(OB_PACK_OUT); }
-        else if (strcmp(a, "--validate-only") == 0) { opt.pack_validate_only = 1; opt.seen |= OB(OB_VALIDATE_ONLY); }
-        else if (strcmp(a, "--bake-marker") == 0) { opt.pack_bake_marker = 1; opt.seen |= OB(OB_BAKE_MARKER); }
-        else if (strcmp(a, "--allow-incomplete-artifact") == 0) { opt.pack_allow_incomplete_artifact = 1; opt.seen |= OB(OB_ALLOW_INCOMPLETE); }
-        else if (strcmp(a, "--undo-allow-unregistered") == 0) { opt.undo_allow_unregistered = 1; opt.seen |= OB(OB_UNDO_ALLOW_UNREGISTERED); }
-        else if (strcmp(a, "--only") == 0 && i + 1 < argc) { replace_strvec(&opt.only, &opt.nonly, argv[++i]); opt.seen |= OB(OB_ONLY); }
-        else if (strcmp(a, "--skip") == 0 && i + 1 < argc) { replace_strvec(&opt.skip, &opt.nskip, argv[++i]); opt.seen |= OB(OB_SKIP); }
-        else if (strcmp(a, "--override") == 0 && i + 1 < argc) { replace_strvec(&opt.overridden, &opt.noverridden, argv[++i]); opt.seen |= OB(OB_OVERRIDE); }
-        else if (strcmp(a, "--exclude") == 0 && i + 1 < argc) { replace_strvec(&opt.excluded, &opt.nexcluded, argv[++i]); opt.seen |= OB(OB_EXCLUDE); }
-        else if (strcmp(a, "--disable") == 0 && i + 1 < argc) { replace_strvec(&opt.disable, &opt.ndisable, argv[++i]); opt.seen |= OB(OB_DISABLE); }
-        else if (strcmp(a, "--undismiss") == 0 && i + 1 < argc) { replace_strvec(&opt.undismiss, &opt.nundismiss, argv[++i]); opt.seen |= OB(OB_UNDISMISS); }
-        else if (strcmp(a, "--version") == 0) { printf("ccs-audit %s\n", CCS_VERSION); rc = 0; goto out; }
-        else if (strcmp(a, "--help") == 0) { usage(stdout); rc = 0; goto out; }
-        else if (strcmp(cmd, "init-config") == 0 && !init_path && a[0] != '-') init_path = a;
-        else if (strcmp(cmd, "undo") == 0 && !undo_dir && a[0] != '-') undo_dir = a;
-        else if (strcmp(cmd, "undo") == 0 && undo_dir) {
-            undo_paths = xrealloc(undo_paths, (size_t)(nundo + 1) * sizeof(char *));
-            undo_paths[nundo++] = argv[i];
+        if (!end_opts && strcmp(a, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0)) {
+            help = 1;
+            continue;
         }
-        else if (is_positional_cmd(cmd) && a[0] != '-') {
+        if (!end_opts && strcmp(a, "--version") == 0) { version = 1; continue; }
+        if (!end_opts && a[0] == '-' && a[1] != '\0') {
+            /* 标志选项（--flag=value 报错） */
+            int flag_bit = -1;
+            const char *flag_name = NULL;
+            for (int k = 0; k_main_flag_opts[k].name; k++) {
+                size_t nl = strlen(k_main_flag_opts[k].name);
+                if (strcmp(a, k_main_flag_opts[k].name) == 0) {
+                    flag_bit = k_main_flag_opts[k].bit;
+                    flag_name = k_main_flag_opts[k].name;
+                    break;
+                }
+                if (strncmp(a, k_main_flag_opts[k].name, nl) == 0 && a[nl] == '=') {
+                    fprintf_term(stderr, "选项 %s 不接受参数值\n",
+                                 k_main_flag_opts[k].name);
+                    rc = 2;
+                    goto out;
+                }
+            }
+            if (flag_bit >= 0) {
+                opt.seen |= OB(flag_bit);
+                switch (flag_bit) {
+                case OB_SHOW_CONFIG: opt.show_config = 1; break;
+                case OB_JSON: opt.json = 1; break;
+                case OB_QUIET: opt.quiet = 1; break;
+                case OB_NO_COLOR: opt.no_color = 1; break;
+                case OB_YES: opt.yes = 1; break;
+                case OB_EXP_WIN: opt.exp_win_fix = 1; break;
+                case OB_ALLOW_CMD_EMPTY: opt.allow_cmd_empty_shell = 1; break;
+                case OB_CONFIRM_RECURSIVE: opt.confirm_recursive_delete = 1; break;
+                case OB_ALL: opt.all_flag = 1; g_all_flag = 1; break;
+                case OB_DRY_RUN: opt.dry_run = 1; break;
+                case OB_ALL_SAFE: opt.all_safe = 1; break;
+                case OB_VALIDATE_ONLY: opt.pack_validate_only = 1; break;
+                case OB_BAKE_MARKER: opt.pack_bake_marker = 1; break;
+                case OB_ALLOW_INCOMPLETE: opt.pack_allow_incomplete_artifact = 1; break;
+                case OB_UNDO_ALLOW_UNREGISTERED: opt.undo_allow_unregistered = 1; break;
+                default: break;
+                }
+                (void)flag_name;
+                continue;
+            }
+            /* 值选项：--opt value / --opt=value / -o value / -o=value / -ovalue */
+            int val_bit = -1;
+            const char *val_name = NULL, *value = NULL;
+            for (int k = 0; k_main_value_opts[k].name; k++) {
+                const char *nm = k_main_value_opts[k].name;
+                size_t nl = strlen(nm);
+                if (strcmp(a, nm) == 0) {
+                    val_bit = k_main_value_opts[k].bit;
+                    val_name = nm;
+                    break;
+                }
+                if (strncmp(a, nm, nl) == 0 && a[nl] == '=') {
+                    val_bit = k_main_value_opts[k].bit;
+                    val_name = nm;
+                    value = a + nl + 1;
+                    break;
+                }
+                if (strcmp(nm, "-o") == 0 && strncmp(a, "-o", 2) == 0 && a[2]) {
+                    val_bit = OB_PACK_OUT;
+                    val_name = "-o";
+                    value = a + 2;
+                    break;
+                }
+            }
+            if (val_bit < 0) {
+                fprintf_term_line(stderr, "未知选项：%s\n", a);
+                usage(stderr);
+                rc = 2;
+                goto out;
+            }
+            if (!value) {
+                if (i + 1 >= argc || main_is_known_opt(argv[i + 1])) {
+                    fprintf_term(stderr, "选项 %s 需要一个参数值\n", val_name);
+                    usage(stderr);
+                    rc = 2;
+                    goto out;
+                }
+                value = argv[++i];
+            }
+            if (!*value) {
+                fprintf_term(stderr, "选项 %s 的值不得为空（空作用域/空路径拒绝，"
+                                     "防脚本变量为空时静默放大作用域）\n", val_name);
+                rc = 2;
+                goto out;
+            }
+            int repeat = (opt.seen & OB(val_bit)) != 0;
+            opt.seen |= OB(val_bit);
+            switch (val_bit) {
+            case OB_CONFIG:
+                if (repeat) fprintf_term(stderr, "警告：--config 重复给出，后值覆盖前值\n");
+                opt.config_path = value; break;
+            case OB_PROFILE:
+                if (repeat) fprintf_term(stderr, "警告：--profile 重复给出，后值覆盖前值\n");
+                opt.profile = value; break;
+            case OB_CUSTOM_CHECKS:
+                if (repeat) fprintf_term(stderr, "警告：--custom-checks 重复给出，后值覆盖前值\n");
+                opt.custom_checks = value; break;
+            case OB_PLATFORM:
+                if (repeat) fprintf_term(stderr, "警告：--platform 重复给出，后值覆盖前值\n");
+                opt.platform = value; break;
+            case OB_PACK_OUT:
+                if (repeat) fprintf_term(stderr, "警告：-o 重复给出，后值覆盖前值\n");
+                opt.pack_out = value; break;
+            case OB_ONLY: case OB_SKIP: case OB_OVERRIDE: case OB_EXCLUDE:
+            case OB_DISABLE: case OB_UNDISMISS: {
+                char ***dst; int *ndst;
+                if (val_bit == OB_ONLY) { dst = &opt.only; ndst = &opt.nonly; }
+                else if (val_bit == OB_SKIP) { dst = &opt.skip; ndst = &opt.nskip; }
+                else if (val_bit == OB_OVERRIDE) { dst = &opt.overridden; ndst = &opt.noverridden; }
+                else if (val_bit == OB_EXCLUDE) { dst = &opt.excluded; ndst = &opt.nexcluded; }
+                else if (val_bit == OB_DISABLE) { dst = &opt.disable; ndst = &opt.ndisable; }
+                else { dst = &opt.undismiss; ndst = &opt.nundismiss; }
+                int before = *ndst;
+                int parsed = merge_strvec(dst, ndst, value);
+                if (parsed == 0) {
+                    fprintf_term(stderr, "选项 %s 的值解析出 0 个 id（空列表拒绝，"
+                                         "防静默变全量作用域）\n", val_name);
+                    rc = 2;
+                    goto out;
+                }
+                if (*ndst == before)
+                    fprintf_term(stderr, "警告：选项 %s 本次给出的 id 与先前完全重复，已去重\n",
+                                 val_name);
+                break;
+            }
+            default: break;
+            }
+            continue;
+        }
+        /* 位置参数 */
+        if (strcmp(cmd, "init-config") == 0) {
+            if (init_path) {
+                fprintf_term_line(stderr, "init-config：多余参数：%s\n", a);
+                rc = 2; goto out;
+            }
+            init_path = a;
+        } else if (strcmp(cmd, "undo") == 0) {
+            if (!undo_dir) undo_dir = a;
+            else {
+                undo_paths = xrealloc(undo_paths, (size_t)(nundo + 1) * sizeof(char *));
+                undo_paths[nundo++] = argv[i];
+            }
+        } else if (is_positional_cmd(cmd)) {
             opt.pos = xrealloc(opt.pos, (size_t)(opt.npos + 1) * sizeof(char *));
             opt.pos[opt.npos++] = argv[i];
-        }
-        else if (a[0] == '-' && i + 1 >= argc &&
-                 (strcmp(a, "--config") == 0 || strcmp(a, "--profile") == 0 ||
-                  strcmp(a, "--custom-checks") == 0 || strcmp(a, "--platform") == 0 ||
-                  strcmp(a, "-o") == 0 || strcmp(a, "--only") == 0 ||
-                  strcmp(a, "--skip") == 0 || strcmp(a, "--override") == 0 ||
-                  strcmp(a, "--exclude") == 0 || strcmp(a, "--disable") == 0 ||
-                  strcmp(a, "--undismiss") == 0)) {
-            fprintf(stderr, "选项 %s 需要一个参数值\n", a);
-            usage(stderr);
+        } else {
+            fprintf_term_line(stderr, "多余参数：%s（子命令 %s 不接受位置参数）\n",
+                              a, triage_mode ? "（零参数分诊）" : cmd);
             rc = 2;
             goto out;
         }
-        else {
-            fprintf(stderr, "未知选项：%s\n", a);
-            usage(stderr);
-            rc = 1;
-            goto out;
-        }
     }
+
+    if (!main_is_known_cmd(cmd)) {
+        fprintf_term_line(stderr, "未知子命令：%s\n", cmd);
+        usage(stderr);
+        rc = 2;
+        goto out;
+    }
+    if (help) { usage(stdout); rc = 0; goto out; }
+    if (version) { fprintf_term_line(stdout, "ccs-audit %s\n", CCS_VERSION); rc = 0; goto out; }
 
     if (ccs_cli_validate_options(cmd, opt.seen) != 0) { rc = 2; goto out; }
 
     ui_init(opt.quiet, opt.no_color);
 
-    /* P1-5：cmd_empty 二次确认——配置 bool 是第一道门，本旗标是第二道。
-     * 在分派前置位，之后 scan/fix/auto/triage 走 load_config 时 custom 层
-     * 已能读到本次运行的确认状态；自检直调 ccs_cli_load_config 时由用例
-     * 自行调 custom_set_cmd_empty_confirmed 置位。 */
+    /* P1-5：cmd_empty 二次确认——配置 bool 是第一道门，本旗标是第二道。 */
     custom_set_cmd_empty_confirmed(opt.allow_cmd_empty_shell);
 
     /* M2：递归操作二次确认——配置 allow_recursive_delete 是第一道门，
@@ -3214,46 +3972,58 @@ int main(int argc, char **argv)
     if (strcmp(cmd, "selftest-runtime") == 0) { ccs_enable_test_root_hooks(); rc = run_selftests_mode(CCS_ST_MODE_RUNTIME); goto out; }
     if (strcmp(cmd, "selftest-source") == 0) { ccs_enable_test_root_hooks(); rc = run_selftests_mode(CCS_ST_MODE_SOURCE); goto out; }
     if (strcmp(cmd, "undo") == 0) {
-        if (!undo_dir) { fprintf(stderr, "undo：需要备份目录参数\n"); rc = 1; goto out; }
+        if (!undo_dir) { fprintf_term(stderr, "undo：需要备份目录参数\n"); rc = 2; goto out; }
         rc = cmd_undo(undo_dir, undo_paths, nundo, &opt);
         goto out;
     }
     if (strcmp(cmd, "diff-scan") == 0) {
-        if (opt.npos != 2) { fprintf(stderr, "diff-scan：用法 diff-scan <旧.json> <新.json>\n"); rc = 2; goto out; }
+        if (opt.npos != 2) { fprintf_term(stderr, "diff-scan：用法 diff-scan <旧.json> <新.json>\n"); rc = 2; goto out; }
         rc = diff_scan_files(opt.pos[0], opt.pos[1], stdout);
         goto out;
     }
     if (strcmp(cmd, "pack") == 0) {
-        if (opt.npos > 1) { fprintf(stderr, "pack：用法 pack <配置路径> [-o 输出]（多余参数：%s）\n", opt.pos[1]); rc = 2; goto out; }
+        if (opt.npos > 1) { fprintf_term_line(stderr, "pack：用法 pack <配置路径> [-o 输出]（多余参数：%s）\n", opt.pos[1]); rc = 2; goto out; }
         rc = cmd_pack(&opt); goto out;
     }
     if (strcmp(cmd, "ff") == 0) {
-        if (opt.npos < 1 || opt.npos > 2) { fprintf(stderr, "ff：用法 ff <模式> [目录]\n"); rc = 2; goto out; }
+        if (opt.npos < 1 || opt.npos > 2) { fprintf_term(stderr, "ff：用法 ff <模式> [目录]（模式为子串匹配，非 glob）\n"); rc = 2; goto out; }
         rc = ops_ff(opt.pos[0], opt.npos > 1 ? opt.pos[1] : NULL);
         goto out;
     }
     if (strcmp(cmd, "recent") == 0) {
-        if (opt.npos > 2) { fprintf(stderr, "recent：用法 recent [小时] [目录]\n"); rc = 2; goto out; }
+        if (opt.npos > 2) { fprintf_term(stderr, "recent：用法 recent [小时] [目录]\n"); rc = 2; goto out; }
         rc = ops_recent(opt.npos > 0 ? opt.pos[0] : NULL, opt.npos > 1 ? opt.pos[1] : NULL);
         goto out;
     }
     if (strcmp(cmd, "listen") == 0) { rc = ops_listen(); goto out; }
     if (strcmp(cmd, "who") == 0) { rc = ops_who(); goto out; }
     if (strcmp(cmd, "user") == 0) {
-        if (opt.npos != 1) { fprintf(stderr, "user：用法 user <名>\n"); rc = 2; goto out; }
+        if (opt.npos != 1) { fprintf_term(stderr, "user：用法 user <名>\n"); rc = 2; goto out; }
         rc = ops_user(opt.pos[0]);
         goto out;
     }
     if (strcmp(cmd, "pkgs") == 0) {
-        if (opt.npos > 1) { fprintf(stderr, "pkgs：用法 pkgs [模式]\n"); rc = 2; goto out; }
+        if (opt.npos > 1) { fprintf_term(stderr, "pkgs：用法 pkgs [模式]\n"); rc = 2; goto out; }
         rc = ops_pkgs(opt.npos > 0 ? opt.pos[0] : NULL); goto out;
     }
-    fprintf(stderr, "未知子命令：%s\n", cmd);
+    fprintf_term_line(stderr, "未知子命令：%s\n", cmd);
     usage(stderr);
-    rc = 1;
+    rc = 2;
 out:
-    /* 分片 A：所有退出路径必经此处，释放 main() 参数解析的自有分配。 */
     options_free(&opt);
     free(undo_paths);
+    return rc;
+}
+
+int main(int argc, char **argv)
+{
+    int rc = main_run(argc, argv);
+    /* B-P2-13（deep11）：stdout 写失败（/dev/full、管道断开等）
+     * 不得假成功——出口 fflush/ferror 检查；已有非零码保留原码
+     * （更具体），rc=0 时改 1。 */
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+        fprintf_term(stderr, "ccs-audit：警告：stdout 写入失败，输出可能不完整\n");
+        if (rc == 0) rc = 1;
+    }
     return rc;
 }

@@ -228,7 +228,13 @@ static int profile_cwd_dir_is_own_tree(void)
 }
 #endif
 
-char *profile_builtin_dir_ex(int *src_out)
+/* B-P2-14（deep11）：exe 旁 configs/profiles（源码树布局）只在
+ * 显式 --profile 时加入查找集——旧集漏了它，子目录运行
+ * --profile cp-debian 报未找到。自动选择不加入：否则在任意目录
+ * 运行都会新自动选中 general-linux、改变 fix 档位与既有 (none)
+ * 回落语义，超出本项范围。显式选中是操作员意图，且与 exe 旁
+ * profiles/ 同目录同信任级。 */
+static char *profile_builtin_dir_impl(int *src_out, const char *explicit_profile)
 {
     if (src_out) *src_out = -1;
     const char *env = getenv("CCS_AUDIT_PROFILES_DIR");
@@ -252,6 +258,27 @@ char *profile_builtin_dir_ex(int *src_out)
             return p;
         }
         free(p);
+        if (explicit_profile && *explicit_profile) {
+            p = str_fmt("%s/configs/profiles", dir);
+            if (eng_is_directory(p)) {
+                /* 合并修正：显式画像若只在 CWD 模板目录有同名文件，
+                 * 仍走 CWD 目录（显式意图，旧语义）；出厂目录有同名
+                 * 文件或两处皆无时走出厂目录。 */
+                int cwd_has = 0;
+                if (!strchr(explicit_profile, '/')) {
+                    char *cf = str_fmt("%s/%s.conf", p, explicit_profile);
+                    char *wf = str_fmt("./configs/profiles/%s.conf",
+                                       explicit_profile);
+                    cwd_has = !eng_exists(cf) && eng_exists(wf);
+                    free(cf); free(wf);
+                }
+                if (!cwd_has) {
+                    if (src_out) *src_out = CFG_SRC_BUILTIN_TEMPLATE;
+                    return p;
+                }
+            }
+            free(p);
+        }
         p = str_fmt("%s/../configs/profiles", dir);
         if (eng_is_directory(p)) {
             if (src_out) *src_out = CFG_SRC_BUILTIN_TEMPLATE;
@@ -282,6 +309,11 @@ char *profile_builtin_dir_ex(int *src_out)
     }
     return NULL;
 #endif
+}
+
+char *profile_builtin_dir_ex(int *src_out)
+{
+    return profile_builtin_dir_impl(src_out, NULL);
 }
 
 /* 新发现 2 (a)（2026-12-05）：baked 在场时 CCS_AUDIT_PROFILES_DIR
@@ -370,15 +402,13 @@ static int parse_int_strict(const char *s, int *out)
     return 0;
 }
 
-/* 严格布尔：true/false/yes/no/on/off/1/0，否则 -1。 */
+/* 严格布尔：ccs_parse_bool 取值集，否则 -1。 */
 static int parse_bool_strict(const char *s, int *out)
 {
     if (!s) return -1;
-    if (strcmp(s, "true") == 0 || strcmp(s, "yes") == 0 ||
-        strcmp(s, "on") == 0 || strcmp(s, "1") == 0) { *out = 1; return 0; }
-    if (strcmp(s, "false") == 0 || strcmp(s, "no") == 0 ||
-        strcmp(s, "off") == 0 || strcmp(s, "0") == 0) { *out = 0; return 0; }
-    return -1;
+    /* V2：与 cfg_get_bool 同一共享取值集（大小写不敏感，含
+     * with/without/enable/disable），此前大小写敏感与 cfg 不一致。 */
+    return ccs_parse_bool(s, out) ? 0 : -1;
 }
 
 /* 键名是否含秘密标记（不区分大小写）：password/passwd/pwd/secret/token/
@@ -601,7 +631,7 @@ static int parse_detect_key(const char *key, int *any_out, int *idx_out,
     }
     char *end = NULL;
     long idx = strtol(p, &end, 10);
-    if (end == p || idx < 0 || idx > 4096) return -1;
+    if (end == p || idx < 0 || idx > 255) return -1; /* deep11 A-P2-1/2：与 schema 同上限 */
     if (*end != '.') return -1;
     const char *field = end + 1;
     if (*field == '\0' || strchr(field, '.')) return -1;
@@ -752,6 +782,14 @@ static int validate_raw_pred(const char *pname, int any, int idx,
 
 static int validate_raw(struct raw_profile *r)
 {
+    /* deep11 A-P2-6：同一 profile 同时 enabled+disabled 运行时拒绝
+     *（旧实现静默 disabled 胜，pack 侧却拒绝，口径不一致）。 */
+    for (int i = 0; i < r->n_enabled; i++)
+        if (list_has(r->disabled, r->n_disabled, r->enabled[i]) >= 0) {
+            fprintf(stderr, "profile: [%s] check id 同时在 enabled_checks 与 "
+                            "disabled_checks：%s\n", r->name, r->enabled[i]);
+            return -1;
+        }
     for (int i = 0; i < r->n_enabled; i++) {
         if (!check_id_known(r->enabled[i])) {
             fprintf(stderr, "profile: [%s] enabled_checks 含未知 check id：%s\n",
@@ -767,6 +805,10 @@ static int validate_raw(struct raw_profile *r)
         }
     }
     for (int i = 0; i < r->n_ev; i++) {
+        if (!schema_ev_known(r->ev_check[i], r->ev_key[i]))
+            fprintf(stderr, "profile: 警告：[%s] 未知 expected_values 键 "
+                            "checks.%s.expected_values.%s（无消费方，拼写错误将静默无效）\n",
+                    r->name, r->ev_check[i], r->ev_key[i]);
         if (!check_id_known(r->ev_check[i])) {
             fprintf(stderr, "profile: [%s] expected_values 含未知 check id：%s\n",
                     r->name, r->ev_check[i]);
@@ -804,11 +846,16 @@ static int validate_raw(struct raw_profile *r)
 
 /* 递归展开继承：父链先建成，再把自身覆写合并进来。
  * state 1=解析中（环检测）、2=已建成。0=成功，-1=失败（已打印原因）。 */
-static int resolve_raw(struct raw_profile *raws, int nraw, struct raw_profile *r)
+static int resolve_raw_depth(struct raw_profile *raws, int nraw, struct raw_profile *r, int depth)
 {
     if (r->state == 2) return 0;
     if (r->state == 1) {
         fprintf(stderr, "profile: 继承环涉及 %s\n", r->name);
+        return -1;
+    }
+    if (depth > 64) {
+        /* deep11 A-P2-1：继承链深度上限（与 zip 回落 64 同口径）。 */
+        fprintf(stderr, "profile: 继承链过深（>64）：%s\n", r->name);
         return -1;
     }
     r->state = 1;
@@ -820,7 +867,7 @@ static int resolve_raw(struct raw_profile *raws, int nraw, struct raw_profile *r
             fprintf(stderr, "profile: %s 的父 profile 未知：%s\n", r->name, r->inherits);
             return -1;
         }
-        if (resolve_raw(raws, nraw, parent) != 0) return -1;
+        if (resolve_raw_depth(raws, nraw, parent, depth + 1) != 0) return -1;
         profile_clone(out, &parent->built);
         free(out->name);
         out->name = xstrdup(r->name);
@@ -881,8 +928,8 @@ int profile_build_candidates(void)
         int source = cfg_entry_source(ei);
         if (strncmp(section, "profiles.", 9) != 0) continue;
         const char *name = section + 9;
-        if (!*name || strchr(name, '.')) {
-            fprintf(stderr, "profile: 非法 profile 段名：[%s]\n", section);
+        if (!schema_profile_name_valid(name)) {
+            fprintf_term_line(stderr, "profile: 非法 profile 名（须为 [A-Za-z0-9_-]+ 且不得为 none）：[%s]\n", section);
             goto fail;
         }
         struct raw_profile *raw = raw_find(raws, nraw, name);
@@ -997,8 +1044,8 @@ int profile_build_candidates(void)
                 rp->seen |= 8u;
             } else if (strcmp(field, "expect_exit") == 0) {
                 int v = 0;
-                if (parse_int_strict(value, &v) != 0) {
-                    fprintf(stderr, "profile: [%s] %s 非法整数：%s\n", name, key, value);
+                if (parse_int_strict(value, &v) != 0 || v < 0 || v > 255) {
+                    fprintf(stderr, "profile: [%s] %s expect_exit 须为 0..255 整数：%s\n", name, key, value);
                     goto fail;
                 }
                 p->expect_exit = v;
@@ -1023,7 +1070,7 @@ int profile_build_candidates(void)
     for (int i = 0; i < nraw; i++)
         if (validate_raw(&raws[i]) != 0) goto fail;
     for (int i = 0; i < nraw; i++)
-        if (resolve_raw(raws, nraw, &raws[i]) != 0) goto fail;
+        if (resolve_raw_depth(raws, nraw, &raws[i], 0) != 0) goto fail;
 
     /* 按名字排序后移入候选目录（built 所有权转移）。 */
     if (nraw > 0) qsort(raws, (size_t)nraw, sizeof(struct raw_profile), cmp_raw_name);
@@ -1155,7 +1202,7 @@ static int profile_validate_template_dir(const char *dir)
  * 取行首 '[' 到首个 ']' 之间 trim 后的段名；注释/空行跳过；任何段
  * 之前出现的键行按 INI 语法本就是解析错误，此处同样拒绝。0=通过，
  * -1=违规或无法读取（fail-closed）。 */
-static int profile_zip_entry_profiles_only(const char *zpath)
+static int profile_zip_entry_profiles_only(const char *zpath, const char *expected_name)
 {
     FILE *f = fopen(zpath, "r");
     char *line = NULL;
@@ -1185,12 +1232,19 @@ static int profile_zip_entry_profiles_only(const char *zpath)
                 char *e2 = sname + strlen(sname);
                 while (e2 > sname && (e2[-1] == ' ' || e2[-1] == '\t')) *--e2 = '\0';
             }
-            if (strncmp(sname, "profiles.", 9) != 0 || !sname[9] ||
-                strchr(sname + 9, '.') != NULL) {
-                fprintf(stderr, "profile: /zip 内嵌模板 %s 含非 profiles 段 [%s]，拒绝加载\n",
-                        zpath, sname);
-                rc = -1;
-                break;
+            /* deep11 A-P1-2：回落文件只许定义其文件名对应的 profile。
+             * 旧实现只查 profiles-only，父模板文件可另定义子画像段，
+             * 在 baked 层之后加载并覆盖 baked/explicit 的同名键。 */
+            {
+                char want[300];
+                snprintf(want, sizeof(want), "profiles.%s", expected_name);
+                if (strcmp(sname, want) != 0) {
+                    fprintf(stderr, "profile: /zip 内嵌模板 %s 含非目标画像段 [%s]"
+                                    "（只许 [%s]），拒绝加载\n",
+                            zpath, sname, want);
+                    rc = -1;
+                    break;
+                }
             }
             in_section = 1;
             continue;
@@ -1250,7 +1304,7 @@ static int profile_load_zip_fallbacks(void)
         /* Critical-1 (b)：/zip 条目先过 profiles-only 校验再加载；
          * 违规即整轮拒绝（fail-closed），不让内嵌模板在 baked 层之后
          * 补写/覆盖 baked 键。 */
-        if (profile_zip_entry_profiles_only(zpath) != 0) {
+        if (profile_zip_entry_profiles_only(zpath, missing) != 0) {
             free(zpath);
             free(missing);
             return -1;
@@ -1272,7 +1326,7 @@ static int profile_load_zip_fallbacks(void)
         char *zpath = str_fmt("/zip/profiles/%s.conf", "generic");
         if (eng_exists(zpath)) {
             int rc = 0;
-            if (profile_zip_entry_profiles_only(zpath) != 0) rc = -1;
+            if (profile_zip_entry_profiles_only(zpath, "generic") != 0) rc = -1;
             else if (cfg_load_layered(zpath, CFG_SRC_BUILTIN_TEMPLATE) != 0) rc = -1;
             free(zpath);
             if (rc != 0) return -1;
@@ -1383,7 +1437,8 @@ int profile_load_all(const char *explicit_config_path, const char *explicit_prof
      * fix_enabled=0）；随后是出厂模板目录、ambient、baked、显式 --config。 */
     int tdir_src = -1; /* 出厂模板目录来源（D4-P1-2）：builtin-template
                         * 或 cwd-template（不可信 CWD 回退）；-1=无目录。 */
-    char *tdir = profile_builtin_dir_ex(&tdir_src);
+    char *tdir = profile_builtin_dir_impl(
+        &tdir_src, (explicit_profile && *explicit_profile) ? explicit_profile : NULL);
 #ifndef _WIN32
     /* D4-P1-2：原生构建以 root 从不可信 CWD 模板目录运行时，自动选择
      * fail-closed（在读任何 CWD 模板文件之前拒绝）：CWD 里的恶意画像
@@ -1445,6 +1500,17 @@ int profile_load_all(const char *explicit_config_path, const char *explicit_prof
         if (eng_exists("/zip/fix_tier_defaults.conf") &&
             cfg_load_layered("/zip/fix_tier_defaults.conf",
                              CFG_SRC_BUILTIN_TEMPLATE) != 0) {
+            return -1;
+        }
+    } else if (tdir_src == CFG_SRC_CWD_TEMPLATE) {
+        /* deep11 A-P1-3：不可信 CWD 模板目录的平级默认表同属 CWD
+         * 注入面，不加载（fix_tier 按 fail-closed 缺省求值）。
+         * 自家源码树（builtin-template 来源）不受影响。 */
+        fprintf(stderr, "config: 警告：模板取自不可信当前目录，跳过其平级 "
+                        "fix_tier_defaults.conf（CWD 注入防线）\n");
+        /* 只加载 exe 旁/内嵌出厂表（profiles_dir=NULL 跳过平级候选）。 */
+        if (cfg_load_fix_tier_defaults(NULL) != 0) {
+            free(tdir);
             return -1;
         }
     } else if (cfg_load_fix_tier_defaults(tdir) != 0) {
@@ -1531,7 +1597,20 @@ int profile_load_all(const char *explicit_config_path, const char *explicit_prof
     if (explicit_profile && *explicit_profile) {
         sel = profile_find(explicit_profile);
         if (!sel) {
-            fprintf(stderr, "profile: 未找到显式指定的 profile：%s\n", explicit_profile);
+            /* B-P2-14：报错列出搜索路径（旧报错不说查过哪里）；
+             * B-P2-5：profile 名走单行净化。 */
+            char dir[1024] = "(未知)";
+            eng_self_dir(dir, sizeof(dir));
+            const char *env = getenv("CCS_AUDIT_PROFILES_DIR");
+            fprintf_term_line(stderr, "profile: 未找到显式指定的 profile：%s\n",
+                              explicit_profile);
+            fprintf_term(stderr,
+                "profile: 已搜索：%s%s；exe 旁 %s/profiles、%s/configs/profiles、"
+                "%s/../configs/profiles；./configs/profiles（仅原生构建）；"
+                "/zip/profiles（baked 内嵌）；以及 --config/ambient 配置内声明的画像\n",
+                env && *env ? "CCS_AUDIT_PROFILES_DIR=" : "",
+                env && *env ? env : "（未设 CCS_AUDIT_PROFILES_DIR）",
+                dir, dir, dir);
             return -1;
         }
         g_explicit = 1;
@@ -1551,6 +1630,12 @@ int profile_load_all(const char *explicit_config_path, const char *explicit_prof
         int n_allow = 0;
         char **allow = profile_active_allowlist(&n_allow);
         int nsel = 0, n_excluded_allow = 0;
+        /* deep11 A-P2-6：allowed_profiles 写不存在的名字运行时警告
+         *（旧实现静默全排除后回落 generic，操作员无从察觉拼写错误）。 */
+        for (int i = 0; allow && i < n_allow; i++)
+            if (!profile_find(allow[i]))
+                fprintf(stderr, "profile: 警告：allowed_profiles 含未知画像 %s"
+                                "（无此候选，拼写错误将使自动选择落空）\n", allow[i]);
         for (int i = 0; i < g_ncands; i++) {
             if (!profile_auto_select_eligible(&g_cands[i])) continue;
             if (allow && list_has(allow, n_allow, g_cands[i].name) < 0) {
@@ -1671,7 +1756,15 @@ int profile_load_all(const char *explicit_config_path, const char *explicit_prof
      *     原生二进制。 */
     {
         const char *sv = cfg_get("core", "schema_validation");
-        int warn_mode = sv && strcmp(sv, "warn") == 0;
+        /* deep11 建议 3：warn 只认 explicit/baked 来源，ambient/
+         * 模板层不得静默降级校验（baked 在场时另有强制 strict）。 */
+        int sv_src = cfg_source_of("core", "schema_validation");
+        int warn_mode = sv && strcmp(sv, "warn") == 0 &&
+                        (sv_src == CFG_SRC_EXPLICIT || sv_src == CFG_SRC_BAKED);
+        if (sv && strcmp(sv, "warn") == 0 && !warn_mode)
+            fprintf(stderr, "schema: 警告：schema_validation=warn 来源为 %s，"
+                            "只认 explicit/baked，按 strict 处理\n",
+                    cfg_source_name(sv_src));
         int allow_warn = !eng_exists("/zip/ccs-audit.conf");
         int nerr = 0, nent2 = 0;
         int vrc = schema_validate_runtime("(merged runtime config)", &nerr, &nent2);
@@ -1743,6 +1836,17 @@ void profile_print_selected_header(FILE *out)
                  sel ? sel->name : "(none)",
                  sel ? cfg_source_name(sel->source) : "-",
                  g_explicit ? "yes" : "no");
+    /* deep11 A-P2-3：detect 求值错误计数进 scan 头部，画像因坏
+     * detect 静默回落 generic 时操作员可见。 */
+    if (g_det_evaluated && g_have_det_result) {
+        int nerr = 0;
+        for (int i = 0; i < g_det_result.n_cands; i++)
+            for (int j = 0; j < g_det_result.cands[i].n_cond; j++)
+                if (g_det_result.cands[i].cond_hit[j] < 0) nerr++;
+        if (nerr > 0)
+            fprintf_term(out, "detect_errors: %d（画像探测求值错误，详见 show-config）\n",
+                         nerr);
+    }
 }
 
 /* ---- --show-config ---- */

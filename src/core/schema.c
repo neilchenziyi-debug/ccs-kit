@@ -35,15 +35,31 @@
 #include "util.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__has_include) && __has_include(<regex.h>)
+#include <regex.h>
+#else
+#include "../compat.h" /* 平台缺 regex.h（如 MinGW）：compat 实现，与 detect.c 同口径 */
+#define regcomp ccs_regcomp
+#define regfree ccs_regfree
+#define regex_t ccs_regex_t
+#endif
 
 /* ---- 错误累计 ---- */
 
 static int g_schema_errs;
+static int g_schema_warns;
 static const char *g_schema_path;
+
+/* deep11：警告级问题（未知 EV/scenario/sshd 键、危险组合）不拒绝
+ * 加载但必须可见；计数供自检与调用方读取。 */
+int schema_last_warnings(void) { return g_schema_warns; }
+static void schema_warn(const char *section, const char *key, const char *fmt, ...);
 
 static void schema_err(const char *section, const char *key, const char *fmt, ...)
 {
@@ -52,10 +68,23 @@ static void schema_err(const char *section, const char *key, const char *fmt, ..
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    fprintf(stderr, "schema: %s: [%s] %s: %s\n",
+    fprintf_term_line(stderr, "schema: %s: [%s] %s: %s\n",
             g_schema_path ? g_schema_path : "(config)",
             section ? section : "", key ? key : "", buf);
     g_schema_errs++;
+}
+
+static void schema_warn(const char *section, const char *key, const char *fmt, ...)
+{
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    fprintf_term_line(stderr, "schema: 警告：%s: [%s] %s: %s\n",
+            g_schema_path ? g_schema_path : "(config)",
+            section ? section : "", key ? key : "", buf);
+    g_schema_warns++;
 }
 
 /* ---- 小工具 ---- */
@@ -70,15 +99,13 @@ static int str_eq_ci(const char *a, const char *b)
     return *a == *b;
 }
 
-/* 严格 bool：与 profile.c parse_bool_strict 同口径。 */
+/* 严格 bool：ccs_parse_bool 取值集（与 profile.c 同口径）。 */
 static int parse_bool_strict(const char *s, int *out)
 {
     if (!s) return -1;
-    if (strcmp(s, "true") == 0 || strcmp(s, "yes") == 0 ||
-        strcmp(s, "on") == 0 || strcmp(s, "1") == 0) { *out = 1; return 0; }
-    if (strcmp(s, "false") == 0 || strcmp(s, "no") == 0 ||
-        strcmp(s, "off") == 0 || strcmp(s, "0") == 0) { *out = 0; return 0; }
-    return -1;
+    /* V2：与 cfg_get_bool 同一共享取值集（大小写不敏感，含
+     * with/without/enable/disable），此前大小写敏感与 cfg 不一致。 */
+    return ccs_parse_bool(s, out) ? 0 : -1;
 }
 
 /* 严格整数：全串须为十进制整数（可带符号），否则 -1。 */
@@ -87,7 +114,9 @@ static int parse_int_strict(const char *s, long *out)
     char *end = NULL;
     long v;
     if (!s || !*s) return -1;
+    errno = 0;
     v = strtol(s, &end, 10);
+    if (errno == ERANGE) return -1; /* deep11 A-P2-2：饱和值不得放行 */
     if (end == s || *end != '\0') return -1;
     if (out) *out = v;
     return 0;
@@ -99,8 +128,13 @@ static int parse_double_strict(const char *s, double *out)
     char *end = NULL;
     double v;
     if (!s || !*s) return -1;
+    errno = 0;
     v = strtod(s, &end);
+    if (errno == ERANGE) return -1;
     if (end == s || *end != '\0') return -1;
+    /* C-P2-5（deep10）：NaN/inf 拒绝——范围检查 w<0||w>2 对 NaN
+     * 恒假，weight=nan 曾穿过 schema 进 guesser 产出非法 JSON。 */
+    if (!isfinite(v)) return -1;
     if (out) *out = v;
     return 0;
 }
@@ -141,24 +175,64 @@ static int is_forward_tier_id(const char *id)
                   strcmp(id, "asr_rules") == 0);
 }
 
-/* placeholder 残留：TODO / CHANGEME / FIXME / <...> / 独立 token xxx。 */
+/* placeholder 残留（deep11 A-P2-7）：大小写不敏感 TODO/CHANGEME/
+ * FIXME（词边界，TODO123 是合法弱口令数据不触发）、<...> 任意
+ * 非空尖括号形态（如 <password>）、独立 token xxx/xxxx（x>=3）。
+ * 数据键豁免在调用方（known_passwords 等）。 */
+static int word_has_ci(const char *v, const char *word)
+{
+    size_t wl = strlen(word);
+    for (const char *p = v; *p; p++) {
+        size_t i = 0;
+        while (i < wl && p[i] &&
+               tolower((unsigned char)p[i]) == word[i]) i++;
+        if (i != wl) continue;
+        int before_ok = (p == v) || !isalnum((unsigned char)p[-1]);
+        int after_ok = (p[wl] == '\0') || !isalnum((unsigned char)p[wl]);
+        if (before_ok && after_ok) return 1;
+    }
+    return 0;
+}
+
 static int value_has_placeholder(const char *v)
 {
     const char *p;
     if (!v) return 0;
-    if (strstr(v, "TODO") || strstr(v, "CHANGEME") || strstr(v, "FIXME") ||
-        strstr(v, "<...>"))
+    if (word_has_ci(v, "todo") || word_has_ci(v, "changeme") ||
+        word_has_ci(v, "fixme") || word_has_ci(v, "placeholder"))
         return 1;
-    /* 独立 token xxx（不分大小写）：词边界为非字母数字。 */
     for (p = v; *p; p++) {
-        if ((p[0] == 'x' || p[0] == 'X') &&
-            (p[1] == 'x' || p[1] == 'X') &&
-            (p[2] == 'x' || p[2] == 'X')) {
+        if (*p == '<') {
+            const char *close = strchr(p, '>');
+            if (close && close > p + 1) {
+                int has_space = 0;
+                for (const char *q = p + 1; q < close; q++)
+                    if (isspace((unsigned char)*q)) has_space = 1;
+                if (!has_space) return 1;
+            }
+        }
+        if (*p == 'x' || *p == 'X') {
+            size_t run = 0;
+            while (p[run] == 'x' || p[run] == 'X') run++;
             int before_ok = (p == v) || !isalnum((unsigned char)p[-1]);
-            int after_ok = (p[3] == '\0') || !isalnum((unsigned char)p[3]);
-            if (before_ok && after_ok) return 1;
+            int after_ok = (p[run] == '\0') || !isalnum((unsigned char)p[run]);
+            if (run >= 3 && before_ok && after_ok) return 1;
+            p += run - 1;
         }
     }
+    return 0;
+}
+
+/* placeholder 豁免键（deep11 A-P2-7）：数据本身可含 TODO/xxx 字样。 */
+static int placeholder_exempt(const char *section, const char *key)
+{
+    if (strcmp(section, "linux.accounts") == 0 &&
+        strcmp(key, "known_passwords") == 0) return 1;
+    if (strncmp(key, "scenario_prompts.", 17) == 0) return 1;
+    if (strncmp(key, "detect.", 7) == 0 &&
+        (strstr(key, ".expect_regex") != NULL)) return 1;
+    if (strcmp(key, "legal_notice_text") == 0 ||
+        strcmp(key, "legal_notice_caption") == 0) return 1;
     return 0;
 }
 
@@ -185,7 +259,6 @@ struct key_spec {
 
 static const char *const ENUM_TIERS[] = { "base", "cp-core", "cp-aggressive", "full" };
 static const char *const ENUM_TIER_OVERRIDE[] = { "base", "cp-core", "cp-aggressive", "full", "audit-only" };
-static const char *const ENUM_DIFFICULTY[] = { "base", "mid", "deep" };
 static const char *const ENUM_FW_BACKEND[] = { "auto", "ufw", "nftables", "iptables" };
 static const char *const ENUM_FW_POLICY[] = { "deny", "allow" };
 static const char *const ENUM_UPDATE_MODE[] = { "ask", "manual", "off" };
@@ -200,6 +273,10 @@ static const char *const ENUM_INCLUDES[] = { "none", "base", "cp-core", "cp-aggr
  * profile.c），baked 形态恒 fail-closed；开关值本身非法（如 maybe）
  * 时不认作 warn，同样按 strict 拒绝。 */
 static const char *const ENUM_SCHEMA_VALIDATION[] = { "strict", "warn" };
+/* deep11 A-P1-1：weak_password_mode 消费方只认 generate-unique，
+ * 其余值静默当手动；枚举化使拼写错误在 schema 阶段暴露。空值=
+ * 未声明（validate_value_typed 对枚举空值放行，见下）。 */
+static const char *const ENUM_WEAK_PW_MODE[] = { "generate-unique", "manual" };
 
 /* 宏简写：键表条目。 */
 #define KS(k) { (k), K_STR, 0, 0, NULL, 0, 0 }
@@ -255,6 +332,7 @@ static const struct key_spec KEYS_LINUX_PASSWORD[] = {
     KI("lockout_attempts", 1, 100), KI("lockout_unlock_time", 0, 86400),
     KS("default_new_password"), KI("pwhistory_remember", 0, 100),
     KI("inactive_days", 0, 9999), KEC("encrypt_method", ENUM_ENCRYPT),
+    KE("weak_password_mode", ENUM_WEAK_PW_MODE), /* deep11 A-P1-1 */
 };
 static const struct key_spec KEYS_LINUX_SERVICES[] = {
     KL("deny_services"), KL("business_allowlist"), KL("allowlist_services"),
@@ -273,7 +351,7 @@ static const struct key_spec KEYS_LINUX_SSH[] = {
 static const struct key_spec KEYS_LINUX_FIREWALL[] = {
     KL("rules"), KE("backend", ENUM_FW_BACKEND),
     KE("default_incoming", ENUM_FW_POLICY), KE("default_outgoing", ENUM_FW_POLICY),
-    KL("allow_ports"),
+    KL("allow_ports"), KB("require_ufw"), /* deep11 A-P1-1 */
 };
 static const struct key_spec KEYS_LINUX_SYSCTL[] = { KL("params") };
 static const struct key_spec KEYS_LINUX_PERMISSIONS[] = { KL("file_modes") };
@@ -335,27 +413,85 @@ static const struct key_spec KEYS_WINDOWS_PASSWORD[] = {
     KI("pass_min_len", 4, 64), KI("pass_max_age_days", 1, 9999),
     KI("password_history", 0, 24), KI("lockout_threshold", 1, 999),
     KI("lockout_duration_min", 0, 99999), KI("lockout_window_min", 0, 99999),
+    KB("require_password_complexity"),
 };
 static const struct key_spec KEYS_WINDOWS_ACCOUNTS[] = {
     KL("expected_users"), KL("expected_admins"),
     KB("remove_unexpected_users"), KB("remove_unexpected_admins"),
+    KB("create_expected_users"), KL("never_expire_allowlist"),
 };
 static const struct key_spec KEYS_WINDOWS_SERVICES[] = {
     KL("deny_services"), KL("business_allowlist"),
+    KB("disable_services"), KI("remote_registry_startup_type", 0, 4),
 };
-static const struct key_spec KEYS_WINDOWS_NETWORK[] = { KI("lm_compatibility_level", 0, 5) };
+static const struct key_spec KEYS_WINDOWS_NETWORK[] = {
+    KI("lm_compatibility_level", 0, 5), KL("allowed_dns_servers"),
+};
 static const struct key_spec KEYS_WINDOWS_PERSISTENCE[] = {
     KL("allowed_tasks"), KL("runkey_allowlist"),
+    KL("startup_allowlist"), KB("quarantine_startup"),
 };
 static const struct key_spec KEYS_WINDOWS_SHARES[] = { KL("allowed_shares") };
-static const struct key_spec KEYS_WINDOWS_DEFENDER[] = { KL("exclusion_allowlist") };
+static const struct key_spec KEYS_WINDOWS_DEFENDER[] = {
+    KL("exclusion_allowlist"), KB("confirm_remove_exclusions"),
+    KB("enforce_asr_rules"), KB("harden_defender"),
+    KI("expected_maps", 0, 2),
+};
 static const struct key_spec KEYS_WINDOWS_ACL[] = { KB("repair_acl") };
 static const struct key_spec KEYS_WINDOWS_APPS[] = { KB("uninstall_apps") };
 static const struct key_spec KEYS_WINDOWS_FEATURES[] = { KB("disable_features") };
-static const struct key_spec KEYS_WINDOWS_FIREWALL[] = { KB("disable_rules") };
+static const struct key_spec KEYS_WINDOWS_FIREWALL[] = {
+    KB("disable_rules"), KI("min_log_size_kb", 0, 1048576),
+    KI("log_dropped", 0, 1), KS("log_filename"),
+};
 static const struct key_spec KEYS_WINDOWS_GROUPS[] = { KB("manage_membership") };
 static const struct key_spec KEYS_WINDOWS_MEDIA[] = { KL("allowlist"), KL("extensions") };
-static const struct key_spec KEYS_WINDOWS_UPDATE[] = { KB("trigger_scan") };
+static const struct key_spec KEYS_WINDOWS_UPDATE[] = {
+    KB("trigger_scan"), KI("max_days_since_scan", 0, 3650),
+};
+/* deep11 A-P1-1 同类全扫：以下段/键为间接 helper（win_*_expected_int /
+ * load_ev_list_or / win_c_allowed_list）实际消费、此前不在键表，
+ * strict 运行时与 pack 双双拒绝合法配置。 */
+static const struct key_spec KEYS_WINDOWS_HOSTS[] = { KL("allowed_hosts") };
+static const struct key_spec KEYS_WINDOWS_PROXY[] = { KL("allowed_proxies") };
+static const struct key_spec KEYS_WINDOWS_SCREENLOCK[] = {
+    KI("max_timeout_seconds", 0, 86400),
+};
+static const struct key_spec KEYS_WINDOWS_LSA[] = {
+    KB("enable_ppl"), KI("use_logon_credential", 0, 1),
+    KI("restrict_anonymous", 0, 2), KI("restrict_anonymous_sam", 0, 1),
+};
+static const struct key_spec KEYS_WINDOWS_SMB[] = { KB("require_signing") };
+static const struct key_spec KEYS_WINDOWS_DEVICEGUARD[] = { KB("enable_credguard") };
+static const struct key_spec KEYS_WINDOWS_USERRIGHTS[] = { KB("revoke_rights") };
+static const struct key_spec KEYS_WINDOWS_WINRM[] = { KB("harden") };
+static const struct key_spec KEYS_WINDOWS_EXPLORER[] = {
+    KI("no_drive_type_autorun", 0, 255),
+};
+static const struct key_spec KEYS_WINDOWS_SMARTSCREEN[] = {
+    KI("enable_smartscreen", 0, 1), KS("shell_smartscreen_level"),
+};
+static const struct key_spec KEYS_WINDOWS_REMOTE[] = {
+    KI("allow_unsolicited", 0, 1), KI("allow_to_get_help", 0, 1),
+};
+static const struct key_spec KEYS_WINDOWS_POWERSHELL[] = {
+    KI("enable_module_logging", 0, 1),
+    KI("enable_script_block_logging", 0, 1),
+};
+static const struct key_spec KEYS_WINDOWS_PRINT[] = {
+    KI("restrict_driver_install", 0, 1),
+    KI("no_warning_no_elevation_install", 0, 1),
+    KI("no_warning_no_elevation_update", 0, 1),
+};
+static const struct key_spec KEYS_WINDOWS_EVENTLOG[] = {
+    KI("min_maxsize_kb", 0, 1048576),
+    KI("min_retention_seconds", 0, 31536000),
+};
+static const struct key_spec KEYS_WINDOWS_LOGON[] = {
+    KI("require_legal_notice", 0, 1), KS("legal_notice_caption"),
+    KS("legal_notice_text"), KI("dont_display_last_username", 0, 1),
+    KI("disable_cad", 0, 1),
+};
 static const struct key_spec KEYS_BSD_LOGIN[] = {
     KI("min_password_len", 4, 64), KI("max_password_days", 1, 9999),
 };
@@ -369,6 +505,7 @@ static const struct key_spec KEYS_BSD_SYSCTL[] = { KL("params") };
 static const struct key_spec KEYS_BSD_PERMISSIONS[] = { KL("file_modes") };
 static const struct key_spec KEYS_BSD_ACCOUNTS[] = {
     KL("expected_users"), KL("wheel_members"), KB("remove_unexpected_users"),
+    KB("remove_wheel_members"),
 };
 static const struct key_spec KEYS_OVERRIDES[] = {
     KLI("dismissed"), KLI("excluded"), KLI("overridden"),
@@ -415,6 +552,21 @@ static const struct section_spec FIXED_SECTIONS[] = {
     SEC("windows.groups", KEYS_WINDOWS_GROUPS),
     SEC("windows.media", KEYS_WINDOWS_MEDIA),
     SEC("windows.update", KEYS_WINDOWS_UPDATE),
+    SEC("windows.hosts", KEYS_WINDOWS_HOSTS),
+    SEC("windows.proxy", KEYS_WINDOWS_PROXY),
+    SEC("windows.screenlock", KEYS_WINDOWS_SCREENLOCK),
+    SEC("windows.lsa", KEYS_WINDOWS_LSA),
+    SEC("windows.smb", KEYS_WINDOWS_SMB),
+    SEC("windows.deviceguard", KEYS_WINDOWS_DEVICEGUARD),
+    SEC("windows.userrights", KEYS_WINDOWS_USERRIGHTS),
+    SEC("windows.winrm", KEYS_WINDOWS_WINRM),
+    SEC("windows.explorer", KEYS_WINDOWS_EXPLORER),
+    SEC("windows.smartscreen", KEYS_WINDOWS_SMARTSCREEN),
+    SEC("windows.remote", KEYS_WINDOWS_REMOTE),
+    SEC("windows.powershell", KEYS_WINDOWS_POWERSHELL),
+    SEC("windows.print", KEYS_WINDOWS_PRINT),
+    SEC("windows.eventlog", KEYS_WINDOWS_EVENTLOG),
+    SEC("windows.logon", KEYS_WINDOWS_LOGON),
     SEC("bsd.login", KEYS_BSD_LOGIN),
     SEC("bsd.ssh", KEYS_BSD_SSH),
     SEC("bsd.services", KEYS_BSD_SERVICES),
@@ -458,6 +610,243 @@ static const char *const GUESSER_PATTERNS[] = {
     "browser_download",
 };
 
+
+/* ---- deep11 A-P2-4 自由形态键注册表 ----
+ * EV 键表由消费方字面量对账生成（profile_expected_value 与各
+ * expected 与 scenario-list helper 的 (check,key) 对 + 出厂模板
+ * 声明）；未知 EV 键警告（拼写错误曾静默无-op），不拒绝——未来
+ * 新 EV 键先于注册表落地时只警告不误杀。开放形态：sysctl 参数名、
+ * permissions 路径、user_rights expected_holders.<Privilege>。 */
+struct ev_spec { const char *check; const char *key; };
+static const struct ev_spec EV_REGISTRY[] = {
+    { "anon_access", "restrict_anonymous" },
+    { "anon_access", "restrict_anonymous_sam" },
+    { "asr_rules", "exempt_rules" },
+    { "asr_rules", "expected_block_rules" },
+    { "autoplay", "no_drive_type_autorun" },
+    { "bitlocker_status", "exempt_volumes" },
+    { "cinnamon_security", "max_idle_delay_seconds" },
+    { "cinnamon_security", "max_lock_delay_seconds" },
+    { "debian_apparmor_enforce", "min_enforce_ratio_pct" },
+    { "debian_desktop_session_policy", "max_idle_minutes" },
+    { "debian_desktop_session_policy", "max_lock_delay_seconds" },
+    { "debian_desktop_session_policy", "max_lock_timeout_minutes" },
+    { "debian_release_identity", "expected_codename" },
+    { "debian_release_identity", "expected_release" },
+    { "debian_security_sources", "security_suite" },
+    { "defender_hardening", "expected_maps" },
+    { "eventlog_retention", "min_maxsize_kb" },
+    { "eventlog_retention", "min_retention_seconds" },
+    { "firewall", "require_ufw" },
+    { "firewall_logging", "log_dropped" },
+    { "firewall_logging", "log_filename" },
+    { "firewall_logging", "min_log_size_kb" },
+    { "interactive_logon", "disable_cad" },
+    { "interactive_logon", "dont_display_last_username" },
+    { "interactive_logon", "legal_notice_caption" },
+    { "interactive_logon", "legal_notice_text" },
+    { "interactive_logon", "require_legal_notice" },
+    { "kernel_modules", "cp_kernel" },
+    { "lightdm_slick_security", "allow_autologin_user" },
+    { "lightdm_slick_security", "allow_guest" },
+    { "linux_av_status", "av" },
+    { "linux_av_status", "max_sig_age_days" },
+    { "linux_av_status", "required" },
+    { "media_files", "cp_media" },
+    { "mint_release_identity", "expected_release" },
+    { "mint_release_identity", "expected_ubuntu_codename" },
+    { "mintupdate_policy", "max_autorefresh_hours" },
+    { "mintupdate_policy", "max_refresh_age_days" },
+    { "mintupdate_policy", "max_refresh_hours" },
+    { "pam_lockout", "faillock_authfail" },
+    { "pam_lockout", "faillock_authsucc" },
+    { "pam_lockout", "faillock_preauth" },
+    { "pam_unix_hardening", "nullok" },
+    { "passwd_policy", "PASS_MIN_DAYS" },
+    { "passwd_policy", "login_defs_scope" },
+    { "passwd_policy", "minlen" },
+    { "permissions", "/etc/shadow" },
+    { "print_hardening", "no_warning_no_elevation_install" },
+    { "print_hardening", "no_warning_no_elevation_update" },
+    { "print_hardening", "restrict_driver_install" },
+    { "ps_logging", "enable_module_logging" },
+    { "ps_logging", "enable_script_block_logging" },
+    { "pwquality_config", "credit_severity" },
+    { "pwquality_config", "minlen" },
+    { "remote_assist", "allow_to_get_help" },
+    { "remote_assist", "allow_unsolicited" },
+    { "remote_registry", "startup_type" },
+    { "required_services", "required_services" },
+    { "required_software", "required_software" },
+    { "samba_shares", "allowed_shares" },
+    { "samba_shares", "required_shares" },
+    { "scenario_baseline", "expected_users" },
+    { "smartscreen", "enable_smartscreen" },
+    { "smartscreen", "shell_smartscreen_level" },
+    { "sshd", "scope" },
+    { "su_wheel_restriction", "mode" },
+    { "svc_config", "PermitRootLogin" },
+    { "svc_config", "scope" },
+    { "sysctl", "net.ipv4.ip_forward" },
+    { "sysctl", "net.ipv4.tcp_rfc1337" },
+    { "sysctl", "net.ipv4.tcp_syncookies" },
+    { "unattended_upgrades", "Unattended-Upgrade" },
+    { "unattended_upgrades", "Update-Package-Lists" },
+    { "user_password_age", "max_days" },
+    { "user_rights", "exempt_holders" },
+    { "user_rights", "expected_holders.SeDebugPrivilege" },
+    { "user_rights", "expected_holders.SeImpersonatePrivilege" },
+    { "wdigest", "use_logon_credential" },
+    { "win_account_password_state", "max_password_age_days" },
+    { "win_browser_policies", "allowed_extensions" },
+    { "win_browser_policies", "expected_default_browser" },
+    { "win_browser_policies", "prohibited_extensions" },
+    { "win_defender_exclusions", "confirm_remove_exclusions" },
+    { "win_defender_exclusions", "exclusion_allowlist" },
+    { "win_file_acl", "allowed_everyone_paths" },
+    { "win_file_acl", "repair_paths" },
+    { "win_firewall_rules", "allowed_rules" },
+    { "win_firewall_rules", "prohibited_rules" },
+    { "win_group_membership", "expected_backup_operators" },
+    { "win_group_membership", "expected_power_users" },
+    { "win_group_membership", "expected_remote_desktop_users" },
+    { "win_hosts_hijack", "allowed_hosts" },
+    { "win_ifeo_hijack", "allowed_appinit_dlls" },
+    { "win_ifeo_hijack", "allowed_debuggers" },
+    { "win_installed_apps", "prohibited_apps" },
+    { "win_installed_apps", "required_apps" },
+    { "win_media_files", "allowed_paths" },
+    { "win_optional_features", "prohibited_features" },
+    { "win_optional_features", "required_features" },
+    { "win_process_listeners", "allowed_listeners" },
+    { "win_proxy_hosts_policy", "allowed_dns_servers" },
+    { "win_proxy_hosts_policy", "allowed_proxies" },
+    { "win_required_services", "required_services" },
+    { "win_required_software", "required_software" },
+    { "win_scenario_baseline", "admins" },
+    { "win_scenario_baseline", "authorized_users" },
+    { "win_scenario_baseline", "prohibited_items" },
+    { "win_scenario_baseline", "rdp_requirement" },
+    { "win_scenario_baseline", "required_services" },
+    { "win_scenario_baseline", "required_shares" },
+    { "win_scenario_baseline", "required_software" },
+    { "win_screen_lock", "max_timeout_seconds" },
+    { "win_server_role_baseline", "prohibited_roles" },
+    { "win_server_role_baseline", "required_roles" },
+    { "win_server_role_hardening", "allowed_app_pools" },
+    { "win_server_role_hardening", "allowed_iis_sites" },
+    { "win_service_baseline", "allowed_services" },
+    { "win_service_baseline", "prohibited_services" },
+    { "win_windows_update_scan", "max_days_since_last_scan" },
+    { "winrm_hardening", "exempt_listeners" },
+};
+
+int schema_ev_known(const char *check, const char *key)
+{
+    if (!check || !key) return 0;
+    if (strcmp(check, "sysctl") == 0)
+        return strchr(key, '.') != NULL; /* 内核参数名 */
+    if (strcmp(check, "permissions") == 0)
+        return key[0] == '/'; /* 文件路径 */
+    if (strcmp(check, "user_rights") == 0 &&
+        strncmp(key, "expected_holders.", 17) == 0 && key[17])
+        return 1;
+    for (size_t i = 0; i < sizeof(EV_REGISTRY) / sizeof(EV_REGISTRY[0]); i++)
+        if (strcmp(EV_REGISTRY[i].check, check) == 0 &&
+            strcmp(EV_REGISTRY[i].key, key) == 0)
+            return 1;
+    return 0;
+}
+
+/* 数值型 EV 键：非空值须为严格整数（旧消费方多处接受数字前缀/
+ * 溢出饱和，minlen=12abc 曾静默按 12 或缺省处理）。 */
+static int ev_key_is_numeric(const char *key)
+{
+    static const char *const keys[] = {
+        "minlen", "PASS_MIN_DAYS", "max_days", "max_password_age_days",
+        "max_timeout_seconds", "max_days_since_last_scan",
+        "expected_maps", "startup_type", "restrict_anonymous",
+        "restrict_anonymous_sam", "use_logon_credential",
+        "no_drive_type_autorun", "enable_smartscreen",
+        "allow_unsolicited", "allow_to_get_help",
+        "enable_module_logging", "enable_script_block_logging",
+        "restrict_driver_install", "no_warning_no_elevation_install",
+        "no_warning_no_elevation_update", "min_log_size_kb",
+        "log_dropped", "min_maxsize_kb", "min_retention_seconds",
+        "require_legal_notice", "dont_display_last_username",
+        "disable_cad", "max_sig_age_days", "min_enforce_ratio_pct",
+        "max_idle_minutes", "max_lock_delay_seconds",
+        "max_lock_timeout_minutes", "max_idle_delay_seconds",
+        "max_autorefresh_hours", "max_refresh_hours",
+        "max_refresh_age_days", "Update-Package-Lists",
+        "Unattended-Upgrade", NULL
+    };
+    for (int i = 0; keys[i]; i++)
+        if (strcmp(key, keys[i]) == 0) return 1;
+    return 0;
+}
+
+static int ev_key_is_bool(const char *key)
+{
+    static const char *const keys[] = {
+        "require_ufw", "confirm_remove_exclusions", "cp_kernel",
+        "cp_media", "required", NULL
+    };
+    for (int i = 0; keys[i]; i++)
+        if (strcmp(key, keys[i]) == 0) return 1;
+    return 0;
+}
+
+/* [scenario] 已知键（消费方对账：baseline 两表 + 各 scenario-list
+ * helper 字面量 + required/prohibited 角色/功能/应用等）。未知键
+ * 警告，拼写错误不再静默无-op。 */
+static const char *const SCENARIO_KEYS[] = {
+    "authorized_users", "admins", "required_services",
+    "required_software", "prohibited_items", "remote_access",
+    "required_shares", "rdp_requirement", "required_roles",
+    "prohibited_roles", "required_features", "prohibited_features",
+    "required_apps", "prohibited_apps", "allowed_services",
+    "prohibited_services", "allowed_listeners", "allowed_everyone_paths",
+    "repair_paths", "allowed_rules", "prohibited_rules",
+    "allowed_extensions", "prohibited_extensions",
+    "expected_default_browser", "expected_remote_desktop_users",
+    "expected_backup_operators", "expected_power_users",
+    "exempt_holders", "expected_block_rules", "exempt_rules",
+    "exempt_volumes", "exempt_listeners", "allowed_debuggers",
+    "allowed_appinit_dlls", "allowed_proxies", "allowed_dns_servers",
+    "allowed_hosts", "allowed_shares", "allowed_paths",
+    "allowed_app_pools", "allowed_iis_sites", NULL
+};
+
+/* [linux.ssh] sshd_<Param> 已知参数（与 checks_v1 SSHD_PARAMS 同表）。 */
+static const char *const SSHD_PARAM_NAMES[] = {
+    "PermitRootLogin", "PasswordAuthentication",
+    "KbdInteractiveAuthentication", "PermitEmptyPasswords",
+    "X11Forwarding", "MaxAuthTries", "ClientAliveInterval",
+    "ClientAliveCountMax", "AllowTcpForwarding",
+    "HostbasedAuthentication", "IgnoreRhosts", "LoginGraceTime",
+    "PermitUserEnvironment", "AllowAgentForwarding", "UsePAM",
+    "UseDNS", "PermitTunnel", "GatewayPorts", "PrintMotd",
+    "StrictModes", "GSSAPIAuthentication", "KerberosAuthentication",
+    "LogLevel", "MaxStartups", "TCPKeepAlive", "MaxSessions",
+    "Banner", "AllowUsers", "AllowGroups", "DenyUsers", "DenyGroups",
+    NULL
+};
+
+/* 画像名合法性（deep11 A-P2-6）：[A-Za-z0-9_-]+ 且不得为 none
+ * （none 是 inherits 无父哨兵，同名画像永远无法被引用）。 */
+int schema_profile_name_valid(const char *name)
+{
+    if (!name || !*name) return 0;
+    if (strcmp(name, "none") == 0) return 0;
+    for (const char *p = name; *p; p++) {
+        int ok = (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+                 (*p >= '0' && *p <= '9') || *p == '_' || *p == '-';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
 /* ---- 列表切分（空格/逗号分隔，与 cfg_get_list 同口径） ---- */
 
 static void split_list(const char *v, char ***out, int *n_out)
@@ -497,7 +886,7 @@ static int classify_section(const char *section, char *name_out, size_t name_cap
     if (strcmp(section, "guesser") == 0) return 5;
     if (strncmp(section, "profiles.", 9) == 0) {
         const char *name = section + 9;
-        if (!*name || strchr(name, '.')) return -1;
+        if (!schema_profile_name_valid(name)) return -2;
         snprintf(name_out, name_cap, "%s", name);
         return 1;
     }
@@ -537,7 +926,7 @@ static int parse_detect_key(const char *key, int *any_out, int *idx_out,
     size_t i;
     if (strncmp(p, "any.", 4) == 0) { any = 1; p += 4; }
     idx = strtol(p, &end, 10);
-    if (end == p || idx < 0 || idx > 9999) return -1;
+    if (end == p || idx < 0 || idx > 255) return -1; /* deep11 A-P2-1/2：与 profile.c 同上限 255 */
     if (*end != '.') return -1;
     p = end + 1;
     for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
@@ -550,11 +939,103 @@ static int parse_detect_key(const char *key, int *any_out, int *idx_out,
     return -1;
 }
 
+
+/* BSD 列表元素校验（deep11 C-P2-7）：坏值不得直达 fix
+ *（chmod 0、选项注入用户名、怪 sysctl 键等）。 */
+static int bsd_elem_username(const char *s)
+{
+    if (!*s || strlen(s) > 32) return 0;
+    if (!((s[0] >= 'a' && s[0] <= 'z') || s[0] == '_')) return 0;
+    for (size_t i = 1; s[i]; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '_' || c == '-')) return 0;
+    }
+    return 1;
+}
+static int bsd_elem_service(const char *s)
+{
+    if (!*s || strlen(s) > 64 || !isalnum((unsigned char)s[0])) return 0;
+    if (strstr(s, "..")) return 0;
+    for (size_t i = 1; s[i]; i++) {
+        char c = s[i];
+        if (!isalnum((unsigned char)c) && c != '_' && c != '-' && c != '.')
+            return 0;
+    }
+    return 1;
+}
+static void validate_bsd_list(const char *section, const char *key,
+                              const char *value)
+{
+    char **list = NULL;
+    int n = 0;
+    split_list(value, &list, &n);
+    for (int i = 0; i < n; i++) {
+        const char *e = list[i];
+        int ok = 1;
+        const char *what = "";
+        if (strcmp(key, "expected_users") == 0 ||
+            strcmp(key, "wheel_members") == 0) {
+            ok = bsd_elem_username(e);
+            what = "用户名须为 [a-z_][a-z0-9_-]*";
+        } else if (strcmp(key, "deny_services") == 0 ||
+                   strcmp(key, "business_allowlist") == 0) {
+            ok = bsd_elem_service(e);
+            what = "服务名形态非法";
+        } else if (strcmp(key, "file_modes") == 0) {
+            const char *colon = strrchr(e, ':');
+            ok = colon && colon != e && e[0] == '/' && !strstr(e, "/../");
+            if (ok) {
+                const char *ms = colon + 1;
+                size_t ml = strlen(ms);
+                ok = ml >= 3 && ml <= 4;
+                for (size_t k = 0; k < ml && ok; k++)
+                    if (ms[k] < '0' || ms[k] > '7') ok = 0;
+                if (ok) {
+                    unsigned mode = (unsigned)strtoul(ms, NULL, 8);
+                    if (mode == 0 || mode > 0777) ok = 0;
+                }
+            }
+            what = "file_modes 须为 /abs/path:0NNN（mode 1..0777）";
+        } else if (strcmp(key, "params") == 0) {
+            const char *eq = strchr(e, '=');
+            ok = eq && eq != e && eq[1] != '\0';
+            if (ok) {
+                for (const char *c = e; c < eq && ok; c++)
+                    if (!((*c >= 'a' && *c <= 'z') ||
+                          (*c >= '0' && *c <= '9') || *c == '.' || *c == '_'))
+                        ok = 0;
+            }
+            what = "sysctl params 须为 key=value（key 为小写点分名）";
+        } else if (strcmp(key, "authorized_keys_whitelist") == 0) {
+            const char *b = e;
+            if (strncmp(b, "MD5:", 4) == 0) b += 4;
+            ok = strlen(b) >= 8;
+            for (size_t k = 0; b[k] && ok; k++) {
+                char c = b[k];
+                if (!isalnum((unsigned char)c) && c != '+' && c != '/' &&
+                    c != '=' && c != ':') ok = 0;
+            }
+            what = "白名单条目须为完整 key blob 或 MD5 指纹";
+        } else {
+            continue;
+        }
+        if (!ok)
+            schema_err(section, key, "列表元素非法：%s（%s）", e, what);
+    }
+    cfg_free_list(list, n);
+}
+
 static void validate_value_typed(const char *section, const char *key,
                                  const struct key_spec *spec, const char *value)
 {
     int i;
-    if (!spec || spec->type == K_STR || spec->type == K_LIST) return;
+    if (!spec || spec->type == K_STR) return;
+    if (spec->type == K_LIST) {
+        if (strncmp(section, "bsd.", 4) == 0)
+            validate_bsd_list(section, key, value);
+        return;
+    }
     if (spec->type == K_BOOL) {
         int b = 0;
         if (parse_bool_strict(value, &b) != 0)
@@ -569,6 +1050,7 @@ static void validate_value_typed(const char *section, const char *key,
         if (!is_octal_mask(value))
             schema_err(section, key, "umask 非法：%s（须为 1-4 位 0-7 数字，如 027）", value);
     } else if (spec->type == K_ENUM) {
+        if (!*value) return; /* 空值 = 未声明（与 EV 空声明同口径） */
         int ok = 0;
         for (i = 0; i < spec->n_enums; i++)
             if (spec->ci ? str_eq_ci(value, spec->enums[i])
@@ -623,9 +1105,36 @@ static int validate_profile_key(const char *section, const char *key, const char
             return 0;
         }
         if (strncmp(dot, ".expected_values.", 17) == 0) {
-            if (!dot[17])
+            const char *evkey = dot + 17;
+            if (!*evkey)
                 return -1;
-            return 0; /* evkey 自由形态（带点键/路径键均合法） */
+            /* deep11 A-P2-4：未知 EV 键警告（拼写静默无-op 的防线）；
+             * 已知数值/布尔 EV 的坏值拒绝。空值 = 未声明，放行。 */
+            if (!schema_ev_known(id, evkey))
+                schema_warn(section, key,
+                            "未知 expected_values 键 %s（检查项 %s 无此消费键，"
+                            "拼写错误将静默无效）", evkey, id);
+            else if (*value && ev_key_is_numeric(evkey)) {
+                long v = 0;
+                if (parse_int_strict(value, &v) != 0)
+                    schema_err(section, key,
+                               "expected_values.%s 须为严格整数：%s", evkey, value);
+            } else if (*value && ev_key_is_bool(evkey)) {
+                int b = 0;
+                if (parse_bool_strict(value, &b) != 0)
+                    schema_err(section, key,
+                               "expected_values.%s 须为布尔值：%s", evkey, value);
+            } else if (*value && strcmp(id, "sysctl") == 0) {
+                long v = 0;
+                if (parse_int_strict(value, &v) != 0)
+                    schema_err(section, key,
+                               "sysctl 期望值须为严格整数：%s", value);
+            } else if (*value && strcmp(id, "permissions") == 0 &&
+                       !is_octal_mask(value)) {
+                schema_err(section, key,
+                           "permissions 期望值须为八进制模式：%s", value);
+            }
+            return 0;
         }
         if (strcmp(dot, ".fix_tier_override") == 0) {
             static const struct key_spec spec = KE("fix_tier_override", ENUM_TIER_OVERRIDE);
@@ -646,8 +1155,8 @@ static int validate_profile_key(const char *section, const char *key, const char
             return -1;
         if (strcmp(field, "expect_exit") == 0) {
             long v = 0;
-            if (parse_int_strict(value, &v) != 0)
-                schema_err(section, key, "expect_exit 须为整数：%s", value);
+            if (parse_int_strict(value, &v) != 0 || v < 0 || v > 255)
+                schema_err(section, key, "expect_exit 须为 0..255 整数：%s", value);
         } else if (strcmp(field, "exists") == 0) {
             int b = 0;
             if (parse_bool_strict(value, &b) != 0)
@@ -672,13 +1181,19 @@ static int validate_checks_section_key(const char *section, const char *key,
         return 0;
     }
     if (strcmp(key, "difficulty") == 0) {
-        static const struct key_spec spec = KE("difficulty", ENUM_DIFFICULTY);
-        validate_value_typed(section, key, &spec, value);
+        /* deep11 A-P2-4：顶层 difficulty 无消费方（难度由
+         * check_difficulty 硬编码表决定），手写静默无效，拒绝。 */
+        schema_err(section, key,
+                   "顶层 [checks.<id>] difficulty 无消费方（难度由内置表决定），"
+                   "请删除");
         return 0;
     }
     if (strncmp(key, "expected_values.", 16) == 0) {
         if (!key[16])
             return -1;
+        schema_err(section, key,
+                   "顶层 [checks.<id>] expected_values 无消费方"
+                   "（EV 只读 profile 内 checks.<id>.expected_values.*），请移入画像段");
         return 0;
     }
     if (strcmp(key, "fix_enabled") == 0 || strcmp(key, "fix_tier") == 0 ||
@@ -716,9 +1231,10 @@ static int validate_tier_defaults_key(const char *section, const char *key,
             return 0;
         }
         {
-            int b = 0;
-            if (parse_bool_strict(value, &b) != 0)
-                schema_err(section, key, "fix_enabled 须为布尔值：%s", value);
+            /* deep11 A-P2-2：与运行时 fix_tier.c 同口径，只认 0|1
+             *（true 曾 pack 放行、运行时拒绝加载）。 */
+            if (strcmp(value, "0") != 0 && strcmp(value, "1") != 0)
+                schema_err(section, key, "fix_enabled 须为 0|1：%s", value);
         }
         return 0;
     }
@@ -760,23 +1276,30 @@ static int validate_guesser_key(const char *section, const char *key, const char
 /* ---- 第二遍：跨字段校验 ---- */
 
 /* 收集文件内定义的 profile 名。 */
+static int cmp_strp(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
 static char **collect_profiles(int *n_out)
 {
-    int nent = cfg_entry_count(), i, n = 0;
+    /* deep11 A-P2-1：收集后排序去重，替代逐个线性查找。 */
+    int nent = cfg_entry_count(), i, n = 0, w = 0;
     char **names = NULL;
     *n_out = 0;
     for (i = 0; i < nent; i++) {
         const char *section = cfg_entry_section(i);
         char name[256];
-        int j, found = 0;
         if (classify_section(section, name, sizeof(name)) != 1) continue;
-        for (j = 0; j < n; j++)
-            if (strcmp(names[j], name) == 0) { found = 1; break; }
-        if (found) continue;
         names = xrealloc(names, (size_t)(n + 1) * sizeof(char *));
         names[n++] = xstrdup(name);
     }
-    *n_out = n;
+    if (n > 1) qsort(names, (size_t)n, sizeof(char *), cmp_strp);
+    for (i = 0; i < n; i++) {
+        if (w > 0 && strcmp(names[w - 1], names[i]) == 0) { free(names[i]); continue; }
+        names[w++] = names[i];
+    }
+    *n_out = w;
     return names;
 }
 
@@ -857,6 +1380,13 @@ static void check_inherits_cycle(char **names, int n)
             parent = cfg_get(sec, "inherits");
             if (!parent || strcmp(parent, "none") == 0) break;
             if (!profile_defined(names, n, parent)) break; /* 未知目标已在别处报错 */
+            if (depth >= 63) {
+                /* deep11 A-P2-1：继承链深度上限 64（与 zip 回落同口径），
+                 * 超深链曾使 resolve 二次克隆长时间挂起。 */
+                schema_err("profiles", "inherits",
+                           "继承链过深（>64）：%s 起", names[i]);
+                break;
+            }
             cur = xstrdup(parent);
             depth++;
         }
@@ -873,7 +1403,110 @@ struct detect_slot {
     int has_target;
     int n_targets;
     int has_match;
+    const char *target_kind;   /* on_command/on_file/fact */
+    const char *target;
+    const char *expect;
+    const char *expect_regex;
+    const char *expect_contains;
+    const char *exists;
+    unsigned match_bits;       /* 2/4/8/16/32 与 profile.c 同 */
 };
+
+/* deep11 A-P2-3：detect 语义校验（与 detect.c 求值口径对齐）：
+ * on_command 白名单、正则可编译、fact 键格式、期望非空、
+ * exists=false 与 expect_regex 矛盾、匹配键与目标类型相符。
+ * 旧实现只查键形，坏 detect pack 放行、运行时静默回落 generic。 */
+static int detect_cmd_whitelisted(const char *target)
+{
+    char *copy = xstrdup(target);
+    char *argv[34];
+    int argc = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, " \t", &save); tok && argc < 34;
+         tok = strtok_r(NULL, " \t", &save))
+        argv[argc++] = tok;
+    int ok = 0;
+    if (argc == 3 && strcmp(argv[0], "cmd") == 0 &&
+        strcmp(argv[1], "/c") == 0 && strcmp(argv[2], "ver") == 0)
+        ok = 1;
+    else if (argc >= 1 && (strcmp(argv[0], "uname") == 0 ||
+                           strcmp(argv[0], "lsb_release") == 0))
+        ok = 1;
+    else if (argc >= 1 && strcmp(argv[0], "hostname") == 0) {
+        if (argc == 1) ok = 1;
+        else if (argc == 2 &&
+                 (strcmp(argv[1], "-f") == 0 || strcmp(argv[1], "--fqdn") == 0 ||
+                  strcmp(argv[1], "-s") == 0 || strcmp(argv[1], "--short") == 0 ||
+                  strcmp(argv[1], "-d") == 0 || strcmp(argv[1], "--domain") == 0 ||
+                  strcmp(argv[1], "--help") == 0))
+            ok = 1;
+    }
+    free(copy);
+    return ok;
+}
+
+static int detect_fact_key_valid(const char *key)
+{
+    if (!key || !*key || !strchr(key, '.')) return 0;
+    if (key[0] == '.' || key[strlen(key) - 1] == '.') return 0;
+    for (const char *p = key; *p; p++) {
+        if (*p == '.' && p[1] == '.') return 0;
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+              (*p >= '0' && *p <= '9') || *p == '_' || *p == '.'))
+            return 0;
+    }
+    return 1;
+}
+
+static void check_detect_semantics(const char *sec, const char *grp,
+                                   const struct detect_slot *sl)
+{
+    if (!sl->has_target || !sl->target) return;
+    if (!*sl->target) {
+        schema_err(sec, grp, "detect.%d 目标为空", sl->idx);
+        return;
+    }
+    unsigned allowed = 0;
+    if (strcmp(sl->target_kind, "on_command") == 0) {
+        allowed = 2u | 4u | 8u | 16u;
+        if (!detect_cmd_whitelisted(sl->target))
+            schema_err(sec, grp,
+                       "detect.%d on_command 不在只读白名单（uname/lsb_release/"
+                       "hostname 只读/cmd /c ver）：%s", sl->idx, sl->target);
+    } else if (strcmp(sl->target_kind, "on_file") == 0) {
+        allowed = 4u | 32u;
+        int b = 0;
+        if (sl->exists && parse_bool_strict(sl->exists, &b) == 0 && b == 0 &&
+            sl->expect_regex)
+            schema_err(sec, grp,
+                       "detect.%d exists=false 与 expect_regex 矛盾"
+                       "（文件不存在时无内容可匹配）", sl->idx);
+    } else { /* fact */
+        allowed = 2u | 4u;
+        if (!detect_fact_key_valid(sl->target))
+            schema_err(sec, grp, "detect.%d fact 键格式非法：%s",
+                       sl->idx, sl->target);
+    }
+    if (sl->match_bits & ~allowed)
+        schema_err(sec, grp, "detect.%d 的匹配键与目标类型 %s 不符",
+                   sl->idx, sl->target_kind);
+    if (sl->expect && !*sl->expect)
+        schema_err(sec, grp, "detect.%d expect 为空", sl->idx);
+    if (sl->expect_contains && !*sl->expect_contains)
+        schema_err(sec, grp, "detect.%d expect_contains 为空", sl->idx);
+    if (sl->expect_regex) {
+        if (!*sl->expect_regex) {
+            schema_err(sec, grp, "detect.%d expect_regex 为空", sl->idx);
+        } else {
+            regex_t re;
+            if (regcomp(&re, sl->expect_regex, REG_EXTENDED | REG_NEWLINE) != 0)
+                schema_err(sec, grp, "detect.%d expect_regex 无法编译：%s",
+                           sl->idx, sl->expect_regex);
+            else
+                regfree(&re);
+        }
+    }
+}
 
 static void check_detect_group(const char *profile, int any)
 {
@@ -908,29 +1541,46 @@ static void check_detect_group(const char *profile, int any)
             strcmp(field, "fact") == 0) {
             s->has_target = 1;
             s->n_targets++;
+            s->target_kind = field;
+            s->target = cfg_entry_value(i);
         } else {
             s->has_match = 1;
+            const char *val = cfg_entry_value(i);
+            if (strcmp(field, "expect") == 0) { s->expect = val; s->match_bits |= 2u; }
+            else if (strcmp(field, "expect_regex") == 0) { s->expect_regex = val; s->match_bits |= 4u; }
+            else if (strcmp(field, "expect_contains") == 0) { s->expect_contains = val; s->match_bits |= 8u; }
+            else if (strcmp(field, "expect_exit") == 0) { s->match_bits |= 16u; }
+            else if (strcmp(field, "exists") == 0) { s->exists = val; s->match_bits |= 32u; }
         }
         if (idx > max_idx) max_idx = idx;
     }
     if (nslots == 0) { free(slots); return; }
-    for (i = 0; i <= max_idx; i++) {
-        struct detect_slot *s = NULL;
+    {
         char grp[32];
-        for (j = 0; j < nslots; j++)
-            if (slots[j].idx == i) { s = &slots[j]; break; }
+        int n_missing = 0, first_missing = -1;
         snprintf(grp, sizeof(grp), "detect%s", any ? ".any" : "");
-        if (!s) {
-            schema_err(sec, grp, "detect 索引不连续：缺 %d", i);
-            continue;
+        for (i = 0; i <= max_idx; i++) {
+            struct detect_slot *s = NULL;
+            for (j = 0; j < nslots; j++)
+                if (slots[j].idx == i) { s = &slots[j]; break; }
+            if (!s) {
+                /* deep11 A-P2-1：缺失索引合并计数，不逐个刷屏。 */
+                if (first_missing < 0) first_missing = i;
+                n_missing++;
+                continue;
+            }
+            if (!s->has_target)
+                schema_err(sec, grp, "detect.%d 缺少 on_command/on_file/fact 目标", i);
+            if (s->n_targets > 1)
+                schema_err(sec, grp, "detect.%d 有多个目标", i);
+            if (!s->has_match)
+                schema_err(sec, grp,
+                           "detect.%d 缺少匹配键（expect/expect_regex/expect_contains/expect_exit/exists）", i);
+            check_detect_semantics(sec, grp, s);
         }
-        if (!s->has_target)
-            schema_err(sec, grp, "detect.%d 缺少 on_command/on_file/fact 目标", i);
-        if (s->n_targets > 1)
-            schema_err(sec, grp, "detect.%d 有多个目标", i);
-        if (!s->has_match)
-            schema_err(sec, grp,
-                       "detect.%d 缺少匹配键（expect/expect_regex/expect_contains/expect_exit/exists）", i);
+        if (n_missing > 0)
+            schema_err(sec, grp, "detect 索引不连续：共缺 %d 个（首个缺 %d，最大索引 %d）",
+                       n_missing, first_missing, max_idx);
     }
     free(slots);
 }
@@ -1045,7 +1695,8 @@ static void cross_field_checks(void)
                            cfg_get_bool("linux.accounts", "remove_unexpected_admins", 0) ||
                            cfg_get_bool("windows.accounts", "remove_unexpected_users", 0) ||
                            cfg_get_bool("windows.accounts", "remove_unexpected_admins", 0) ||
-                           cfg_get_bool("bsd.accounts", "remove_unexpected_users", 0);
+                           cfg_get_bool("bsd.accounts", "remove_unexpected_users", 0) ||
+                           cfg_get_bool("bsd.accounts", "remove_wheel_members", 0);
         const char *media_action = cfg_get("linux.files", "media_action");
         int media_delete = media_action && strcmp(media_action, "delete") == 0;
         if (destructive && !quarantine && (remove_users || media_delete))
@@ -1053,6 +1704,20 @@ static void cross_field_checks(void)
                        "危险组合：自动删除（remove_unexpected_* / media_action=delete）"
                        "已开启且 destructive=true，但 quarantine_enabled=false——"
                        "删除动作无隔离兜底，拒绝 bake");
+        /* deep11 建议 2：其余危险组合至少警告（不拒绝，避免误杀
+         * 有意配置，但 bake 时必须可见）。 */
+        if (destructive && !quarantine &&
+            cfg_get_bool("core", "allow_recursive_delete", 0))
+            schema_warn("core", "allow_recursive_delete",
+                        "危险组合：allow_recursive_delete=true + destructive=true + "
+                        "quarantine_enabled=false，递归删除无隔离兜底");
+        if (destructive && cfg_get_bool("core", "auto_fix_authorized", 0))
+            schema_warn("core", "auto_fix_authorized",
+                        "危险组合：auto_fix_authorized=true + destructive=true，"
+                        "一键修复可执行破坏性动作");
+        if (cfg_get_bool("core", "custom_allow_cmd_empty", 0))
+            schema_warn("core", "custom_allow_cmd_empty",
+                        "custom_allow_cmd_empty=true：自定义检查可执行任意 shell 命令");
     }
 }
 
@@ -1086,6 +1751,7 @@ static int schema_validate_loaded_impl(const char *path, int merged,
     int nent = cfg_entry_count(), i;
     g_schema_path = path;
     g_schema_errs = 0;
+    g_schema_warns = 0;
 
     for (i = 0; i < nent; i++) {
         const char *section = cfg_entry_section(i);
@@ -1097,6 +1763,12 @@ static int schema_validate_loaded_impl(const char *path, int merged,
         if (merged && strcmp(section, "profile.effective") == 0)
             continue;
         kind = classify_section(section, name, sizeof(name));
+        if (kind == -2) {
+            schema_err(section, key,
+                       "非法 profile 名（须为 [A-Za-z0-9_-]+ 且不得为 none）：[%s]",
+                       section);
+            continue;
+        }
         if (kind == -1) {
             if (strcmp(section, "profile.effective") == 0)
                 schema_err(section, key,
@@ -1105,7 +1777,7 @@ static int schema_validate_loaded_impl(const char *path, int merged,
                 schema_err(section, key, "未知段：[%s]", section);
             continue;
         }
-        if (value_has_placeholder(value)) {
+        if (!placeholder_exempt(section, key) && value_has_placeholder(value)) {
             schema_err(section, key, "placeholder 残留：%s", value);
             continue; /* 占位值不再做类型校验，避免重复报错 */
         }
@@ -1113,9 +1785,17 @@ static int schema_validate_loaded_impl(const char *path, int merged,
             const struct section_spec *spec = find_fixed_section(section);
             const struct key_spec *ks = find_key(spec, key);
             if (!ks) {
-                /* [linux.ssh] 的 sshd_<Param> 形键是自由形态（见 config.c 模板注释）。 */
-                if (strcmp(section, "linux.ssh") == 0 && strncmp(key, "sshd_", 5) == 0)
+                /* [linux.ssh] sshd_<Param>：已知参数放行，未知警告
+                 *（deep11 A-P2-4：拼写错误曾静默无-op）。 */
+                if (strcmp(section, "linux.ssh") == 0 && strncmp(key, "sshd_", 5) == 0) {
+                    int known = 0;
+                    for (int pi = 0; SSHD_PARAM_NAMES[pi]; pi++)
+                        if (strcmp(key + 5, SSHD_PARAM_NAMES[pi]) == 0) known = 1;
+                    if (!known)
+                        schema_warn(section, key,
+                                    "未知 sshd 参数 %s（拼写错误将静默无效）", key + 5);
                     continue;
+                }
                 schema_err(section, key, "未知键：%s", key);
                 continue;
             }
@@ -1135,7 +1815,27 @@ static int schema_validate_loaded_impl(const char *path, int merged,
             if (validate_tier_defaults_key(section, key, value) != 0)
                 schema_err(section, key, "未知键：%s", key);
         } else if (kind == 4) {
-            continue; /* 自由段：键名自由，只查 placeholder（已查） */
+            /* deep11 A-P2-4：[scenario] 未知键警告；[forensics.custom]
+             * 步骤名须为 [A-Za-z0-9_-]+ 且命令非空。 */
+            if (strcmp(section, "scenario") == 0) {
+                int known = 0;
+                for (int pi = 0; SCENARIO_KEYS[pi]; pi++)
+                    if (strcmp(key, SCENARIO_KEYS[pi]) == 0) known = 1;
+                if (!known)
+                    schema_warn(section, key,
+                                "未知 scenario 键（无消费方，拼写错误将静默无效）");
+            } else {
+                int bad = !*key || !*value;
+                for (const char *q = key; *q && !bad; q++) {
+                    int ok = (*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z') ||
+                             (*q >= '0' && *q <= '9') || *q == '_' || *q == '-';
+                    if (!ok) bad = 1;
+                }
+                if (bad)
+                    schema_err(section, key,
+                               "forensics.custom 步骤名须为 [A-Za-z0-9_-]+ 且命令非空");
+            }
+            continue;
         } else if (kind == 5) {
             if (validate_guesser_key(section, key, value) != 0)
                 schema_err(section, key, "未知键：%s", key);

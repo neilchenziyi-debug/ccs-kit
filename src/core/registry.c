@@ -259,6 +259,9 @@ const struct check_item *registry_all(int *n)
     const struct check_item *base = linux_merged(&bn);
     if (p->os == OS_WINDOWS) { base = windows_merged(&bn); }
     else if (p->os == OS_FREEBSD || p->os == OS_OPENBSD || p->os == OS_NETBSD) {
+        /* BSD 三系统共用 10 项表，OS 差异在 vendor/engine 内按运行时
+         * os 分派（deep11 C-P1-6）；NetBSD 为部分支持：服务回退
+         * rc.conf 解析、pkg 审计 UNSUPPORTED，见 docs/bsd.md。 */
         base = bsd_checks; bn = bsd_checks_count;
     }
     int cn = 0;
@@ -319,6 +322,9 @@ static const char *const FIX_ORDER[] = {
     "bsd_cron_persistence", "bsd_rc_local",
     "win_schedtasks_persistence", "win_runkeys_persistence",
     "win_startup_folder",
+    /* deep12 建议4：WMI/IFEO 持久化同属最先组（audit-only 默认
+     * fix 恒返 2，入表保证放开 fix 时顺序正确） */
+    "win_wmi_persistence", "win_ifeo_hijack",
     /* 环境组：permissions 约第 8 位 */
     "sysctl", "kernel_modules", "umask", "bsd_sysctl",
     "permissions", "bsd_core_perms", "cron_at_permissions",

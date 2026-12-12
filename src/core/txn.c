@@ -148,8 +148,84 @@ struct action {
     /* SVC 逆向恢复用：执行变更类操作前记录的服务原状态（0=是，1=否，-1=未知） */
     int svc_prev_active;
     int svc_prev_enabled;
+    int svc_prev_masked; /* B-P2-4：0=原 masked，1=原未 masked，-1=未知 */
     int have_svc_prev;
 };
+
+typedef struct {
+    uint32_t h[8];
+    uint64_t total;
+    unsigned char buf[64];
+    size_t buflen;
+} ccs_sha256_ctx;
+
+/* C-P2-2（deep10）：字符串哈希集（开放寻址），快照/隔离/manifest
+ * 去重共用，替代逐条线性 strcmp 扫描。键形如 "S\t<path>"/"Q\t<path>"。 */
+struct txn_strset { char **keys; size_t cap, n; };
+static unsigned long txn_strset_hash(const char *s)
+{
+    unsigned long h = 5381;
+    for (const unsigned char *q = (const unsigned char *)s; *q; q++)
+        h = h * 33 + *q;
+    return h;
+}
+static int txn_strset_contains(struct txn_strset *ks, const char *key)
+{
+    if (!ks->cap) return 0;
+    size_t j = txn_strset_hash(key) & (ks->cap - 1);
+    while (ks->keys[j]) {
+        if (strcmp(ks->keys[j], key) == 0) return 1;
+        j = (j + 1) & (ks->cap - 1);
+    }
+    return 0;
+}
+/* 返回 1=已存在，0=新插入。 */
+static int txn_strset_add(struct txn_strset *ks, const char *key)
+{
+    if (!ks->cap || (ks->n + 1) * 10 >= ks->cap * 7) {
+        size_t ncap = ks->cap ? ks->cap * 2 : 64;
+        char **nk = xmalloc(ncap * sizeof(char *));
+        memset(nk, 0, ncap * sizeof(char *));
+        for (size_t i = 0; i < ks->cap; i++) {
+            if (!ks->keys[i]) continue;
+            size_t j = txn_strset_hash(ks->keys[i]) & (ncap - 1);
+            while (nk[j]) j = (j + 1) & (ncap - 1);
+            nk[j] = ks->keys[i];
+        }
+        free(ks->keys);
+        ks->keys = nk;
+        ks->cap = ncap;
+    }
+    size_t j = txn_strset_hash(key) & (ks->cap - 1);
+    while (ks->keys[j]) {
+        if (strcmp(ks->keys[j], key) == 0) return 1;
+        j = (j + 1) & (ks->cap - 1);
+    }
+    ks->keys[j] = xstrdup(key);
+    ks->n++;
+    return 0;
+}
+static void txn_strset_free(struct txn_strset *ks)
+{
+    for (size_t i = 0; i < ks->cap; i++) free(ks->keys[i]);
+    free(ks->keys);
+    memset(ks, 0, sizeof(*ks));
+}
+static int txn_snapset_contains(struct txn_strset *ks, int is_q,
+                                const char *path)
+{
+    char *key = str_fmt("%c\t%s", is_q ? 'Q' : 'S', path);
+    int hit = txn_strset_contains(ks, key);
+    free(key);
+    return hit;
+}
+static void txn_snapset_add(struct txn_strset *ks, int is_q,
+                            const char *path)
+{
+    char *key = str_fmt("%c\t%s", is_q ? 'Q' : 'S', path);
+    (void)txn_strset_add(ks, key);
+    free(key);
+}
 
 struct snap_entry {
     char *path;
@@ -166,12 +242,30 @@ struct snap_entry {
     int have_sha;       /* sha256 是否有效（悬空链接为 0） */
     int is_quarantine;  /* P1-17：隔离登记（manifest Q 记录），不进本项回滚 */
     char qkind;         /* Q 记录类型：'f' 文件 / 'l' 链接 / 'd' 目录 / 'o' 其它 */
+    /* C-P2-4（deep10）：原 mtime（秒+纳秒）与硬链接数。manifest
+     * 扩展字段落盘（旧字段数仍可读，have_mtime=0 时不还原时间）；
+     * 硬链接关系不重建，nlink>1 时 undo 明示。xattr 经快照镜像
+     * 携带（copy_file_bytes_checked 复制源 xattr 到镜像，还原时
+     * 同步镜像 xattr 到目标，Linux）。 */
+    int have_mtime;
+    long long mtime_sec;
+    long mtime_nsec;
+    unsigned long nlink;
 };
 
 struct txn_round {
     char *backup_dir;   /* 可为 NULL（仅 dry-run 时） */
     FILE *log;
     struct snap_entry *snaps; int nsnaps, capsnaps;
+    /* C-P2-2（deep10）：manifest 增量摘要状态。旧实现每追加一条
+     * 全量重读 manifest 算 sha256（整轮 O(n^2) 字节哈希）；现维护
+     * 运行中 sha256 上下文 + 已计入字节数，追加时只喂新行。
+     * digest_ctx_valid=0 或文件大小与 digest_bytes 不符（外部改动/
+     * 跨轮追加）时全量重算一次并重建状态。 */
+    struct txn_strset snapset; /* C-P2-2：整轮快照/隔离去重 */
+    ccs_sha256_ctx digest_ctx;
+    int digest_ctx_valid;
+    uint64_t digest_bytes;
 };
 
 struct txn {
@@ -182,6 +276,7 @@ struct txn {
     char *snap_dir;     /* <backup_dir>/.txn-<item>，dry-run 时为 NULL */
     struct action *acts; int nacts, capacts;
     struct snap_entry *snaps; int nsnaps, capsnaps;
+    struct txn_strset snapset; /* C-P2-2：本项快照去重 */
     /* A10（2026-12-10 deep8）：上次回滚的结果，供上层区分“动作失败、
      * 回滚成功”与“动作失败、回滚未完全成功”。 */
     int last_rollback_bad;    /* 上次回滚失败还原个数（无回滚或全成功时 0） */
@@ -214,12 +309,6 @@ struct txn {
  *    rename/move_file_preserving 路径语义。 */
 
 /* ---- SHA-256（FIPS 180-4） ---- */
-typedef struct {
-    uint32_t h[8];
-    uint64_t total;
-    unsigned char buf[64];
-    size_t buflen;
-} ccs_sha256_ctx;
 
 static const uint32_t ccs_sha256_k[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
@@ -320,7 +409,10 @@ static void ccs_sha256_hex_mem(const void *data, size_t len, char out[65])
     ccs_sha256_to_hex(dg, out);
 }
 
-/* 流式算 fd 内容的 sha256（fd 须已定位到起始处；读到 EOF）。 */
+/* 流式算 fd 内容的 sha256（fd 须已定位到起始处；读到 EOF）。
+ * 调用方均在 POSIX 分支，Windows 下不编译（CI run #1 MinGW
+ * -Werror=unused-function 实测）。 */
+#ifndef _WIN32
 static int ccs_sha256_fd_hex(int fd, char out[65])
 {
     ccs_sha256_ctx c;
@@ -336,6 +428,49 @@ static int ccs_sha256_fd_hex(int fd, char out[65])
     ccs_sha256_final(&c, dg);
     ccs_sha256_to_hex(dg, out);
     return 0;
+}
+#endif /* !_WIN32 */
+
+/* P2-10(b) + C-P1-1（deep10）：词法规范化绝对路径（消 "." 与 ".."
+ * 分量、空分量，根上 ".." 停在根）。链接目标含 ".." 时 dest 是词法
+ * 拼接，未规范化会让父目录信任判定算错父目录（如 /etc/../x 的父
+ * 被算成 /etc/..）；undo 目标含 "." 分量（/etc/./passwd）曾绕过
+ * denylist/user-controlled 字面前缀判定。故一切安全判定（denylist、
+ * user-controlled、force-nofollow）与入口登记（manifest 解析、快照、
+ * 隔离、undo CLI 路径）先经本函数规范化再判定/存储。
+ * 非绝对路径原样返回（调用方 dest 恒绝对，此为纵深防御）。 */
+static char *normalize_abs_path(const char *p)
+{
+    if (!p || p[0] != '/') return xstrdup(p ? p : "");
+    char *copy = xstrdup(p);
+    char **parts = NULL;
+    int n = 0, cap = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, "/", &save); tok;
+         tok = strtok_r(NULL, "/", &save)) {
+        if (strcmp(tok, ".") == 0) continue;
+        if (strcmp(tok, "..") == 0) {
+            if (n > 0) free(parts[--n]);
+            continue;
+        }
+        if (n == cap) {
+            cap = cap ? cap * 2 : 16;
+            parts = xrealloc(parts, (size_t)cap * sizeof(char *));
+        }
+        parts[n++] = xstrdup(tok);
+    }
+    free(copy);
+    struct sbuf sb;
+    sb_init(&sb);
+    if (n == 0) sb_add(&sb, "/");
+    for (int i = 0; i < n; i++) {
+        sb_add(&sb, "/");
+        sb_add(&sb, parts[i]);
+        free(parts[i]);
+    }
+    free(parts);
+    if (!sb.buf) { sb.buf = xstrdup("/"); sb.cap = 1; }
+    return sb.buf;
 }
 
 static int txn_path_has_prefix(const char *p, const char *pre)
@@ -354,17 +489,21 @@ static int txn_path_has_prefix(const char *p, const char *pre)
 static int txn_path_force_nofollow(const char *p)
 {
     if (!p) return 0;
+    char *np = normalize_abs_path(p); /* C-P1-1：/./home/... 不得绕过 */
     static const char *const pres[] = { "/home/", "/var/www/", "/srv/", "/dev/shm/", NULL };
-    for (int i = 0; pres[i]; i++)
-        if (txn_path_has_prefix(p, pres[i])) return 1;
+    int hit = 0;
+    for (int i = 0; pres[i] && !hit; i++)
+        if (txn_path_has_prefix(np, pres[i])) hit = 1;
     const char *home = getenv("HOME");
-    if (home && *home) {
-        char *hp = str_fmt("%s/", home);
-        int m = txn_path_has_prefix(p, hp);
+    if (!hit && home && *home) {
+        char *hn = normalize_abs_path(home);
+        char *hp = str_fmt("%s/", hn);
+        hit = txn_path_has_prefix(np, hp);
         free(hp);
-        if (m) return 1;
+        free(hn);
     }
-    return 0;
+    free(np);
+    return hit;
 }
 
 /* 用户可控命名空间（快照/还原/openat 侧）：force_nofollow 集 + 临时目录。 */
@@ -372,7 +511,11 @@ static int txn_path_is_user_controlled(const char *p)
 {
     if (!p) return 0;
     if (txn_path_force_nofollow(p)) return 1;
-    return txn_path_has_prefix(p, "/tmp/") || txn_path_has_prefix(p, "/var/tmp/");
+    char *np = normalize_abs_path(p); /* C-P1-1：/./tmp/... 同样用户可控 */
+    int hit = txn_path_has_prefix(np, "/tmp/") ||
+              txn_path_has_prefix(np, "/var/tmp/");
+    free(np);
+    return hit;
 }
 
 /* 还原目标 denylist：命中须显式 --yes（undo 的 opt->yes 经
@@ -384,21 +527,90 @@ static int txn_path_is_user_controlled(const char *p)
 int txn_undo_target_needs_yes(const char *p)
 {
     if (!p) return 0;
+    /* C-P1-1（deep10）：先词法规范化再匹配——/etc/./passwd、
+     * /usr/./bin/evil、/etc/../etc/passwd 与规范形同判。 */
+    char *np = normalize_abs_path(p);
+    p = np;
     static const char *const exact[] = {
         "/etc/passwd", "/etc/shadow", "/etc/gshadow",
         "/etc/passwd-", "/etc/shadow-", "/etc/gshadow-",
         "/etc/sudoers", NULL
     };
     for (int i = 0; exact[i]; i++)
-        if (strcmp(p, exact[i]) == 0) return 1;
+        if (strcmp(p, exact[i]) == 0) { free(np); return 1; }
     static const char *const pres[] = {
         "/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/",
         "/usr/lib/", "/lib/", "/lib64/", "/usr/local/bin/", "/usr/local/sbin/",
         "/boot/", "/etc/sudoers.d/", "/etc/ssh/", NULL
     };
-    for (int i = 0; pres[i]; i++)
-        if (txn_path_has_prefix(p, pres[i])) return 1;
-    return 0;
+    int hit = 0;
+    for (int i = 0; pres[i] && !hit; i++)
+        if (txn_path_has_prefix(p, pres[i])) hit = 1;
+    free(np);
+    return hit;
+}
+
+/* C-P1-1（deep10）：父链 realpath 后的有效目标。词法路径的中间
+ * 分量是符号链接时（如 /tmp/linkdir/victim、/etc/link -> /tmp），
+ * 字面 denylist/user-controlled 判定看不到真实落点。取最长已存在
+ * 祖先目录 realpath，再拼回其余分量（祖先不存在时逐级上溯；
+ * 全部不存在则退回词法规范形）。返回 malloc'd 路径。Windows 无
+ * 符号链接模型，退回词法规范形（代码级，未真机验证）。 */
+static char *txn_effective_path(const char *path)
+{
+    char *np = normalize_abs_path(path ? path : "");
+#ifndef _WIN32
+    if (np[0] != '/') return np;
+    char *work = xstrdup(np);
+    for (;;) {
+        char rp[CCS_TXN_PATH_MAX];
+        if (realpath(work, rp) != NULL) {
+            /* work 是已存在祖先（或目标本身）：拼回 np 的剩余分量。
+             * 目标本身已存在且为链接时 realpath 给出链接目标——
+             * 对写/删判定这正是真实落点；但 undo 还原链接本身时
+             * 调用方另有 dest 判定，此处只用于父链门。 */
+            size_t wl = strlen(work);
+            const char *rest = np + wl;
+            if (wl == 1) rest = np + 1; /* work="/" */
+            char *joined;
+            if (!*rest) joined = xstrdup(rp);
+            else if (strcmp(rp, "/") == 0) joined = str_fmt("/%s", rest[0] == '/' ? rest + 1 : rest);
+            else joined = str_fmt("%s/%s", rp, rest[0] == '/' ? rest + 1 : rest);
+            char *norm = normalize_abs_path(joined);
+            free(joined);
+            free(work);
+            free(np);
+            return norm;
+        }
+        char *slash = strrchr(work, '/');
+        if (!slash || slash == work) {
+            if (slash == work && work[1] != '\0') { work[1] = '\0'; continue; }
+            break;
+        }
+        *slash = '\0';
+    }
+    free(work);
+#endif
+    return np;
+}
+
+/* 有效目标（词法 + 父链 realpath）是否敏感 / 用户可控。 */
+static int txn_effective_needs_yes(const char *path)
+{
+    if (txn_undo_target_needs_yes(path)) return 1;
+    char *eff = txn_effective_path(path);
+    int hit = txn_undo_target_needs_yes(eff);
+    free(eff);
+    return hit;
+}
+
+static int txn_effective_user_controlled(const char *path)
+{
+    if (txn_path_is_user_controlled(path)) return 1;
+    char *eff = txn_effective_path(path);
+    int hit = txn_path_is_user_controlled(eff);
+    free(eff);
+    return hit;
 }
 
 #ifndef _WIN32
@@ -452,14 +664,16 @@ static int open_parent_dir_nofollow(const char *path)
  * F1（deep7）：MinGW 没有 O_CLOEXEC，旧代码 `flags | O_CLOEXEC`
  * 在真实 MinGW 下是硬错误；Windows 分支本就声明退化为普通 open，
  * 此处直接用 flags，不再附加不存在的标志。 */
-static int open_path_nofollow(const char *path, int flags, struct stat *fst)
+/* 调用方均在 POSIX 分支，Windows 下暂未用；保留退化实现供将来
+ * Windows 调用方，attribute 免 -Werror=unused-function（CI run #1）。 */
+static __attribute__((unused)) int open_path_nofollow(const char *path, int flags, struct stat *fst)
 {
     int fd = open(path, flags);
     if (fd < 0) return -1;
     if (fst && fstat(fd, fst) != 0) { close(fd); return -1; }
     return fd;
 }
-static int open_parent_dir_nofollow(const char *path)
+static __attribute__((unused)) int open_parent_dir_nofollow(const char *path)
 {
     (void)path;
     return -1;
@@ -503,7 +717,8 @@ static int txn_trusted_dir_ok(const char *path)
 static int unlink_path_checked(const char *path)
 {
 #ifndef _WIN32
-    if (txn_path_is_user_controlled(path)) {
+    /* C-P1-1：父链含链接指向用户可控区时同样走逐段 nofollow。 */
+    if (txn_effective_user_controlled(path)) {
         int dfd = open_parent_dir_nofollow(path);
         if (dfd < 0) return -1;
         const char *base = strrchr(path, '/');
@@ -525,6 +740,10 @@ static int g_undo_allow_unregistered = 0;
 void txn_undo_set_yes(int yes) { g_undo_yes = !!yes; }
 void txn_undo_set_allow_unregistered(int v) { g_undo_allow_unregistered = !!v; }
 static int g_undo_dry_run = 0; /* P2-36：undo 预览（只列不写盘） */
+/* C-P1-2（deep10）：当前是否在 txn_undo 内。restore_entry 为回滚
+ * 与 undo 共用：回滚还原敏感文件是修复的逆操作（不设 denylist
+ * 门），undo 还原（含 L 条目 dest 写盘）须过 denylist 门。 */
+static int g_undo_active = 0;
 void txn_undo_set_dry_run(int v) { g_undo_dry_run = !!v; }
 
 /* P2-37（deep9）：回滚故障注入（测试专用，使返回 3/4 在 CLI 路径
@@ -609,6 +828,7 @@ static void logf_(struct txn *t, const char *fmt, ...)
  * 任一步失败原文件保持不动（mktemp/IO 失败绝不静默截断）。 */
 #ifndef _WIN32
 static void copy_xattrs(const char *src, const char *dst);   /* 定义在 move_file_preserving 附近 */
+static void sync_xattrs(const char *src, const char *dst);   /* C-P2-4：同上 */
 
 /* D4-S7：直接父目录信任检查（与 scan 输出目录同口径，放宽到“属主为
  * root 或当前用户”——系统路径的父目录属主是 root）。path 的直接父目
@@ -1032,6 +1252,14 @@ done:
     close(in);
     if (close(out) != 0) bad = -1;
     if (bad) { unlink(dst); return -1; }
+    /* C-P2-4：镜像携带源文件 xattr 与时间戳，还原时据此同步目标
+     * （manifest 另记 mtime，旧备份无扩展字段时镜像时间仍可作
+     * 参考但不自动采用，见 restore_entry）。 */
+    sync_xattrs(src, dst);
+    {
+        struct timespec ts[2] = { lst.st_atim, lst.st_mtim };
+        (void)utimensat(AT_FDCWD, dst, ts, 0);
+    }
     ccs_sha256_final(&hctx, dg);
     if (sha_hex) ccs_sha256_to_hex(dg, sha_hex);
     return 0;
@@ -1068,8 +1296,38 @@ static void copy_xattrs(const char *src, const char *dst)
     }
     free(names);
 }
+/* C-P2-4（deep10）：把 dst 的 xattr 同步为 src 的集合：先删 dst
+ * 独有项，再复制 src 全部项。还原时 src=快照镜像（快照瞬间原
+ * 文件的 xattr），dst=还原目标——atomic_write 复制的是当前
+ * （已修改）文件的 xattr，此步将其纠正回快照时集合。无权限项
+ * （security.*）忽略，与 copy_xattrs 同口径。 */
+static void sync_xattrs(const char *src, const char *dst)
+{
+    ssize_t dn = llistxattr(dst, NULL, 0);
+    if (dn > 0) {
+        char *dnames = (char *)malloc((size_t)dn);
+        if (dnames) {
+            dn = llistxattr(dst, dnames, (size_t)dn);
+            ssize_t sn = llistxattr(src, NULL, 0);
+            char *snames = sn > 0 ? (char *)malloc((size_t)sn) : NULL;
+            if (snames) sn = llistxattr(src, snames, (size_t)sn);
+            for (ssize_t i = 0; dn > 0 && i < dn; i += (ssize_t)strlen(dnames + i) + 1) {
+                const char *nm = dnames + i;
+                int in_src = 0;
+                for (ssize_t j = 0; snames && sn > 0 && j < sn;
+                     j += (ssize_t)strlen(snames + j) + 1)
+                    if (strcmp(snames + j, nm) == 0) { in_src = 1; break; }
+                if (!in_src) (void)lremovexattr(dst, nm);
+            }
+            free(snames);
+            free(dnames);
+        }
+    }
+    copy_xattrs(src, dst);
+}
 #else
 static void copy_xattrs(const char *src, const char *dst) { (void)src; (void)dst; }
+static void sync_xattrs(const char *src, const char *dst) { (void)src; (void)dst; }
 #endif
 
 /* 跨文件系统"移动"（rename 失败时的回退），带元数据保真：
@@ -1165,6 +1423,7 @@ int txn_path_safe(const char *p)
 #endif
         size_t len = (size_t)(end - comp);
         if (len == 0 && *end) return 0;                          /* 空分量 "//" */
+        if (len == 1 && comp[0] == '.') return 0;                /* "."（C-P1-1：入口须先规范化） */
         if (len == 2 && comp[0] == '.' && comp[1] == '.') return 0; /* ".." */
         if (!*end) break;
         comp = end + 1;
@@ -1189,20 +1448,6 @@ static char *mirror_path(const char *snapdir, const char *path)
 /* ---------- 快照 ---------- */
 /* P1-17：同路径可同时有 Q（隔离登记）与一条快照记录（S/L/D/N）；
  * 快照去重只认非 Q 记录，隔离登记去重只认 Q 记录。 */
-static struct snap_entry *snapvec_find_snap(struct snap_entry *v, int n, const char *path)
-{
-    for (int i = 0; i < n; i++)
-        if (!v[i].is_quarantine && strcmp(v[i].path, path) == 0) return &v[i];
-    return NULL;
-}
-
-static struct snap_entry *snapvec_find_quarantine(struct snap_entry *v, int n, const char *path)
-{
-    for (int i = 0; i < n; i++)
-        if (v[i].is_quarantine && strcmp(v[i].path, path) == 0) return &v[i];
-    return NULL;
-}
-
 static void snapvec_push(struct snap_entry **v, int *n, int *cap, struct snap_entry *e)
 {
     if (*n == *cap) {
@@ -1269,9 +1514,9 @@ static char *resolve_link_final(const char *link_path, const char *target)
  * CCS_ENG_MAX_READ_BYTES（64 MiB）即 fail-hard（快照了却还不回来比
  * 直接拒绝更坏；还原路径仍保持该上限，见 read_snapshot_mirror）。 */
 static int snapshot_into(const char *snapdir, struct snap_entry **v, int *n, int *cap,
-                         const char *path)
+                         struct txn_strset *set, const char *path)
 {
-    if (snapvec_find_snap(*v, *n, path)) return 0;
+    if (txn_snapset_contains(set, 0, path)) return 0; /* C-P2-2 哈希去重 */
     struct snap_entry e;
     memset(&e, 0, sizeof(e));
     e.path = xstrdup(path);
@@ -1292,6 +1537,12 @@ static int snapshot_into(const char *snapdir, struct snap_entry **v, int *n, int
     e.have_owner = 1;
     e.uid = st.st_uid;
     e.gid = st.st_gid;
+    e.have_mtime = 1; /* C-P2-4 */
+    e.mtime_sec = (long long)st.st_mtime;
+#ifndef _WIN32
+    e.mtime_nsec = st.st_mtim.tv_nsec;
+#endif
+    e.nlink = (unsigned long)st.st_nlink;
     char *dst = mirror_path(snapdir, path);
     if (S_ISLNK(st.st_mode)) {
         char lb[CCS_TXN_PATH_MAX];
@@ -1309,6 +1560,11 @@ static int snapshot_into(const char *snapdir, struct snap_entry **v, int *n, int
         struct stat tst;
         if (stat(path, &tst) == 0) {
             e.mode = tst.st_mode & 07777;
+            e.mtime_sec = (long long)tst.st_mtime; /* 目标内容时间 */
+#ifndef _WIN32
+            e.mtime_nsec = tst.st_mtim.tv_nsec;
+#endif
+            e.nlink = (unsigned long)tst.st_nlink;
             /* D4-P2-25：链接目标内容同样受 64 MiB 还原上限约束，超限 fail-hard。 */
             if (S_ISREG(tst.st_mode) && tst.st_size > (off_t)CCS_ENG_MAX_READ_BYTES) {
                 free(e.path); free(e.link_target); free(dst);
@@ -1362,61 +1618,117 @@ static int snapshot_into(const char *snapdir, struct snap_entry **v, int *n, int
  * 不防有准备的攻击者同时改两处（密钥管理无法干净落地，故不用 HMAC，
  * 见文件头 High-2/Medium-1 原语注释）；undo 时校验并把摘要打印给
  * 用户人工核对。 */
-static int manifest_write_digest(const char *backup_dir)
+/* 建议1（deep10）：fsync 目录（目录项持久化）。失败忽略
+ * EINVAL/ENOTSUP（部分文件系统不支持），其余失败返回 -1。 */
+static int txn_fsync_dir(const char *dir)
+{
+#ifdef _WIN32
+    (void)dir;
+    return 0; /* Windows 目录 fsync 无等价物（代码级残余） */
+#else
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int rc = fsync(fd);
+    int e = errno;
+    close(fd);
+    if (rc != 0 && e != EINVAL && e != ENOTSUP) return -1;
+    return 0;
+#endif
+}
+
+/* 把给定 hex 写 .manifest.sha256（mkstemp+fsync+rename+目录 fsync）。 */
+static int manifest_write_digest_hex(const char *backup_dir, const char *hex)
+{
+    int rc = -1;
+#ifdef _WIN32
+    char *dp = str_fmt("%s/.manifest.sha256", backup_dir);
+    FILE *f = ccs_fopen_nofollow(dp, 0);
+    if (f) {
+        if (fprintf(f, "%s\n", hex) >= 0 && fflush(f) == 0 &&
+            fsync(fileno(f)) == 0)
+            rc = 0;
+        if (fclose(f) != 0) rc = -1;
+    }
+    free(dp);
+#else
+    char *dp = str_fmt("%s/.manifest.sha256", backup_dir);
+    char *tmp = str_fmt("%s/.manifest.sha256.XXXXXX", backup_dir);
+    int tfd = mkstemp(tmp);
+    FILE *f = tfd >= 0 ? fdopen(tfd, "w") : NULL;
+    if (!f) {
+        if (tfd >= 0) close(tfd);
+        unlink(tmp);
+    }
+    if (f) {
+        if (fprintf(f, "%s\n", hex) < 0 || fflush(f) != 0 ||
+            fsync(fileno(f)) != 0)
+            rc = -1;
+        else if (fclose(f) != 0) rc = -1;
+        else if (rename(tmp, dp) == 0 &&
+                 txn_fsync_dir(backup_dir) == 0)
+            rc = 0;
+        if (rc != 0) unlink(tmp);
+    }
+    free(tmp);
+    free(dp);
+#endif
+    return rc;
+}
+
+/* 全量重算 manifest 摘要并写盘，同时（r 非 NULL 时）重建增量
+ * 状态。仅在增量状态不可用/文件大小不符时调用（C-P2-2）。 */
+static int manifest_write_digest(struct txn_round *r, const char *backup_dir)
 {
     char *mp = str_fmt("%s/.manifest", backup_dir);
     char hex[65];
     int rc = -1;
 #ifdef _WIN32
     char *data = NULL;
-    if (eng_read(mp, &data, NULL) == 0) {
-        ccs_sha256_hex_mem(data, strlen(data), hex);
+    size_t dlen = 0;
+    if (eng_read(mp, &data, &dlen) == 0) {
+        ccs_sha256_hex_mem(data, dlen, hex);
+        if (r) {
+            ccs_sha256_init(&r->digest_ctx);
+            ccs_sha256_update(&r->digest_ctx, data, dlen);
+            r->digest_bytes = dlen;
+            r->digest_ctx_valid = 1;
+        }
         free(data);
         rc = 0;
-    }
-    if (rc == 0) {
-        char *dp = str_fmt("%s/.manifest.sha256", backup_dir);
-        /* P2-8：摘要写盘不跟随重解析点（预检 + 独占重建）。 */
-        FILE *f = ccs_fopen_nofollow(dp, 0);
-        if (!f) rc = -1;
-        else {
-            if (fprintf(f, "%s\n", hex) < 0) rc = -1;
-            if (fclose(f) != 0) rc = -1;
-        }
-        free(dp);
     }
 #else
     int fd = open(mp, O_RDONLY | O_NOFOLLOW);
     if (fd >= 0) {
-        if (ccs_sha256_fd_hex(fd, hex) == 0) {
-            close(fd);
-            char *dp = str_fmt("%s/.manifest.sha256", backup_dir);
-            /* D4-P2-20：摘要临时文件须不可预测且不跟随链接——旧实现用
-             * ".manifest.sha256.tmp.<pid>" + fopen("w")，可预测、可被
-             * 预置符号链接劫持，且先 0644 落盘再 chmod 有短暂可读窗口。
-             * 改走 mkstemp（O_EXCL + 随机名，创建即 0600）+ rename。 */
-            char *tmp = str_fmt("%s/.manifest.sha256.XXXXXX", backup_dir);
-            int tfd = mkstemp(tmp);
-            FILE *f = tfd >= 0 ? fdopen(tfd, "w") : NULL;
-            if (!f) {
-                if (tfd >= 0) close(tfd);
-                unlink(tmp);
+        ccs_sha256_ctx ctx;
+        ccs_sha256_init(&ctx);
+        char buf[8192];
+        uint64_t total = 0;
+        int bad = 0;
+        for (;;) {
+            ssize_t rd = read(fd, buf, sizeof(buf));
+            if (rd < 0) { if (errno == EINTR) continue; bad = 1; break; }
+            if (rd == 0) break;
+            ccs_sha256_update(&ctx, buf, (size_t)rd);
+            total += (uint64_t)rd;
+        }
+        close(fd);
+        if (!bad) {
+            ccs_sha256_ctx fin = ctx;
+            unsigned char dg[32];
+            ccs_sha256_final(&fin, dg);
+            ccs_sha256_to_hex(dg, hex);
+            if (r) {
+                r->digest_ctx = ctx;
+                r->digest_bytes = total;
+                r->digest_ctx_valid = 1;
             }
-            if (f) {
-                if (fprintf(f, "%s\n", hex) < 0) rc = -1;
-                else if (fclose(f) != 0) rc = -1;
-                else {
-                    if (rename(tmp, dp) == 0) rc = 0;
-                }
-                if (rc != 0) unlink(tmp);
-            }
-            free(tmp);
-            free(dp);
-        } else close(fd);
+            rc = 0;
+        }
     }
 #endif
     free(mp);
-    return rc;
+    if (rc != 0) return -1;
+    return manifest_write_digest_hex(backup_dir, hex);
 }
 
 /* manifest v2 格式（2026-12-05 修复；旧格式见下）：
@@ -1432,6 +1744,10 @@ static int manifest_write_digest(const char *backup_dir)
  *      l 的 sha 是链接目标串哈希且 target 为目标串，d/o 无 sha。
  *      隔离物 undo 必须有 Q 登记且校验通过才还原；同路径可另有一条
  *      S/L/D/N 快照记录。旧版 undo 读到 Q 整轮拒绝，fail-closed。）
+ * C-P2-4（deep10）扩展：S/L/D/Q 行在 path 前加三字段
+ * <mtime_sec>\t<mtime_nsec>\t<nlink>（S 9 字段、L 10、D 8、Q 11）。
+ * 新版解析同时接受旧字段数（have_mtime=0，不还原时间）；旧版
+ * undo 读到扩展行字段数不符整轮拒绝（fail-closed，同 D/Q 先例）。
  * 兼容性：旧 manifest（无 V\t2 首行、S/L 只有 mode+path）会被 undo
  * 明确拒绝并报错（见 txn_undo），绝不按旧语义还原；追加时遇到旧
  * manifest 同样拒绝（不混写新旧语义）。D 记录是 v2 内的新增记录类型：
@@ -1484,74 +1800,129 @@ static int round_manifest_append(struct txn_round *r, const struct snap_entry *e
 #ifndef _WIN32
     (void)fchmod(fileno(f), 0600); /* manifest 属主可信口径：0600 */
 #endif
+    /* C-P2-2：整行先拼成串，写盘与增量摘要喂同一份字节。 */
+    char *line = NULL;
     int bad = 0;
-    if (need_header) bad = fprintf(f, "V\t2\n") < 0;
-    if (!bad) {
-        if (e->is_quarantine) {
-            /* P1-17：隔离登记 Q 记录。 */
-            if (e->qkind == 'l' && link_target_has_ctrl(e->link_target)) bad = 1;
-            else bad = fprintf(f, "Q\t%o\t%u\t%u\t%s\t%c\t%s\t%s\n",
-                               (unsigned)e->mode, (unsigned)e->uid, (unsigned)e->gid,
-                               e->have_sha ? e->sha256 : "-",
-                               e->qkind ? e->qkind : 'o',
-                               e->qkind == 'l' && e->link_target ? e->link_target : "-",
-                               e->path) < 0;
-        }
-        else if (!e->existed) bad = fprintf(f, "N\t%s\n", e->path) < 0;
-        else if (e->is_dir) {
-            /* D4-P2-26：目录元数据快照（无内容 hash、无镜像文件）。 */
-            bad = fprintf(f, "D\t%o\t%u\t%u\t%s\n",
-                          (unsigned)e->mode, (unsigned)e->uid, (unsigned)e->gid,
-                          e->path) < 0;
-        } else if (e->is_link) {
-            if (!e->link_dangling && !e->have_sha) bad = 1; /* 非悬空链接必须有内容 hash */
-            /* D4-P2-02 纵深防御：链接目标含控制字符时不写 manifest
-             *（快照侧已拒，此处兜底；写坏行会毒化整轮 undo）。 */
-            else if (link_target_has_ctrl(e->link_target)) bad = 1;
-            else bad = fprintf(f, "L\t%o\t%u\t%u\t%s\t%s\t%s\n",
-                               (unsigned)e->mode, (unsigned)e->uid, (unsigned)e->gid,
-                               e->link_dangling ? "-" : e->sha256,
-                               e->link_target, e->path) < 0;
-        } else {
-            if (!e->have_sha) bad = 1; /* 普通文件必须有内容 hash */
-            else bad = fprintf(f, "S\t%o\t%u\t%u\t%s\t%s\n",
-                               (unsigned)e->mode, (unsigned)e->uid, (unsigned)e->gid,
-                               e->sha256, e->path) < 0;
-        }
+    if (e->is_quarantine) {
+        if (e->qkind == 'l' && link_target_has_ctrl(e->link_target)) bad = 1;
+        else line = str_fmt("Q\t%o\t%u\t%u\t%s\t%c\t%s\t%lld\t%ld\t%lu\t%s\n",
+                           (unsigned)e->mode, (unsigned)e->uid, (unsigned)e->gid,
+                           e->have_sha ? e->sha256 : "-",
+                           e->qkind ? e->qkind : 'o',
+                           e->qkind == 'l' && e->link_target ? e->link_target : "-",
+                           e->mtime_sec, e->mtime_nsec, e->nlink, e->path);
     }
+    else if (!e->existed) line = str_fmt("N\t%s\n", e->path);
+    else if (e->is_dir) {
+        line = str_fmt("D\t%o\t%u\t%u\t%lld\t%ld\t%lu\t%s\n",
+                       (unsigned)e->mode, (unsigned)e->uid, (unsigned)e->gid,
+                       e->mtime_sec, e->mtime_nsec, e->nlink, e->path);
+    } else if (e->is_link) {
+        if (!e->link_dangling && !e->have_sha) bad = 1;
+        else if (link_target_has_ctrl(e->link_target)) bad = 1;
+        else line = str_fmt("L\t%o\t%u\t%u\t%s\t%s\t%lld\t%ld\t%lu\t%s\n",
+                            (unsigned)e->mode, (unsigned)e->uid, (unsigned)e->gid,
+                            e->link_dangling ? "-" : e->sha256,
+                            e->link_target,
+                            e->mtime_sec, e->mtime_nsec, e->nlink, e->path);
+    } else {
+        if (!e->have_sha) bad = 1;
+        else line = str_fmt("S\t%o\t%u\t%u\t%s\t%lld\t%ld\t%lu\t%s\n",
+                            (unsigned)e->mode, (unsigned)e->uid, (unsigned)e->gid,
+                            e->sha256,
+                            e->mtime_sec, e->mtime_nsec, e->nlink, e->path);
+    }
+    if (bad || !line) { free(line); fclose(f); return -1; }
+    /* 增量摘要可用性：状态有效且追加前文件大小与已计入字节一致。
+     * need_header 时文件为空/不存在，增量从空上下文起算。 */
+    uint64_t before = have && mst.st_size > 0 ? (uint64_t)mst.st_size : 0;
+    int incr = need_header ||
+               (r->digest_ctx_valid && r->digest_bytes == before);
+    if (need_header) {
+        if (fputs("V\t2\n", f) == EOF) bad = 1;
+    }
+    if (!bad && fputs(line, f) == EOF) bad = 1;
+    /* 建议1（deep10）：manifest 落盘 fsync（文件 + 备份目录），
+     * 与快照镜像同口径，断电不丢登记/摘要不符。 */
+    if (!bad && fflush(f) != 0) bad = 1;
+    if (!bad && fsync(fileno(f)) != 0) bad = 1;
     if (fclose(f) != 0) bad = 1;
-    if (bad) return -1;
-    /* 每追加一条即刷新整轮摘要（undo 校验用）。 */
-    if (manifest_write_digest(r->backup_dir) != 0) return -1;
+    if (!bad && txn_fsync_dir(r->backup_dir) != 0) bad = 1;
+    if (bad) {
+        r->digest_ctx_valid = 0;
+        free(line);
+        return -1;
+    }
+    if (incr) {
+        if (need_header) {
+            ccs_sha256_init(&r->digest_ctx);
+            r->digest_bytes = 0;
+            ccs_sha256_update(&r->digest_ctx, "V\t2\n", 4);
+            r->digest_bytes += 4;
+        }
+        ccs_sha256_update(&r->digest_ctx, line, strlen(line));
+        r->digest_bytes += strlen(line);
+        r->digest_ctx_valid = 1;
+        ccs_sha256_ctx fin = r->digest_ctx;
+        unsigned char dg[32];
+        char hex[65];
+        ccs_sha256_final(&fin, dg);
+        ccs_sha256_to_hex(dg, hex);
+        free(line);
+        if (manifest_write_digest_hex(r->backup_dir, hex) != 0) {
+            r->digest_ctx_valid = 0;
+            return -1;
+        }
+        return 0;
+    }
+    free(line);
+    /* 增量状态不可用（跨轮/外部改动）：全量重算一次并重建状态。 */
+    if (manifest_write_digest(r, r->backup_dir) != 0) return -1;
     return 0;
 }
 
 /* 同时登记本项快照与整轮快照（整轮只记首次，undo 用） */
 static int ensure_snapshots(struct txn *t, const char *path)
 {
-    if (!txn_path_safe(path)) {
+    /* C-P1-1：入口统一词法规范化消 "." 分量后再校验/登记，
+     * manifest 与去重只见规范形。 */
+    char *np = path ? normalize_abs_path(path) : NULL;
+    if (!np || !txn_path_safe(np)) {
         logf_(t, "  [snapshot] 拒绝非规范路径（须绝对、无 ..、无空分量/控制字符）：%s\n", path ? path : "(null)");
+        free(np);
         return -1;
     }
     int before = t->round->nsnaps;
+    int rc = -1;
     if (snapshot_into(t->round->backup_dir, &t->round->snaps, &t->round->nsnaps,
-                      &t->round->capsnaps, path) != 0)
-        return -1;
-    if (t->round->nsnaps > before &&
-        round_manifest_append(t->round, &t->round->snaps[t->round->nsnaps - 1]) != 0)
-        return -1; /* undo 登记失败必须 fail-hard：修复“成功”但不可 undo 是致命降级 */
-    if (snapshot_into(t->snap_dir, &t->snaps, &t->nsnaps, &t->capsnaps, path) != 0)
-        return -1;
-    return 0;
+                      &t->round->capsnaps, &t->round->snapset, np) != 0)
+        goto done;
+    if (t->round->nsnaps > before) {
+        txn_snapset_add(&t->round->snapset, 0, np);
+        if (round_manifest_append(t->round, &t->round->snaps[t->round->nsnaps - 1]) != 0)
+            goto done; /* undo 登记失败必须 fail-hard：修复“成功”但不可 undo 是致命降级 */
+    }
+    {
+        int b2 = t->nsnaps;
+        if (snapshot_into(t->snap_dir, &t->snaps, &t->nsnaps, &t->capsnaps,
+                          &t->snapset, np) != 0)
+            goto done;
+        if (t->nsnaps > b2) txn_snapset_add(&t->snapset, 0, np);
+    }
+    rc = 0;
+done:
+    free(np);
+    return rc;
 }
 
 /* 目录元数据快照（D4-P2-26）：只登记目录自身的 mode/uid/gid，不复制
  * 内容、无镜像文件。已存在目录记 existed=1；尚不存在的目录（如
  * install -d 将新建者）记 existed=0，还原时删除空目录。非目录返回 -1。
  * 与 snapshot_into 同口径：同一 vec 内按路径去重。 */
-static int snapshot_dir_meta(struct snap_entry **v, int *n, int *cap, const char *path)
+static int snapshot_dir_meta(struct snap_entry **v, int *n, int *cap,
+                             struct txn_strset *set, const char *path)
 {
-    if (snapvec_find_snap(*v, *n, path)) return 0;
+    if (txn_snapset_contains(set, 0, path)) return 0; /* C-P2-2 */
     struct snap_entry e;
     memset(&e, 0, sizeof(e));
     e.path = xstrdup(path);
@@ -1569,6 +1940,12 @@ static int snapshot_dir_meta(struct snap_entry **v, int *n, int *cap, const char
     e.have_owner = 1;
     e.uid = st.st_uid;
     e.gid = st.st_gid;
+    e.have_mtime = 1; /* C-P2-4 */
+    e.mtime_sec = (long long)st.st_mtime;
+#ifndef _WIN32
+    e.mtime_nsec = st.st_mtim.tv_nsec;
+#endif
+    e.nlink = (unsigned long)st.st_nlink;
     snapvec_push(v, n, cap, &e);
     return 0;
 }
@@ -1577,20 +1954,33 @@ static int snapshot_dir_meta(struct snap_entry **v, int *n, int *cap, const char
  * manifest 追加 D（已存在）或 N（新建）记录。 */
 static int ensure_dir_snapshot(struct txn *t, const char *path)
 {
-    if (!txn_path_safe(path)) {
+    char *np = path ? normalize_abs_path(path) : NULL; /* C-P1-1 */
+    if (!np || !txn_path_safe(np)) {
         logf_(t, "  [snapshot] 拒绝非规范路径（须绝对、无 ..、无空分量/控制字符）：%s\n", path ? path : "(null)");
+        free(np);
         return -1;
     }
     int before = t->round->nsnaps;
+    int rc = -1;
     if (snapshot_dir_meta(&t->round->snaps, &t->round->nsnaps,
-                          &t->round->capsnaps, path) != 0)
-        return -1;
-    if (t->round->nsnaps > before &&
-        round_manifest_append(t->round, &t->round->snaps[t->round->nsnaps - 1]) != 0)
-        return -1; /* undo 登记失败必须 fail-hard（同 ensure_snapshots） */
-    if (snapshot_dir_meta(&t->snaps, &t->nsnaps, &t->capsnaps, path) != 0)
-        return -1;
-    return 0;
+                          &t->round->capsnaps, &t->round->snapset, np) != 0)
+        goto done;
+    if (t->round->nsnaps > before) {
+        txn_snapset_add(&t->round->snapset, 0, np);
+        if (round_manifest_append(t->round, &t->round->snaps[t->round->nsnaps - 1]) != 0)
+            goto done; /* undo 登记失败必须 fail-hard（同 ensure_snapshots） */
+    }
+    {
+        int b2 = t->nsnaps;
+        if (snapshot_dir_meta(&t->snaps, &t->nsnaps, &t->capsnaps,
+                              &t->snapset, np) != 0)
+            goto done;
+        if (t->nsnaps > b2) txn_snapset_add(&t->snapset, 0, np);
+    }
+    rc = 0;
+done:
+    free(np);
+    return rc;
 }
 
 /* 读快照镜像（还原用）：镜像文件须通过信任口径（属主 euid、非组/他人
@@ -1646,44 +2036,6 @@ static int read_snapshot_mirror(const char *snapdir, const struct snap_entry *e,
 #endif
 }
 
-/* P2-10(b)：词法规范化绝对路径（消 "." 与 ".." 分量，根上 ".."
- * 停在根）。链接目标含 ".." 时 dest 是词法拼接，未规范化会让
- * 父目录信任判定算错父目录（如 /etc/../x 的父被算成 /etc/..）。
- * 非绝对路径原样返回（调用方 dest 恒绝对，此为纵深防御）。 */
-static char *normalize_abs_path(const char *p)
-{
-    if (!p || p[0] != '/') return xstrdup(p ? p : "");
-    char *copy = xstrdup(p);
-    char **parts = NULL;
-    int n = 0, cap = 0;
-    char *save = NULL;
-    for (char *tok = strtok_r(copy, "/", &save); tok;
-         tok = strtok_r(NULL, "/", &save)) {
-        if (strcmp(tok, ".") == 0) continue;
-        if (strcmp(tok, "..") == 0) {
-            if (n > 0) free(parts[--n]);
-            continue;
-        }
-        if (n == cap) {
-            cap = cap ? cap * 2 : 16;
-            parts = xrealloc(parts, (size_t)cap * sizeof(char *));
-        }
-        parts[n++] = xstrdup(tok);
-    }
-    free(copy);
-    struct sbuf sb;
-    sb_init(&sb);
-    if (n == 0) sb_add(&sb, "/");
-    for (int i = 0; i < n; i++) {
-        sb_add(&sb, "/");
-        sb_add(&sb, parts[i]);
-        free(parts[i]);
-    }
-    free(parts);
-    if (!sb.buf) { sb.buf = xstrdup("/"); sb.cap = 1; }
-    return sb.buf;
-}
-
 /* P2-10(a)：恢复链接自身属主（lchown，仅 root 且有属主记录）。
  * 失败返回 -1（与文件分支 chown 失败同口径，不静默）。 */
 static int restore_link_owner(const struct snap_entry *e)
@@ -1696,6 +2048,44 @@ static int restore_link_owner(const struct snap_entry *e)
     (void)e;
 #endif
     return 0;
+}
+
+/* C-P1-2（deep10）：L 条目实际写盘 dest（链接目标解析：绝对目标
+ * 原样、相对目标按链接所在目录拼接，词法规范化）。返回 malloc'd。
+ * undo denylist/dry-run 与 restore_entry 共用同一口径。 */
+static char *txn_link_dest(const char *link_path, const char *target)
+{
+    char *joined;
+    if (target[0] == '/') {
+        joined = xstrdup(target);
+    } else {
+        char *dir = xstrdup(link_path);
+        char *slash = strrchr(dir, '/');
+        if (slash) *slash = '\0'; else strcpy(dir, ".");
+        joined = str_fmt("%s/%s", dir, target);
+        free(dir);
+    }
+    char *norm = normalize_abs_path(joined);
+    free(joined);
+    return norm;
+}
+
+/* C-P2-4：还原 mtime（atime 一并设为同一时刻；快照未记 atime，
+ * 明示口径）。follow=0 时对链接本身设时。失败返回 -1。 */
+static int restore_mtime(const struct snap_entry *e, const char *path, int follow)
+{
+    if (!e->have_mtime) return 0;
+#ifndef _WIN32
+    struct timespec ts[2];
+    ts[0].tv_sec = (time_t)e->mtime_sec;
+    ts[0].tv_nsec = e->mtime_nsec;
+    ts[1] = ts[0];
+    return utimensat(AT_FDCWD, path, ts,
+                     follow ? 0 : AT_SYMLINK_NOFOLLOW) == 0 ? 0 : -1;
+#else
+    (void)path; (void)follow;
+    return 0; /* Windows 时间保真未做（代码级残余，undo 明示） */
+#endif
 }
 
 /* 从 snapdir 还原一个 entry 到原路径 */
@@ -1728,6 +2118,7 @@ static int restore_entry(const char *snapdir, const struct snap_entry *e)
             return -1;
 #endif
         if (chmod(e->path, e->mode) != 0) return -1;
+        if (restore_mtime(e, e->path, 1) != 0) return -1; /* C-P2-4 */
         return 0;
     }
     if (!e->existed) {
@@ -1764,7 +2155,8 @@ static int restore_entry(const char *snapdir, const struct snap_entry *e)
             free(dir);
             if (symlink(e->link_target, e->path) != 0) return -1;
         }
-        return restore_link_owner(e); /* P2-10(a) */
+        if (restore_link_owner(e) != 0) return -1; /* P2-10(a) */
+        return restore_mtime(e, e->path, 0); /* C-P2-4：链接本身时间 */
     }
     char *data = NULL; size_t len = 0;
     if (read_snapshot_mirror(snapdir, e, &data, &len) != 0) return -1;
@@ -1804,18 +2196,7 @@ static int restore_entry(const char *snapdir, const struct snap_entry *e)
          * P2-10(b)：dest 写盘前词法规范化消 ".."/"."，父目录信任
          * 与 user_ctrl 判定都基于规范化后的真实父目录。 */
         {
-            char *joined;
-            if (e->link_target[0] == '/') {
-                joined = xstrdup(e->link_target);
-            } else {
-                char *dir = xstrdup(e->path);
-                char *slash = strrchr(dir, '/');
-                if (slash) *slash = '\0'; else strcpy(dir, ".");
-                joined = str_fmt("%s/%s", dir, e->link_target);
-                free(dir);
-            }
-            char *norm = normalize_abs_path(joined);
-            free(joined);
+            char *norm = txn_link_dest(e->path, e->link_target);
             if (strlen(norm) >= sizeof(destbuf)) {
                 free(norm);
                 free(data);
@@ -1824,6 +2205,14 @@ static int restore_entry(const char *snapdir, const struct snap_entry *e)
             snprintf(destbuf, sizeof(destbuf), "%s", norm);
             free(norm);
             dest = destbuf;
+        }
+        /* C-P1-2（deep10）：undo 时 dest（实际写盘目标）过 denylist
+         * 门（含父链 realpath 有效目标）；回滚不设此门（见
+         * g_undo_active 注释）。undo_restore_one 已先行检查并
+         * 报错，此处为纵深防御（任何 undo 调用路径都不得绕过）。 */
+        if (g_undo_active && !g_undo_yes && txn_effective_needs_yes(dest)) {
+            free(data);
+            return -1;
         }
         char *dd = xstrdup(dest);
         char *dslash = strrchr(dd, '/');
@@ -1845,7 +2234,7 @@ static int restore_entry(const char *snapdir, const struct snap_entry *e)
      * atomic_write 内部的 mkstemp/rename 仍按路径字符串操作（父目录已
      * 先校验，但校验与 rename 之间仍有竞态窗口；rename 替换的是目录项
      * 本身，不会写到链接目标）。 */
-    int user_ctrl = txn_path_is_user_controlled(dest);
+    int user_ctrl = txn_effective_user_controlled(dest); /* C-P1-1 父链 */
 #ifndef _WIN32
     if (user_ctrl) {
         int dfd = open_parent_dir_nofollow(dest);
@@ -1867,6 +2256,17 @@ static int restore_entry(const char *snapdir, const struct snap_entry *e)
 #endif
         if (rc == 0 && chmod(dest, e->mode) != 0)
             rc = -1;
+        if (rc == 0) {
+            /* C-P2-4：xattr 同步回快照镜像集合（atomic_write 复制
+             * 的是当前文件 xattr），随后还原 mtime。xattr 同步为
+             * best-effort（无权限项忽略）；mtime 失败计还原失败。 */
+#ifndef _WIN32
+            char *mirror = mirror_path(snapdir, e->path);
+            sync_xattrs(mirror, dest);
+            free(mirror);
+#endif
+            if (restore_mtime(e, dest, 1) != 0) rc = -1;
+        }
     }
     free(data);
     return rc;
@@ -1901,7 +2301,16 @@ static int rollback_item(struct txn *t)
  * enabled/masked 位，再恢复 active 位）。未知位不恢复。
  * DISABLE/MASK/STOP/KILL/RELOAD 的既有口径原样保留；新增 ENABLE→DISABLE、
  * START→STOP、UNMASK→MASK 三组对称逆向。 */
+/* B-P2-4（deep10）：MASK/UNMASK 逆向按原 masked 位判定，不再
+ * 只看 enabled——原 disabled/static 被 MASK 后回滚须 UNMASK
+ * （恢复未 masked 的 disabled/static），原已 masked 不得
+ * UNMASK；反向 UNMASK 仅原 masked 时才 MASK 回去，原 disabled
+ * 不得凭空 MASK。prev_masked：0=原 masked，1=原未 masked，
+ * -1=未知（未知时 MASK 仅原 enabled 才 UNMASK 的旧保守口径，
+ * UNMASK 不 MASK）。mask_native=0（Windows/BSD 降级 disable+
+ * stop、UNMASK 降级 enable）时逆向为 ENABLE/DISABLE。 */
 static int svc_inverse_ops(EngSvcOp op, int prev_active, int prev_enabled,
+                           int prev_masked, int mask_native,
                            EngSvcOp out[2])
 {
     int n = 0;
@@ -1910,13 +2319,19 @@ static int svc_inverse_ops(EngSvcOp op, int prev_active, int prev_enabled,
         if (prev_enabled == 0) out[n++] = ENGSVC_ENABLE;
         break;
     case ENGSVC_MASK:
-        if (prev_enabled == 0) out[n++] = ENGSVC_UNMASK;
+        if (mask_native) {
+            if (prev_masked == 1 ||
+                (prev_masked < 0 && prev_enabled == 0))
+                out[n++] = ENGSVC_UNMASK;
+        } else if (prev_enabled == 0) out[n++] = ENGSVC_ENABLE;
         break;
     case ENGSVC_ENABLE:
         if (prev_enabled == 1) out[n++] = ENGSVC_DISABLE;
         break;
     case ENGSVC_UNMASK:
-        if (prev_enabled == 1) out[n++] = ENGSVC_MASK;
+        if (mask_native) {
+            if (prev_masked == 0) out[n++] = ENGSVC_MASK;
+        } else if (prev_enabled == 1) out[n++] = ENGSVC_DISABLE;
         break;
     default:
         break;
@@ -1939,7 +2354,9 @@ static int rollback_services(struct txn *t)
         struct action *a = &t->acts[i];
         if (a->verb != V_SVC || !a->have_svc_prev) continue;
         EngSvcOp inv[2];
-        int ninv = svc_inverse_ops(a->svc_op, a->svc_prev_active, a->svc_prev_enabled, inv);
+        int ninv = svc_inverse_ops(a->svc_op, a->svc_prev_active,
+                                   a->svc_prev_enabled, a->svc_prev_masked,
+                                   eng_probe()->svc == SVC_SYSTEMD, inv);
         if (ninv == 0) continue;
         EngResult diag = {0, NULL, NULL};
         int rc = 0;
@@ -1994,6 +2411,7 @@ void txn_round_end(struct txn_round *r)
     if (!r) return;
     for (int i = 0; i < r->nsnaps; i++) { free(r->snaps[i].path); free(r->snaps[i].link_target); }
     free(r->snaps);
+    txn_strset_free(&r->snapset);
     free(r->backup_dir);
     free(r);
 }
@@ -2124,6 +2542,7 @@ struct txn *txn_new(struct txn_round *round, const char *item_id, int dry_run)
 
 void txn_set_log(struct txn *t, FILE *log) { if (t) t->log = log; }
 int txn_action_count(const struct txn *t) { return t ? t->nacts : 0; }
+int txn_is_dry_run(const struct txn *t) { return t ? t->dry_run : 0; }
 
 static void free_action(struct action *a)
 {
@@ -2149,6 +2568,7 @@ void txn_free(struct txn *t)
     free(t->acts);
     for (int i = 0; i < t->nsnaps; i++) { free(t->snaps[i].path); free(t->snaps[i].link_target); }
     free(t->snaps);
+    txn_strset_free(&t->snapset);
     free(t->snap_dir);
     free(t->last_rollback_snap);
     free(t->item_id);
@@ -2323,6 +2743,10 @@ static int step_is_irreversible(char **argv)
     static const char *const always[] = {
         "userdel", "usermod", "useradd", "groupdel", "groupadd",
         "pkill", "kill", "killall", "systemctl", "service",
+        /* BSD（deep11 C-P2-8）：账户/服务/内核参数/包管理均无
+         * 文件快照可回滚，dry-run 必须明示不可回滚。 */
+        "pw", "rcctl", "sysrc", "sysctl", "cap_mkdb", "pkg",
+        "pkg_admin", "pfctl", "freebsd-update",
         "ufw", "iptables", "nft", "firewall-cmd",
         "apt-get", "apt", "dpkg", "yum", "dnf", "zypper", "pacman",
         "mount", "umount", NULL
@@ -2421,7 +2845,8 @@ int txn_queue_svc(struct txn *t, EngSvcOp op, const char *unit)
     /* 服务状态变更不在文件快照覆盖内；回滚时 txn 会尽力按执行前记录的
      * 原状态逆向恢复（START/ENABLE/UNMASK），但不保证成功，故仍标不可回滚。
      * 纯查询类 op（IS_ACTIVE/IS_ENABLED）不改状态，不标记。 */
-    if (op != ENGSVC_IS_ACTIVE && op != ENGSVC_IS_ENABLED) a->irreversible = 1;
+    if (op != ENGSVC_IS_ACTIVE && op != ENGSVC_IS_ENABLED &&
+        op != ENGSVC_IS_MASKED) a->irreversible = 1;
     return 0;
 }
 
@@ -2524,14 +2949,22 @@ static int apply_transform(const struct action *a, struct lines *ls)
 {
     switch (a->verb) {
     case V_FS_SET: {
+        /* B-P2-3（deep10）：重复键全改。vsftpd/postfix/login.defs/
+         * sysctl/auditd.conf 等 last-wins 格式只改首行时守护进程
+         * 读末行（写/判/实三方不一致）；first-wins 格式同理。
+         * 全部匹配行统一为目标行，两种语义下生效值一致；已全
+         * 部等于目标行时幂等返回 0。 */
+        int found = 0, changed = 0;
         for (size_t i = 0; i < ls->n; i++) {
-            if (line_key_equals(ls->v[i], a->key)) {
-                if (strcmp(ls->v[i], a->line) == 0) return 0;
+            if (!line_key_equals(ls->v[i], a->key)) continue;
+            found = 1;
+            if (strcmp(ls->v[i], a->line) != 0) {
                 free(ls->v[i]);
                 ls->v[i] = xstrdup(a->line);
-                return 1;
+                changed = 1;
             }
         }
+        if (found) return changed;
         lines_push(ls, xstrdup(a->line));
         return 1;
     }
@@ -2723,6 +3156,7 @@ static char *action_desc(const struct action *a)
             break;
         case ENGSVC_IS_ACTIVE: sb_addf(&sb, "查询服务运行状态 %s", a->unit); break;
         case ENGSVC_IS_ENABLED: sb_addf(&sb, "查询服务启用状态 %s", a->unit); break;
+        case ENGSVC_IS_MASKED: sb_addf(&sb, "查询服务 masked 状态 %s", a->unit); break;
         case ENGSVC_RELOAD:
             if (eng_probe()->os == OS_WINDOWS)
                 sb_addf(&sb, "重载服务 %s（Windows 降级：sc stop + sc start）", a->unit);
@@ -2773,7 +3207,10 @@ static int exec_fs(struct txn *t, struct action *a)
             int rd = a->no_follow ? read_file_nofollow(a->path, &cur, &clen, &st)
                                   : eng_read(a->path, &cur, &clen);
             if (rd != 0) return -1;
-            if (strcmp(cur, a->text) == 0) { free(cur); return 0; }
+            /* C-P2-1：幂等判定按长度比对，含 NUL 的现文件不得在
+             * NUL 处截断误判“已是目标内容”。 */
+            if (clen == strlen(a->text) &&
+                memcmp(cur, a->text, clen) == 0) { free(cur); return 0; }
             free(cur);
         } else if (errno != ENOENT) return -1;
         if (ensure_snapshots(t, a->path) != 0) return -1;
@@ -2800,9 +3237,18 @@ static int exec_fs(struct txn *t, struct action *a)
         if (a->verb != V_FS_SET && a->verb != V_FS_APPEND) return 0;
         content = xstrdup("");
     } else {
-        int rd = a->no_follow ? read_file_nofollow(a->path, &content, NULL, &st)
-                              : eng_read(a->path, &content, NULL);
+        size_t clen = 0;
+        int rd = a->no_follow ? read_file_nofollow(a->path, &content, &clen, &st)
+                              : eng_read(a->path, &content, &clen);
         if (rd != 0) return -1;
+        /* C-P2-1（deep10）：含 NUL 的配置文件拒绝行编辑——旧实现
+         * 按 C 串切行，写回时 NUL 后内容整体丢失且不报错。 */
+        if (memchr(content, '\0', clen) != NULL) {
+            logf_(t, "  [FS] 拒绝编辑含 NUL 字节的文件（避免截断丢尾）：%s\n",
+                  a->path);
+            free(content);
+            return -1;
+        }
     }
     struct lines ls;
     lines_load(&ls, content);
@@ -3452,6 +3898,7 @@ int txn_account_delete_guard(struct txn *t, char **argv)
  * 表述，不用“事务回滚”旧词。 */
 
 #define TXN_TREE_SNAP_MAX_FILES 512
+#define TXN_TREE_SNAP_MAX_DIRS 512 /* C-P2-2：目录本身计数上限 */
 #define TXN_TREE_SNAP_MAX_BYTES (32u * 1024u * 1024u)
 #define TXN_TREE_SNAP_MAX_DEPTH 32
 
@@ -3515,6 +3962,7 @@ static int recursive_op_kind(char **argv)
 
 struct tree_snap_acc {
     size_t nfiles;
+    size_t ndirs; /* C-P2-2：空目录树同样受限 */
     uint64_t nbytes;
 };
 
@@ -3547,6 +3995,7 @@ static int txn_dir_tree_snapshot_walk(struct txn *t, const char *dir, dev_t root
                                       int depth, struct tree_snap_acc *acc)
 {
     if (depth > TXN_TREE_SNAP_MAX_DEPTH) return -1;
+    if (++acc->ndirs > TXN_TREE_SNAP_MAX_DIRS) return -1; /* C-P2-2 */
     /* D4-P2-26：目录自身 mode/uid/gid 登记进快照（还原时恢复目录元数据），
      * 失败即整体拒绝执行。 */
     if (ensure_dir_snapshot(t, dir) != 0) return -1;
@@ -3630,9 +4079,10 @@ static int recursive_op_tree_snapshot(struct txn *t, char **argv, int kind)
     const char *base = argv_base(argv[0]);
     for (int i = 0; i < nops; i++) {
         if (txn_dir_tree_snapshot(t, op[i]) != 0) {
-            logf_(t, "  [recursive-guard] 目录树快照失败或超限（上限 %d 个文件、共 %u MiB），"
+            logf_(t, "  [recursive-guard] 目录树快照失败或超限（上限 %d 个文件、%d 个目录、共 %u MiB），"
                   "拒绝执行递归操作 %s：%s\n",
-                  TXN_TREE_SNAP_MAX_FILES, TXN_TREE_SNAP_MAX_BYTES / (1024u * 1024u),
+                  TXN_TREE_SNAP_MAX_FILES, TXN_TREE_SNAP_MAX_DIRS,
+                  TXN_TREE_SNAP_MAX_BYTES / (1024u * 1024u),
                   base, op[i]);
             return -2;
         }
@@ -3706,7 +4156,21 @@ int txn_test_svc_inverse_ops(int op, int prev_active, int prev_enabled,
                              int *out0, int *out1)
 {
     EngSvcOp inv[2];
-    int n = svc_inverse_ops((EngSvcOp)op, prev_active, prev_enabled, inv);
+    int n = svc_inverse_ops((EngSvcOp)op, prev_active, prev_enabled,
+                            -1, 1, inv);
+    if (n > 0 && out0) *out0 = (int)inv[0];
+    if (n > 1 && out1) *out1 = (int)inv[1];
+    return n;
+}
+
+/* B-P2-4 自检钩子：带 prev_masked/mask_native 的逆向决策。 */
+int txn_test_svc_inverse_ops_masked(int op, int prev_active, int prev_enabled,
+                                    int prev_masked, int mask_native,
+                                    int *out0, int *out1)
+{
+    EngSvcOp inv[2];
+    int n = svc_inverse_ops((EngSvcOp)op, prev_active, prev_enabled,
+                            prev_masked, mask_native, inv);
     if (n > 0 && out0) *out0 = (int)inv[0];
     if (n > 1 && out1) *out1 = (int)inv[1];
     return n;
@@ -3792,12 +4256,14 @@ static int quarantine_hash_file(const char *path, char hex[65])
 }
 
 static int quarantine_register_rec(struct txn *t, const char *path,
+                                   int depth, int *nodes);
+static int quarantine_register_rec_impl(struct txn *t, const char *path,
                                    int depth, int *nodes)
 {
     if (depth > TXN_QUARANTINE_MAX_DEPTH) return -1;
     if (++*nodes > TXN_QUARANTINE_MAX_NODES) return -1;
     if (!txn_path_safe(path)) return -1;
-    if (snapvec_find_quarantine(t->round->snaps, t->round->nsnaps, path))
+    if (txn_snapset_contains(&t->round->snapset, 1, path))
         return 0; /* 已登记（同轮重复隔离同一路径由 dst 存在检查拦截） */
     struct stat st;
     if (lstat(path, &st) != 0) return -1;
@@ -3810,6 +4276,12 @@ static int quarantine_register_rec(struct txn *t, const char *path,
     e.have_owner = 1;
     e.uid = st.st_uid;
     e.gid = st.st_gid;
+    e.have_mtime = 1; /* C-P2-4 */
+    e.mtime_sec = (long long)st.st_mtime;
+#ifndef _WIN32
+    e.mtime_nsec = st.st_mtim.tv_nsec;
+#endif
+    e.nlink = (unsigned long)st.st_nlink;
     if (S_ISLNK(st.st_mode)) {
         e.qkind = 'l';
         e.is_link = 1;
@@ -3833,6 +4305,7 @@ static int quarantine_register_rec(struct txn *t, const char *path,
     }
     snapvec_push(&t->round->snaps, &t->round->nsnaps,
                  &t->round->capsnaps, &e);
+    txn_snapset_add(&t->round->snapset, 1, path); /* C-P2-2 */
     if (round_manifest_append(t->round,
                               &t->round->snaps[t->round->nsnaps - 1]) != 0)
         return -1;
@@ -3852,9 +4325,25 @@ static int quarantine_register_rec(struct txn *t, const char *path,
     return 0;
 }
 
+/* C-P1-1：隔离登记入口规范化（子路径由规范父路径拼接，恒规范）。 */
+static int quarantine_register_rec(struct txn *t, const char *path,
+                                   int depth, int *nodes)
+{
+    char *np = path ? normalize_abs_path(path) : NULL;
+    if (!np) return -1;
+    int rc = quarantine_register_rec_impl(t, np, depth, nodes);
+    free(np);
+    return rc;
+}
+
 static int exec_quarantine(struct txn *t, struct action *a)
 {
     if (!t->round || !t->round->backup_dir) return -1;
+    {   /* C-P1-1：隔离目标规范化后再校验/移动 */
+        char *np = normalize_abs_path(a->path);
+        free(a->path);
+        a->path = np;
+    }
     if (!txn_path_safe(a->path)) return -1;
     char *qdir = str_fmt("%s/quarantine", t->round->backup_dir);
     char *dst = mirror_path(qdir, a->path);
@@ -3968,11 +4457,14 @@ static int exec_action(struct txn *t, struct action *a)
              a->svc_op == ENGSVC_STOP || a->svc_op == ENGSVC_KILL ||
              a->svc_op == ENGSVC_RELOAD || a->svc_op == ENGSVC_ENABLE ||
              a->svc_op == ENGSVC_START || a->svc_op == ENGSVC_UNMASK)) {
-            EngResult d1 = {0, NULL, NULL}, d2 = {0, NULL, NULL};
+            EngResult d1 = {0, NULL, NULL}, d2 = {0, NULL, NULL},
+                      d3 = {0, NULL, NULL};
             a->svc_prev_active = eng_service(ENGSVC_IS_ACTIVE, a->unit, &d1);
             a->svc_prev_enabled = eng_service(ENGSVC_IS_ENABLED, a->unit, &d2);
+            a->svc_prev_masked = eng_service(ENGSVC_IS_MASKED, a->unit, &d3);
             eng_result_free(&d1);
             eng_result_free(&d2);
+            eng_result_free(&d3);
             a->have_svc_prev = 1;
         }
         EngResult diag = {0, NULL, NULL};
@@ -4049,12 +4541,83 @@ struct undo_entry {
     int have_sha;    /* sha256 字段是否有效（"-" 时为 0） */
     int is_quarantine; /* P1-17：Q 隔离登记 */
     char qkind;        /* Q 类型 f/l/d/o */
+    int have_mtime;    /* C-P2-4：扩展字段（旧 manifest 无此字段） */
+    long long mtime_sec;
+    long mtime_nsec;
+    unsigned long nlink;
 };
 
-/* 还原目标 denylist 门：命中且无 --yes 时拒绝该条并报错（返回 -1）。 */
+/* C-P2-2（deep10）：undo 条目哈希索引（路径+Q标记 -> 条目下标）。
+ * undo_find_quarantine 旧实现对每个隔离文件线性扫全部条目
+ * （隔离树文件数 x 条目数二次）；txn_undo 解析后建索引，
+ * 查询 O(1) 摊还。单线程静态索引，txn_undo 出口释放。 */
+struct undo_index_slot { char *key; int idx; };
+static struct undo_index_slot *g_undo_index = NULL;
+static size_t g_undo_index_cap = 0;
+static const struct undo_entry *g_undo_index_ents = NULL;
+static unsigned long undo_index_hash(const char *s)
+{
+    unsigned long h = 5381;
+    for (const unsigned char *q = (const unsigned char *)s; *q; q++)
+        h = h * 33 + *q;
+    return h;
+}
+static void undo_index_build(const struct undo_entry *ents, int nents)
+{
+    size_t cap = 64;
+    while (cap < (size_t)(nents > 0 ? nents : 1) * 2) cap *= 2;
+    g_undo_index = xmalloc(cap * sizeof(*g_undo_index));
+    memset(g_undo_index, 0, cap * sizeof(*g_undo_index));
+    g_undo_index_cap = cap;
+    g_undo_index_ents = ents;
+    for (int i = 0; i < nents; i++) {
+        char *key = str_fmt("%c\t%s", ents[i].is_quarantine ? 'Q' : 'S',
+                            ents[i].path);
+        size_t j = undo_index_hash(key) & (cap - 1);
+        while (g_undo_index[j].key) j = (j + 1) & (cap - 1);
+        g_undo_index[j].key = key;
+        g_undo_index[j].idx = i;
+    }
+}
+static void undo_index_clear(void)
+{
+    for (size_t i = 0; i < g_undo_index_cap; i++)
+        free(g_undo_index[i].key);
+    free(g_undo_index);
+    g_undo_index = NULL;
+    g_undo_index_cap = 0;
+    g_undo_index_ents = NULL;
+}
+static const struct undo_entry *undo_index_find(
+    const struct undo_entry *ents, int nents, const char *path, int is_q)
+{
+    if (g_undo_index && g_undo_index_ents == ents) {
+        char *key = str_fmt("%c\t%s", is_q ? 'Q' : 'S', path);
+        size_t j = undo_index_hash(key) & (g_undo_index_cap - 1);
+        const struct undo_entry *hit = NULL;
+        while (g_undo_index[j].key) {
+            if (strcmp(g_undo_index[j].key, key) == 0) {
+                hit = &ents[g_undo_index[j].idx];
+                break;
+            }
+            j = (j + 1) & (g_undo_index_cap - 1);
+        }
+        free(key);
+        return hit;
+    }
+    for (int i = 0; i < nents; i++)
+        if (!!ents[i].is_quarantine == !!is_q &&
+            strcmp(ents[i].path, path) == 0)
+            return &ents[i];
+    return NULL;
+}
+
+/* 还原目标 denylist 门：命中且无 --yes 时拒绝该条并报错（返回 -1）。
+ * C-P1-1：词法规范化 + 父链 realpath 有效目标双检（与 forensics
+ * report 输出口径对齐）。 */
 static int undo_deny_check(const char *path, FILE *out)
 {
-    if (txn_undo_target_needs_yes(path) && !g_undo_yes) {
+    if (txn_effective_needs_yes(path) && !g_undo_yes) {
         fprintf(out, "undo: 拒绝还原敏感目标 %s（须显式 --yes 才允许还原："
                      "/etc/passwd、/etc/shadow、系统二进制/库路径等）\n", path);
         return -1;
@@ -4065,11 +4628,29 @@ static int undo_deny_check(const char *path, FILE *out)
 static int undo_restore_one(const char *backup_dir, const struct undo_entry *e, FILE *out)
 {
     if (undo_deny_check(e->path, out) != 0) return -1;
+    /* C-P1-2（deep10）：L 条目实际写盘 dest 同过 denylist 门
+     * （悬空链接无内容写盘，不查 dest；dry-run 亦查并打印 dest）。 */
+    char *ldest = NULL;
+    if (e->is_link && e->have_sha && e->link_target)
+        ldest = txn_link_dest(e->path, e->link_target);
     if (g_undo_dry_run) { /* P2-36：预览只列不写盘 */
-        fprintf(out, "undo: [dry-run] 将%s %s\n",
-                e->existed ? "还原" : "删除（修复时新建）", e->path);
-        return 0;
+        /* C-P1-2：dry-run 先打印 dest 再过 denylist 门，被拒条目
+         * 的 dest 同样可见（审查复现口径）。 */
+        fprintf(out, "undo: [dry-run] 将%s %s%s%s%s\n",
+                e->existed ? "还原" : "删除（修复时新建）", e->path,
+                ldest ? "（链接目标内容写盘 dest=" : "",
+                ldest ? ldest : "",
+                ldest ? "）" : "");
+        if (e->nlink > 1)
+            fprintf(out, "undo: [dry-run] 注意：%s 原有 %lu 个硬链接，"
+                         "undo 不重建硬链接关系（另一端内容不变）\n",
+                    e->path, e->nlink);
+        int denied = ldest && undo_deny_check(ldest, out) != 0;
+        free(ldest);
+        return denied ? -1 : 0;
     }
+    if (ldest && undo_deny_check(ldest, out) != 0) { free(ldest); return -1; }
+    free(ldest);
     if (!e->existed) {
         /* D4-P2-24 同款：新建物删除失败计入失败；目录型新建物（install -d /
          * cp -r 落点）unlink 失败时尝试 rmdir 空目录，仍失败才报失败。 */
@@ -4094,6 +4675,10 @@ static int undo_restore_one(const char *backup_dir, const struct undo_entry *e, 
     se.uid = e->uid;
     se.gid = e->gid;
     se.have_sha = e->have_sha;
+    se.have_mtime = e->have_mtime; /* C-P2-4 */
+    se.mtime_sec = e->mtime_sec;
+    se.mtime_nsec = e->mtime_nsec;
+    se.nlink = e->nlink;
     if (e->have_sha) memcpy(se.sha256, e->sha256, sizeof(se.sha256));
     if (e->is_link) {
         /* v2 manifest 用 sha256 "-" 显式标记悬空链接（无镜像内容文件）。 */
@@ -4104,6 +4689,10 @@ static int undo_restore_one(const char *backup_dir, const struct undo_entry *e, 
     if (slash) { *slash = '\0'; mkdir_p(dir, 0755); }
     free(dir);
     int rc = restore_entry(backup_dir, &se);
+    if (rc == 0 && e->nlink > 1)
+        fprintf(out, "undo: 注意：%s 原有 %lu 个硬链接，undo 未重建"
+                     "硬链接关系（另一端仍为修改后内容，须人工核对）\n",
+                e->path, e->nlink);
     fprintf(out, "undo: %s %s%s\n", rc == 0 ? "已还原" : "还原失败", e->path,
             rc != 0 ? "（manifest/镜像校验未通过或目标不可信，见上）" : "");
     return rc;
@@ -4113,10 +4702,7 @@ static int undo_restore_one(const char *backup_dir, const struct undo_entry *e, 
 static const struct undo_entry *undo_find_quarantine(
     const struct undo_entry *ents, int nents, const char *path)
 {
-    for (int i = 0; i < nents; i++)
-        if (ents[i].is_quarantine && strcmp(ents[i].path, path) == 0)
-            return &ents[i];
-    return NULL;
+    return undo_index_find(ents, nents, path, 1); /* C-P2-2 哈希索引 */
 }
 
 /* P1-17 + P2-36：隔离物还原。
@@ -4127,7 +4713,7 @@ static const struct undo_entry *undo_find_quarantine(
  *  - 父目录不存在不自动 mkdir_p 补建（注册目录节点本身由 walk
  *    单级创建，见 undo_walk_quarantine）；
  *  - dry-run 只列将还原/将拒绝条目，不写盘。 */
-static int undo_restore_quarantine_file(const char *backup_dir, const char *qfull,
+static int undo_restore_quarantine_file_impl(const char *backup_dir, const char *qfull,
                                         const struct undo_entry *ents, int nents,
                                         FILE *out)
 {
@@ -4207,6 +4793,19 @@ static int undo_restore_quarantine_file(const char *backup_dir, const char *qful
             return -1;
         }
     }
+    /* C-P1-1：有效目标用户可控时父链逐段 nofollow 校验
+     * （中间分量链接不得把隔离物写进用户可控区外/内任意处）。 */
+#ifndef _WIN32
+    if (txn_effective_user_controlled(orig)) {
+        int dfd = open_parent_dir_nofollow(orig);
+        if (dfd < 0) {
+            fprintf(out, "undo: %s拒绝还原隔离物 %s（父链含符号链接或不存在）\n",
+                    g_undo_dry_run ? "[dry-run] 将" : "", orig);
+            return -1;
+        }
+        close(dfd);
+    }
+#endif
     /* 不静默覆盖已存在目标（--yes 为显式覆盖同意）。 */
     {
         struct stat ost;
@@ -4240,8 +4839,35 @@ static int undo_restore_quarantine_file(const char *backup_dir, const char *qful
 #endif
         if (rc == 0 && q->qkind != 'l' && chmod(orig, q->mode) != 0)
             rc = -1;
+        if (rc == 0 && q->have_mtime) { /* C-P2-4 */
+            struct snap_entry se;
+            memset(&se, 0, sizeof(se));
+            se.have_mtime = 1;
+            se.mtime_sec = q->mtime_sec;
+            se.mtime_nsec = q->mtime_nsec;
+            if (restore_mtime(&se, orig, q->qkind != 'l') != 0) rc = -1;
+        }
+        if (rc == 0 && q->nlink > 1)
+            fprintf(out, "undo: 注意：隔离物 %s 原有 %lu 个硬链接，"
+                         "undo 未重建硬链接关系\n", orig, q->nlink);
     }
     fprintf(out, "undo: %s 隔离物 %s\n", rc == 0 ? "已还原" : "还原失败", orig);
+    return rc;
+}
+
+/* C-P1-1：隔离物入口规范化——orig 含 "." 分量时重构规范 qfull
+ * 再走 impl（/quarantine/./etc/passwd 与 /quarantine/etc/passwd
+ * 同判 denylist/Q 登记）。 */
+static int undo_restore_quarantine_file(const char *backup_dir, const char *qfull,
+                                        const struct undo_entry *ents, int nents,
+                                        FILE *out)
+{
+    const char *orig = qfull + strlen(backup_dir) + strlen("/quarantine");
+    char *norm = normalize_abs_path(orig);
+    char *nq = str_fmt("%s/quarantine%s", backup_dir, norm);
+    free(norm);
+    int rc = undo_restore_quarantine_file_impl(backup_dir, nq, ents, nents, out);
+    free(nq);
     return rc;
 }
 
@@ -4268,7 +4894,8 @@ static int undo_walk_quarantine(const char *backup_dir, const char *dir,
             !S_ISLNK(st.st_mode)) {
             /* 该隔离子目录对应的原路径（隔离根的直接子目录对应
              * /<name> 等路径分量，未必是注册节点）。 */
-            const char *orig = child + strlen(backup_dir) + strlen("/quarantine");
+            char *orig = normalize_abs_path(
+                child + strlen(backup_dir) + strlen("/quarantine")); /* C-P1-1 */
             const struct undo_entry *q =
                 txn_path_safe(orig) ? undo_find_quarantine(ents, nents, orig)
                                     : NULL;
@@ -4298,7 +4925,16 @@ static int undo_walk_quarantine(const char *backup_dir, const char *dir,
                     (void)!chown(orig, q->uid, q->gid);
 #endif
                 (void)!chmod(orig, q->mode);
+                if (q->have_mtime) { /* C-P2-4 */
+                    struct snap_entry se;
+                    memset(&se, 0, sizeof(se));
+                    se.have_mtime = 1;
+                    se.mtime_sec = q->mtime_sec;
+                    se.mtime_nsec = q->mtime_nsec;
+                    (void)restore_mtime(&se, orig, 1);
+                }
             }
+            free(orig);
             if (!g_undo_dry_run && rmdir(child) != 0 && crc == 0) {
                 fprintf(out, "undo: 无法清理隔离子目录 %s（其中仍有未还原内容）\n", child);
                 (*fails)++;
@@ -4320,7 +4956,7 @@ static int undo_walk_quarantine(const char *backup_dir, const char *dir,
 /* 读 manifest 全文并算 sha256：文件须通过信任口径，再经 openat 逐段
  * 打开，fstat 与 lstat 比对一致。返回 0 时 *mdata 为 NUL 结尾的全文
  *（调用方 free），hex 为其 sha256。 */
-static int undo_read_manifest(const char *backup_dir, char **mdata, char hex[65])
+static int undo_read_manifest(const char *backup_dir, char **mdata, size_t *mlen, char hex[65])
 {
     char *mp = str_fmt("%s/.manifest", backup_dir);
     struct stat lst;
@@ -4329,8 +4965,8 @@ static int undo_read_manifest(const char *backup_dir, char **mdata, char hex[65]
     if (!txn_trusted_file_ok(mp, &lst)) { free(mp); return -1; }
 #ifdef _WIN32
     (void)lst;
-    if (eng_read(mp, mdata, NULL) == 0) {
-        ccs_sha256_hex_mem(*mdata, strlen(*mdata), hex);
+    if (eng_read(mp, mdata, mlen) == 0) {
+        ccs_sha256_hex_mem(*mdata, *mlen, hex); /* C-P2-1：全字节哈希 */
         rc = 0;
     }
 #else
@@ -4360,6 +4996,7 @@ static int undo_read_manifest(const char *backup_dir, char **mdata, char hex[65]
                 ccs_sha256_to_hex(dg, hex);
                 if (!sb.buf) { sb.buf = xstrdup(""); sb.cap = 1; }
                 *mdata = sb.buf;
+                *mlen = sb.len; /* C-P2-1：长度随行，解析拒 NUL */
                 rc = 0;
             } else sb_free(&sb);
         } else close(fd);
@@ -4480,20 +5117,63 @@ static int parse_u_num_strict(const char *s, int base, unsigned long max,
     return 0;
 }
 
-/* 严格解析 v2 manifest 全文：首行必须是 V\t2；每条字段数、mode/uid/gid
- * 数字格式、sha256 格式、路径规范性全部校验；任一问题即整个 undo 拒绝
- *（返回 -1，不还原任何条目）。旧格式（无 V\t2 首行）亦在此拒绝。 */
-static int undo_parse_manifest(const char *backup_dir, char *mdata, struct undo_entry **ents_out, int *nents_out, FILE *out)
+/* C-P2-4 扩展字段解析：mtime_sec（可负）/mtime_nsec（0..999999999）/
+ * nlink（无符号）。任一畸形返回 -1。 */
+static int parse_mtime_fields(char **f, struct undo_entry *e)
+{
+    char *end = NULL;
+    errno = 0;
+    long long sec = strtoll(f[0], &end, 10);
+    if (errno == ERANGE || end == f[0] || *end != '\0') return -1;
+    unsigned long nsec, nlink;
+    if (parse_u_num_strict(f[1], 10, 999999999UL, &nsec) != 0) return -1;
+    if (parse_u_num_strict(f[2], 10, (unsigned long)UINT_MAX, &nlink) != 0)
+        return -1;
+    e->have_mtime = 1;
+    e->mtime_sec = sec;
+    e->mtime_nsec = (long)nsec;
+    e->nlink = nlink;
+    return 0;
+}
+
+/* C-P1-2：link_target 校验——非空、无控制字符、长度有界。目标
+ * 本身可以是任意相对/绝对路径（合法链接形态），敏感性由还原时
+ * dest denylist 门判定，不在解析期拒绝。 */
+static int link_target_valid(const char *s)
+{
+    if (!s || !*s) return 0;
+    if (strlen(s) >= CCS_TXN_PATH_MAX) return 0;
+    return !link_target_has_ctrl(s);
+}
+
+/* 严格解析 v2 manifest 全文（带长度，C-P2-1：含 NUL 整轮拒绝，
+ * 不静默截断后续条目）：首行必须是 V\t2；每条字段数、mode/uid/gid
+ * 数字格式、sha256 格式、路径规范性、link_target 全部校验；路径
+ * 入口词法规范化（C-P1-1）；任一问题即整个 undo 拒绝。旧字段数
+ * （无 mtime 扩展）与新字段数均接受。 */
+static int undo_parse_manifest(const char *backup_dir, char *mdata, size_t mlen,
+                               struct undo_entry **ents_out, int *nents_out,
+                               FILE *out)
 {
     struct undo_entry *ents = NULL;
     int nents = 0, capents = 0;
+    struct txn_strset ks;
+    memset(&ks, 0, sizeof(ks));
+    if (memchr(mdata, '\0', mlen) != NULL) {
+        fprintf(out, "undo: manifest 含 NUL 字节，拒绝整轮还原：%s\n",
+                backup_dir);
+        return -1;
+    }
     char *p = mdata;
+    char *mend = mdata + mlen;
     int first = 1;
-    while (*p) {
-        char *eol = strchr(p, '\n');
-        size_t linelen = eol ? (size_t)(eol - p) : strlen(p);
+    while (p < mend) {
+        char *eol = memchr(p, '\n', (size_t)(mend - p));
+        size_t linelen = eol ? (size_t)(eol - p) : (size_t)(mend - p);
+        size_t adv = eol ? linelen + 1 : linelen;
         if (linelen > 0 && p[linelen - 1] == '\r') linelen--;
         char *line = xstrndup(p, linelen);
+        p += adv;
         if (first) {
             first = 0;
             if (strcmp(line, "V\t2") != 0) {
@@ -4503,135 +5183,123 @@ static int undo_parse_manifest(const char *backup_dir, char *mdata, struct undo_
                 goto fail;
             }
             free(line);
-            p = eol ? eol + 1 : p + linelen;
             continue;
         }
-        if (linelen == 0) { free(line); p = eol ? eol + 1 : p + linelen; continue; }
-        char *fields[8];
-        int nf = split_tabs(line, fields, 8);
+        if (linelen == 0) { free(line); continue; }
+        char *fields[12];
+        int nf = split_tabs(line, fields, 12);
         struct undo_entry e;
         memset(&e, 0, sizeof(e));
         int ok = nf > 0;
+        /* 通用数字头：mode/uid/gid 在 S/D/L/Q 均为 fields[1..3]。 */
+        unsigned long mv = 0, uv = 0, gv = 0;
         if (ok && strcmp(fields[0], "N") == 0) {
             if (nf != 2) ok = 0;
             else { e.existed = 0; e.path = xstrdup(fields[1]); }
-        } else if (ok && strcmp(fields[0], "S") == 0) {
-            if (nf != 6 || !is_octal_digits(fields[1]) || !is_dec_digits(fields[2]) ||
-                !is_dec_digits(fields[3]) || !is_sha256_hex(fields[4])) ok = 0;
-            else {
-                /* D4-P2-01：数字字段严格解析（见 parse_u_num_strict）：超限/
-                 * 截断值在此即判格式错误，不再先截断再校验。 */
-                unsigned long mv, uv, gv;
-                if (parse_u_num_strict(fields[1], 8, 07777, &mv) != 0 ||
-                    parse_u_num_strict(fields[2], 10, (unsigned long)UINT_MAX, &uv) != 0 ||
-                    parse_u_num_strict(fields[3], 10, (unsigned long)UINT_MAX, &gv) != 0)
-                    ok = 0;
-                else {
-                    e.existed = 1;
-                    e.mode = (mode_t)mv;
-                    e.have_owner = 1;
-                    e.uid = (uid_t)uv;
-                    e.gid = (gid_t)gv;
-                    memcpy(e.sha256, fields[4], 65);
-                    e.have_sha = 1;
-                    e.path = xstrdup(fields[5]);
-                }
-            }
-        } else if (ok && strcmp(fields[0], "D") == 0) {
-            /* D4-P2-26：目录元数据快照（5 字段，无内容 hash、无镜像文件）。 */
-            if (nf != 5 || !is_octal_digits(fields[1]) || !is_dec_digits(fields[2]) ||
-                !is_dec_digits(fields[3])) ok = 0;
-            else {
-                /* D4-P2-01：与 S/L 行同口径严格解析。 */
-                unsigned long mv, uv, gv;
-                if (parse_u_num_strict(fields[1], 8, 07777, &mv) != 0 ||
-                    parse_u_num_strict(fields[2], 10, (unsigned long)UINT_MAX, &uv) != 0 ||
-                    parse_u_num_strict(fields[3], 10, (unsigned long)UINT_MAX, &gv) != 0)
-                    ok = 0;
-                else {
-                    e.existed = 1;
-                    e.is_dir = 1;
-                    e.mode = (mode_t)mv;
-                    e.have_owner = 1;
-                    e.uid = (uid_t)uv;
-                    e.gid = (gid_t)gv;
-                    e.path = xstrdup(fields[4]);
-                }
-            }
-        } else if (ok && strcmp(fields[0], "L") == 0) {
-            if (nf != 7 || !is_octal_digits(fields[1]) || !is_dec_digits(fields[2]) ||
-                !is_dec_digits(fields[3]) ||
-                !(is_sha256_hex(fields[4]) || strcmp(fields[4], "-") == 0)) ok = 0;
-            else {
-                /* D4-P2-01：同 S 行严格解析。 */
-                unsigned long mv, uv, gv;
-                if (parse_u_num_strict(fields[1], 8, 07777, &mv) != 0 ||
-                    parse_u_num_strict(fields[2], 10, (unsigned long)UINT_MAX, &uv) != 0 ||
-                    parse_u_num_strict(fields[3], 10, (unsigned long)UINT_MAX, &gv) != 0)
-                    ok = 0;
-                else {
-                    e.existed = 1;
-                    e.is_link = 1;
-                    e.mode = (mode_t)mv;
-                    e.have_owner = 1;
-                    e.uid = (uid_t)uv;
-                    e.gid = (gid_t)gv;
-                    if (strcmp(fields[4], "-") == 0) e.have_sha = 0;
-                    else { memcpy(e.sha256, fields[4], 65); e.have_sha = 1; }
-                    e.link_target = xstrdup(fields[5]);
-                    e.path = xstrdup(fields[6]);
-                }
-            }
-        } else if (ok && strcmp(fields[0], "Q") == 0) {
-            /* P1-17：隔离登记 Q（8 字段）。kind=f/l 须有 sha，
-             * l 须有 target，d/o 的 sha/target 须为 "-"。 */
-            if (nf != 8 || !is_octal_digits(fields[1]) ||
+        } else if (ok && (strcmp(fields[0], "S") == 0 ||
+                          strcmp(fields[0], "D") == 0 ||
+                          strcmp(fields[0], "L") == 0 ||
+                          strcmp(fields[0], "Q") == 0)) {
+            if (nf < 5 || !is_octal_digits(fields[1]) ||
                 !is_dec_digits(fields[2]) || !is_dec_digits(fields[3]) ||
-                !(is_sha256_hex(fields[4]) || strcmp(fields[4], "-") == 0) ||
-                strlen(fields[5]) != 1 ||
-                !strchr("fldo", fields[5][0]))
+                parse_u_num_strict(fields[1], 8, 07777, &mv) != 0 ||
+                parse_u_num_strict(fields[2], 10, (unsigned long)UINT_MAX, &uv) != 0 ||
+                parse_u_num_strict(fields[3], 10, (unsigned long)UINT_MAX, &gv) != 0)
                 ok = 0;
             else {
-                unsigned long mv, uv, gv;
-                char kind = fields[5][0];
-                if (parse_u_num_strict(fields[1], 8, 07777, &mv) != 0 ||
-                    parse_u_num_strict(fields[2], 10, (unsigned long)UINT_MAX, &uv) != 0 ||
-                    parse_u_num_strict(fields[3], 10, (unsigned long)UINT_MAX, &gv) != 0 ||
-                    ((kind == 'f' || kind == 'l') && !is_sha256_hex(fields[4])) ||
-                    (kind == 'l' && strcmp(fields[6], "-") == 0) ||
-                    ((kind == 'd' || kind == 'o') &&
-                     (strcmp(fields[4], "-") != 0 ||
-                      strcmp(fields[6], "-") != 0)))
-                    ok = 0;
-                else {
-                    e.existed = 1;
-                    e.is_quarantine = 1;
-                    e.qkind = kind;
-                    e.is_link = kind == 'l';
-                    e.is_dir = kind == 'd';
-                    e.mode = (mode_t)mv;
-                    e.have_owner = 1;
-                    e.uid = (uid_t)uv;
-                    e.gid = (gid_t)gv;
-                    if (strcmp(fields[4], "-") != 0) {
+                e.existed = 1;
+                e.mode = (mode_t)mv;
+                e.have_owner = 1;
+                e.uid = (uid_t)uv;
+                e.gid = (gid_t)gv;
+                if (fields[0][0] == 'S') {
+                    if ((nf != 6 && nf != 9) || !is_sha256_hex(fields[4]))
+                        ok = 0;
+                    else {
                         memcpy(e.sha256, fields[4], 65);
                         e.have_sha = 1;
+                        if (nf == 9 &&
+                            parse_mtime_fields(fields + 5, &e) != 0) ok = 0;
+                        e.path = xstrdup(fields[nf - 1]);
                     }
-                    if (kind == 'l') e.link_target = xstrdup(fields[6]);
-                    e.path = xstrdup(fields[7]);
+                } else if (fields[0][0] == 'D') {
+                    if (nf != 5 && nf != 8) ok = 0;
+                    else {
+                        e.is_dir = 1;
+                        if (nf == 8 &&
+                            parse_mtime_fields(fields + 4, &e) != 0) ok = 0;
+                        e.path = xstrdup(fields[nf - 1]);
+                    }
+                } else if (fields[0][0] == 'L') {
+                    if ((nf != 7 && nf != 10) ||
+                        !(is_sha256_hex(fields[4]) ||
+                          strcmp(fields[4], "-") == 0) ||
+                        !link_target_valid(fields[5]))
+                        ok = 0;
+                    else {
+                        e.is_link = 1;
+                        if (strcmp(fields[4], "-") != 0) {
+                            memcpy(e.sha256, fields[4], 65);
+                            e.have_sha = 1;
+                        }
+                        e.link_target = xstrdup(fields[5]);
+                        if (nf == 10 &&
+                            parse_mtime_fields(fields + 6, &e) != 0) ok = 0;
+                        e.path = xstrdup(fields[nf - 1]);
+                    }
+                } else { /* Q */
+                    if ((nf != 8 && nf != 11) ||
+                        !(is_sha256_hex(fields[4]) ||
+                          strcmp(fields[4], "-") == 0) ||
+                        strlen(fields[5]) != 1 ||
+                        !strchr("fldo", fields[5][0]))
+                        ok = 0;
+                    else {
+                        char kind = fields[5][0];
+                        if (((kind == 'f' || kind == 'l') &&
+                             !is_sha256_hex(fields[4])) ||
+                            (kind == 'l' &&
+                             !link_target_valid(fields[6])) ||
+                            ((kind == 'd' || kind == 'o') &&
+                             (strcmp(fields[4], "-") != 0 ||
+                              strcmp(fields[6], "-") != 0)))
+                            ok = 0;
+                        else {
+                            e.is_quarantine = 1;
+                            e.qkind = kind;
+                            e.is_link = kind == 'l';
+                            e.is_dir = kind == 'd';
+                            if (strcmp(fields[4], "-") != 0) {
+                                memcpy(e.sha256, fields[4], 65);
+                                e.have_sha = 1;
+                            }
+                            if (kind == 'l')
+                                e.link_target = xstrdup(fields[6]);
+                            if (nf == 11 &&
+                                parse_mtime_fields(fields + 7, &e) != 0)
+                                ok = 0;
+                            e.path = xstrdup(fields[nf - 1]);
+                        }
+                    }
                 }
             }
         } else ok = 0;
-        if (ok && !txn_path_safe(e.path)) ok = 0;
+        if (ok) {
+            /* C-P1-1：路径规范化后校验与存储（/etc/./passwd 归一
+             * 为 /etc/passwd，denylist 与去重按规范形判定）。 */
+            char *np = normalize_abs_path(e.path);
+            free(e.path);
+            e.path = np;
+            if (!txn_path_safe(e.path)) ok = 0;
+        }
         if (ok && e.mode > 07777) ok = 0;
         if (ok) {
-            /* P1-17：同路径至多一条 Q + 至多一条非 Q 记录。 */
-            for (int j = 0; j < nents; j++)
-                if (strcmp(ents[j].path, e.path) == 0 &&
-                    !!ents[j].is_quarantine == !!e.is_quarantine) {
-                    ok = 0;
-                    break;
-                }
+            /* P1-17 + C-P2-2：同路径至多一条 Q + 至多一条非 Q，
+             * 哈希去重 O(1) 摊还。 */
+            char *key = str_fmt("%c\t%s", e.is_quarantine ? 'Q' : 'S',
+                                e.path);
+            if (txn_strset_add(&ks, key)) ok = 0;
+            free(key);
         }
         free(line);
         if (!ok) {
@@ -4646,22 +5314,23 @@ static int undo_parse_manifest(const char *backup_dir, char *mdata, struct undo_
             ents = xrealloc(ents, (size_t)capents * sizeof(struct undo_entry));
         }
         ents[nents++] = e;
-        p = eol ? eol + 1 : p + linelen;
     }
     if (first) {
         fprintf(out, "undo: manifest 为空，拒绝还原：%s\n", backup_dir);
         goto fail;
     }
+    txn_strset_free(&ks);
     *ents_out = ents;
     *nents_out = nents;
     return 0;
 fail:
+    txn_strset_free(&ks);
     for (int i = 0; i < nents; i++) { free(ents[i].path); free(ents[i].link_target); }
     free(ents);
     return -1;
 }
 
-int txn_undo(const char *backup_dir, char **paths, int npaths, FILE *out)
+static int txn_undo_impl(const char *backup_dir, char **paths, int npaths, FILE *out)
 {
     if (!out) out = stdout;
     /* High-2：备份目录先过信任口径（输出目录同款）：lstat、非 symlink、
@@ -4680,11 +5349,12 @@ int txn_undo(const char *backup_dir, char **paths, int npaths, FILE *out)
     struct undo_entry *ents = NULL;
     int nents = 0;
     char *mdata = NULL;
+    size_t mlen = 0;
     char mhex[65] = "";
     int manifest_ok = 0;
     if (have_manifest) {
         char dhex[65] = "";
-        if (undo_read_manifest(backup_dir, &mdata, mhex) != 0) {
+        if (undo_read_manifest(backup_dir, &mdata, &mlen, mhex) != 0) {
             fprintf(out, "undo: 无法可信读取 manifest（属主/模式/链接不可信或被替换）：%s\n", backup_dir);
             return 1;
         }
@@ -4694,12 +5364,19 @@ int txn_undo(const char *backup_dir, char **paths, int npaths, FILE *out)
             free(mdata);
             return 1;
         }
-        if (undo_parse_manifest(backup_dir, mdata, &ents, &nents, out) != 0) {
+        if (undo_parse_manifest(backup_dir, mdata, mlen, &ents, &nents, out) != 0) {
             free(mdata);
             return 1;
         }
         manifest_ok = 1;
+        undo_index_build(ents, nents); /* C-P2-2 */
         fprintf(out, "undo: manifest sha256: %s（共 %d 条，摘要校验通过）\n", mhex, nents);
+        /* C-P2-4 明示还原范围：内容/mode/属主/mtime/xattr(Linux)
+         * 还原；硬链接关系与链接自身 mtime 不重建（逐条标注
+         * nlink>1）；atime 设为 mtime。旧 manifest 无 mtime
+         * 扩展字段时不还原时间。 */
+        fprintf(out, "undo: 还原范围：内容/mode/属主/mtime/xattr(Linux)；"
+                     "不重建硬链接关系与链接自身 mtime，atime 设为 mtime\n");
         free(mdata);
     }
     int fails = 0;
@@ -4765,12 +5442,8 @@ int txn_undo(const char *backup_dir, char **paths, int npaths, FILE *out)
                 free(qfull);
                 continue;
             }
-            struct undo_entry *found = NULL;
-            for (int j = 0; j < nents; j++)
-                if (!ents[j].is_quarantine && strcmp(ents[j].path, p) == 0) {
-                    found = &ents[j];
-                    break;
-                }
+            const struct undo_entry *found =
+                undo_index_find(ents, nents, p, 0); /* C-P2-2 */
             if (found) {
                 if (undo_restore_one(backup_dir, found, out) != 0) fails++;
             } else if (undo_find_quarantine(ents, nents, p)) {
@@ -4805,7 +5478,29 @@ int txn_undo(const char *backup_dir, char **paths, int npaths, FILE *out)
             }
         }
     }
+    undo_index_clear();
     for (int i = 0; i < nents; i++) { free(ents[i].path); free(ents[i].link_target); }
     free(ents);
     return fails;
+}
+
+/* C-P1-1/C-P1-2：undo 入口——CLI 路径统一词法规范化（消 "."
+ * 分量，/quarantine/./etc/passwd 与规范形同判），并置
+ * g_undo_active 使 restore_entry 的 L dest denylist 门生效。 */
+int txn_undo(const char *backup_dir, char **paths, int npaths, FILE *out)
+{
+    char **norm = NULL;
+    if (npaths > 0) {
+        norm = xmalloc((size_t)npaths * sizeof(char *));
+        for (int i = 0; i < npaths; i++)
+            norm[i] = paths[i] ? normalize_abs_path(paths[i]) : NULL;
+    }
+    g_undo_active = 1;
+    int rc = txn_undo_impl(backup_dir, norm ? norm : paths, npaths, out);
+    g_undo_active = 0;
+    if (norm) {
+        for (int i = 0; i < npaths; i++) free(norm[i]);
+        free(norm);
+    }
+    return rc;
 }
