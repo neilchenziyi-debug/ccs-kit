@@ -170,7 +170,10 @@ static EngResult run_av(const char *const *argv)
  * 无 profile；动态值不得直接拼进 script，须先经 ps_sq_escape 转义）。 */
 static EngResult run_ps_static(const char *script)
 {
-    char *enc = win_ps_encoded_command(script);
+    /* deep12 B-P2-2：注入 ccsE 转义函数供 pipe 字段拼接使用 */
+    char *full = str_fmt("%s%s", WIN_PS_PIPE_ESCAPE_FN, script);
+    char *enc = win_ps_encoded_command(full);
+    free(full);
     if (!enc) {
         EngResult r;
         r.rc = -1; r.out = xstrdup(""); r.err = xstrdup("encoded command failed");
@@ -268,28 +271,8 @@ static void win_e_unsupported(struct findings *out, const char *what)
 /* "K=V" 字段取值：seg 为 "A=1|B=2" 形式的行内段，key 不含 '='。 */
 static int field_value(const char *seg, const char *key, char *out, size_t sz)
 {
-    if (out && sz) out[0] = '\0';
-    if (!seg || !key) return -1;
-    size_t klen = strlen(key);
-    const char *p = seg;
-    while (*p) {
-        if (strncasecmp(p, key, klen) == 0 && p[klen] == '=') {
-            const char *v = p + klen + 1;
-            const char *bar = strchr(v, '|');
-            size_t len = bar ? (size_t)(bar - v) : strlen(v);
-            while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
-            if (len >= sz) len = sz - 1;
-            if (out && sz) {
-                memcpy(out, v, len);
-                out[len] = '\0';
-            }
-            return 0;
-        }
-        const char *bar = strchr(p, '|');
-        if (!bar) break;
-        p = bar + 1;
-    }
-    return -1;
+    /* deep12 B-P2-2：末次命中 + ccsE 解码（winutil 共享实现） */
+    return win_pipe_field_value(seg, key, out, sz);
 }
 
 static int field_bool(const char *seg, const char *key)
@@ -323,6 +306,7 @@ static void first_field(const char *seg, char *out, size_t sz)
     if (out && sz) {
         memcpy(out, seg, len);
         out[len] = '\0';
+        win_pipe_unescape(out); /* deep12 B-P2-2 */
     }
 }
 
@@ -379,20 +363,23 @@ static char *win_e_reg_key_text(const char *key)
 
 int win_e_smb_signing_verdict(int srv_req, int srv_en, int cli_req, int cli_en)
 {
-    /* 任一端 Require != 1（0 或缺失）→ 签名未强制要求 → FAIL。 */
-    if (srv_req != 1 || cli_req != 1) return 1;
-    /* 两端均要求签名，但任一端 Enable != 1 → 协商未启用，配置自相矛盾。 */
+    /* deep10 D-41：新版 Win11 客户端签名默认已强制，值缺失（-1）
+     * 不等于未签名 → WARN；显式 0 才是 FAIL。 */
+    if (srv_req == 0 || cli_req == 0) return 1;
+    if (srv_req != 1 || cli_req != 1) return 2;
+    if (srv_en == 0 || cli_en == 0) return 2;
     if (srv_en != 1 || cli_en != 1) return 2;
     return 0;
 }
 
 long win_e_lsa_ppl_combine(long a, long b)
 {
-    /* 任一处启用（1/2）即启用；两处均启用时返回 2（仅报告区分，
-     * 判定上 1 与 2 等价）；一处为 0 且另一处缺失 → 0；两处缺失 → -1。 */
+    /* a=注册表值，b=组策略值。deep10 D-41（疑似）：组策略显式 0
+     * 应优先于注册表 1/2（策略面关闭即关闭）；其余任一处启用即启用。 */
+    if (b == 0) return 0;
     if (a == 2 || b == 2) return 2;
     if (a == 1 || b == 1) return 1;
-    if (a == 0 || b == 0) return 0;
+    if (a == 0) return 0;
     return -1;
 }
 
@@ -663,7 +650,11 @@ int win_e_bitlocker_vol_verdict(const struct win_e_bitlocker_vol *v, int exempt)
 {
     if (!v) return 2;
     if (exempt) return 2; /* 已列入场景豁免：只提示，不判 FAIL */
-    if (strcasecmp(v->prot, "On") == 0) return 0;
+    if (strcasecmp(v->prot, "On") == 0) {
+        /* deep10 D-41：保护开但加密未完成（pct<100）不算已加密达标 */
+        if (v->pct >= 0 && v->pct < 100) return 2;
+        return 0;
+    }
     if (strcasecmp(v->prot, "Off") == 0) {
         if (win_e_bitlocker_is_fixed_type(v->type)) return 1;
         return 2; /* 可移动卷未加密 → WARN（只报告） */
@@ -695,9 +686,13 @@ static const struct {
 } WIN_E_PRIV_DEFAULTS[] = {
     { "SeDebugPrivilege", "*S-1-5-32-544" },
     { "SeTakeOwnershipPrivilege", "*S-1-5-32-544" },
-    { "SeLoadDriverPrivilege", "*S-1-5-32-544" },
-    { "SeRestorePrivilege", "*S-1-5-32-544,*S-1-5-32-551" },
-    { "SeBackupPrivilege", "*S-1-5-32-544,*S-1-5-32-551" },
+    /* deep12 B-P2-7：DC 默认组 Server Operators (549) 默认持有
+     * SeBackup/SeRestore、Print Operators (550) 默认持有
+     * SeLoadDriver；两组仅存在于 DC，无条件列入对成员机无影响。
+     * 旧表按成员机口径，DC 上判违规且 fix 可剥离。 */
+    { "SeLoadDriverPrivilege", "*S-1-5-32-544,*S-1-5-32-550" },
+    { "SeRestorePrivilege", "*S-1-5-32-544,*S-1-5-32-551,*S-1-5-32-549" },
+    { "SeBackupPrivilege", "*S-1-5-32-544,*S-1-5-32-551,*S-1-5-32-549" },
     { "SeTcbPrivilege", "*S-1-5-18" },
     { "SeCreateTokenPrivilege", "*S-1-5-18" },
     { "SeSecurityPrivilege", "*S-1-5-32-544" },
@@ -713,6 +708,8 @@ static const char *holder_name_to_sid(const char *holder)
     static const struct { const char *name; const char *sid; } MAP[] = {
         { "Administrators", "S-1-5-32-544" },
         { "Backup Operators", "S-1-5-32-551" },
+        { "Server Operators", "S-1-5-32-549" },
+        { "Print Operators", "S-1-5-32-550" },
         { "SYSTEM", "S-1-5-18" },
         { "NT AUTHORITY\\SYSTEM", "S-1-5-18" },
         { "LOCAL SERVICE", "S-1-5-19" },
@@ -793,6 +790,35 @@ int win_e_holder_exempt(const char *holder)
     sv_free(&tv);
     free(ex);
     return found;
+}
+
+char *win_e_filter_holders(char **holders, int n_holders,
+                           const char *allowed_csv,
+                           const char *exempt_csv)
+{
+    if (!holders || n_holders <= 0) return NULL;
+    struct sbuf sb;
+    sb_init(&sb);
+    int bad = 0, kept = 0;
+    for (int i = 0; i < n_holders; i++) {
+        const char *h = holders[i];
+        int ok = 0;
+        const char *lists[2] = { allowed_csv, exempt_csv };
+        for (int li = 0; li < 2 && !ok; li++) {
+            if (!lists[li]) continue;
+            struct strvec tv = {0};
+            csv_tokens(lists[li], &tv);
+            for (size_t j = 0; j < tv.n; j++)
+                if (holder_equal(tv.v[j], h)) ok = 1;
+            sv_free(&tv);
+        }
+        if (!ok) { bad = 1; continue; }
+        if (kept) sb_add(&sb, ",");
+        sb_add(&sb, h);
+        kept++;
+    }
+    if (!bad) { sb_free(&sb); return NULL; }
+    return sb.buf ? sb.buf : xstrdup("");
 }
 
 int win_e_parse_secedit_privileges(const char *text,
@@ -959,8 +985,9 @@ int win_e_parse_defender(const char *text, struct win_e_defender *out)
 
 int win_e_def_tamper_verdict(long v)
 {
-    if (v == 1) return 0;
-    if (v == 0) return 1;
+    /* deep10 D-11：真实值域 5=开、4/0=关（个别机器见 1=开）。 */
+    if (v == 1 || v == 5) return 0;
+    if (v == 0 || v == 4) return 1;
     return 2;
 }
 
@@ -1043,20 +1070,29 @@ static int scan_smb_signing(struct findings *out)
                      "SMB 签名已强制（服务端/客户端 RequireSecuritySignature=1，"
                      "EnableSecuritySignature=1）");
     } else if (v == 1) {
-        if (srv_req != 1) {
-            num_or_missing(b1, sizeof(b1), srv_req, p_srv_req);
+        if (srv_req == 0) {
             findings_add(out, F_FAIL,
                          "服务端 SMB 签名未强制（LanmanServer "
-                         "RequireSecuritySignature=%s，应为 1；未签名 SMB 会话可被中继/篡改）",
-                         b1);
+                         "RequireSecuritySignature=0，应为 1；未签名 SMB 会话可被中继/篡改）");
+        }
+        if (cli_req == 0) {
+            findings_add(out, F_FAIL,
+                         "客户端 SMB 签名未强制（LanmanWorkstation "
+                         "RequireSecuritySignature=0，应为 1）");
+        }
+    } else {
+        if (srv_req != 1) {
+            num_or_missing(b1, sizeof(b1), srv_req, p_srv_req);
+            findings_add(out, F_WARN,
+                         "服务端 SMB 签名未显式强制（RequireSecuritySignature=%s；"
+                         "新版 Win11 默认可能已强制，请人工确认）", b1);
         }
         if (cli_req != 1) {
             num_or_missing(b1, sizeof(b1), cli_req, p_cli_req);
-            findings_add(out, F_FAIL,
-                         "客户端 SMB 签名未强制（LanmanWorkstation "
-                         "RequireSecuritySignature=%s，应为 1）", b1);
+            findings_add(out, F_WARN,
+                         "客户端 SMB 签名未显式强制（RequireSecuritySignature=%s；"
+                         "新版 Win11 默认可能已强制，请人工确认）", b1);
         }
-    } else {
         if (srv_en != 1) {
             num_or_missing(b1, sizeof(b1), srv_en, p_srv_en);
             findings_add(out, F_WARN,
@@ -1200,6 +1236,7 @@ static int fix_lsass_ppl(struct txn *t)
  * Secure Boot 支持。fix 须 [windows.deviceguard] enable_credguard
  * 与 [core] destructive 双开。 */
 #define WIN_E_DEVICEGUARD_KEY "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard"
+#define WIN_E_DEVICEGUARD_POLICY_KEY "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DeviceGuard"
 
 static int scan_vbs_credguard(struct findings *out)
 {
@@ -1213,6 +1250,23 @@ static int scan_vbs_credguard(struct findings *out)
     int p_rpsf = win_e_reg_dword(WIN_E_DEVICEGUARD_KEY,
                                  "RequirePlatformSecurityFeatures", &rpsf) == 0;
     int p_lsa = win_e_reg_dword(WIN_E_LSA_KEY, "LsaCfgFlags", &lsa) == 0;
+    /* deep10 D-41：组策略面 Policies\\...\\DeviceGuard 同名值优先
+     * （GPO 配置的 CG 只写策略面，只查 Control 键会假 WARN）。 */
+    {
+        long pv;
+        if (win_e_reg_dword(WIN_E_DEVICEGUARD_POLICY_KEY,
+                            "EnableVirtualizationBasedSecurity", &pv) == 0) {
+            vbs = pv; p_vbs = 1;
+        }
+        if (win_e_reg_dword(WIN_E_DEVICEGUARD_POLICY_KEY,
+                            "LsaCfgFlags", &pv) == 0) {
+            lsa = pv; p_lsa = 1;
+        }
+        if (win_e_reg_dword(WIN_E_DEVICEGUARD_POLICY_KEY,
+                            "RequirePlatformSecurityFeatures", &pv) == 0) {
+            rpsf = pv; p_rpsf = 1;
+        }
+    }
     int v = win_e_credguard_verdict(p_vbs ? (int)vbs : -1, rpsf, lsa);
     char b1[32], b2[32];
     if (v == 0) {
@@ -1224,12 +1278,13 @@ static int scan_vbs_credguard(struct findings *out)
             findings_add(out, F_FAIL,
                          "基于虚拟化的安全性已显式关闭（"
                          "EnableVirtualizationBasedSecurity=0），Credential "
-                         "Guard 无法启用");
+                         "Guard 无法启用；fix 写入后须重启才生效（pending-reboot）");
         else
             findings_add(out, F_FAIL,
                          "Credential Guard 已显式关闭（LsaCfgFlags=0），VBS "
                          "开启但凭据保护未启用；误报面：旧驱动/企业代理，"
-                         "启用前请确认智能卡/自定义 LSA 插件兼容");
+                         "启用前请确认智能卡/自定义 LSA 插件兼容；"
+                         "fix 写入后须重启才生效（pending-reboot）");
     } else {
         num_or_missing(b1, sizeof(b1), vbs, p_vbs);
         num_or_missing(b2, sizeof(b2), lsa, p_lsa);
@@ -1312,16 +1367,52 @@ static int scan_asr_rules(struct findings *out)
         return 0;
     }
     char *text = win_e_reg_key_text(WIN_E_ASR_KEY);
-    if (!text) {
-        findings_add(out, F_WARN,
-                     "ASR 规则未配置（无策略键 %s），请人工确认 Defender "
-                     "Exploit Guard ASR 是否按场景启用", WIN_E_ASR_KEY);
-        return 0;
-    }
     struct win_e_asr_rule *rules = NULL;
     int n = 0;
-    win_e_parse_asr_rules(text, &rules, &n);
-    free(text);
+    if (text) {
+        win_e_parse_asr_rules(text, &rules, &n);
+        free(text);
+    } else {
+        /* deep10 D-41：策略键缺失时读 MpPreference 面
+         * （AttackSurfaceReductionRules_Ids/Actions，Standard 规则
+         * 默认启用只体现在此面），不再直接 WARN 未配置。 */
+        EngResult mr = run_ps_static(
+            WIN_E_PS_PREAMBLE
+            "try{$p=Get-MpPreference -ErrorAction Stop}catch{'ASR_ERR=1';return};"
+            "$ids=@($p.AttackSurfaceReductionRules_Ids);"
+            "$acts=@($p.AttackSurfaceReductionRules_Actions);"
+            "for($i=0;$i -lt $ids.Count;$i++){"
+            "'ASR='+$ids[$i]+'|STATE='+$acts[$i]}");
+        if (mr.rc == 0 && mr.out && !find_ci(mr.out, "ASR_ERR=1")) {
+            /* 转成 reg 形文本复用解析器：GUID REG_SZ state */
+            struct sbuf sb;
+            sb_init(&sb);
+            int nl = 0;
+            char **lines = split_lines(mr.out, &nl);
+            for (int i = 0; i < nl; i++) {
+                char *t = trim(lines[i]);
+                if (strncasecmp(t, "ASR=", 4) != 0) continue;
+                char guid[64], st[32];
+                first_field(t + 4, guid, sizeof(guid));
+                field_value(t + 4, "STATE", st, sizeof(st));
+                if (guid[0])
+                    sb_addf(&sb, "    %s    REG_SZ    %s\n", guid, st);
+            }
+            free_lines(lines, nl);
+            if (sb.buf) win_e_parse_asr_rules(sb.buf, &rules, &n);
+            sb_free(&sb);
+        }
+        eng_result_free(&mr);
+        if (n == 0) {
+            findings_add(out, F_WARN,
+                         "ASR 规则未配置（无策略键 %s 且 MpPreference 无规则），"
+                         "请人工确认 Defender Exploit Guard ASR 是否按场景启用",
+                         WIN_E_ASR_KEY);
+            return 0;
+        }
+        findings_add(out, F_PASS,
+                     "INFO：ASR 策略键缺失，按 MpPreference 面判定（%d 条）", n);
+    }
     char *expected = win_a_scenario_list("asr_rules", "expected_block_rules");
     char *exempt = win_a_scenario_list("asr_rules", "exempt_rules");
     if (!expected)
@@ -1451,7 +1542,7 @@ static const char *const WIN_E_BITLOCKER_PS =
     "try{$vols=Get-BitLockerVolume -ErrorAction Stop}"
     "catch{'BITLOCKER_ERR=1';return};"
     "foreach($v in $vols){"
-    "'VOL='+$v.MountPoint+'|TYPE='+$v.VolumeType+'|PROT='+$v.ProtectionStatus+"
+    "'VOL='+(ccsE $v.MountPoint)+'|TYPE='+(ccsE $v.VolumeType)+'|PROT='+(ccsE $v.ProtectionStatus)+"
     "'|LOCK='+$v.LockStatus+'|PCT='+$v.EncryptionPercentage+'|METHOD='+$v.EncryptionMethod}";
 
 static int scan_bitlocker_status(struct findings *out)
@@ -1501,6 +1592,12 @@ static int scan_bitlocker_status(struct findings *out)
                          "固定卷未加密：%s（类型 %s，ProtectionStatus=%s）——"
                          "须人工执行 manage-bde -on 并备份恢复密钥，工具绝不自动加密",
                          vols[i].mount, vols[i].type, vols[i].prot);
+        } else if (strcasecmp(vols[i].prot, "On") == 0 &&
+                   vols[i].pct >= 0 && vols[i].pct < 100) {
+            nwarn++;
+            findings_add(out, F_WARN,
+                         "卷 %s 加密未完成（ProtectionStatus=On，加密 %ld%%），"
+                         "待加密完成后再复核", vols[i].mount, vols[i].pct);
         } else if (ex) {
             nwarn++;
             findings_add(out, F_WARN, "卷 %s 未加密但已列入场景豁免（仅提示）",
@@ -1640,10 +1737,16 @@ static int collect_privileges(struct win_e_privilege **privs_out, int *n_out)
     char rnd[25];
     if (ccs_random_hex(rnd, 24) != 0) return -1;
     char *path = str_fmt("%s\\ccs-secedit-%s.inf", tmpdir, rnd);
-    /* O_EXCL 占位：防符号链接预埋；占位失败即 fail-closed。 */
+    /* O_EXCL 占位验证随机名未被预埋（符号链接预埋即失败）；
+     * 随后删除占位再让 secedit 直接创建导出文件（deep12 建议3：
+     * 旧实现把已存在的空占位文件作 /cfg 目标，secedit 对已存在
+     * 目标的行为未真机验证，可能拒绝或追加，与 deep11 保守口径
+     * 不一致）。删除与 secedit 打开之间的窗口由 96 位随机名 +
+     * 写后重解析校验兜底。 */
     int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
     if (fd < 0) { free(path); return -1; }
     close(fd);
+    if (remove(path) != 0) { free(path); return -1; }
     const char *av[7];
     av[0] = "secedit.exe"; av[1] = "/export"; av[2] = "/cfg"; av[3] = path;
     av[4] = "/areas"; av[5] = "USER_RIGHTS"; av[6] = NULL;
@@ -1659,7 +1762,7 @@ static int collect_privileges(struct win_e_privilege **privs_out, int *n_out)
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (sz < 0) { fclose(f); remove(path); free(path); return -1; }
+    if (sz <= 0) { fclose(f); remove(path); free(path); return -1; }
     unsigned char *raw = xmalloc((size_t)sz + 1);
     size_t got = fread(raw, 1, (size_t)sz, f);
     fclose(f);
@@ -1814,8 +1917,8 @@ static int fix_user_rights(struct txn *t)
     int n = 0;
     if (collect_privileges(&privs, &n) != 0) return 1;
     int bad = privileges_have_violation(privs, n);
-    win_e_free_privileges(privs, n);
-    if (!bad) return 2;
+    if (!bad) { win_e_free_privileges(privs, n); return 2; }
+    char *exempt_csv = win_a_scenario_list("user_rights", "exempt_holders");
     char rnd[25];
     if (ccs_random_hex(rnd, 24) != 0) return 1;
     struct sbuf sb;
@@ -1833,14 +1936,27 @@ static int fix_user_rights(struct txn *t)
     sb_add(&sb, "if($l -match '^\\[Privilege Rights\\]'){ $inPriv=$true; $out+=$l; continue };");
     sb_add(&sb, "if($l -match '^\\['){ $inPriv=$false; $out+=$l; continue };");
     sb_add(&sb, "if($inPriv -and ($l -match '^([^=]+?)\\s*=')){ $n=$Matches[1].Trim(); switch($n){");
+    /* deep10 D-32：只改写有违规的权限，且保留其合法/豁免持有者，
+     * 不把全部 10 项重置为默认表连带移除合法服务账户。 */
     for (int i = 0; WIN_E_PRIV_DEFAULTS[i].priv; i++) {
+        const struct win_e_privilege *rec = NULL;
+        for (int j = 0; j < n; j++)
+            if (strcasecmp(privs[j].name, WIN_E_PRIV_DEFAULTS[i].priv) == 0)
+                rec = &privs[j];
+        if (!rec) continue;
         char *allowed = win_e_expected_holders(WIN_E_PRIV_DEFAULTS[i].priv);
-        char *esc = ps_sq_escape(allowed ? allowed : "");
+        char *kept = win_e_filter_holders(rec->holders, rec->n_holders,
+                                          allowed, exempt_csv);
+        free(allowed);
+        if (!kept) continue; /* 该权限无违规，原行保留 */
+        char *esc = ps_sq_escape(kept);
         sb_addf(&sb, "'%s' { $out+='%s = %s'; continue }",
                 WIN_E_PRIV_DEFAULTS[i].priv, WIN_E_PRIV_DEFAULTS[i].priv, esc);
         free(esc);
-        free(allowed);
+        free(kept);
     }
+    win_e_free_privileges(privs, n);
+    free(exempt_csv);
     sb_add(&sb, "default { $out+=$l } }} else { $out+=$l } };");
     sb_add(&sb, "$out | Set-Content $cfg -Encoding unicode;");
     sb_add(&sb, "if(Test-Path $db){throw 'secedit db path already exists: '+$db};");
@@ -1871,7 +1987,7 @@ static const char *const WIN_E_WINRM_PS =
     "try{$ls=Get-WSManInstance -ResourceURI winrm/config/listener -Enumerate -ErrorAction Stop}"
     "catch{'WINRM_ERR=1';return};"
     "foreach($l in $ls){"
-    "'LISTENER='+$l.Address+'|TRANSPORT='+$l.Transport+'|PORT='+$l.Port+"
+    "'LISTENER='+(ccsE $l.Address)+'|TRANSPORT='+(ccsE $l.Transport)+'|PORT='+$l.Port+"
     "'|ENABLED='+$(if($null -eq $l.Enabled){'Unknown'}elseif($l.Enabled){'True'}else{'False'})}";
 
 /* 监听器是否豁免：EV 条目为 "地址" 或 "地址:端口"（大小写不敏感）。 */
@@ -2007,7 +2123,8 @@ static int fix_winrm_hardening(struct txn *t)
     int queued = 0;
     for (int i = 0; i < 4; i++) {
         long v = -1;
-        if (win_e_reg_dword(POLICIES[i].key, POLICIES[i].name, &v) == 0 && v != 0) {
+        /* deep10 D-33：缺失也写 0，否则永远达不到 PASS */
+        if (win_e_reg_dword(POLICIES[i].key, POLICIES[i].name, &v) != 0 || v != 0) {
             q_reg_dword(t, POLICIES[i].key, POLICIES[i].name, 0);
             queued = 1;
         }
@@ -2093,11 +2210,12 @@ static int scan_defender_hardening(struct findings *out)
     int v;
     v = win_e_def_tamper_verdict(d.tamper);
     if (v == 0)
-        findings_add(out, F_PASS, "篡改防护已启用（TamperProtection=1）");
+        findings_add(out, F_PASS, "篡改防护已启用（TamperProtection=%ld）",
+                     d.tamper);
     else if (v == 1)
         findings_add(out, F_FAIL,
-                     "篡改防护已关闭（TamperProtection=0），Defender 设置可被"
-                     "本地管理员/恶意软件修改");
+                     "篡改防护已关闭（TamperProtection=%ld），Defender 设置可被"
+                     "本地管理员/恶意软件修改", d.tamper);
     else
         findings_add(out, F_WARN, "篡改防护未显式配置（TamperProtection 缺失），"
                      "请人工确认");
@@ -2192,7 +2310,7 @@ static int fix_defender_hardening(struct txn *t)
         sb_add(&sb, "Set-MpPreference -DisableScriptScanning $false;");
         queued = 1;
     }
-    if (d.tamper == 0 || d.tamper == -1) {
+    if (win_e_def_tamper_verdict(d.tamper) != 0) {
         sb_add(&sb, "Set-MpPreference -DisableTamperProtection $false;");
         queued = 1;
     }

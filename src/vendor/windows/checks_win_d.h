@@ -104,6 +104,8 @@ int win_d_remote_assist_eval(long unsol, int has_unsol, long help, int has_help)
 /* ps_logging：模块日志与脚本块日志任一已给出且为 0 → FAIL；
  * 任一缺失 → WARN；两值均为 1 → PASS。 */
 int win_d_ps_logging_eval(long mod, int has_mod, long sb, int has_sb);
+/* ModuleNames 是否已配置（deep10 D-28）：有=0 PASS，无=2 WARN。 */
+int win_d_ps_module_names_eval(int has_names);
 
 /* anon_access：RestrictAnonymous / RestrictAnonymousSAM 任一缺失 → FAIL
  * （系统默认 0=放行）；已给出且 < 期望值 → FAIL；均 >= 期望值 → PASS。 */

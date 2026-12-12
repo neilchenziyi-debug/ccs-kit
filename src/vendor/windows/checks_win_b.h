@@ -230,4 +230,30 @@ int win_b_owner_is_loose(const char *sid);
  * 内置组名表内）。group 为 NULL 返回 0。 */
 int win_b_fw_group_builtin(const char *group);
 
+/* 服务 PathName → 可执行路径（deep10 D-18）：去引号；未加引号含空格
+ * 时取到 .exe/.sys/.dll/.com 后缀边界（C:\Program Files\Vendor\svc.exe
+ * 不截成 C:\Program）；%SystemRoot%/%windir% 前缀按 sysroot 展开
+ * （sysroot 为 NULL 时保留 %SystemRoot% 形）。成功返回 0。 */
+int win_b_parse_service_path(const char *pathname, const char *sysroot,
+                             char *out, size_t sz);
+
+/* 默认禁止软件名级匹配（deep10 D-44，AK #28-#31）：WildTangent、
+ * WinDirStat、Wireshark（名称级，规范化精确/前缀词边界，不子串误伤
+ * 如 "Wireshark Helper" 命中、"NotWireshark" 不命中）。 */
+int win_b_default_prohibited_app(const char *name);
+
+/* 应用是否判禁止（deep12 B-P1-4，scan/fix 共用）：required 优先于
+ * prohibited 与默认禁止清单；csv 为逗号串可为 NULL。 */
+int win_b_app_is_prohibited(const char *name, const char *required_csv,
+                            const char *prohibited_csv);
+
+/* MSI 产品 GUID 形态校验（deep12 B-P2-8）：{8-4-4-4-12} 十六进制。 */
+int win_b_msi_guid_is_valid(const char *guid);
+
+/* 监听端点是否系统/临时端点（deep10 D-26）：PID 4（System，SMB
+ * 445/139 等内核监听）或 UDP 且端口 >=49152（临时客户端端点，
+ * 非服务端监听）。返回 1 时 scan 只计数不告警。 */
+int win_b_listener_is_system_or_ephemeral(long pid, const char *proto,
+                                          long port);
+
 #endif /* CCS_WINDOWS_CHECKS_WIN_B_H */

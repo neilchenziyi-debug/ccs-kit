@@ -71,6 +71,7 @@
  *     .disable_cad（缺省 0）
  */
 #include "checks_win_d.h"
+#include "checks_win_a.h"
 #include "../../config.h"
 #include "../../core/profile.h"
 #include "../../core/txn.h"
@@ -148,17 +149,6 @@ static void q_reg_dword(struct txn *t, const char *key, const char *name, long d
     free(dstr);
 }
 
-/* 排队 reg.exe add 写 DWORD（数据已是 0x 十六进制串，如 Retention 的 0xffffffff） */
-static void q_reg_dword_hex(struct txn *t, const char *key, const char *name,
-                            const char *data)
-{
-    const char *av[11];
-    av[0] = "reg.exe"; av[1] = "add"; av[2] = key; av[3] = "/v"; av[4] = name;
-    av[5] = "/t"; av[6] = "REG_DWORD"; av[7] = "/d"; av[8] = data;
-    av[9] = "/f"; av[10] = NULL;
-    q_argv(t, av, 1, ONFAIL_ABORT);
-}
-
 /* 排队 reg.exe add 写 REG_SZ */
 static void q_reg_sz(struct txn *t, const char *key, const char *name, const char *data)
 {
@@ -187,32 +177,16 @@ static int reg_query_value(const char *key, const char *name,
                            char *data_out, size_t dsz)
 {
     const char *av[7];
-    av[0] = "reg.exe"; av[1] = "query"; av[2] = key; av[3] = "/v";
-    av[4] = name; av[5] = NULL;
+    av[0] = "reg.exe"; av[1] = "query"; av[2] = key;
+    if (!name || !*name) {
+        av[3] = "/ve"; av[4] = NULL; /* deep10 D-07 同类：默认值 /ve */
+    } else {
+        av[3] = "/v"; av[4] = name; av[5] = NULL;
+    }
     EngResult r = run_av(av);
     if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
-    int n = 0, found = -1;
-    char **lines = split_lines(r.out, &n);
-    for (int i = 0; i < n && found != 0; i++) {
-        const char *p = lines[i];
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) continue;
-        char t0[256], t1[64];
-        const char *q = p;
-        size_t tl = 0;
-        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t0) - 1) t0[tl++] = *q++;
-        t0[tl] = '\0';
-        while (*q == ' ' || *q == '\t') q++;
-        tl = 0;
-        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t1) - 1) t1[tl++] = *q++;
-        t1[tl] = '\0';
-        while (*q == ' ' || *q == '\t') q++;
-        if (strcasecmp(t0, name) != 0 || t1[0] == '\0') continue;
-        if (type_out) snprintf(type_out, tsz, "%s", t1);
-        if (data_out) snprintf(data_out, dsz, "%s", q);
-        found = 0;
-    }
-    free_lines(lines, n);
+    int found = win_a_parse_reg_value(r.out, name, type_out, tsz,
+                                      data_out, dsz);
     eng_result_free(&r);
     return found;
 }
@@ -274,70 +248,20 @@ static char *win_d_expected_str(const char *check_id, const char *key,
 
 int win_d_parse_reg_dword(const char *text, const char *name, long *out)
 {
-    if (!text || !name || !out) return -1;
-    int n = 0;
-    char **lines = split_lines(text, &n);
-    int rc = -1;
-    for (int i = 0; i < n && rc != 0; i++) {
-        const char *p = lines[i];
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) continue;
-        char t0[256], t1[64];
-        const char *q = p;
-        size_t tl = 0;
-        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t0) - 1) t0[tl++] = *q++;
-        t0[tl] = '\0';
-        while (*q == ' ' || *q == '\t') q++;
-        tl = 0;
-        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t1) - 1) t1[tl++] = *q++;
-        t1[tl] = '\0';
-        while (*q == ' ' || *q == '\t') q++;
-        if (strcasecmp(t0, name) != 0) continue;
-        if (strcasecmp(t1, "REG_DWORD") != 0) continue;
-        char *end = NULL;
-        long v = strtol(q, &end, 0);
-        if (end == q) continue;
-        *out = v;
-        rc = 0;
-    }
-    free_lines(lines, n);
-    return rc;
+    return win_a_parse_reg_dword(text, name, out);
 }
 
 int win_d_parse_reg_sz(const char *text, const char *name, char *out, size_t sz)
 {
     if (!text || !name || !out || sz == 0) return -1;
     out[0] = '\0';
-    int n = 0;
-    char **lines = split_lines(text, &n);
-    int rc = -1;
-    for (int i = 0; i < n && rc != 0; i++) {
-        const char *p = lines[i];
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) continue;
-        char t0[256], t1[64];
-        const char *q = p;
-        size_t tl = 0;
-        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t0) - 1) t0[tl++] = *q++;
-        t0[tl] = '\0';
-        while (*q == ' ' || *q == '\t') q++;
-        tl = 0;
-        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t1) - 1) t1[tl++] = *q++;
-        t1[tl] = '\0';
-        while (*q == ' ' || *q == '\t') q++;
-        if (strcasecmp(t0, name) != 0) continue;
-        if (strcasecmp(t1, "REG_SZ") != 0 && strcasecmp(t1, "REG_EXPAND_SZ") != 0)
-            continue;
-        size_t len = strlen(q);
-        while (len > 0 && (q[len - 1] == ' ' || q[len - 1] == '\t' || q[len - 1] == '\r'))
-            len--;
-        if (len >= sz) len = sz - 1;
-        memcpy(out, q, len);
-        out[len] = '\0';
-        rc = 0;
-    }
-    free_lines(lines, n);
-    return rc;
+    char type[64];
+    if (win_a_parse_reg_value(text, name, type, sizeof(type), out, sz) != 0)
+        return -1;
+    if (strcasecmp(type, "REG_SZ") != 0 &&
+        strcasecmp(type, "REG_EXPAND_SZ") != 0)
+        return -1;
+    return 0;
 }
 
 /* "KEY   : <数字> ..." 行取数字：如 STATE / START_TYPE 行。 */
@@ -504,6 +428,13 @@ int win_d_ps_logging_eval(long mod, int has_mod, long sb, int has_sb)
     return 0;
 }
 
+/* deep10 D-28：Module Logging 还须 ModuleNames 下有值（如 * =*）
+ * 才产生日志；只写 EnableModuleLogging 基本不记录。 */
+int win_d_ps_module_names_eval(int has_names)
+{
+    return has_names ? 0 : 2;
+}
+
 int win_d_anon_eval(long ra, int has_ra, long sam, int has_sam,
                     long exp_ra, long exp_sam)
 {
@@ -545,8 +476,13 @@ int win_d_eventlog_eval(long maxsize_bytes, int has_max,
 {
     if (!has_max || !has_ret) return 2;
     if (maxsize_bytes < min_maxsize_kb * 1024L) return 1;
-    if (retention == 0) return 1;
-    if (retention != 0xFFFFFFFFL && retention < min_retention_secs) return 1;
+    /* deep10 D-29：Retention=0 是"随满覆盖"（Windows 默认、CIS 推荐
+     * 配合足够 MaxSize），不是缺陷；0xffffffff 永不覆盖会使日志写满
+     * 后停记，判 FAIL。LLP64 下 0xffffffff 经 (long) 转换可能为 -1，
+     * 两形都认。 */
+    if (retention == -1 || (unsigned long)retention == 0xFFFFFFFFUL)
+        return 1;
+    if (retention != 0 && retention < min_retention_secs) return 1;
     return 0;
 }
 
@@ -555,6 +491,12 @@ int win_d_legal_notice_eval(const char *caption, const char *text,
                             const char *exp_caption, const char *exp_text)
 {
     if (!require_notice) return 0;
+    /* deep10 D-30：要求声明但未给期望文本且系统未配置时，fix 无文本
+     * 可写——判 WARN 待人工提供文本，不永久 FAIL。给了期望文本或
+     * 系统已有文本时才按相等/非空判 FAIL。 */
+    int have_exp = (exp_caption && *exp_caption) || (exp_text && *exp_text);
+    if (!have_exp && (!caption || !*caption) && (!text || !*text))
+        return 2;
     if (!caption || !*caption || !text || !*text) return 1;
     if (exp_caption && *exp_caption && strcmp(caption, exp_caption) != 0) return 1;
     if (exp_text && *exp_text && strcmp(text, exp_text) != 0) return 1;
@@ -690,11 +632,12 @@ static int fix_anon_access(struct txn *t)
                                       "windows.lsa", "restrict_anonymous_sam", 1);
     int queued = 0;
     long v = 0;
-    if (reg_query_dword(WIN_D_REG_LSA, "RestrictAnonymous", &v) != 0 || v != exp_ra) {
+    /* deep12 B-P2-3：只抬升不弱化（=2 严于目标 1 不写回） */
+    if (reg_query_dword(WIN_D_REG_LSA, "RestrictAnonymous", &v) != 0 || v < exp_ra) {
         q_reg_dword(t, WIN_D_REG_LSA, "RestrictAnonymous", exp_ra);
         queued = 1;
     }
-    if (reg_query_dword(WIN_D_REG_LSA, "RestrictAnonymousSAM", &v) != 0 || v != exp_sam) {
+    if (reg_query_dword(WIN_D_REG_LSA, "RestrictAnonymousSAM", &v) != 0 || v < exp_sam) {
         q_reg_dword(t, WIN_D_REG_LSA, "RestrictAnonymousSAM", exp_sam);
         queued = 1;
     }
@@ -837,7 +780,9 @@ static int fix_autoplay(struct txn *t)
  * ShellSmartScreenLevel（REG_SZ，期望 "Block"，缺失/非 Block → WARN）。
  * fix：写 EnableSmartScreen=EV（缺省 1）与 ShellSmartScreenLevel=EV（缺省 Block）。 */
 #define WIN_D_REG_SMARTSCREEN "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\System"
-#define WIN_D_REG_SHELL "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer"
+/* deep10 D-06：ShellSmartScreenLevel 策略值与 EnableSmartScreen 同在
+ * Policies\\Microsoft\\Windows\\System；Explorer 键只是用户设置面。 */
+#define WIN_D_REG_SHELL WIN_D_REG_SMARTSCREEN
 
 static int scan_smartscreen(struct findings *out)
 {
@@ -977,6 +922,16 @@ static int scan_ps_logging(struct findings *out)
     long mod = 0, sb = 0;
     int has_mod = reg_query_dword(WIN_D_REG_PS_MODULE, "EnableModuleLogging", &mod) == 0;
     int has_sb = reg_query_dword(WIN_D_REG_PS_SCRIPT, "EnableScriptBlockLogging", &sb) == 0;
+    /* ModuleNames 子键下须有值（通常 * = *）才真正记录模块（D-28） */
+    int has_names = 0;
+    {
+        const char *av[4];
+        av[0] = "reg.exe"; av[1] = "query";
+        av[2] = WIN_D_REG_PS_MODULE "\\ModuleNames"; av[3] = NULL;
+        EngResult rr = run_av(av);
+        if (rr.rc == 0 && rr.out && find_ci(rr.out, "REG_SZ")) has_names = 1;
+        eng_result_free(&rr);
+    }
     int r = win_d_ps_logging_eval(mod, has_mod, sb, has_sb);
     if (r == 0)
         findings_add(out, F_PASS,
@@ -996,6 +951,12 @@ static int scan_ps_logging(struct findings *out)
         else
             findings_add(out, F_PASS, "PowerShell 脚本块日志已启用（EnableScriptBlockLogging=1）");
     }
+    if (has_names)
+        findings_add(out, F_PASS, "PowerShell 模块日志 ModuleNames 已配置");
+    else
+        findings_add(out, F_WARN,
+                     "ModuleLogging\\ModuleNames 未配置（只开 EnableModuleLogging "
+                     "基本不产生模块日志），应写入 * = *");
     return 0;
 }
 
@@ -1019,6 +980,19 @@ static int fix_ps_logging(struct txn *t)
         v != exp_sb) {
         q_reg_dword(t, WIN_D_REG_PS_SCRIPT, "EnableScriptBlockLogging", exp_sb);
         queued = 1;
+    }
+    /* ModuleNames：缺失时写 * = *（记录全部模块，D-28） */
+    {
+        const char *av[4];
+        av[0] = "reg.exe"; av[1] = "query";
+        av[2] = WIN_D_REG_PS_MODULE "\\ModuleNames"; av[3] = NULL;
+        EngResult rr = run_av(av);
+        int has_names = (rr.rc == 0 && rr.out && find_ci(rr.out, "REG_SZ"));
+        eng_result_free(&rr);
+        if (!has_names) {
+            q_reg_sz(t, WIN_D_REG_PS_MODULE "\\ModuleNames", "*", "*");
+            queued = 1;
+        }
     }
     return queued ? 0 : 2;
 }
@@ -1227,7 +1201,20 @@ static int fix_firewall_logging(struct txn *t)
                                           "windows.firewall", "log_dropped", 1);
     char *filename = win_d_expected_str("firewall_logging", "log_filename",
                                         "windows.firewall", "log_filename",
-                                        "C:\\Windows\\System32\\LogFiles\\Firewall\\pfirewall.log");
+                                        "");
+    if (!filename[0]) {
+        free(filename);
+#ifdef _WIN32
+        char root[512];
+        if (win_verified_system_root(root, sizeof(root)) == 0)
+            filename = str_fmt("%s\\System32\\LogFiles\\Firewall\\pfirewall.log",
+                               root);
+        else
+            filename = xstrdup("%SystemRoot%\\System32\\LogFiles\\Firewall\\pfirewall.log");
+#else
+        filename = xstrdup("%SystemRoot%\\System32\\LogFiles\\Firewall\\pfirewall.log");
+#endif
+    }
     struct win_d_fw_log logs[3];
     int n = 0;
     if (collect_fw_logging(logs, 3, &n) != 0) {
@@ -1294,17 +1281,19 @@ static int scan_eventlog_retention(struct findings *out)
             findings_add(out, F_PASS,
                          "%s 日志保留策略达标（MaxSize=%ld KB，Retention=%s）",
                          WIN_D_EVENT_LOGS[i], maxsize / 1024,
-                         retention == 0xFFFFFFFFL ? "永不覆盖" : "满足下限");
+                         retention == 0 ? "随满覆盖" : "满足下限");
         else if (r == 1) {
             if (has_max && maxsize < min_kb * 1024L)
                 findings_add(out, F_FAIL,
                              "%s 日志 MaxSize=%ld KB 小于期望 %ld KB（证据易轮转丢失）",
                              WIN_D_EVENT_LOGS[i], maxsize / 1024, min_kb);
-            if (has_ret && retention == 0)
+            if (has_ret && (retention == -1 ||
+                            (unsigned long)retention == 0xFFFFFFFFUL))
                 findings_add(out, F_FAIL,
-                             "%s 日志 Retention=0（随满覆盖，旧证据会被覆盖丢失）",
+                             "%s 日志 Retention=0xffffffff（永不覆盖，"
+                             "日志写满后停止记录新事件）",
                              WIN_D_EVENT_LOGS[i]);
-            else if (has_ret && retention != 0xFFFFFFFFL && retention < min_secs)
+            else if (has_ret && retention != 0 && retention < min_secs)
                 findings_add(out, F_FAIL,
                              "%s 日志 Retention=%ld 秒小于期望 %ld 秒",
                              WIN_D_EVENT_LOGS[i], retention, min_secs);
@@ -1344,9 +1333,11 @@ static int fix_eventlog_retention(struct txn *t)
                 q_reg_dword(t, key, "MaxSize", min_kb * 1024L);
                 queued = 1;
             }
-            if (retention == 0 ||
-                (retention != 0xFFFFFFFFL && retention < min_secs)) {
-                q_reg_dword_hex(t, key, "Retention", "0xffffffff");
+            /* 写有限保留秒数，绝不写 0xffffffff 永不覆盖（D-29） */
+            if (retention == -1 ||
+                (unsigned long)retention == 0xFFFFFFFFUL ||
+                (retention != 0 && retention < min_secs)) {
+                q_reg_dword(t, key, "Retention", min_secs);
                 queued = 1;
             }
         }
@@ -1396,6 +1387,11 @@ static int scan_interactive_logon(struct findings *out)
     int r = win_d_legal_notice_eval(cap, txt, require != 0, exp_caption, exp_text);
     if (r == 0)
         findings_add(out, F_PASS, "登录法律声明已配置");
+    else if (r == 2)
+        findings_add(out, F_WARN,
+                     "登录法律声明未配置且未提供期望文本"
+                     "（legal_notice_caption/text 为空），工具无法代写，"
+                     "请人工填写或在场景中声明文本");
     else
         findings_add(out, F_FAIL,
                      "登录法律声明未配置或与期望文本不符"
@@ -1420,10 +1416,11 @@ static int scan_interactive_logon(struct findings *out)
         findings_add(out, F_PASS,
                      "登录要求 Ctrl+Alt+Del（DisableCAD=%ld）", cad);
     else if (!has_cad)
-        /* 缺失按系统默认 0（要求 CAD）判 PASS：win_d_eval_dword 的 WARN
-         * 在此不适用，故此处单独处理。 */
-        findings_add(out, F_PASS,
-                     "DisableCAD 未设置（系统默认 0，登录要求 Ctrl+Alt+Del）");
+        /* deep10 D-31（疑似）：Win11 客户端默认通常不要求 CAD，
+         * 缺失不能按默认 0 判 PASS，报 WARN 待人工确认。 */
+        findings_add(out, F_WARN,
+                     "DisableCAD 未设置（Win11 默认通常不要求 Ctrl+Alt+Del），"
+                     "请人工确认或由 fix 显式写 0");
     else
         findings_add(out, F_FAIL,
                      "DisableCAD=%ld（期望 %ld），登录不要求 Ctrl+Alt+Del",

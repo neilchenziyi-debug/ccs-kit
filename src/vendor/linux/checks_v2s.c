@@ -49,14 +49,20 @@ static int in_sandbox(void)
     return r && *r;
 }
 
+/* 逐行切分；行尾 \r 一律剥离（2026-12-12m V3：CRLF 文件的空行须被
+ * 识别为段分隔，值尾不得残留 \r；与 Windows 侧 split_lines 同口径）。
+ * 注意：以 split_lines 重组整文件写回的 fix 会把 CRLF 归一为 LF，
+ * undo 靠事务快照逐字节还原原文件，不受影响。 */
 static char **split_lines(const char *content, int *n_out)
 {
     struct strvec sv = {0};
     const char *p = content;
     while (*p) {
         const char *nl = strchr(p, '\n');
-        if (!nl) { sv_push_dup(&sv, p); break; }
-        sv_push(&sv, xstrndup(p, (size_t)(nl - p)));
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len > 0 && p[len - 1] == '\r') len--;
+        sv_push(&sv, xstrndup(p, len));
+        if (!nl) break;
         p = nl + 1;
     }
     *n_out = (int)sv.n;
@@ -71,7 +77,7 @@ static void free_lines(char **v, int n)
 
 static const char *skip_sp(const char *s)
 {
-    while (*s == ' ' || *s == '\t') s++;
+    while (*s == ' ' || *s == '\t' || *s == '\r') s++; /* V3：\r 视为空白 */
     return s;
 }
 
@@ -355,7 +361,7 @@ static int lightdm_hide_users(void)
         char v[64];
         if (ini_get(c, "Seat:*", "greeter-hide-users", v, sizeof(v)) ||
             ini_get(c, "SeatDefaults", "greeter-hide-users", v, sizeof(v)))
-            result = strcasecmp(v, "true") == 0 ? 1 : 0;
+            { int b; result = (ccs_parse_bool(v, &b) && b == 1) ? 1 : 0; }
         free(c);
     }
     sv_free(&files);
@@ -371,7 +377,7 @@ static int lightdm_xdmcp_enabled(void)
         char *c = NULL;
         if (read_text(files.v[i], &c) != 0) continue;
         char v[64];
-        if (ini_get(c, "XDMCPServer", "enabled", v, sizeof(v))) on = strcasecmp(v, "true") == 0;
+        if (ini_get(c, "XDMCPServer", "enabled", v, sizeof(v))) { int b; on = ccs_parse_bool(v, &b) && b == 1; }
         free(c);
     }
     sv_free(&files);
@@ -388,7 +394,7 @@ static int gdm_hide_users(void)
         if (read_text(fixed[i], &c) != 0) continue;
         char v[64];
         if (ini_get(c, "org/gnome/login-screen", "disable-user-list", v, sizeof(v)))
-            found = strcasecmp(v, "true") == 0;
+            { int b; found = ccs_parse_bool(v, &b) && b == 1; }
         free(c);
     }
     char **names = NULL;
@@ -401,7 +407,7 @@ static int gdm_hide_users(void)
             if (read_text(p, &c) == 0) {
                 char v[64];
                 if (ini_get(c, "org/gnome/login-screen", "disable-user-list", v, sizeof(v)))
-                    found = strcasecmp(v, "true") == 0;
+                    { int b; found = ccs_parse_bool(v, &b) && b == 1; }
                 free(c);
             }
             free(p);
@@ -432,7 +438,8 @@ static int gdm_xdmcp_enabled(void)
     char *c = NULL;
     if (read_text(gdm_effective_conf(), &c) != 0) return 0;
     char v[64];
-    int on = ini_get(c, "xdmcp", "Enable", v, sizeof(v)) && strcasecmp(v, "true") == 0;
+    int b = 0;
+    int on = ini_get(c, "xdmcp", "Enable", v, sizeof(v)) && ccs_parse_bool(v, &b) && b == 1;
     free(c);
     return on;
 }
@@ -648,20 +655,18 @@ static int fix_bluetooth_service(struct txn *t)
 }
 
 /* ================= 5. pam_unix_hardening pam_unix 强化 =================
- * common-auth/common-password 的 pam_unix.so 行：不得带 nullok（允许空密码登录）；
- * common-password 的 pam_unix.so 须带 use_authtok（否则改密可绕过 pwquality 链）。 */
+ * deep12 A-P2-6/A-P1-4 统一语义模型（与 checks.c 共用解析器）：
+ * - 判定面扩到全部 /etc/pam.d/ 下 服务文件（sshd/login 等专用文件
+ *   nullok 旧实现漏检假 PASS），但只认 auth/password 段 pam_unix
+ *   行的 nullok 参数 token：行尾注释、session/account 段、
+ *   其他模块同名子串不误判（旧子串判定假 FAIL）。
+ * - use_authtok 只在 common-password 存在前置 authtok 设置模块
+ *   （pam_pwquality/pam_pwhistory/pam_cracklib 在 pam_unix 之前）
+ *   时要求；无前置模块时 use_authtok 可能使改密失败，Mint AK
+ *   形态（pam_unix obscure yescrypt minlen remember）不判 FAIL。
+ * - profile 仍含 nullok 判 FAIL（不再只 WARN），fix 同步剥除
+ *   profile 与全部 pam.d 文件的 nullok（A-P1-4）。 */
 static const char *const PAM_UNIX_FILES[] = {"/etc/pam.d/common-auth", "/etc/pam.d/common-password", NULL};
-
-static int pam_line_has_token(const char *line, const char *tok)
-{
-    char *c = xstrdup(line);
-    int found = 0;
-    char *save = NULL;
-    for (char *p = strtok_r(c, " \t", &save); p; p = strtok_r(NULL, " \t", &save))
-        if (strcmp(p, tok) == 0) found = 1;
-    free(c);
-    return found;
-}
 
 /* shadow 中密码字段为空（可无密码登录）的账户数。读失败返回 -1（未知），
  * 调用方不得当作 0 处理：去掉 pam_unix 的 nullok 后这些账户将无法再
@@ -693,34 +698,111 @@ static int empty_password_accounts(char *first, size_t fsz)
     return count;
 }
 
+/* common-password 是否需要 use_authtok：pam_unix 之前存在设置
+ * authtok 的 password 模块。 */
+static int pam_unix_needs_use_authtok(const char *content)
+{
+    int n = 0;
+    char **lines = ccs_pam_logical_lines(content, &n);
+    int seen_setter = 0, needs = 0;
+    for (int i = 0; i < n; i++) {
+        struct ccs_pam_line pl;
+        if (!ccs_pam_parse_line(lines[i], &pl)) continue;
+        if (strcmp(pl.type, "password") != 0) continue;
+        if (ccs_pam_module_is(&pl, "pam_pwquality.so") ||
+            ccs_pam_module_is(&pl, "pam_pwhistory.so") ||
+            ccs_pam_module_is(&pl, "pam_cracklib.so"))
+            seen_setter = 1;
+        else if (ccs_pam_module_is(&pl, "pam_unix.so") && seen_setter &&
+                 !ccs_pam_arg_token(&pl, "use_authtok"))
+            needs = 1;
+    }
+    ccs_pam_free_lines(lines, n);
+    return needs;
+}
+/* 文件内 auth/password 段 pam_unix nullok 行数；*seen_unix 回报
+ * 是否见 pam_unix 行（任意段）。 */
+static int pam_unix_nullok_count(const char *content, int *seen_unix)
+{
+    int n = 0, hits = 0;
+    char **lines = ccs_pam_logical_lines(content, &n);
+    for (int i = 0; i < n; i++) {
+        struct ccs_pam_line pl;
+        if (!ccs_pam_parse_line(lines[i], &pl)) continue;
+        if (!ccs_pam_module_is(&pl, "pam_unix.so")) continue;
+        if (seen_unix) *seen_unix = 1;
+        if ((strcmp(pl.type, "auth") == 0 ||
+             strcmp(pl.type, "password") == 0) &&
+            ccs_pam_arg_token(&pl, "nullok"))
+            hits++;
+    }
+    ccs_pam_free_lines(lines, n);
+    return hits;
+}
+/* 全部 /etc/pam.d/ 下 文件清单（RP 后路径，调用方释放）。 */
+static int pam_d_files(char ***out)
+{
+    *out = NULL;
+    char **names = NULL;
+    size_t nn = 0;
+    if (eng_listdir(RP("/etc/pam.d"), &names, &nn) != 0) return 0;
+    char **v = xmalloc(sizeof(char *) * (nn ? nn : 1));
+    int cnt = 0;
+    for (size_t i = 0; i < nn; i++) {
+        if (names[i][0] == '.') continue;
+        v[cnt++] = str_fmt("%s/%s", RP("/etc/pam.d"), names[i]);
+    }
+    eng_listdir_free(names, nn);
+    *out = v;
+    return cnt;
+}
+
 static int scan_pam_unix_hardening(struct findings *out)
 {
     int bad = 0, seen = 0;
-    /* CP19 精确期望（M2-D）：nullok 期望缺省/ absent 均为“去除”；其他
-     * 取值无法识别，告警并仍按去除判定（fail-closed）。 */
     const char *ev_nullok = profile_expected_value("pam_unix_hardening", "nullok");
     if (ev_nullok && *ev_nullok && strcmp(ev_nullok, "absent") != 0)
         findings_add(out, F_WARN, "pam_unix_hardening 期望值 nullok=%s 无法识别（仅支持 absent），仍按去除判定", ev_nullok);
+    /* common-auth/common-password：seen 判定 + use_authtok */
     for (int f = 0; PAM_UNIX_FILES[f]; f++) {
         char *c = NULL;
         if (read_text(PAM_UNIX_FILES[f], &c) != 0) continue;
         int is_pw = strstr(PAM_UNIX_FILES[f], "common-password") != NULL;
-        int n = 0;
-        char **lines = split_lines(c, &n);
-        for (int i = 0; i < n; i++) {
-            if (!line_is_data(lines[i]) || !strstr(lines[i], "pam_unix.so")) continue;
-            seen = 1;
-            if (pam_line_has_token(lines[i], "nullok")) {
-                findings_add(out, F_FAIL, "%s：pam_unix.so 带 nullok（允许空密码登录）", PAM_UNIX_FILES[f]);
-                bad++;
-            }
-            if (is_pw && !pam_line_has_token(lines[i], "use_authtok")) {
-                findings_add(out, F_FAIL, "%s：pam_unix.so 缺 use_authtok（改密可绕过口令质量模块）", PAM_UNIX_FILES[f]);
-                bad++;
-            }
+        int seen_here = 0;
+        int hits = pam_unix_nullok_count(c, &seen_here);
+        if (seen_here) seen = 1;
+        if (hits > 0) {
+            findings_add(out, F_FAIL, "%s：pam_unix.so 带 nullok（允许空密码登录）", PAM_UNIX_FILES[f]);
+            bad++;
         }
-        free_lines(lines, n);
+        if (is_pw && pam_unix_needs_use_authtok(c)) {
+            findings_add(out, F_FAIL, "%s：pam_unix.so 缺 use_authtok（改密可绕过口令质量模块）", PAM_UNIX_FILES[f]);
+            bad++;
+        }
         free(c);
+    }
+    /* 服务专用 PAM 文件 nullok（A-P2-6：sshd/login 等） */
+    {
+        char **files = NULL;
+        int nf = pam_d_files(&files);
+        for (int i = 0; i < nf; i++) {
+            const char *base = strrchr(files[i], '/');
+            base = base ? base + 1 : files[i];
+            if (strcmp(base, "common-auth") == 0 ||
+                strcmp(base, "common-password") == 0)
+                continue;
+            char *c = NULL;
+            if (eng_read(files[i], &c, NULL) != 0) continue;
+            if (pam_unix_nullok_count(c, NULL) > 0) {
+                findings_add(out, F_FAIL,
+                             "/etc/pam.d/%s：pam_unix.so 带 nullok（允许空密码登录）",
+                             base);
+                bad++;
+            }
+            free(c);
+        }
+        for (int i = 0; i < nf; i++) free(files[i]);
+        free(files);
     }
     char who[64];
     int empties = empty_password_accounts(who, sizeof(who));
@@ -730,67 +812,123 @@ static int scan_pam_unix_hardening(struct findings *out)
     else if (bad && empties < 0)
         findings_add(out, F_WARN, "无法读取 /etc/shadow，无法确认是否存在空密码账户；"
                                   "fix 在此之前不会去 nullok");
-    /* pam-auth-update 来源核查（M2-D）：/usr/share/pam-configs 下的 profile
-     * 仍含 nullok 时，手工去除后可能被下一次 pam-auth-update 重新生成
-     * 覆盖回来（Debian 的 unix profile 即含 nullok）。只告警，不改判定。 */
-    {
-        char **names = NULL;
-        size_t nn = 0;
-        if (eng_listdir(RP("/usr/share/pam-configs"), &names, &nn) == 0) {
-            for (size_t i = 0; i < nn; i++) {
-                /* read_text 内部已做 RP，此处传未拼接的绝对路径。 */
-                char *p = str_fmt("/usr/share/pam-configs/%s", names[i]);
-                char *c = NULL;
-                if (read_text(p, &c) == 0) {
-                    int n = 0, hit = 0;
-                    char **lines = split_lines(c, &n);
-                    for (int j = 0; j < n; j++)
-                        if (line_is_data(lines[j]) && strstr(lines[j], "pam_unix.so") &&
-                            pam_line_has_token(lines[j], "nullok")) hit = 1;
-                    free_lines(lines, n);
-                    free(c);
-                    if (hit)
-                        findings_add(out, F_WARN, "pam-configs profile %s 仍含 nullok：pam-auth-update 重新生成后可能恢复 nullok，请同步修正该 profile", names[i]);
-                }
-                free(p);
-            }
-            eng_listdir_free(names, nn);
-        }
+    /* pam-auth-update profile（A-P1-4）：仍含 nullok 判 FAIL，
+     * fix 同步剥除，不再只 WARN。 */
+    if (ccs_pam_profile_nullok_present()) {
+        findings_add(out, F_FAIL,
+                     "pam-configs profile 仍含 nullok：pam-auth-update 重新生成后会恢复 nullok（fix 将同步修正 profile）");
+        bad++;
     }
-    if (!seen) findings_add(out, F_UNSUPPORTED, "未找到含 pam_unix.so 的 common-auth/common-password（非 Debian 系 PAM 布局）");
-    else if (!bad) findings_add(out, F_PASS, "pam_unix.so 无 nullok，common-password 已 use_authtok");
+    if (!seen && !bad) findings_add(out, F_UNSUPPORTED, "未找到含 pam_unix.so 的 common-auth/common-password（非 Debian 系 PAM 布局）");
+    else if (!bad) findings_add(out, F_PASS, "pam_unix.so 无 nullok，common-password use_authtok 语义有效");
     return 0;
+}
+
+/* 整文件逻辑行重写：auth/password 段 pam_unix 行剥 nullok，
+ * 可选给 password pam_unix 行加 use_authtok。变化才排队。 */
+static int pam_unix_file_rewrite(struct txn *t, const char *path,
+                                 int strip_nullok, int add_use_authtok)
+{
+    char *content = NULL;
+    if (eng_read(path, &content, NULL) != 0) return 0;
+    int n = 0;
+    char **lines = ccs_pam_logical_lines(content, &n);
+    struct sbuf sb;
+    sb_init(&sb);
+    int changed = 0;
+    for (int i = 0; i < n; i++) {
+        struct ccs_pam_line pl;
+        int is_unix = ccs_pam_parse_line(lines[i], &pl) &&
+                      ccs_pam_module_is(&pl, "pam_unix.so") &&
+                      (strcmp(pl.type, "auth") == 0 ||
+                       strcmp(pl.type, "password") == 0);
+        if (is_unix && (strip_nullok || add_use_authtok)) {
+            /* 参数 token 重组：剥 nullok / 加 use_authtok */
+            struct sbuf args;
+            sb_init(&args);
+            const char *p = pl.args;
+            int has_authtok = 0;
+            while (*p) {
+                while (*p == ' ' || *p == '\t') p++;
+                if (!*p) break;
+                const char *st = p;
+                while (*p && *p != ' ' && *p != '\t') p++;
+                size_t len = (size_t)(p - st);
+                if (strip_nullok && len == 6 &&
+                    strncmp(st, "nullok", 6) == 0) continue;
+                if (len == 11 && strncmp(st, "use_authtok", 11) == 0)
+                    has_authtok = 1;
+                if (args.buf) sb_add(&args, " ");
+                sb_addn(&args, st, len);
+            }
+            if (add_use_authtok && strcmp(pl.type, "password") == 0 &&
+                !has_authtok) {
+                if (args.buf) sb_add(&args, " ");
+                sb_add(&args, "use_authtok");
+            }
+            char *nl = str_fmt("%s %s %s%s%s", pl.type, pl.control,
+                               pl.module, args.buf ? " " : "",
+                               args.buf ? args.buf : "");
+            sb_free(&args);
+            if (strcmp(nl, lines[i]) != 0) changed = 1;
+            sb_add(&sb, nl);
+            free(nl);
+        } else {
+            sb_add(&sb, lines[i]);
+        }
+        sb_add(&sb, "\n");
+    }
+    ccs_pam_free_lines(lines, n);
+    free(content);
+    if (changed) txn_queue_fs_write(t, path, sb.buf ? sb.buf : "");
+    sb_free(&sb);
+    return changed;
 }
 
 static int fix_pam_unix_hardening(struct txn *t)
 {
     int queued = 0;
-    /* 空密码账户存在（>0）或 shadow 不可读（<0，未知）时都拦截去 nullok，
-     * 只补 use_authtok；未知按“可能有”处理，fail-closed。 */
     int n_empty = empty_password_accounts(NULL, 0);
     int block_nullok = n_empty != 0;
-    for (int f = 0; PAM_UNIX_FILES[f]; f++) {
+    /* common-password use_authtok 需求先判定 */
+    int need_authtok = 0;
+    {
         char *c = NULL;
-        if (read_text(PAM_UNIX_FILES[f], &c) != 0) continue;
-        int is_pw = strstr(PAM_UNIX_FILES[f], "common-password") != NULL;
-        int n = 0, need_strip = 0, need_authtok = 0;
-        char **lines = split_lines(c, &n);
-        for (int i = 0; i < n; i++) {
-            if (!line_is_data(lines[i]) || !strstr(lines[i], "pam_unix.so")) continue;
-            if (pam_line_has_token(lines[i], "nullok")) need_strip = 1;
-            if (is_pw && !pam_line_has_token(lines[i], "use_authtok")) need_authtok = 1;
-        }
-        free_lines(lines, n);
-        free(c);
-        if (need_strip && !block_nullok) {
-            txn_queue_fs_strip_token(t, RP(PAM_UNIX_FILES[f]), "pam_unix\\.so", "nullok");
-            queued = 1;
-        }
-        if (need_authtok) {
-            txn_queue_fs_token_append(t, RP(PAM_UNIX_FILES[f]), "pam_unix\\.so", "use_authtok", "use_authtok");
-            queued = 1;
+        if (read_text("/etc/pam.d/common-password", &c) == 0) {
+            need_authtok = pam_unix_needs_use_authtok(c);
+            free(c);
         }
     }
+    char **files = NULL;
+    int nf = pam_d_files(&files);
+    if (nf == 0) {
+        /* 无 pam.d 目录清单时回落 common-* 两文件 */
+        for (int f = 0; PAM_UNIX_FILES[f]; f++) {
+            int is_pw = strstr(PAM_UNIX_FILES[f], "common-password") != NULL;
+            if (pam_unix_file_rewrite(t, RP(PAM_UNIX_FILES[f]),
+                                      !block_nullok,
+                                      is_pw && need_authtok))
+                queued = 1;
+        }
+    }
+    for (int i = 0; i < nf; i++) {
+        const char *base = strrchr(files[i], '/');
+        base = base ? base + 1 : files[i];
+        int is_pw = strcmp(base, "common-password") == 0;
+        if (pam_unix_file_rewrite(t, files[i], !block_nullok,
+                                  is_pw && need_authtok))
+            queued = 1;
+        free(files[i]);
+    }
+    free(files);
+    /* profile 同步（A-P1-4） */
+    if (!block_nullok &&
+        ccs_pam_profile_strip_token(t, "pam_unix.so", "nullok") > 0)
+        queued = 1;
+    if (need_authtok &&
+        ccs_pam_profile_password_token(t, "pam_unix.so", NULL,
+                                       "use_authtok") > 0)
+        queued = 1;
     return queued ? 0 : 2;
 }
 
@@ -862,8 +1000,9 @@ static int scan_duplicate_ids(struct findings *out)
     struct dupsrc { const char *path; const char *what_name; const char *what_id; } src[] = {
         {"/etc/passwd", "用户名", "UID"},
         {"/etc/group",  "组名",   "GID"},
+        {"/etc/shadow", "shadow 用户名", "shadow"},
     };
-    for (int s = 0; s < 2; s++) {
+    for (int s = 0; s < 3; s++) {
         char *c = NULL;
         if (read_text(src[s].path, &c) != 0) continue;
         seen = 1;

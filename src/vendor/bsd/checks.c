@@ -1,20 +1,21 @@
-/* checks.c — BSD 检查项（设计文档 §4 首版 6 项 + M5 补齐 4 项，共 10 项）。
+/* checks.c — BSD 检查项（10 项）。
  *
- * 平台定位：FreeBSD 为主，OpenBSD 兼顾。服务管理的系统差异
- * （FreeBSD sysrc/service vs OpenBSD rcctl）由 engine 语义层收敛
- * （eng_service 查询 / SVC 动词排队），vendor 不按发行版分叉拼命令；
- * 账户创建/删除命令的 argv 顺序差异是 eng 层未封装的操作，按
- * eng_probe 的 os 字段选择 argv 形态（仍是 argv 直传，不进 shell 串）。
+ * 平台定位：FreeBSD / OpenBSD / NetBSD 按运行时 OS（eng_probe()->os）
+ * 分派服务名、rc 变量形态、sysctl 基线与 cron 路径（deep11 C-P1-4/6，
+ * 建议 7）；服务操作经 engine 语义层（eng_service 运行时分派，APE 与
+ * 原生构建同路），vendor 只做名称映射与回退解析。
  *
  * 通则（与 Linux vendor 一致）：
- * - scan 只读：eng_read/eng_listdir/eng_service 查询 + C 解析，绝不写系统。
- * - fix 只向 txn 排队动作（FS 动词/RUN 步骤/QUARANTINE/SVC），不直接调
- *   eng_service 执行变更、不拼 shell 命令串；动态值一律走 argv 步骤。
- * - 能力缺失（无漏洞库、无 pkg 工具等）→ F_UNSUPPORTED（FAIL-with-reason），
- *   绝不盲目执行。
- * - 文件路径经 RP() 加前缀：默认恒等；CCS_AUDIT_ROOT 环境变量与 Linux
- *   checks 同名，仅供将来 VM 沙箱/离线验证使用。
+ * - scan 只读；判定尽量求生效值：login.conf 按记录/类/tc 解析，
+ *   sshd 跟随 Include 且只认全局段首值，rc.conf 按 shell 末赋值，
+ *   sysctl 同时核运行时与落盘末值（建议 8）。
+ * - fix 只向 txn 排队动作；无法安全自动修（主组 wheel、符号链接、
+ *   唯一管理员等）返回 2 并置 skip 原因，绝不报假成功。
+ * - 能力缺失/不存在/读不到 → F_UNSUPPORTED 或 F_FAIL 明示，
+ *   缺失永不等于 PASS（deep11 C-P1-3/4/8）。
+ * - 文件路径经 RP() 加前缀（CCS_AUDIT_ROOT 假根，仅自检闸门开启时）。
  * - 配置分段为 [bsd.*]（见 docs/bsd.md 的键表）。
+ * - BSD 无真机验证：解析口径以假根夹具为准，疑似语义 fail-closed。
  */
 #include "checks.h"
 #include "../../config.h"
@@ -29,22 +30,19 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef _WIN32
 /* MinGW 无 uid_t（F1，deep7）：占位 int，与 txn.c /
- * vendor/linux/checks.c 同口径（Windows 无 POSIX 属主概念；
- * pw_ent.uid 本身是 long，此处只作比较用）。glibc 已定义 uid_t
- * 时（__uid_t_defined，桩头检查环境）不再重复定义，避免冲突。
- * 本文件在 Windows 构建中仍参与编译（Makefile SRC 无条件列入），
- * 其检查项在 Windows 宿主上永不被选中执行（见 util.h），只求可编译。
- * 真实 MinGW 未验证。 */
+ * vendor/linux/checks.c 同口径。本文件在 Windows 构建中仍参与编译，
+ * 其检查项在 Windows 宿主上永不被选中执行，只求可编译。 */
 #ifndef __uid_t_defined
 typedef int uid_t;
 #endif
 #endif
 
-/* ---------- 通用辅助（与 linux/checks.c 同构的本地副本） ---------- */
+/* ---------- 通用辅助 ---------- */
 static const char *RP(const char *abs)
 {
     static char bufs[4][PATH_MAX];
@@ -69,8 +67,10 @@ static char **split_lines(const char *content, int *n_out)
     const char *p = content;
     while (*p) {
         const char *nl = strchr(p, '\n');
-        if (!nl) { sv_push_dup(&sv, p); break; }
-        sv_push(&sv, xstrndup(p, (size_t)(nl - p)));
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len > 0 && p[len - 1] == '\r') len--;
+        sv_push(&sv, xstrndup(p, len));
+        if (!nl) break;
         p = nl + 1;
     }
     *n_out = (int)sv.n;
@@ -108,27 +108,47 @@ static int line_is_data(const char *line)
     return *line != '\0' && *line != '#';
 }
 
-/* "key<空白/=>value" 型配置文件查 key（大小写不敏感版供 sshd 用），
- * 返回 malloc'd value 或 NULL */
-static char *kv_find_ex(const char *content, const char *key, int ci)
+/* 严格十进制整数（全串）：0=成功。防 "14abc" 截断 PASS（C-P2-1）。 */
+static int strict_long(const char *s, long *out)
 {
-    int n = 0;
-    char **lines = split_lines(content, &n);
-    char *result = NULL;
-    size_t kl = strlen(key);
-    for (int i = 0; i < n && !result; i++) {
-        const char *p = lines[i];
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p == '#' || *p == '\0') continue;
-        int eq = ci ? (strncasecmp(p, key, kl) == 0) : (strncmp(p, key, kl) == 0);
-        if (!eq) continue;
-        const char *v = p + kl;
-        if (*v != ' ' && *v != '\t' && *v != '=') continue;
-        while (*v == ' ' || *v == '\t' || *v == '=') v++;
-        result = xstrdup(trim((char *)v));
+    if (!s || !*s) return -1;
+    const char *p = s;
+    if (*p == '-' || *p == '+') p++;
+    if (!*p) return -1;
+    for (; *p; p++) if (!isdigit((unsigned char)*p)) return -1;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0') return -1;
+    if (out) *out = v;
+    return 0;
+}
+
+/* 用户名合法性：小写字母/下划线开头，[a-z0-9_-]，≤32。
+ * 防 "-evil" 选项注入与畸形基线（C-P2-6）。 */
+static int valid_username(const char *s)
+{
+    if (!s || !*s || strlen(s) > 32) return 0;
+    if (!((s[0] >= 'a' && s[0] <= 'z') || s[0] == '_')) return 0;
+    for (size_t i = 1; s[i]; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '_' || c == '-')) return 0;
     }
-    free_lines(lines, n);
-    return result;
+    return 1;
+}
+
+/* 服务名合法性：字母数字开头，[A-Za-z0-9_.-]，无 ".."、不以 - 开头。 */
+static int valid_service_name(const char *s)
+{
+    if (!s || !*s || strlen(s) > 64) return 0;
+    if (!isalnum((unsigned char)s[0])) return 0;
+    if (strstr(s, "..")) return 0;
+    for (size_t i = 1; s[i]; i++) {
+        char c = s[i];
+        if (!isalnum((unsigned char)c) && c != '_' && c != '-' && c != '.')
+            return 0;
+    }
+    return 1;
 }
 
 static int cfg_list_has(char **list, int n, const char *s)
@@ -151,14 +171,24 @@ static char **load_list_or(const char *sec, const char *key,
     return sv.v;
 }
 
-/* ---- passwd / group 解析（BSD /etc/passwd 字段与 Linux 同构） ---- */
+/* 释放 txn_queue_run_steps 深拷贝后的 argv 数组与自有字符串
+ *（C-P2-8：排队后不泄漏）。av 中字符串下标由调用方约定。 */
+static void free_argv(const char **av, const int *owned_idx, int nowned)
+{
+    if (!av) return;
+    for (int i = 0; i < nowned; i++) free((void *)av[owned_idx[i]]);
+    free((void *)av);
+}
+
+/* ---- passwd / group / master.passwd 解析 ---- */
 struct pw_ent { char *name, *passwd, *home, *shell; long uid, gid; };
 struct pw_list { struct pw_ent *v; int n; };
 
 static void pw_free(struct pw_list *l)
 {
     for (int i = 0; i < l->n; i++) {
-        free(l->v[i].name); free(l->v[i].passwd); free(l->v[i].home); free(l->v[i].shell);
+        free(l->v[i].name); free(l->v[i].passwd);
+        free(l->v[i].home); free(l->v[i].shell);
     }
     free(l->v);
     l->v = NULL; l->n = 0;
@@ -175,20 +205,13 @@ static int pw_load(struct pw_list *l)
     for (int i = 0; i < n; i++) {
         char *line = lines[i];
         if (!line_is_data(line)) continue;
-        /* name:passwd:uid:gid:gecos:home:shell；空字段保留（如空 gecos），
-         * 恰好 7 段且末段不含 ':'（多余字段视为畸形行）；uid/gid 严格数字。 */
         char *fields[7];
         char *copy = xstrdup(line);
         int nf = ccs_split_colon(copy, fields, 7);
         if (nf == 7 && strchr(fields[6], ':') == NULL && fields[0][0]) {
-            char *end = NULL;
-            long uid = strtol(fields[2], &end, 10);
-            int uid_ok = (end != fields[2] && *end == '\0' &&
-                          isdigit((unsigned char)fields[2][0]) && uid >= 0);
-            long gid = strtol(fields[3], &end, 10);
-            int gid_ok = (end != fields[3] && *end == '\0' &&
-                          isdigit((unsigned char)fields[3][0]) && gid >= 0);
-            if (uid_ok && gid_ok) {
+            long uid = -1, gid = -1;
+            if (strict_long(fields[2], &uid) == 0 && uid >= 0 &&
+                strict_long(fields[3], &gid) == 0 && gid >= 0) {
                 l->v = xrealloc(l->v, (size_t)(l->n + 1) * sizeof(struct pw_ent));
                 struct pw_ent *e = &l->v[l->n++];
                 e->name = xstrdup(fields[0]);
@@ -205,9 +228,84 @@ static int pw_load(struct pw_list *l)
     return 0;
 }
 
-/* 查 /etc/group 中某组的 gid 与成员表（成员为 malloc'd 数组）；
- * 返回 0=找到，-1=无该组/读失败。主键组（passwd gid 命中）成员由调用方补。 */
-static int group_lookup(const char *gname, long *gid_out, char ***members_out, int *nm_out)
+/* master.passwd：name:passwd:uid:gid:class:change:expire:gecos:home:shell
+ *（C-P1-3：BSD 真口令在此，/etc/passwd 只是投影）。 */
+struct mp_ent {
+    char *name, *passwd, *cls;
+    long uid, change, expire;
+};
+struct mp_list { struct mp_ent *v; int n; };
+
+static void mp_free(struct mp_list *l)
+{
+    for (int i = 0; i < l->n; i++) {
+        free(l->v[i].name); free(l->v[i].passwd); free(l->v[i].cls);
+    }
+    free(l->v);
+    l->v = NULL; l->n = 0;
+}
+
+static int mp_load(struct mp_list *l)
+{
+    char *content = NULL;
+    if (eng_read(RP("/etc/master.passwd"), &content, NULL) != 0) return -1;
+    memset(l, 0, sizeof(*l));
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    free(content);
+    for (int i = 0; i < n; i++) {
+        if (!line_is_data(lines[i])) continue;
+        char *fields[10];
+        char *copy = xstrdup(lines[i]);
+        int nf = ccs_split_colon(copy, fields, 10);
+        if (nf == 10 && strchr(fields[9], ':') == NULL && fields[0][0]) {
+            long uid = -1, change = 0, expire = 0;
+            if (strict_long(fields[2], &uid) == 0 && uid >= 0) {
+                if (fields[5][0]) strict_long(fields[5], &change);
+                if (fields[6][0]) strict_long(fields[6], &expire);
+                l->v = xrealloc(l->v, (size_t)(l->n + 1) * sizeof(struct mp_ent));
+                struct mp_ent *e = &l->v[l->n++];
+                e->name = xstrdup(fields[0]);
+                e->passwd = xstrdup(fields[1]);
+                e->uid = uid;
+                e->cls = xstrdup(fields[4]);
+                e->change = change;
+                e->expire = expire;
+            }
+        }
+        free(copy);
+    }
+    free_lines(lines, n);
+    return 0;
+}
+
+static const struct mp_ent *mp_find(const struct mp_list *l, const char *name)
+{
+    if (!l) return NULL;
+    for (int i = 0; i < l->n; i++)
+        if (strcmp(l->v[i].name, name) == 0) return &l->v[i];
+    return NULL;
+}
+
+/* 口令字段形态：0=锁定/不可用，1=空口令，2=弱哈希，3=强哈希，4=未知 */
+static int mp_passwd_class(const char *p)
+{
+    if (!p || !*p) return 1;
+    if (strcmp(p, "*") == 0 || strcmp(p, "!") == 0 ||
+        starts_with(p, "*LOCKED*") || starts_with(p, "!") ||
+        strcmp(p, "x") == 0)
+        return 0;
+    if (starts_with(p, "$1$")) return 2;                 /* md5crypt */
+    if (starts_with(p, "$2a$") || starts_with(p, "$2b$") ||
+        starts_with(p, "$2y$")) return 3;                /* bcrypt */
+    if (starts_with(p, "$5$") || starts_with(p, "$6$") ||
+        starts_with(p, "$7$") || starts_with(p, "$argon2")) return 3;
+    if (p[0] != '$' && strlen(p) == 13) return 2;        /* DES */
+    return 4;
+}
+
+static int group_lookup(const char *gname, long *gid_out,
+                        char ***members_out, int *nm_out)
 {
     char *content = NULL;
     if (eng_read(RP("/etc/group"), &content, NULL) != 0) return -1;
@@ -220,19 +318,15 @@ static int group_lookup(const char *gname, long *gid_out, char ***members_out, i
         char *copy = xstrdup(lines[i]);
         char *f[4];
         int nf = ccs_split_colon(copy, f, 4);
-        /* 恰好 4 段、成员段不含 ':'（多余字段视为畸形行）；gid 严格数字。 */
         if (nf == 4 && strchr(f[3], ':') == NULL && strcmp(f[0], gname) == 0) {
-            char *end = NULL;
-            long g = strtol(f[2], &end, 10);
-            if (end == f[2] || *end != '\0' || !isdigit((unsigned char)f[2][0]) || g < 0) {
-                free(copy);
-                continue;
-            }
+            long g = -1;
+            if (strict_long(f[2], &g) != 0 || g < 0) { free(copy); continue; }
             found = 0;
             gid = g;
             if (f[3][0]) {
                 char *msave = NULL;
-                for (char *m = strtok_r(f[3], ",", &msave); m; m = strtok_r(NULL, ",", &msave))
+                for (char *m = strtok_r(f[3], ",", &msave); m;
+                     m = strtok_r(NULL, ",", &msave))
                     if (*m) sv_push_dup(&ms, m);
             }
         }
@@ -248,63 +342,347 @@ static int group_lookup(const char *gname, long *gid_out, char ***members_out, i
     return 0;
 }
 
+/* 可疑持久化特征：scan 与 fix 共用同一口径（C-P1-9）。
+ * 判定只看数据行（注释行不计，见 line_suspicious）。 */
 static const char *const SUSPICIOUS_MARKERS[] = {
-    "/tmp/", "/dev/shm/", "/var/tmp/", "curl ", "wget ", "base64", "/dev/tcp/", "nc -",
-    "chmod +x", "python -c", "perl -e", "sh -i", NULL
+    "/tmp/", "/tmp", "/dev/shm/", "/dev/shm", "/var/tmp/", "curl ", "wget ",
+    "base64", "/dev/tcp/", "nc -", "chmod +x", "python -c", "python3 -c",
+    "perl -e", "ruby -e", "php -r", "bash -c", "sh -c", "zsh -c", "sh -i",
+    "socat", "mkfifo", NULL
 };
+/* FS_COMMENT 的 ERE 必须覆盖全部 marker，否则 fix 不收敛。 */
+#define SUSPICIOUS_ERE \
+    "(/tmp|/dev/shm|/var/tmp/|curl |wget |base64|/dev/tcp/|nc -|chmod \\+x|python3? -c|perl -e|ruby -e|php -r|bash -c|sh -c|zsh -c|sh -i|socat|mkfifo)"
 
-static int content_suspicious(const char *content)
+static int line_suspicious(const char *line)
 {
-    for (int i = 0; SUSPICIOUS_MARKERS[i]; i++)
-        if (strstr(content, SUSPICIOUS_MARKERS[i])) return 1;
-    return 0;
+    if (!line_is_data(line)) return 0;
+    /* C-P2-7：注释截断引号感知——引号内 # 不算注释（旧口径
+     * echo "x # y"; curl ... 被首个 " #" 抑制漏报）；归一化
+     * tab 与 $IFS/${IFS} 为空格防分隔符绕过。 */
+    char *norm = xstrdup(line);
+    for (char *q = norm; *q; q++) if (*q == '\t') *q = ' ';
+    char *ifs;
+    while ((ifs = strstr(norm, "${IFS}")) != NULL) {
+        *ifs = ' ';
+        memmove(ifs + 1, ifs + 6, strlen(ifs + 6) + 1);
+    }
+    while ((ifs = strstr(norm, "$IFS")) != NULL) {
+        *ifs = ' ';
+        memmove(ifs + 1, ifs + 4, strlen(ifs + 4) + 1);
+    }
+    /* 找引号外注释起点：# 在引号外且前为空白/行首。 */
+    size_t cut = strlen(norm);
+    int in_s = 0, in_d = 0;
+    for (size_t i = 0; norm[i]; i++) {
+        char c = norm[i];
+        if (c == '\'' && !in_d) in_s = !in_s;
+        else if (c == '"' && !in_s) in_d = !in_d;
+        else if (c == '#' && !in_s && !in_d &&
+                 (i == 0 || norm[i - 1] == ' ')) { cut = i; break; }
+    }
+    norm[cut] = '\0';
+    int hit_any = 0;
+    for (int i = 0; SUSPICIOUS_MARKERS[i] && !hit_any; i++)
+        if (strstr(norm, SUSPICIOUS_MARKERS[i])) hit_any = 1;
+    free(norm);
+    return hit_any;
 }
-
-#define SUSPICIOUS_ERE "(/tmp/|/dev/shm/|/var/tmp/|curl |wget |base64 -d|/dev/tcp/|nc -)"
 
 /* ================= 1. bsd_login_conf login.conf 账户策略 =================
- * FreeBSD/OpenBSD 的 /etc/login.conf：default 登录类的能力字段
- * （冒号分隔、反斜杠续行）。判定字段：
- *   minpasswordlen  最小口令长度（目标 ≥ [bsd.login] min_password_len，默认 14）
- *   passwordtime    口令最长有效期（值如 90d/12w/1y；目标 ≤ max_password_days，默认 90 天）
- *   passwd_format / localcipher  口令哈希算法（des/md5/old 判 FAIL） */
-static char *lc_find(const char *content, const char *field)
+ * 按 getcap 记录语义解析（C-P1-2）：注释行不计、类名精确匹配、
+ * tc= 继承链展开（首现生效）、他类弱覆盖单独报。fix 只写 default
+ * 记录，绝不改注释/他类。注：新 FreeBSD 的 minpasswordlen 可能被
+ * pam_passwdqc 取代（疑似，需真机确认 PAM 栈），scan 仍以 login.conf
+ * 为基线面并在 docs/bsd.md 注明。 */
+struct lc_field {
+    char *name, *value;
+    size_t segstart;        /* 段前 ':' 的偏移 */
+    size_t vstart, vend;    /* 值在原文中的偏移区间 */
+};
+struct lc_rec {
+    char **aliases;
+    int nalias;
+    struct lc_field *f;
+    int nf, capf;
+    size_t start, end;      /* 记录原文区间（end 不含换行） */
+};
+struct lc_doc { struct lc_rec *v; int n, cap; };
+
+static void lc_doc_free(struct lc_doc *d)
 {
-    /* 字段以 ":field=" 形态出现（行首制表符后冒号引导） */
-    char pat[64];
-    snprintf(pat, sizeof(pat), ":%s=", field);
-    const char *hit = strstr(content, pat);
-    if (!hit) {
-        /* 兜底：字段位于续行行首（无冒号前缀的少见排版） */
-        snprintf(pat, sizeof(pat), "%s=", field);
-        hit = strstr(content, pat);
-        if (!hit) return NULL;
-    } else {
-        hit += 1; /* 跳过冒号，下同 */
+    for (int i = 0; i < d->n; i++) {
+        for (int j = 0; j < d->v[i].nalias; j++) free(d->v[i].aliases[j]);
+        free(d->v[i].aliases);
+        for (int j = 0; j < d->v[i].nf; j++) {
+            free(d->v[i].f[j].name);
+            free(d->v[i].f[j].value);
+        }
+        free(d->v[i].f);
     }
-    const char *v = hit + strlen(field) + 1;
-    const char *e = v;
-    while (*e && *e != ':' && *e != '\\' && *e != '\n') e++;
-    return xstrndup(v, (size_t)(e - v));
+    free(d->v);
+    memset(d, 0, sizeof(*d));
 }
 
-/* 把 "Nd/Nw/Ny/纯秒数" 形式的 passwordtime 换算成天；解析失败返回 -1 */
+static int lc_name_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+/* 解析一条记录的字段段（冒号分隔，续行反斜杠已在原文中）。 */
+static void lc_parse_fields(const char *content, struct lc_rec *rec)
+{
+    size_t pos = rec->start;
+    /* 跳过类名段（首个 ':' 之前） */
+    while (pos < rec->end && content[pos] != ':') pos++;
+    while (pos < rec->end) {
+        size_t segstart = pos;      /* ':' 处 */
+        pos++;                      /* 段内容起点 */
+        size_t segend = pos;
+        while (segend < rec->end && content[segend] != ':') segend++;
+        /* 段内找 '='，名须为能力名形态 */
+        size_t eq = pos;
+        while (eq < segend && content[eq] != '=') eq++;
+        if (eq < segend) {
+            size_t ns = pos, ne = eq;
+            while (ns < ne && (content[ns] == ' ' || content[ns] == '\t' ||
+                               content[ns] == '\n' || content[ns] == '\\')) ns++;
+            while (ne > ns && (content[ne - 1] == ' ' || content[ne - 1] == '\t')) ne--;
+            int name_ok = ne > ns;
+            for (size_t k = ns; k < ne && name_ok; k++)
+                if (!lc_name_char(content[k])) name_ok = 0;
+            if (name_ok) {
+                size_t vs = eq + 1, ve = segend;
+                while (vs < ve && (content[vs] == ' ' || content[vs] == '\t')) vs++;
+                while (ve > vs && (content[ve - 1] == ' ' || content[ve - 1] == '\t' ||
+                                   content[ve - 1] == '\n' || content[ve - 1] == '\\' ||
+                                   content[ve - 1] == '\r')) ve--;
+                if (rec->nf == rec->capf) {
+                    rec->capf = rec->capf ? rec->capf * 2 : 8;
+                    rec->f = xrealloc(rec->f, (size_t)rec->capf * sizeof(*rec->f));
+                }
+                struct lc_field *fld = &rec->f[rec->nf++];
+                fld->name = xstrndup(content + ns, ne - ns);
+                fld->value = xstrndup(content + vs, ve - vs);
+                fld->segstart = segstart;
+                fld->vstart = vs;
+                fld->vend = ve;
+            }
+        }
+        pos = segend;
+    }
+}
+
+static void lc_parse(const char *content, struct lc_doc *doc)
+{
+    memset(doc, 0, sizeof(*doc));
+    size_t len = strlen(content);
+    size_t pos = 0;
+    long rec_start = -1;
+    size_t rec_end = 0;
+    while (pos <= len) {
+        size_t line_start = pos;
+        size_t line_end = pos;
+        while (line_end < len && content[line_end] != '\n') line_end++;
+        size_t trim_end = line_end;
+        while (trim_end > line_start &&
+               (content[trim_end - 1] == '\r' || content[trim_end - 1] == ' ' ||
+                content[trim_end - 1] == '\t')) trim_end--;
+        size_t p = line_start;
+        while (p < trim_end && (content[p] == ' ' || content[p] == '\t')) p++;
+        int blank = (p >= trim_end);
+        int comment = (!blank && content[p] == '#');
+        if (blank || comment) {
+            if (rec_start >= 0) {
+                /* 关闭当前记录 */
+                goto close_rec;
+            }
+            pos = line_end + 1;
+            if (line_end >= len) break;
+            continue;
+        }
+        if (rec_start < 0) rec_start = (long)line_start;
+        rec_end = trim_end;
+        int cont = (trim_end > line_start && content[trim_end - 1] == '\\');
+        pos = line_end + 1;
+        if (!cont) {
+        close_rec:
+            if (rec_start >= 0) {
+                if (doc->n == doc->cap) {
+                    doc->cap = doc->cap ? doc->cap * 2 : 8;
+                    doc->v = xrealloc(doc->v, (size_t)doc->cap * sizeof(*doc->v));
+                }
+                struct lc_rec *rec = &doc->v[doc->n];
+                memset(rec, 0, sizeof(*rec));
+                rec->start = (size_t)rec_start;
+                rec->end = rec_end;
+                /* 类名段：首个 ':' 前按 '|' 切别名 */
+                size_t ce = rec->start;
+                while (ce < rec->end && content[ce] != ':') ce++;
+                char *names = xstrndup(content + rec->start, ce - rec->start);
+                char *save = NULL;
+                struct strvec sv = {0};
+                for (char *t = strtok_r(names, "|", &save); t;
+                     t = strtok_r(NULL, "|", &save)) {
+                    char *tt = trim(t);
+                    if (*tt) sv_push_dup(&sv, tt);
+                }
+                free(names);
+                rec->aliases = sv.v;
+                rec->nalias = (int)sv.n;
+                if (rec->nalias > 0) {
+                    lc_parse_fields(content, rec);
+                    doc->n++;
+                } else {
+                    free(rec->aliases);
+                }
+                rec_start = -1;
+            }
+            if (blank || comment) {
+                pos = line_end + 1;
+                if (line_end >= len) break;
+                continue;
+            }
+        }
+        if (line_end >= len) break;
+    }
+}
+
+static struct lc_rec *lc_find_class(struct lc_doc *doc, const char *cls)
+{
+    for (int i = 0; i < doc->n; i++)
+        for (int j = 0; j < doc->v[i].nalias; j++)
+            if (strcmp(doc->v[i].aliases[j], cls) == 0) return &doc->v[i];
+    return NULL;
+}
+
+/* 生效值：本类字段与 tc 展开按出现顺序首现生效。visited 防环。 */
+static const char *lc_effective_rec(struct lc_doc *doc, struct lc_rec *rec,
+                                    const char *field, int depth,
+                                    struct lc_rec **visited, int nv)
+{
+    if (!rec || depth > 8) return NULL;
+    for (int i = 0; i < nv; i++) if (visited[i] == rec) return NULL;
+    visited[nv] = rec;
+    for (int i = 0; i < rec->nf; i++) {
+        if (strcmp(rec->f[i].name, field) == 0) return rec->f[i].value;
+        if (strcmp(rec->f[i].name, "tc") == 0) {
+            struct lc_rec *tgt = lc_find_class(doc, rec->f[i].value);
+            const char *v = lc_effective_rec(doc, tgt, field, depth + 1,
+                                             visited, nv + 1);
+            if (v) return v;
+        }
+    }
+    return NULL;
+}
+
+static const char *lc_effective(struct lc_doc *doc, const char *cls,
+                                const char *field)
+{
+    struct lc_rec *visited[16];
+    return lc_effective_rec(doc, lc_find_class(doc, cls), field, 0, visited, 0);
+}
+
+/* passwordtime 严格解析为天：数字 + 单后缀 d/w/m/y/h/s 或纯秒。
+ * 0（含 0d）返回 0，由调用方判 FAIL（fail-closed，语义疑似待真机）。 */
 static long passwordtime_days(const char *v)
 {
     if (!v || !*v) return -1;
-    char *end = NULL;
-    long x = strtol(v, &end, 10);
-    if (end == v) return -1;
-    if (!end || !*end) return x / 86400; /* 无后缀按秒 */
-    switch (*end) {
-    case 'd': return x;
-    case 'w': return x * 7;
-    case 'm': return x * 30;
-    case 'y': return x * 365;
-    case 'h': return x / 24;
-    case 's': return x / 86400;
+    size_t n = strlen(v);
+    char suf = v[n - 1];
+    char numbuf[32];
+    long mult_num = 1, mult_den = 1;
+    const char *num = v;
+    if (isalpha((unsigned char)suf)) {
+        if (n - 1 >= sizeof(numbuf)) return -1;
+        memcpy(numbuf, v, n - 1);
+        numbuf[n - 1] = '\0';
+        num = numbuf;
+        switch (suf) {
+        case 'd': break;
+        case 'w': mult_num = 7; break;
+        case 'm': mult_num = 30; break;
+        case 'y': mult_num = 365; break;
+        case 'h': mult_den = 24; break;
+        case 's': mult_den = 86400; break;
+        default: return -1;
+        }
+    } else {
+        mult_den = 86400;   /* 无后缀按秒 */
     }
-    return -1;
+    long x = -1;
+    if (strict_long(num, &x) != 0 || x < 0) return -1;
+    if (x == 0) return 0;
+    long d = (x * mult_num) / mult_den;
+    return d > 0 ? d : 1;
+}
+
+static int hash_is_weak(const char *v)
+{
+    return v && (strcasecmp(v, "des") == 0 || strcasecmp(v, "md5") == 0 ||
+                 strcasecmp(v, "old") == 0);
+}
+static int hash_is_strong(const char *v)
+{
+    if (!v) return 0;
+    static const char *const ok[] = {
+        "sha512", "sha256", "blowfish", "bcrypt", "argon2", "scrypt",
+        "yescrypt", NULL
+    };
+    for (int i = 0; ok[i]; i++) if (strcasecmp(v, ok[i]) == 0) return 1;
+    return 0;
+}
+
+static void lc_check_values(struct findings *out, const char *cls,
+                            const char *minlen, const char *pwtime,
+                            const char *hash, long tlen, long tdays,
+                            int is_default)
+{
+    const char *who = is_default ? "login.conf" : cls;
+    if (!minlen) {
+        if (is_default)
+            findings_add(out, F_FAIL,
+                         "login.conf default 类未设置 minpasswordlen（目标 ≥%ld）", tlen);
+    } else {
+        long x = -1;
+        if (strict_long(minlen, &x) != 0)
+            findings_add(out, F_FAIL, "%s minpasswordlen=%s 无法严格解析（目标 ≥%ld）",
+                         who, minlen, tlen);
+        else if (x < tlen)
+            findings_add(out, F_FAIL, "%s minpasswordlen=%ld（目标 ≥%ld）", who, x, tlen);
+        else if (is_default)
+            findings_add(out, F_PASS, "login.conf minpasswordlen=%ld 符合目标 ≥%ld", x, tlen);
+    }
+    if (!pwtime) {
+        if (is_default)
+            findings_add(out, F_FAIL,
+                         "login.conf default 类未设置 passwordtime（目标 ≤%ld 天）", tdays);
+    } else {
+        long d = passwordtime_days(pwtime);
+        if (d < 0)
+            findings_add(out, F_FAIL, "%s passwordtime=%s 无法严格解析", who, pwtime);
+        else if (d == 0)
+            findings_add(out, F_FAIL,
+                         "%s passwordtime=%s 为 0（按永不过期 fail-closed，目标 ≤%ld 天）",
+                         who, pwtime, tdays);
+        else if (d > tdays)
+            findings_add(out, F_FAIL, "%s passwordtime=%s（约 %ld 天，目标 ≤%ld 天）",
+                         who, pwtime, d, tdays);
+        else if (is_default)
+            findings_add(out, F_PASS, "login.conf passwordtime=%s（约 %ld 天）符合目标 ≤%ld 天",
+                         pwtime, d, tdays);
+    }
+    if (!hash) {
+        if (is_default)
+            findings_add(out, F_WARN,
+                         "login.conf 未显式设置 passwd_format/localcipher（哈希算法取系统默认）");
+    } else if (hash_is_weak(hash)) {
+        findings_add(out, F_FAIL, "%s 口令哈希算法过弱：%s", who, hash);
+    } else if (!hash_is_strong(hash)) {
+        findings_add(out, F_WARN, "%s 口令哈希算法未知：%s（无法确认强度）", who, hash);
+    } else if (is_default) {
+        findings_add(out, F_PASS, "login.conf 口令哈希算法：%s", hash);
+    }
 }
 
 static int scan_login_conf(struct findings *out)
@@ -316,73 +694,105 @@ static int scan_login_conf(struct findings *out)
     }
     long tlen = cfg_get_int("bsd.login", "min_password_len", 14);
     long tdays = cfg_get_int("bsd.login", "max_password_days", 90);
-
-    char *v = lc_find(content, "minpasswordlen");
-    if (!v) findings_add(out, F_FAIL, "login.conf 未设置 minpasswordlen（口令长度无下限，目标 ≥%ld）", tlen);
-    else {
-        long x = strtol(v, NULL, 10);
-        if (x < tlen) findings_add(out, F_FAIL, "login.conf minpasswordlen=%ld（目标 ≥%ld）", x, tlen);
-        else findings_add(out, F_PASS, "login.conf minpasswordlen=%ld 符合目标 ≥%ld", x, tlen);
-        free(v);
-    }
-    v = lc_find(content, "passwordtime");
-    if (!v) findings_add(out, F_FAIL, "login.conf 未设置 passwordtime（口令永不过期，目标 ≤%ld 天）", tdays);
-    else {
-        long d = passwordtime_days(v);
-        if (d < 0) findings_add(out, F_WARN, "login.conf passwordtime=%s 无法解析为天数", v);
-        else if (d > tdays) findings_add(out, F_FAIL, "login.conf passwordtime=%s（约 %ld 天，目标 ≤%ld 天）", v, d, tdays);
-        else findings_add(out, F_PASS, "login.conf passwordtime=%s（约 %ld 天）符合目标 ≤%ld 天", v, d, tdays);
-        free(v);
-    }
-    /* 哈希算法：FreeBSD passwd_format / OpenBSD localcipher 二者取其一 */
-    v = lc_find(content, "passwd_format");
-    if (!v) { free(v); v = lc_find(content, "localcipher"); }
-    if (!v) {
-        findings_add(out, F_WARN, "login.conf 未显式设置 passwd_format/localcipher（口令哈希算法取系统默认）");
-    } else if (strcmp(v, "des") == 0 || strcmp(v, "md5") == 0 || strcmp(v, "old") == 0) {
-        findings_add(out, F_FAIL, "login.conf 口令哈希算法过弱：%s", v);
+    struct lc_doc doc;
+    lc_parse(content, &doc);
+    if (!lc_find_class(&doc, "default")) {
+        findings_add(out, F_FAIL, "login.conf 无 default 类记录（注释/他类强值不算生效）");
     } else {
-        findings_add(out, F_PASS, "login.conf 口令哈希算法：%s", v);
+        const char *hash = lc_effective(&doc, "default", "passwd_format");
+        if (!hash) hash = lc_effective(&doc, "default", "localcipher");
+        lc_check_values(out, "default",
+                        lc_effective(&doc, "default", "minpasswordlen"),
+                        lc_effective(&doc, "default", "passwordtime"),
+                        hash, tlen, tdays, 1);
     }
-    free(v);
+    /* 他类显式弱覆盖：用户所属类可盖过 default，单独 FAIL */
+    for (int i = 0; i < doc.n; i++) {
+        struct lc_rec *rec = &doc.v[i];
+        int is_def = 0;
+        for (int j = 0; j < rec->nalias; j++)
+            if (strcmp(rec->aliases[j], "default") == 0) is_def = 1;
+        if (is_def || rec->nalias == 0) continue;
+        const char *minlen = NULL, *pwtime = NULL, *hash = NULL;
+        for (int j = 0; j < rec->nf; j++) {
+            if (!minlen && strcmp(rec->f[j].name, "minpasswordlen") == 0)
+                minlen = rec->f[j].value;
+            else if (!pwtime && strcmp(rec->f[j].name, "passwordtime") == 0)
+                pwtime = rec->f[j].value;
+            else if (!hash && (strcmp(rec->f[j].name, "passwd_format") == 0 ||
+                               strcmp(rec->f[j].name, "localcipher") == 0))
+                hash = rec->f[j].value;
+        }
+        if (minlen || pwtime || hash) {
+            char *who = str_fmt("login.conf 类 %s", rec->aliases[0]);
+            lc_check_values(out, who, minlen, pwtime, hash, tlen, tdays, 0);
+            free(who);
+        }
+    }
+    lc_doc_free(&doc);
     free(content);
     return 0;
 }
 
-/* 在 login.conf 内容中设定字段：已有则原位替换值，没有则插入到
- * default 类首行之后（找不到 default 类则不动，返回未修改标记）。 */
-static char *lc_set(const char *content, const char *field, const char *value, int *changed)
+/* 在 default 记录内设定字段（已有显式字段原位替换值；否则插入到
+ * tc 段之前或记录首行之后，保证首现生效）。无 default 时 *ok=0。 */
+static char *lc_set_default(const char *content, const char *field,
+                            const char *value, int *changed, int *ok)
 {
     *changed = 0;
-    char pat[64];
-    snprintf(pat, sizeof(pat), ":%s=", field);
-    const char *hit = strstr(content, pat);
+    *ok = 1;
+    struct lc_doc doc;
+    lc_parse(content, &doc);
+    struct lc_rec *rec = lc_find_class(&doc, "default");
+    if (!rec) {
+        *ok = 0;
+        lc_doc_free(&doc);
+        return xstrdup(content);
+    }
     struct sbuf sb;
     sb_init(&sb);
-    if (hit) {
-        const char *v = hit + strlen(pat);
-        const char *e = v;
-        while (*e && *e != ':' && *e != '\\' && *e != '\n') e++;
-        if ((size_t)(e - v) == strlen(value) && strncmp(v, value, (size_t)(e - v)) == 0) {
-            sb_add(&sb, content);
+    for (int i = 0; i < rec->nf; i++) {
+        if (strcmp(rec->f[i].name, field) == 0) {
+            if (strcmp(rec->f[i].value, value) == 0) {
+                sb_add(&sb, content);
+            } else {
+                sb_addn(&sb, content, rec->f[i].vstart);
+                sb_add(&sb, value);
+                sb_add(&sb, content + rec->f[i].vend);
+                *changed = 1;
+            }
+            lc_doc_free(&doc);
             return sb.buf ? sb.buf : xstrdup("");
         }
-        sb_addn(&sb, content, (size_t)(hit - content));
-        sb_add(&sb, pat);
-        sb_add(&sb, value);
-        sb_add(&sb, e);
-        *changed = 1;
-        return sb.buf ? sb.buf : xstrdup("");
     }
-    /* 插入到 "default:\" 行之后 */
-    const char *dl = strstr(content, "default:");
-    if (!dl) { sb_add(&sb, content); return sb.buf ? sb.buf : xstrdup(""); }
-    const char *nl = strchr(dl, '\n');
-    if (!nl) { sb_add(&sb, content); return sb.buf ? sb.buf : xstrdup(""); }
-    sb_addn(&sb, content, (size_t)(nl + 1 - content));
-    sb_addf(&sb, "\t:%s=%s:\\\n", field, value);
-    sb_add(&sb, nl + 1);
+    /* 插入新字段 */
+    size_t tc_seg = (size_t)-1;
+    for (int i = 0; i < rec->nf; i++)
+        if (strcmp(rec->f[i].name, "tc") == 0) { tc_seg = rec->f[i].segstart; break; }
+    if (tc_seg != (size_t)-1) {
+        sb_addn(&sb, content, tc_seg);
+        sb_addf(&sb, ":%s=%s", field, value);
+        sb_add(&sb, content + tc_seg);
+    } else {
+        /* 首行之后插入（首行须以续行反斜杠结尾） */
+        size_t nl = rec->start;
+        while (nl < rec->end && content[nl] != '\n') nl++;
+        if (nl < rec->end) {
+            sb_addn(&sb, content, nl + 1);
+            sb_addf(&sb, "\t:%s=%s:\\\n", field, value);
+            sb_add(&sb, content + nl + 1);
+        } else if (rec->end > rec->start && content[rec->end - 1] == ':') {
+            sb_addn(&sb, content, rec->end - 1);
+            sb_addf(&sb, ":%s=%s:", field, value);
+            sb_add(&sb, content + rec->end);
+        } else {
+            sb_addn(&sb, content, rec->end);
+            sb_addf(&sb, ":%s=%s:", field, value);
+            sb_add(&sb, content + rec->end);
+        }
+    }
     *changed = 1;
+    lc_doc_free(&doc);
     return sb.buf ? sb.buf : xstrdup("");
 }
 
@@ -392,151 +802,663 @@ static int fix_login_conf(struct txn *t)
     if (eng_read(RP("/etc/login.conf"), &content, NULL) != 0) return 1;
     long tlen = cfg_get_int("bsd.login", "min_password_len", 14);
     long tdays = cfg_get_int("bsd.login", "max_password_days", 90);
-    int changed = 0, c1 = 0, c2 = 0;
-    char *v1 = str_fmt("%ld", tlen);
-    char *step = lc_set(content, "minpasswordlen", v1, &c1);
-    char *v2 = str_fmt("%ldd", tdays);
-    char *next = lc_set(step, "passwordtime", v2, &c2);
-    changed = c1 || c2;
-    if (changed) txn_queue_fs_write(t, RP("/etc/login.conf"), next);
-    /* login.conf 变更需重建数据库（FreeBSD/OpenBSD 均用 cap_mkdb），argv 直传 */
-    if (changed) {
-        char *dbpath = rp_alloc("/etc/login.conf");
-        const char *av[] = {"cap_mkdb", dbpath, NULL};
-        struct txn_step steps[1];
-        memset(steps, 0, sizeof(steps));
-        steps[0].argv = av;
-        steps[0].onfail = ONFAIL_ABORT;
-        txn_queue_run_steps(t, steps, 1, 1);
-        free(dbpath);
+    struct lc_doc doc;
+    lc_parse(content, &doc);
+    if (!lc_find_class(&doc, "default")) {
+        lc_doc_free(&doc);
+        free(content);
+        ccs_fix_skip_reason_set("login.conf 无 default 类记录，无法安全自动修复（需人工建类）");
+        return 2;
     }
-    free(v1); free(v2); free(step); free(next); free(content);
+    /* 只修不达标项，绝不把 tc 继承的更强值改弱 */
+    const char *cur_min = lc_effective(&doc, "default", "minpasswordlen");
+    const char *cur_time = lc_effective(&doc, "default", "passwordtime");
+    const char *cur_hash = lc_effective(&doc, "default", "passwd_format");
+    const char *hash_field = "passwd_format";
+    if (!cur_hash) {
+        cur_hash = lc_effective(&doc, "default", "localcipher");
+        if (cur_hash) hash_field = "localcipher";
+    }
+    long x = -1;
+    int need_min = !cur_min || strict_long(cur_min, &x) != 0 || x < tlen;
+    long d = cur_time ? passwordtime_days(cur_time) : -1;
+    int need_time = !cur_time || d <= 0 || d > tdays;
+    int need_hash = !cur_hash || !hash_is_strong(cur_hash);
+    if (!cur_hash && eng_probe()->os == OS_OPENBSD) hash_field = "localcipher";
+    lc_doc_free(&doc);
+
+    char *work = xstrdup(content);
+    int changed = 0, ok = 1, c = 0;
+    if (need_min) {
+        char *v = str_fmt("%ld", tlen);
+        char *next = lc_set_default(work, "minpasswordlen", v, &c, &ok);
+        free(v); free(work); work = next; changed |= c;
+    }
+    if (ok && need_time) {
+        char *v = str_fmt("%ldd", tdays);
+        char *next = lc_set_default(work, "passwordtime", v, &c, &ok);
+        free(v); free(work); work = next; changed |= c;
+    }
+    if (ok && need_hash) {
+        const char *hv = eng_probe()->os == OS_OPENBSD ? "bcrypt" : "sha512";
+        char *next = lc_set_default(work, hash_field, hv, &c, &ok);
+        free(work); work = next; changed |= c;
+    }
+    free(content);
+    if (!ok) {
+        free(work);
+        ccs_fix_skip_reason_set("login.conf default 类定位失败，无法安全自动修复");
+        return 2;
+    }
+    if (!changed) { free(work); return 2; }
+    txn_queue_fs_write(t, RP("/etc/login.conf"), work);
+    free(work);
+    char *dbpath = rp_alloc("/etc/login.conf");
+    const char *av[] = {"cap_mkdb", dbpath, NULL};
+    struct txn_step steps[1];
+    memset(steps, 0, sizeof(steps));
+    steps[0].argv = av;
+    steps[0].onfail = ONFAIL_ABORT;
+    txn_queue_run_steps(t, steps, 1, 1);
+    free(dbpath);
     return 0;
 }
 
-/* ================= 2. bsd_sshd_baseline sshd 基线 ================= */
-static void sshd_check_key(struct findings *out, const char *content, const char *key,
-                           const char *want, int absent_is_fail)
+/* ================= 2. bsd_sshd_baseline sshd 基线 =================
+ * 生效值口径（C-P1-7，建议 8 的静态等价）：跟随 Include（glob、
+ * 相对路径按 /etc/ssh），全局段首现生效（sshd 首值语义），Match
+ * 段内的值不算全局、弱于基线时单独 WARN。fix 把不达标键写到
+ * 主文件最前（先于 Include/Match，首现生效），写后 validate +
+ * reload（reload 失败不回滚配置，onfail=continue）。 */
+struct sshd_kv { char *key, *value; int extra; };
+struct sshd_eff {
+    struct sshd_kv *v;
+    int n, cap;
+    struct sshd_kv *ov;         /* C-P1-8：Match all 覆盖值（首现胜） */
+    int nov, capov;
+    struct strvec match_weak;   /* Match 段内弱于基线的 "Key=value" */
+    int in_match;
+    int in_match_all;
+    int include_depth;
+};
+
+static void sshd_eff_free(struct sshd_eff *e)
 {
-    char *v = kv_find_ex(content, key, 1);
-    if (!v) {
+    for (int i = 0; i < e->n; i++) { free(e->v[i].key); free(e->v[i].value); }
+    free(e->v);
+    for (int i = 0; i < e->nov; i++) { free(e->ov[i].key); free(e->ov[i].value); }
+    free(e->ov);
+    sv_free(&e->match_weak);
+    memset(e, 0, sizeof(*e));
+}
+
+static const struct sshd_kv *sshd_eff_get(struct sshd_eff *e, const char *key)
+{
+    /* Match all 覆盖全局（sshd Match 语义），优先返回。 */
+    for (int i = 0; i < e->nov; i++)
+        if (strcasecmp(e->ov[i].key, key) == 0) return &e->ov[i];
+    for (int i = 0; i < e->n; i++)
+        if (strcasecmp(e->v[i].key, key) == 0) return &e->v[i];
+    return NULL;
+}
+
+/* 简单 glob 匹配（* ?），供 Include 模式用（不依赖 fnmatch 可用性） */
+static int glob_match(const char *pat, const char *str)
+{
+    if (*pat == '*') {
+        while (*pat == '*') pat++;
+        if (!*pat) return 1;
+        for (const char *s = str; ; s++) {
+            if (glob_match(pat, s)) return 1;
+            if (!*s) return 0;
+        }
+    }
+    if (*pat == '?') return *str && glob_match(pat + 1, str + 1);
+    if (*pat != *str) return 0;
+    if (!*pat) return 1;
+    return glob_match(pat + 1, str + 1);
+}
+
+static void sshd_parse_file(struct sshd_eff *e, const char *logical_path,
+                            struct strvec *visited);
+
+static void sshd_handle_include(struct sshd_eff *e, const char *value,
+                                struct strvec *visited)
+{
+    if (e->include_depth >= 8) return;
+    char *copy = xstrdup(value);
+    char *save = NULL;
+    for (char *pat = strtok_r(copy, " \t", &save); pat;
+         pat = strtok_r(NULL, " \t", &save)) {
+        char *full = pat[0] == '/' ? xstrdup(pat)
+                                   : str_fmt("/etc/ssh/%s", pat);
+        if (!strchr(full, '*') && !strchr(full, '?')) {
+            int sv_m = e->in_match, sv_a = e->in_match_all;
+            e->include_depth++;
+            sshd_parse_file(e, full, visited);
+            e->include_depth--;
+            e->in_match = sv_m; e->in_match_all = sv_a;
+        } else {
+            char *dir = xstrdup(full);
+            char *slash = strrchr(dir, '/');
+            const char *base_pat = slash ? slash + 1 : dir;
+            char *base_copy = xstrdup(base_pat);
+            if (slash) *slash = '\0';
+            char **names = NULL;
+            size_t nn = 0;
+            if (eng_listdir(RP(dir[0] ? dir : "/"), &names, &nn) == 0) {
+                for (size_t i = 0; i < nn; i++) {
+                    if (!glob_match(base_copy, names[i])) continue;
+                    char *cand = str_fmt("%s/%s", dir, names[i]);
+                    int sv_m = e->in_match, sv_a = e->in_match_all;
+                    e->include_depth++;
+                    sshd_parse_file(e, cand, visited);
+                    e->include_depth--;
+                    e->in_match = sv_m; e->in_match_all = sv_a;
+                    free(cand);
+                }
+                eng_listdir_free(names, nn);
+            }
+            free(base_copy);
+            free(dir);
+        }
+        free(full);
+    }
+    free(copy);
+}
+
+static void sshd_parse_file(struct sshd_eff *e, const char *logical_path,
+                            struct strvec *visited)
+{
+    for (size_t i = 0; i < visited->n; i++)
+        if (strcmp(visited->v[i], logical_path) == 0) return;
+    sv_push_dup(visited, logical_path);
+    char *content = NULL;
+    if (eng_read(RP(logical_path), &content, NULL) != 0) return;
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    free(content);
+    for (int i = 0; i < n; i++) {
+        char *line = lines[i];
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0' || *p == '#') continue;
+        /* 关键字：到空白或 '=' 为止 */
+        char *ks = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '=') p++;
+        char *key = xstrndup(ks, (size_t)(p - ks));
+        while (*p == ' ' || *p == '\t' || *p == '=') p++;
+        /* 值：首 token（去引号）；其余 token 非注释则记 extra */
+        char *vs = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        char *value = xstrndup(vs, (size_t)(p - vs));
+        size_t vl = strlen(value);
+        if (vl >= 2 && ((value[0] == '"' && value[vl - 1] == '"') ||
+                        (value[0] == '\'' && value[vl - 1] == '\''))) {
+            memmove(value, value + 1, vl - 2);
+            value[vl - 2] = '\0';
+        }
+        while (*p == ' ' || *p == '\t') p++;
+        int extra = (*p != '\0' && *p != '#');
+        /* Include/Match 的参数是整行剩余（多 token 合法） */
+        if (strcasecmp(key, "Include") == 0) {
+            char *rest = xstrndup(vs, strlen(vs));
+            char *hash = strstr(rest, " #");
+            if (hash) *hash = '\0';
+            sshd_handle_include(e, rest, visited);
+            free(rest);
+        } else if (strcasecmp(key, "Match") == 0) {
+            /* C-P1-8：Match all（含 Match=all）回到全局覆盖语义，
+             * 其后弱值是生效值而非仅 WARN。 */
+            if (strcasecmp(value, "all") == 0) {
+                e->in_match = 0;
+                e->in_match_all = 1;
+            } else {
+                e->in_match = 1;
+                e->in_match_all = 0;
+            }
+        } else if (e->in_match_all) {
+            int seen = 0;
+            for (int i2 = 0; i2 < e->nov; i2++)
+                if (strcasecmp(e->ov[i2].key, key) == 0) seen = 1;
+            if (!seen) {
+                if (e->nov == e->capov) {
+                    e->capov = e->capov ? e->capov * 2 : 8;
+                    e->ov = xrealloc(e->ov, (size_t)e->capov * sizeof(*e->ov));
+                }
+                e->ov[e->nov].key = xstrdup(key);
+                e->ov[e->nov].value = xstrdup(value);
+                e->ov[e->nov].extra = extra;
+                e->nov++;
+            }
+        } else if (e->in_match) {
+            static const char *const base_keys[] = {
+                "PermitRootLogin", "PermitEmptyPasswords", "X11Forwarding",
+                "MaxAuthTries", "PasswordAuthentication", NULL
+            };
+            for (int k = 0; base_keys[k]; k++) {
+                if (strcasecmp(key, base_keys[k]) != 0) continue;
+                int weak = 0;
+                if (strcasecmp(key, "MaxAuthTries") == 0) {
+                    long x = -1;
+                    weak = strict_long(value, &x) != 0 || x < 1 || x > 4;
+                } else {
+                    weak = strcasecmp(value, "no") != 0;
+                }
+                if (weak) {
+                    char *s = str_fmt("%s=%s", key, value);
+                    sv_push(&e->match_weak, s);
+                }
+            }
+        } else if (!sshd_eff_get(e, key)) {
+            if (e->n == e->cap) {
+                e->cap = e->cap ? e->cap * 2 : 16;
+                e->v = xrealloc(e->v, (size_t)e->cap * sizeof(*e->v));
+            }
+            e->v[e->n].key = xstrdup(key);
+            e->v[e->n].value = xstrdup(value);
+            e->v[e->n].extra = extra;
+            e->n++;
+        }
+        free(key);
+        free(value);
+    }
+    free_lines(lines, n);
+}
+
+static int sshd_load_eff(struct sshd_eff *e)
+{
+    memset(e, 0, sizeof(*e));
+    struct strvec visited = {0};
+    sshd_parse_file(e, "/etc/ssh/sshd_config", &visited);
+    int ok = visited.n > 0 &&
+             eng_is_regular_file(RP("/etc/ssh/sshd_config"));
+    sv_free(&visited);
+    return ok ? 0 : -1;
+}
+
+static void sshd_check_bool(struct findings *out, struct sshd_eff *e,
+                            const char *key, int absent_is_fail)
+{
+    const struct sshd_kv *kv = sshd_eff_get(e, key);
+    if (!kv) {
         findings_add(out, absent_is_fail ? F_FAIL : F_WARN,
-                     "sshd %s 未显式设置（目标 %s）", key, want);
+                     "sshd %s 未在全局段显式设置（目标 no；Match 内设置不算全局）", key);
         return;
     }
-    if (strcasecmp(v, want) == 0) findings_add(out, F_PASS, "sshd %s=%s 符合目标", key, v);
-    else if (strcmp(key, "PermitRootLogin") == 0 && strcasecmp(v, "prohibit-password") == 0)
-        findings_add(out, F_WARN, "sshd PermitRootLogin=prohibit-password（仅禁口令登录，目标 no）");
-    else findings_add(out, F_FAIL, "sshd %s=%s（目标 %s）", key, v, want);
-    free(v);
+    if (kv->extra) {
+        findings_add(out, F_FAIL, "sshd %s=%s 后有额外参数（配置形态非法）",
+                     key, kv->value);
+    } else if (strcasecmp(kv->value, "no") == 0) {
+        findings_add(out, F_PASS, "sshd %s=no 符合目标", key);
+    } else if (strcmp(key, "PermitRootLogin") == 0 &&
+               (strcasecmp(kv->value, "prohibit-password") == 0 ||
+                strcasecmp(kv->value, "forced-commands-only") == 0)) {
+        findings_add(out, F_WARN, "sshd PermitRootLogin=%s（仅禁口令登录，目标 no）",
+                     kv->value);
+    } else {
+        findings_add(out, F_FAIL, "sshd %s=%s（目标 no）", key, kv->value);
+    }
 }
 
 static int scan_sshd_baseline(struct findings *out)
 {
-    char *sshd = NULL;
-    if (eng_read(RP("/etc/ssh/sshd_config"), &sshd, NULL) != 0) {
+    struct sshd_eff e;
+    if (sshd_load_eff(&e) != 0) {
         findings_add(out, F_UNSUPPORTED, "无法读取 /etc/ssh/sshd_config（sshd 未安装或需 root）");
+        sshd_eff_free(&e);
         return 0;
     }
-    sshd_check_key(out, sshd, "PermitRootLogin", "no", 0);
-    sshd_check_key(out, sshd, "PermitEmptyPasswords", "no", 0);
-    sshd_check_key(out, sshd, "X11Forwarding", "no", 0);
+    sshd_check_bool(out, &e, "PermitRootLogin", 1);
+    sshd_check_bool(out, &e, "PermitEmptyPasswords", 0);
+    sshd_check_bool(out, &e, "X11Forwarding", 0);
     long tma = cfg_get_int("bsd.ssh", "max_auth_tries", 4);
-    char *v = kv_find_ex(sshd, "MaxAuthTries", 1);
-    if (!v) findings_add(out, F_FAIL, "sshd MaxAuthTries 未设置（默认 6，目标 ≤%ld）", tma);
-    else {
-        long x = strtol(v, NULL, 10);
-        if (x > tma) findings_add(out, F_FAIL, "sshd MaxAuthTries=%ld（目标 ≤%ld）", x, tma);
-        else findings_add(out, F_PASS, "sshd MaxAuthTries=%ld 符合目标 ≤%ld", x, tma);
-        free(v);
+    const struct sshd_kv *kv = sshd_eff_get(&e, "MaxAuthTries");
+    if (!kv) {
+        findings_add(out, F_FAIL, "sshd MaxAuthTries 未在全局段设置（默认 6，目标 1..%ld）", tma);
+    } else {
+        long x = -1;
+        if (strict_long(kv->value, &x) != 0 || x < 1)
+            findings_add(out, F_FAIL, "sshd MaxAuthTries=%s 非法（目标 1..%ld，0/负数按 fail-closed）",
+                         kv->value, tma);
+        else if (x > tma)
+            findings_add(out, F_FAIL, "sshd MaxAuthTries=%ld（目标 ≤%ld）", x, tma);
+        else
+            findings_add(out, F_PASS, "sshd MaxAuthTries=%ld 符合目标 ≤%ld", x, tma);
     }
-    free(sshd);
+    /* 覆盖面补齐（C-P2-2）：密码登录面只 WARN，不自动关（防锁死） */
+    static const char *const pw_keys[] = {
+        "PasswordAuthentication", "KbdInteractiveAuthentication", NULL
+    };
+    for (int i = 0; pw_keys[i]; i++) {
+        const struct sshd_kv *pk = sshd_eff_get(&e, pw_keys[i]);
+        if (!pk)
+            findings_add(out, F_WARN, "sshd %s 未显式设置（默认 yes，密码登录面未收紧）",
+                         pw_keys[i]);
+        else if (strcasecmp(pk->value, "yes") == 0)
+            findings_add(out, F_WARN, "sshd %s=yes（密码登录开启，确认业务需要）",
+                         pw_keys[i]);
+        else
+            findings_add(out, F_PASS, "sshd %s=%s", pw_keys[i], pk->value);
+    }
+    if (!sshd_eff_get(&e, "AllowUsers") && !sshd_eff_get(&e, "AllowGroups"))
+        findings_add(out, F_WARN, "sshd 未设置 AllowUsers/AllowGroups（登录用户面未收紧）");
+    for (size_t i = 0; i < e.match_weak.n; i++)
+        findings_add(out, F_WARN, "sshd Match 段内 %s 弱于基线（对匹配连接生效）",
+                     e.match_weak.v[i]);
+    sshd_eff_free(&e);
     return 0;
 }
 
 static int fix_sshd_baseline(struct txn *t)
 {
-    const char *path = RP("/etc/ssh/sshd_config");
-    if (!eng_is_regular_file(path)) return 2;
-    txn_queue_fs_set(t, path, "PermitRootLogin", "PermitRootLogin no");
-    txn_queue_fs_set(t, path, "PermitEmptyPasswords", "PermitEmptyPasswords no");
-    txn_queue_fs_set(t, path, "X11Forwarding", "X11Forwarding no");
+    char *content = NULL;
+    if (eng_read(RP("/etc/ssh/sshd_config"), &content, NULL) != 0) return 2;
+    struct sshd_eff e;
+    if (sshd_load_eff(&e) != 0) { free(content); sshd_eff_free(&e); return 2; }
     long tma = cfg_get_int("bsd.ssh", "max_auth_tries", 4);
-    char *line = str_fmt("MaxAuthTries %ld", tma);
-    txn_queue_fs_set(t, path, "MaxAuthTries", line);
-    free(line);
+    struct sbuf head;
+    sb_init(&head);
+    static const char *const bool_keys[] = {
+        "PermitRootLogin", "PermitEmptyPasswords", "X11Forwarding", NULL
+    };
+    for (int i = 0; bool_keys[i]; i++) {
+        const struct sshd_kv *kv = sshd_eff_get(&e, bool_keys[i]);
+        if (!kv || kv->extra || strcasecmp(kv->value, "no") != 0)
+            sb_addf(&head, "%s no\n", bool_keys[i]);
+    }
+    const struct sshd_kv *kv = sshd_eff_get(&e, "MaxAuthTries");
+    long x = -1;
+    if (!kv || strict_long(kv->value, &x) != 0 || x < 1 || x > tma)
+        sb_addf(&head, "MaxAuthTries %ld\n", tma);
+    sshd_eff_free(&e);
+    /* C-P1-8：主文件 Match all 段内弱值行覆盖文件头强值，
+     * 须整文件变换删除（dropin 内同类行复扫仍 FAIL 明示）。 */
+    struct sbuf body;
+    sb_init(&body);
+    int stripped = 0;
+    {
+        int ln = 0;
+        char **lines = split_lines(content, &ln);
+        int in_all = 0, in_m = 0;
+        for (int i = 0; i < ln; i++) {
+            const char *q = lines[i];
+            while (*q == ' ' || *q == '\t') q++;
+            char kbuf[64];
+            size_t kl = 0;
+            while (q[kl] && q[kl] != ' ' && q[kl] != '\t' && q[kl] != '=' &&
+                   kl < sizeof(kbuf) - 1) { kbuf[kl] = q[kl]; kl++; }
+            kbuf[kl] = '\0';
+            const char *vp = q + kl;
+            while (*vp == ' ' || *vp == '\t' || *vp == '=') vp++;
+            char vbuf[128];
+            size_t vl = 0;
+            while (vp[vl] && vp[vl] != ' ' && vp[vl] != '\t' &&
+                   vl < sizeof(vbuf) - 1) { vbuf[vl] = vp[vl]; vl++; }
+            vbuf[vl] = '\0';
+            if (strcasecmp(kbuf, "Match") == 0 && *q != '#') {
+                if (strcasecmp(vbuf, "all") == 0) { in_all = 1; in_m = 0; }
+                else { in_m = 1; in_all = 0; }
+            }
+            int drop = 0;
+            if (in_all && !in_m && *q != '#' && *q != '\0') {
+                static const char *const bk[] = {
+                    "PermitRootLogin", "PermitEmptyPasswords",
+                    "X11Forwarding", NULL
+                };
+                for (int k = 0; bk[k]; k++)
+                    if (strcasecmp(kbuf, bk[k]) == 0 &&
+                        strcasecmp(vbuf, "no") != 0) drop = 1;
+                if (strcasecmp(kbuf, "MaxAuthTries") == 0) {
+                    long xv = -1;
+                    if (strict_long(vbuf, &xv) != 0 || xv < 1 || xv > tma)
+                        drop = 1;
+                }
+            }
+            if (drop) { stripped = 1; continue; }
+            sb_add(&body, lines[i]);
+            sb_add(&body, "\n");
+        }
+        free_lines(lines, ln);
+    }
+    if (head.len == 0 && !stripped) {
+        sb_free(&head);
+        sb_free(&body);
+        free(content);
+        return 2;
+    }
+    /* 写到主文件最前：先于 Include 与 Match，首现生效 */
+    struct sbuf sb;
+    sb_init(&sb);
+    if (head.buf) sb_add(&sb, head.buf);
+    sb_add(&sb, body.buf ? body.buf : "");
+    sb_free(&body);
+    sb_free(&head);
+    free(content);
+    txn_queue_fs_write(t, RP("/etc/ssh/sshd_config"), sb.buf ? sb.buf : "");
+    sb_free(&sb);
     if (eng_is_executable_file("/usr/sbin/sshd")) {
-        const char *av[] = {"/usr/sbin/sshd", "-t", NULL};
+        char *cfgpath = rp_alloc("/etc/ssh/sshd_config");
+        const char *av[] = {"/usr/sbin/sshd", "-t", "-f", cfgpath, NULL};
         struct txn_step vs[1];
         memset(vs, 0, sizeof(vs));
         vs[0].argv = av;
         vs[0].onfail = ONFAIL_ABORT;
         txn_queue_validate_steps(t, vs, 1);
+        free(cfgpath);
+    }
+    /* reload 使运行中 sshd 生效；失败不回滚配置（C-P1-7） */
+    {
+        const char *av_fb[] = {"service", "sshd", "reload", NULL};
+        const char *av_ob[] = {"rcctl", "reload", "sshd", NULL};
+        struct txn_step rs[1];
+        memset(rs, 0, sizeof(rs));
+        rs[0].argv = eng_probe()->os == OS_OPENBSD ? av_ob : av_fb;
+        rs[0].onfail = ONFAIL_CONTINUE;
+        txn_queue_run_steps(t, rs, 1, 0);
     }
     return 0;
 }
 
 /* ================= 3. bsd_rc_services rc 服务基线 =================
- * 判定经 eng_service 语义查询（IS_ENABLED/IS_ACTIVE）；engine 在当前
- * 构建不可用（返回负值）时回退解析 rc.conf 的 <unit>_enable（FreeBSD
- * 语义），运行状态未知则降为 WARN，不冒充已判定。
- * fix 一律经 SVC 动词排队（STOP + DISABLE），不直接调 eng_service。 */
+ * 服务名按 OS 映射（C-P1-4）：telnetd 在 BSD 经 inetd 提供，
+ * OpenBSD 无 rpcbind（portmap）；FreeBSD nfsd 的 rcvar 是
+ * nfs_server_enable。engine 查询不可用时回退 shell 语义解析
+ * rc.conf 链（C-P1-5：引号/注释/末赋值/defaults 链/OS 形态）。
+ * 不存在的服务 UNSUPPORTED，绝不冒充已禁用。 */
 static const char *const DEFAULT_BSD_DENY_SERVICES[] = {
-    "telnetd", "ftpd", "nfsd", "rpcbind", NULL
+    "inetd", "ftpd", "nfsd", "rpcbind", "mountd", NULL
 };
 
-/* rc.conf 变量名清洗：非字母数字转 '_'（与 rc.subr 的 name 清洗一致） */
-static void rc_var_name(const char *unit, char *buf, size_t bufsz)
+static void map_service_name(OsKind os, const char *deny, char *buf, size_t bufsz)
 {
-    size_t i = 0;
-    const char *u = unit;
-    if (ends_with(u, ".service")) { /* 容忍 Linux 风格后缀 */
-        size_t l = strlen(u) - strlen(".service");
-        char *tmp = xstrndup(u, l);
-        u = tmp;
-        for (; u[i] && i + 1 < bufsz; i++)
-            buf[i] = isalnum((unsigned char)u[i]) ? u[i] : '_';
-        buf[i] = '\0';
-        free(tmp);
-        return;
-    }
-    for (; u[i] && i + 1 < bufsz; i++)
-        buf[i] = isalnum((unsigned char)u[i]) ? u[i] : '_';
-    buf[i] = '\0';
+    const char *mapped = deny;
+    if (strcmp(deny, "telnetd") == 0) mapped = "inetd";
+    else if (os == OS_OPENBSD && strcmp(deny, "rpcbind") == 0) mapped = "portmap";
+    else if (os == OS_OPENBSD && strcmp(deny, "mountd") == 0) mapped = "mountd";
+    snprintf(buf, bufsz, "%s", mapped);
+    /* 剥 Linux 风格后缀 */
+    char *dot = strstr(buf, ".service");
+    if (dot && dot[8] == '\0') *dot = '\0';
 }
 
-/* 解析 rc.conf 类文件查 <unit>_enable：1=YES 类，0=其他/未设置，-1=文件不可读 */
-static int rc_conf_unit_enabled(const char *unit)
+/* FreeBSD rcvar 例外表（engine 侧优先 service rcvar 求真，此表供回退） */
+static void fb_rcvar_base(const char *svc, char *buf, size_t bufsz)
 {
-    char var[128];
-    rc_var_name(unit, var, sizeof(var));
-    char key[160];
-    snprintf(key, sizeof(key), "%s_enable", var);
-    const char *files[] = {"/etc/rc.conf.local", "/etc/rc.conf", NULL};
-    int readable = 0;
-    for (int i = 0; files[i]; i++) {
-        char *content = NULL;
-        if (eng_read(RP(files[i]), &content, NULL) != 0) continue;
-        readable = 1;
-        char *v = kv_find_ex(content, key, 0);
-        free(content);
-        if (v) {
-            /* rc.conf.local 覆盖 rc.conf：先命中的文件为准 */
-            char *t = v;
-            while (*t == '"' || *t == '\'') t++;
-            int yes = strcasecmp(t, "YES") == 0 || strcasecmp(t, "TRUE") == 0 ||
-                      strcasecmp(t, "ON") == 0 || strcmp(t, "1") == 0;
-            free(v);
-            return yes ? 1 : 0;
+    static const struct { const char *svc, *var; } tab[] = {
+        {"nfsd", "nfs_server"}, {"nfsclient", "nfs_client"},
+        {"lockd", "rpc_lockd"}, {"statd", "rpc_statd"},
+        {"nfsv4", "nfsv4_server"}, {NULL, NULL}
+    };
+    for (int i = 0; tab[i].svc; i++)
+        if (strcmp(svc, tab[i].svc) == 0) {
+            snprintf(buf, bufsz, "%s", tab[i].var);
+            return;
+        }
+    size_t j = 0;
+    for (; svc[j] && j + 1 < bufsz; j++)
+        buf[j] = isalnum((unsigned char)svc[j]) ? svc[j] : '_';
+    buf[j] = '\0';
+}
+
+/* rc.conf shell 赋值表：末赋值生效 */
+struct rc_vars { struct strvec names, values; };
+
+static void rc_vars_set(struct rc_vars *rv, const char *name, const char *value)
+{
+    for (size_t i = 0; i < rv->names.n; i++) {
+        if (strcmp(rv->names.v[i], name) == 0) {
+            free(rv->values.v[i]);
+            rv->values.v[i] = xstrdup(value);
+            return;
         }
     }
-    return readable ? 0 : -1;
+    sv_push_dup(&rv->names, name);
+    sv_push_dup(&rv->values, value);
+}
+static const char *rc_vars_get(struct rc_vars *rv, const char *name)
+{
+    for (size_t i = 0; i < rv->names.n; i++)
+        if (strcmp(rv->names.v[i], name) == 0) return rv->values.v[i];
+    return NULL;
+}
+static void rc_vars_free(struct rc_vars *rv)
+{
+    sv_free(&rv->names);
+    sv_free(&rv->values);
+}
+
+static void rc_parse_file(struct rc_vars *rv, const char *logical, int *readable)
+{
+    char *content = NULL;
+    if (eng_read(RP(logical), &content, NULL) != 0) return;
+    *readable = 1;
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    free(content);
+    for (int i = 0; i < n; i++) {
+        const char *p = lines[i];
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == '\0') continue;
+        if (strncmp(p, "export ", 7) == 0) p += 7;
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || *p == '_'))
+            continue;
+        const char *ns = p;
+        while (isalnum((unsigned char)*p) || *p == '_') p++;
+        char *name = xstrndup(ns, (size_t)(p - ns));
+        int append = 0;
+        if (*p == '+') { append = 1; p++; }
+        if (*p != '=') { free(name); continue; }
+        p++;
+        /* 值：单/双引号或裸 token，行尾注释剥离 */
+        struct sbuf vb;
+        sb_init(&vb);
+        if (*p == '\'' || *p == '"') {
+            char q = *p++;
+            while (*p && *p != q) {
+                if (q == '"' && *p == '\\' && p[1]) p++;
+                if (*p) { sb_addn(&vb, p, 1); p++; }
+            }
+        } else {
+            while (*p && *p != ' ' && *p != '\t' && *p != '#') {
+                sb_addn(&vb, p, 1);
+                p++;
+            }
+        }
+        const char *val = vb.buf ? vb.buf : "";
+        if (append) {
+            const char *old = rc_vars_get(rv, name);
+            char *joined = str_fmt("%s%s", old ? old : "", val);
+            rc_vars_set(rv, name, joined);
+            free(joined);
+        } else {
+            rc_vars_set(rv, name, val);
+        }
+        sb_free(&vb);
+        free(name);
+    }
+    free_lines(lines, n);
+}
+
+static void rc_load_chain(struct rc_vars *rv, OsKind os, int *readable)
+{
+    memset(rv, 0, sizeof(*rv));
+    *readable = 0;
+    if (os == OS_OPENBSD) {
+        rc_parse_file(rv, "/etc/rc.conf", readable);
+        rc_parse_file(rv, "/etc/rc.conf.local", readable);
+    } else {
+        rc_parse_file(rv, "/etc/defaults/rc.conf", readable);
+        rc_parse_file(rv, "/etc/rc.conf", readable);
+        rc_parse_file(rv, "/etc/rc.conf.local", readable);
+    }
+}
+
+/* 回退判定：1=已启用，0=已禁用（有据），-1=无据/未知。
+ * *exists_out：rc.d 脚本或 rc 变量存在（服务存在的证据）。 */
+static int rc_fallback_enabled(OsKind os, const char *svc, int *exists_out)
+{
+    struct rc_vars rv;
+    int readable = 0;
+    rc_load_chain(&rv, os, &readable);
+    int exists = 0;
+    char *p1 = str_fmt("/etc/rc.d/%s", svc);
+    char *p2 = str_fmt("/usr/local/etc/rc.d/%s", svc);
+    if (eng_exists(RP(p1)) || eng_exists(RP(p2))) exists = 1;
+    free(p1); free(p2);
+    int result = -1;
+    char var[160];
+    if (os == OS_OPENBSD) {
+        snprintf(var, sizeof(var), "%s_flags", svc);
+        const char *v = rc_vars_get(&rv, var);
+        if (v) {
+            exists = 1;
+            result = strcasecmp(v, "NO") == 0 ? 0 : 1;
+        }
+        const char *ps = rc_vars_get(&rv, "pkg_scripts");
+        if (ps) {
+            char *copy = xstrdup(ps);
+            char *save = NULL;
+            for (char *t = strtok_r(copy, " \t", &save); t;
+                 t = strtok_r(NULL, " \t", &save))
+                if (strcmp(t, svc) == 0) { exists = 1; result = 1; }
+            free(copy);
+        }
+        if (result < 0 && exists) result = 0;   /* 有脚本无启用标记 */
+    } else if (os == OS_NETBSD) {
+        const char *v = rc_vars_get(&rv, svc);
+        if (v) {
+            exists = 1;
+            int b;
+            result = ccs_parse_bool(v, &b) ? b : -1;
+        } else if (exists) {
+            result = 0;
+        }
+    } else {
+        char base[128];
+        fb_rcvar_base(svc, base, sizeof(base));
+        snprintf(var, sizeof(var), "%s_enable", base);
+        const char *v = rc_vars_get(&rv, var);
+        if (v) {
+            exists = 1;
+            int b;
+            result = ccs_parse_bool(v, &b) ? b : -1;
+        } else if (exists) {
+            result = 0;
+        }
+    }
+    if (!readable && !exists) result = -1;
+    if (exists_out) *exists_out = exists;
+    rc_vars_free(&rv);
+    return result;
 }
 
 static int scan_rc_services(struct findings *out)
 {
+    OsKind os = eng_probe()->os;
     int nd = 0, nb = 0;
-    char **deny = load_list_or("bsd.services", "deny_services", DEFAULT_BSD_DENY_SERVICES, &nd);
+    char **deny = load_list_or("bsd.services", "deny_services",
+                               DEFAULT_BSD_DENY_SERVICES, &nd);
     char **biz = cfg_get_list("bsd.services", "business_allowlist", &nb);
     if (!deny || nd == 0) {
         findings_add(out, F_WARN, "未配置 [bsd.services] deny_services 清单");
@@ -544,26 +1466,49 @@ static int scan_rc_services(struct findings *out)
         return 0;
     }
     for (int i = 0; i < nd; i++) {
-        if (biz && cfg_list_has(biz, nb, deny[i])) {
+        if (!valid_service_name(deny[i])) {
+            findings_add(out, F_FAIL, "deny_services 条目非法：%s", deny[i]);
+            continue;
+        }
+        char svc[80];
+        map_service_name(os, deny[i], svc, sizeof(svc));
+        if (biz && (cfg_list_has(biz, nb, deny[i]) || cfg_list_has(biz, nb, svc))) {
             findings_add(out, F_PASS, "服务 %s 在业务白名单内，豁免", deny[i]);
             continue;
         }
-        int en = eng_service(ENGSVC_IS_ENABLED, deny[i], NULL);
-        int ac = eng_service(ENGSVC_IS_ACTIVE, deny[i], NULL);
+        int en = eng_service(ENGSVC_IS_ENABLED, svc, NULL);
+        int ac = eng_service(ENGSVC_IS_ACTIVE, svc, NULL);
         if (en == 0 || ac == 0) {
-            findings_add(out, F_FAIL, "危险服务 %s 处于%s状态", deny[i], en == 0 ? "已启用" : "运行中");
+            findings_add(out, F_FAIL, "危险服务 %s（%s）处于%s状态",
+                         deny[i], svc, en == 0 ? "已启用" : "运行中");
         } else if (en == 1 && ac == 1) {
-            findings_add(out, F_PASS, "危险服务 %s 未启用未运行", deny[i]);
+            findings_add(out, F_PASS, "危险服务 %s（%s）未启用未运行", deny[i], svc);
         } else {
-            /* engine 查询不可用：回退 rc.conf 语义（仅覆盖启用状态） */
-            int rc = rc_conf_unit_enabled(deny[i]);
+            int exists = 0;
+            int rc = rc_fallback_enabled(os, svc, &exists);
             if (rc == 1)
-                findings_add(out, F_FAIL, "危险服务 %s 在 rc.conf 中已启用（%s_enable=YES）", deny[i], deny[i]);
-            else if (rc == 0)
-                findings_add(out, F_WARN, "服务 %s 引擎查询不可用；rc.conf 未启用，运行状态未知", deny[i]);
+                findings_add(out, F_FAIL,
+                             "危险服务 %s（%s）在 rc 配置中已启用（引擎查询不可用，回退解析）",
+                             deny[i], svc);
+            else if (rc == 0 && exists)
+                findings_add(out, F_WARN,
+                             "服务 %s（%s）rc 配置未启用，运行状态未知（引擎查询不可用）",
+                             deny[i], svc);
             else
-                findings_add(out, F_UNSUPPORTED, "服务 %s 状态无法判定（engine 不可用且 rc.conf 不可读）", deny[i]);
+                findings_add(out, F_UNSUPPORTED,
+                             "服务 %s（%s）不存在或状态无法判定（不冒充已禁用）",
+                             deny[i], svc);
         }
+    }
+    /* pf 状态（C-P2-10）：FreeBSD/OpenBSD 防火墙面 */
+    if (os == OS_FREEBSD || os == OS_OPENBSD) {
+        int fw = eng_fw_rule(ENGFW_STATUS, NULL);
+        if (fw == 0)
+            findings_add(out, F_PASS, "pf 防火墙已启用");
+        else if (fw == 1)
+            findings_add(out, F_FAIL, "pf 防火墙未启用");
+        else
+            findings_add(out, F_WARN, "pf 状态无法判定（pfctl 不可用或无权限）");
     }
     cfg_free_list(deny, nd);
     cfg_free_list(biz, nb);
@@ -572,32 +1517,85 @@ static int scan_rc_services(struct findings *out)
 
 static int fix_rc_services(struct txn *t)
 {
+    OsKind os = eng_probe()->os;
     int nd = 0, nb = 0;
-    char **deny = load_list_or("bsd.services", "deny_services", DEFAULT_BSD_DENY_SERVICES, &nd);
+    char **deny = load_list_or("bsd.services", "deny_services",
+                               DEFAULT_BSD_DENY_SERVICES, &nd);
     char **biz = cfg_get_list("bsd.services", "business_allowlist", &nb);
-    int queued = 0;
+    int queued = 0, skipped = 0;
     if (deny) {
         for (int i = 0; i < nd; i++) {
-            if (biz && cfg_list_has(biz, nb, deny[i])) continue;
-            int en = eng_service(ENGSVC_IS_ENABLED, deny[i], NULL);
-            int ac = eng_service(ENGSVC_IS_ACTIVE, deny[i], NULL);
-            int rc = (en < 0 && ac < 0) ? rc_conf_unit_enabled(deny[i]) : 0;
-            if (en == 1 && ac == 1) continue;      /* 已禁用且未运行 */
-            if (en < 0 && ac < 0 && rc == 0) continue; /* 引擎不可用且 rc.conf 未启用 */
-            txn_queue_svc(t, ENGSVC_STOP, deny[i]);
-            txn_queue_svc(t, ENGSVC_DISABLE, deny[i]);
+            if (!valid_service_name(deny[i])) { skipped = 1; continue; }
+            char svc[80];
+            map_service_name(os, deny[i], svc, sizeof(svc));
+            if (biz && (cfg_list_has(biz, nb, deny[i]) ||
+                        cfg_list_has(biz, nb, svc))) continue;
+            int en = eng_service(ENGSVC_IS_ENABLED, svc, NULL);
+            int ac = eng_service(ENGSVC_IS_ACTIVE, svc, NULL);
+            if (en == 1 && ac == 1) continue;
+            if (en < 0 && ac < 0) {
+                int exists = 0;
+                int rc = rc_fallback_enabled(os, svc, &exists);
+                if (rc == 0) continue;
+                if (rc < 0) { skipped = 1; continue; }
+                if (os == OS_NETBSD) {
+                    /* NetBSD 无 engine 服务分派：落盘 rc.conf 末赋值
+                     * 禁用 + service stop（失败容忍），明示口径。 */
+                    char *content = NULL;
+                    struct sbuf sb;
+                    sb_init(&sb);
+                    if (eng_read(RP("/etc/rc.conf"), &content, NULL) == 0) {
+                        int n = 0;
+                        char **lines = split_lines(content, &n);
+                        for (int j = 0; j < n; j++) {
+                            const char *p = lines[j];
+                            while (*p == ' ' || *p == '\t') p++;
+                            size_t sl = strlen(svc);
+                            if (strncmp(p, svc, sl) == 0 &&
+                                (p[sl] == '=' || (p[sl] == '+' && p[sl + 1] == '=')))
+                                continue;
+                            sb_add(&sb, lines[j]);
+                            sb_add(&sb, "\n");
+                        }
+                        free_lines(lines, n);
+                        free(content);
+                    }
+                    sb_addf(&sb, "%s=NO\n", svc);
+                    txn_queue_fs_write(t, RP("/etc/rc.conf"),
+                                       sb.buf ? sb.buf : "");
+                    sb_free(&sb);
+                    char *svc_dup = xstrdup(svc);
+                    const char **av = xmalloc(4 * sizeof(char *));
+                    av[0] = "service"; av[1] = svc_dup;
+                    av[2] = "stop"; av[3] = NULL;
+                    struct txn_step steps[1];
+                    memset(steps, 0, sizeof(steps));
+                    steps[0].argv = av;
+                    steps[0].onfail = ONFAIL_CONTINUE;
+                    txn_queue_run_steps(t, steps, 1, 0);
+                    const int owned[] = {1};
+                    free_argv(av, owned, 1);
+                    queued = 1;
+                    continue;
+                }
+            }
+            txn_queue_svc(t, ENGSVC_STOP, svc);
+            txn_queue_svc(t, ENGSVC_DISABLE, svc);
             queued = 1;
         }
     }
     cfg_free_list(deny, nd);
     cfg_free_list(biz, nb);
+    if (!queued && skipped)
+        ccs_fix_skip_reason_set("部分危险服务不存在或状态未知，未自动禁用（见 scan 明细）");
     return queued ? 0 : 2;
 }
 
 /* ================= 4. bsd_sysctl 内核参数 =================
- * 基线以 FreeBSD security.bsd.* / net.inet.* 为主；OpenBSD 无对应键的
- * 条目按"参数不存在"WARN 处理，不判 FAIL。持久化走 /etc/sysctl.conf。 */
-static const char *const BSD_SYSCTL_BASELINE[] = {
+ * 基线按 OS 分（建议 7）：FreeBSD security.bsd.*，OpenBSD/NetBSD
+ * 转发类键。scan 同时核运行时与 sysctl.conf 落盘末值（C-P2-3）；
+ * 键不存在 WARN 且汇总不冒充 PASS。 */
+static const char *const BSD_SYSCTL_FREEBSD[] = {
     "security.bsd.see_other_uids=0",
     "security.bsd.see_other_gids=0",
     "security.bsd.unprivileged_read_msgbuf=0",
@@ -610,6 +1608,17 @@ static const char *const BSD_SYSCTL_BASELINE[] = {
     "net.inet.ip.accept_sourceroute=0",
     NULL
 };
+static const char *const BSD_SYSCTL_OPENBSD[] = {
+    "net.inet.ip.forwarding=0",
+    "net.inet6.ip6.forwarding=0",
+    NULL
+};
+static const char *const BSD_SYSCTL_NETBSD[] = {
+    "net.inet.ip.forwarding=0",
+    "net.inet6.ip6.forwarding=0",
+    "net.inet.ip.redirect=0",
+    NULL
+};
 
 static int collect_bsd_sysctl(struct strvec *out)
 {
@@ -620,23 +1629,35 @@ static int collect_bsd_sysctl(struct strvec *out)
         cfg_free_list(cfg, nc);
     } else {
         cfg_free_list(cfg, nc);
-        for (int i = 0; BSD_SYSCTL_BASELINE[i]; i++) sv_push_dup(out, BSD_SYSCTL_BASELINE[i]);
+        OsKind os = eng_probe()->os;
+        const char *const *base = os == OS_OPENBSD ? BSD_SYSCTL_OPENBSD
+                                : os == OS_NETBSD  ? BSD_SYSCTL_NETBSD
+                                                   : BSD_SYSCTL_FREEBSD;
+        for (int i = 0; base[i]; i++) sv_push_dup(out, base[i]);
     }
     return (int)out->n;
 }
 
-static void split_kv(const char *kv, char *key, size_t ksz, char *val, size_t vsz)
+static int sysctl_param_valid(const char *kv, char *key, size_t ksz,
+                              char *val, size_t vsz)
 {
     const char *eq = strchr(kv, '=');
-    if (!eq) { snprintf(key, ksz, "%s", kv); val[0] = '\0'; return; }
+    if (!eq || eq == kv || !eq[1]) return 0;
     size_t kl = (size_t)(eq - kv);
-    if (kl >= ksz) kl = ksz - 1;
+    if (kl >= ksz) return 0;
+    for (size_t i = 0; i < kl; i++) {
+        char c = kv[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '_')) return 0;
+    }
+    if (strchr(eq + 1, ' ') || strchr(eq + 1, '\t') ||
+        strlen(eq + 1) >= vsz) return 0;
     memcpy(key, kv, kl);
     key[kl] = '\0';
     snprintf(val, vsz, "%s", eq + 1);
+    return 1;
 }
 
-/* 运行时值经 argv 直传 sysctl -n 查询（scan 只读原语） */
 static int bsd_sysctl_current(const char *key, char *buf, size_t bufsz)
 {
     const char *argv[] = {"sysctl", "-n", key, NULL};
@@ -648,24 +1669,90 @@ static int bsd_sysctl_current(const char *key, char *buf, size_t bufsz)
     return 0;
 }
 
+/* sysctl.conf 落盘末值：返回 malloc'd 或 NULL（无此键/文件不可读） */
+static char *sysctl_persisted(const char *key)
+{
+    char *content = NULL;
+    if (eng_read(RP("/etc/sysctl.conf"), &content, NULL) != 0) return NULL;
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    free(content);
+    char *result = NULL;
+    size_t kl = strlen(key);
+    for (int i = 0; i < n; i++) {
+        const char *p = lines[i];
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == '\0') continue;
+        if (strncmp(p, key, kl) != 0) continue;
+        const char *v = p + kl;
+        while (*v == ' ' || *v == '\t') v++;
+        if (*v != '=' && *v != ':') continue;
+        v++;
+        while (*v == ' ' || *v == '\t') v++;
+        char *val = xstrdup(v);
+        char *hash = strstr(val, " #");
+        if (hash) *hash = '\0';
+        free(result);
+        result = xstrdup(trim(val));
+        free(val);
+    }
+    free_lines(lines, n);
+    return result;
+}
+
 static int scan_bsd_sysctl(struct findings *out)
 {
     struct strvec params = {0};
     collect_bsd_sysctl(&params);
-    int bad = 0;
+    int bad = 0, missing = 0, ok = 0;
     for (size_t i = 0; i < params.n; i++) {
         char key[128], want[64], cur[128];
-        split_kv(params.v[i], key, sizeof(key), want, sizeof(want));
-        if (bsd_sysctl_current(key, cur, sizeof(cur)) != 0) {
-            findings_add(out, F_WARN, "内核参数不存在或不可读：%s（该平台可能无此键）", key);
+        if (!sysctl_param_valid(params.v[i], key, sizeof(key), want, sizeof(want))) {
+            findings_add(out, F_FAIL, "bsd.sysctl params 条目非法：%s", params.v[i]);
+            bad++;
             continue;
         }
+        if (bsd_sysctl_current(key, cur, sizeof(cur)) != 0) {
+            findings_add(out, F_WARN, "内核参数不存在或不可读：%s（该平台可能无此键）", key);
+            missing++;
+            continue;
+        }
+        char *persisted = sysctl_persisted(key);
         if (strcmp(cur, want) != 0) {
             findings_add(out, F_FAIL, "%s = %s（目标 %s）", key, cur, want);
             bad++;
+        } else if (persisted && strcmp(persisted, want) != 0) {
+            findings_add(out, F_FAIL,
+                         "%s 运行时为 %s 但 sysctl.conf 落盘为 %s（重启回退，目标 %s）",
+                         key, cur, persisted, want);
+            bad++;
+        } else if (!persisted) {
+            findings_add(out, F_WARN,
+                         "%s 运行时符合但 sysctl.conf 未落盘（重启可能回退）", key);
+            missing++;
+        } else {
+            ok++;
+        }
+        free(persisted);
+    }
+    /* securelevel（C-P2-10）：运行时 <1 WARN，不做等值基线 */
+    {
+        char cur[64];
+        if (bsd_sysctl_current("kern.securelevel", cur, sizeof(cur)) == 0) {
+            long x = -1;
+            if (strict_long(cur, &x) == 0 && x < 1)
+                findings_add(out, F_WARN,
+                             "kern.securelevel=%ld（<1，内核保护未收紧）", x);
+            else if (strict_long(cur, &x) == 0)
+                findings_add(out, F_PASS, "kern.securelevel=%ld", x);
         }
     }
-    if (bad == 0) findings_add(out, F_PASS, "%d 个内核参数全部符合基线（不存在的键以 WARN 单列）", (int)params.n);
+    if (bad == 0 && missing == 0 && ok > 0)
+        findings_add(out, F_PASS, "%d 个内核参数运行时与落盘均符合基线", ok);
+    else if (bad == 0)
+        findings_add(out, F_WARN,
+                     "内核参数 %d 个符合、%d 个不存在/未落盘（不冒充全部符合）",
+                     ok, missing);
     sv_free(&params);
     return 0;
 }
@@ -675,46 +1762,109 @@ static int fix_bsd_sysctl(struct txn *t)
     struct strvec params = {0};
     collect_bsd_sysctl(&params);
     struct txn_step *steps = NULL;
+    const char ***step_argvs = NULL;
     int nsteps = 0, capsteps = 0;
+    struct strvec persist_keys = {0}, persist_vals = {0};
+    int queued = 0, skipped = 0;
     for (size_t i = 0; i < params.n; i++) {
         char key[128], want[64], cur[128];
-        split_kv(params.v[i], key, sizeof(key), want, sizeof(want));
-        if (bsd_sysctl_current(key, cur, sizeof(cur)) != 0) continue; /* 无此键不落盘 */
-        if (strcmp(cur, want) == 0) continue;
-        char *line = str_fmt("%s=%s", key, want);
-        txn_queue_fs_set(t, RP("/etc/sysctl.conf"), key, line);
-        free(line);
-        if (nsteps == capsteps) {
-            capsteps = capsteps ? capsteps * 2 : 8;
-            steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step));
+        if (!sysctl_param_valid(params.v[i], key, sizeof(key), want, sizeof(want))) {
+            skipped = 1;
+            continue;
         }
-        const char **av = xmalloc(3 * sizeof(char *));
-        av[0] = "sysctl";
-        av[1] = str_fmt("%s=%s", key, want);
-        av[2] = NULL;
-        memset(&steps[nsteps], 0, sizeof(struct txn_step));
-        steps[nsteps].argv = (const char **)av;
-        steps[nsteps].onfail = ONFAIL_CONTINUE; /* 运行时应用失败可容忍，落盘为准 */
-        nsteps++;
+        if (bsd_sysctl_current(key, cur, sizeof(cur)) != 0) {
+            skipped = 1;    /* 无此键不落盘、不冒充已修 */
+            continue;
+        }
+        char *persisted = sysctl_persisted(key);
+        if (!persisted || strcmp(persisted, want) != 0) {
+            sv_push_dup(&persist_keys, key);
+            sv_push_dup(&persist_vals, want);
+        }
+        free(persisted);
+        if (strcmp(cur, want) != 0) {
+            if (nsteps == capsteps) {
+                capsteps = capsteps ? capsteps * 2 : 8;
+                steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step));
+                step_argvs = xrealloc(step_argvs,
+                                      (size_t)capsteps * sizeof(char **));
+            }
+            const char **av = xmalloc(3 * sizeof(char *));
+            av[0] = "sysctl";
+            av[1] = str_fmt("%s=%s", key, want);
+            av[2] = NULL;
+            memset(&steps[nsteps], 0, sizeof(struct txn_step));
+            steps[nsteps].argv = av;
+            steps[nsteps].onfail = ONFAIL_CONTINUE;
+            step_argvs[nsteps] = av;
+            nsteps++;
+            queued = 1;
+        }
+    }
+    if (persist_keys.n > 0) {
+        /* 整文件重写：删全部旧赋值行，末尾追加目标值（末值生效） */
+        char *content = NULL;
+        struct sbuf sb;
+        sb_init(&sb);
+        if (eng_read(RP("/etc/sysctl.conf"), &content, NULL) == 0) {
+            int n = 0;
+            char **lines = split_lines(content, &n);
+            for (int j = 0; j < n; j++) {
+                const char *p = lines[j];
+                while (*p == ' ' || *p == '\t') p++;
+                int drop = 0;
+                for (size_t k = 0; k < persist_keys.n && !drop; k++) {
+                    size_t kl = strlen(persist_keys.v[k]);
+                    if (strncmp(p, persist_keys.v[k], kl) == 0 &&
+                        (p[kl] == '=' || p[kl] == ':' || p[kl] == ' ' ||
+                         p[kl] == '\t'))
+                        drop = 1;
+                }
+                if (!drop) {
+                    sb_add(&sb, lines[j]);
+                    sb_add(&sb, "\n");
+                }
+            }
+            free_lines(lines, n);
+            free(content);
+        }
+        for (size_t k = 0; k < persist_keys.n; k++)
+            sb_addf(&sb, "%s=%s\n", persist_keys.v[k], persist_vals.v[k]);
+        txn_queue_fs_write(t, RP("/etc/sysctl.conf"), sb.buf ? sb.buf : "");
+        sb_free(&sb);
+        queued = 1;
     }
     if (nsteps > 0) txn_queue_run_steps(t, steps, nsteps, 0);
+    for (int i = 0; i < nsteps; i++) {
+        const int owned[] = {1};
+        free_argv(step_argvs[i], owned, 1);
+    }
+    free(step_argvs);
     free(steps);
+    sv_free(&persist_keys);
+    sv_free(&persist_vals);
     sv_free(&params);
-    return 0;
+    if (!queued && skipped)
+        ccs_fix_skip_reason_set("sysctl 键不存在或参数非法，未自动修复（见 scan 明细）");
+    return queued ? 0 : 2;
 }
 
 /* ================= 5. bsd_pkg_audit 软件包漏洞审计 =================
- * FreeBSD `pkg audit` 依赖漏洞库（vulnxml），离线/未同步时按设计 §4 注②
- * 走 F_UNSUPPORTED 并注明原因，绝不把"没查成"报成"没漏洞"。
- * OpenBSD 无 pkg audit 等价物（pkg_check 只做文件系统一致性校验），
- * 同样 F_UNSUPPORTED。本项为检测项：fix 返回 2（升级受影响包需人工
- * 决策版本与停机窗口，不自动排队）。 */
+ * FreeBSD pkg audit：汇总行行首锚定解析（C-P1-1），漏洞行计数
+ * 兜底，rc 非零不可解析绝不 PASS；vulnxml 新鲜度 WARN（建议 9）；
+ * pkg version 本地目录查待更新（C-P2-10）。OpenBSD/NetBSD 无等价
+ * 工具时明确 UNSUPPORTED。fix 返回 2（升级需人工决策）。 */
 static int scan_pkg_audit(struct findings *out)
 {
     const struct eng_platform *p = eng_probe();
     if (p->os == OS_OPENBSD) {
         findings_add(out, F_UNSUPPORTED,
                      "OpenBSD 无 pkg audit 等价工具（pkg_check 仅校验文件系统一致性），漏洞审计需外部数据源");
+        return 0;
+    }
+    if (p->os == OS_NETBSD) {
+        findings_add(out, F_UNSUPPORTED,
+                     "NetBSD 无 pkg audit 等价接入（pkg_admin audit 未接），漏洞审计需外部数据源");
         return 0;
     }
     const char *argv[] = {"pkg", "audit", NULL};
@@ -727,51 +1877,104 @@ static int scan_pkg_audit(struct findings *out)
     }
     const char *blob = r.out ? r.out : "";
     const char *eblob = r.err ? r.err : "";
-    if (strstr(blob, "vulnxml") || strstr(eblob, "vulnxml") ||
-        strstr(blob, "No packages found matching") || strstr(eblob, "Unable to open vulnxml")) {
-        findings_add(out, F_UNSUPPORTED,
-                     "漏洞库（vulnxml）不可用：离线环境或未执行 pkg audit -F 同步，无法判定包漏洞");
-        eng_result_free(&r);
-        return 0;
+    /* C-P2-8：先解析汇总/漏洞行，vulnxml 子串（如包描述含
+     * vulnxml）不得掩盖已解析出的漏洞；仅无解析结果且出现
+     * 不可用短语时才 UNSUPPORTED。 */
+    /* 汇总行形如 "3 problem(s) in 2 installed package(s) found."：
+     * 行首锚定取数字（旧回溯解析因空格恒为 0，C-P1-1）。 */
+    long nprob = -1;
+    int vuln_lines = 0;
+    int n = 0;
+    char **lines = split_lines(blob, &n);
+    for (int i = 0; i < n; i++) {
+        const char *s = lines[i];
+        while (*s == ' ' || *s == '\t') s++;
+        if (isdigit((unsigned char)*s)) {
+            char *end = NULL;
+            long v = strtol(s, &end, 10);
+            if (end && strncmp(end, " problem(s) in ", 15) == 0)
+                nprob = v;
+        }
+        if (strstr(lines[i], "is vulnerable")) vuln_lines++;
     }
-    /* 汇总行形如 "3 problem(s) in 2 installed package(s) found." */
-    const char *sum = strstr(blob, "problem(s) in");
-    long nprob = sum ? strtol(blob, NULL, 10) : -1;
-    /* strtol 从串首解析不可靠：从汇总行前回溯数字 */
-    if (sum) {
-        const char *s = sum;
-        while (s > blob && isdigit((unsigned char)s[-1])) s--;
-        nprob = strtol(s, NULL, 10);
-    }
-    if (nprob > 0) {
-        int n = 0;
-        char **lines = split_lines(blob, &n);
+    if (nprob > 0 || vuln_lines > 0) {
         int shown = 0;
         for (int i = 0; i < n && shown < 10; i++) {
-            if (strstr(lines[i], "is vulnerable") || strstr(lines[i], "problems")) {
+            if (strstr(lines[i], "is vulnerable")) {
                 findings_add(out, F_FAIL, "pkg audit：%s", lines[i]);
                 shown++;
             }
         }
         if (shown == 0)
-            findings_add(out, F_FAIL, "pkg audit 发现 %ld 个问题（详见 pkg audit 输出）", nprob);
-        free_lines(lines, n);
-    } else if (nprob == 0 || r.rc == 0) {
+            findings_add(out, F_FAIL, "pkg audit 发现 %ld 个问题（详见 pkg audit 输出）",
+                         nprob);
+    } else if (nprob == 0 && r.rc == 0) {
         findings_add(out, F_PASS, "pkg audit 未发现已知漏洞包");
+    } else if (strstr(blob, "Unable to open vulnxml") ||
+               strstr(eblob, "Unable to open vulnxml") ||
+               strstr(blob, "vulnxml file") || strstr(eblob, "vulnxml file")) {
+        findings_add(out, F_UNSUPPORTED,
+                     "漏洞库（vulnxml）不可用：离线环境或未执行 pkg audit -F 同步，无法判定包漏洞");
     } else {
-        findings_add(out, F_UNSUPPORTED, "pkg audit 输出无法解析（rc=%d），不做判定", r.rc);
+        findings_add(out, F_UNSUPPORTED,
+                     "pkg audit 输出无法解析（rc=%d），不做判定（不冒充无漏洞）", r.rc);
     }
+    free_lines(lines, n);
     eng_result_free(&r);
+
+    /* vulnxml 新鲜度：候选路径任一存在且 >30 天未更新 WARN；
+     * 找不到时 WARN 明示无法确认（旧库 PASS 不可信）。 */
+    {
+        static const char *const cands[] = {
+            "/var/db/pkg/vuln.xml", "/var/db/pkg/vuln.xml.xz",
+            "/var/db/pkg/vulnxml.xml", NULL
+        };
+        int found = 0, stale = 0;
+        for (int i = 0; cands[i]; i++) {
+            struct stat st;
+            char *path = rp_alloc(cands[i]);
+            if (stat(path, &st) == 0) {
+                found = 1;
+                if (time(NULL) - st.st_mtime > 30 * 86400) stale = 1;
+            }
+            free(path);
+        }
+        if (stale)
+            findings_add(out, F_WARN,
+                         "vulnxml 漏洞库超过 30 天未更新（pkg audit -F 同步后复扫）");
+        else if (!found)
+            findings_add(out, F_WARN,
+                         "未找到 vulnxml 漏洞库文件，无法确认其新鲜度");
+    }
+    /* 待更新包：pkg version -l '<' 用本地目录，不联网 */
+    {
+        const char *vargv[] = {"pkg", "version", "-l", "<", NULL};
+        EngResult vr = eng_shell_argv(vargv);
+        if (vr.rc == 0 && vr.out) {
+            int vn = 0, outdated = 0;
+            char **vlines = split_lines(vr.out, &vn);
+            for (int i = 0; i < vn; i++)
+                if (line_is_data(vlines[i])) outdated++;
+            free_lines(vlines, vn);
+            if (outdated > 0)
+                findings_add(out, F_WARN, "有 %d 个待更新包（pkg version 本地目录）",
+                             outdated);
+        }
+        eng_result_free(&vr);
+    }
     return 0;
 }
 
 static int fix_pkg_audit(struct txn *t)
 {
     (void)t;
-    return 2; /* 检测项：无自动修复（升级需人工决策） */
+    ccs_fix_skip_reason_set("pkg 升级需人工决策版本与停机窗口，不自动修复");
+    return 2;
 }
 
-/* ================= 6. bsd_core_perms 核心系统文件权限 ================= */
+/* ================= 6. bsd_core_perms 核心系统文件权限 =================
+ * 缺失=FAIL、更严 mode 不放宽、符号链接拒绝 chmod、属主须 root、
+ * 坏 file_modes 明示（C-P1-8）。 */
 struct mode_ent { const char *path; unsigned mode; };
 static const struct mode_ent BSD_DEFAULT_MODES[] = {
     {"/etc/master.passwd", 0600}, {"/etc/login.conf", 0644},
@@ -781,7 +1984,7 @@ static const struct mode_ent BSD_DEFAULT_MODES[] = {
     {"/etc/fstab", 0644}, {NULL, 0}
 };
 
-static int collect_bsd_modes(struct mode_ent **out)
+static int collect_bsd_modes(struct mode_ent **out, struct strvec *invalid)
 {
     int nc = 0;
     char **cfg = cfg_get_list("bsd.permissions", "file_modes", &nc);
@@ -790,17 +1993,40 @@ static int collect_bsd_modes(struct mode_ent **out)
     if (cfg && nc > 0) {
         for (int i = 0; i < nc; i++) {
             char *colon = strrchr(cfg[i], ':');
-            if (!colon) continue;
-            if (n == cap) { cap = cap ? cap * 2 : 8; arr = xrealloc(arr, (size_t)cap * sizeof(*arr)); }
+            int ok = 0;
+            unsigned mode = 0;
+            if (colon && colon != cfg[i] && cfg[i][0] == '/' &&
+                !strstr(cfg[i], "/../")) {
+                const char *ms = colon + 1;
+                size_t ml = strlen(ms);
+                ok = ml >= 3 && ml <= 4;
+                for (size_t k = 0; k < ml && ok; k++)
+                    if (ms[k] < '0' || ms[k] > '7') ok = 0;
+                if (ok) {
+                    mode = (unsigned)strtoul(ms, NULL, 8);
+                    if (mode == 0 || mode > 0777) ok = 0;
+                }
+            }
+            if (!ok) {
+                if (invalid) sv_push_dup(invalid, cfg[i]);
+                continue;
+            }
+            if (n == cap) {
+                cap = cap ? cap * 2 : 8;
+                arr = xrealloc(arr, (size_t)cap * sizeof(*arr));
+            }
             arr[n].path = xstrndup(cfg[i], (size_t)(colon - cfg[i]));
-            arr[n].mode = (unsigned)strtoul(colon + 1, NULL, 8);
+            arr[n].mode = mode;
             n++;
         }
         cfg_free_list(cfg, nc);
     } else {
         cfg_free_list(cfg, nc);
         for (int i = 0; BSD_DEFAULT_MODES[i].path; i++) {
-            if (n == cap) { cap = cap ? cap * 2 : 8; arr = xrealloc(arr, (size_t)cap * sizeof(*arr)); }
+            if (n == cap) {
+                cap = cap ? cap * 2 : 8;
+                arr = xrealloc(arr, (size_t)cap * sizeof(*arr));
+            }
             arr[n].path = xstrdup(BSD_DEFAULT_MODES[i].path);
             arr[n].mode = BSD_DEFAULT_MODES[i].mode;
             n++;
@@ -819,21 +2045,56 @@ static void free_bsd_modes(struct mode_ent *arr, int n)
 static int scan_core_perms(struct findings *out)
 {
     struct mode_ent *arr = NULL;
-    int n = collect_bsd_modes(&arr);
-    int checked = 0, bad = 0;
+    struct strvec invalid = {0};
+    int n = collect_bsd_modes(&arr, &invalid);
+    int bad = 0, ok = 0;
+    for (size_t i = 0; i < invalid.n; i++) {
+        findings_add(out, F_FAIL, "file_modes 条目非法（须 /abs/path:0NNN）：%s",
+                     invalid.v[i]);
+        bad++;
+    }
+    sv_free(&invalid);
     for (int i = 0; i < n; i++) {
         char *path = rp_alloc(arr[i].path);
         struct stat st;
-        if (lstat(path, &st) != 0) { free(path); continue; }
-        checked++;
-        unsigned cur = (unsigned)(st.st_mode & 07777);
-        if (cur != arr[i].mode) {
-            findings_add(out, F_FAIL, "%s 权限 %04o（基线 %04o）", arr[i].path, cur, arr[i].mode);
+        if (lstat(path, &st) != 0) {
+            findings_add(out, F_FAIL, "%s 缺失（基线文件不存在）", arr[i].path);
             bad++;
+            free(path);
+            continue;
         }
+        if (S_ISLNK(st.st_mode)) {
+            findings_add(out, F_FAIL, "%s 是符号链接（拒绝跟随判定/chmod）",
+                         arr[i].path);
+            bad++;
+            free(path);
+            continue;
+        }
+        unsigned cur = (unsigned)(st.st_mode & 07777);
+        if (cur & ~arr[i].mode) {
+            findings_add(out, F_FAIL, "%s 权限 %04o 宽于基线 %04o",
+                         arr[i].path, cur, arr[i].mode);
+            bad++;
+        } else {
+            ok++;
+        }
+        if (st.st_uid != 0) {
+            if (geteuid() == 0) {
+                findings_add(out, F_FAIL, "%s 属主 uid=%ld 非 root",
+                             arr[i].path, (long)st.st_uid);
+                bad++;
+            } else {
+                findings_add(out, F_WARN, "%s 属主 uid=%ld 非 root（非 root 运行）",
+                             arr[i].path, (long)st.st_uid);
+            }
+        }
+        if (st.st_gid != 0)
+            findings_add(out, F_WARN, "%s 属组 gid=%ld 非 wheel/root 组",
+                         arr[i].path, (long)st.st_gid);
         free(path);
     }
-    if (bad == 0) findings_add(out, F_PASS, "核心文件权限基线 %d 个文件全部符合", checked);
+    if (bad == 0 && ok > 0)
+        findings_add(out, F_PASS, "核心文件权限基线 %d 个文件全部不宽于基线", ok);
     free_bsd_modes(arr, n);
     return 0;
 }
@@ -841,39 +2102,83 @@ static int scan_core_perms(struct findings *out)
 static int fix_core_perms(struct txn *t)
 {
     struct mode_ent *arr = NULL;
-    int n = collect_bsd_modes(&arr);
+    struct strvec invalid = {0};
+    int n = collect_bsd_modes(&arr, &invalid);
+    int skipped = invalid.n > 0;
+    sv_free(&invalid);
     struct txn_step *steps = NULL;
+    const char ***step_argvs = NULL;
     int nsteps = 0, capsteps = 0;
     for (int i = 0; i < n; i++) {
         char *path = rp_alloc(arr[i].path);
         struct stat st;
-        if (lstat(path, &st) == 0 && (unsigned)(st.st_mode & 07777) != arr[i].mode) {
+        if (lstat(path, &st) != 0 || S_ISLNK(st.st_mode)) {
+            skipped = 1;    /* 缺失/软链不 chmod（不跟随改目标） */
+            free(path);
+            continue;
+        }
+        unsigned cur = (unsigned)(st.st_mode & 07777);
+        if (cur & ~arr[i].mode) {
             if (nsteps == capsteps) {
                 capsteps = capsteps ? capsteps * 2 : 8;
                 steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step));
+                step_argvs = xrealloc(step_argvs,
+                                      (size_t)capsteps * sizeof(char **));
             }
             const char **av = xmalloc(4 * sizeof(char *));
             av[0] = "chmod";
-            av[1] = str_fmt("%o", arr[i].mode);
-            av[2] = path; /* 接管 */
+            /* 只收紧到 cur∩基线，保留更严位，绝不放宽 */
+            av[1] = str_fmt("%o", cur & arr[i].mode);
+            av[2] = path;   /* 接管 */
             av[3] = NULL;
             memset(&steps[nsteps], 0, sizeof(struct txn_step));
-            steps[nsteps].argv = (const char **)av;
+            steps[nsteps].argv = av;
             steps[nsteps].onfail = ONFAIL_ABORT;
+            step_argvs[nsteps] = av;
             nsteps++;
         } else {
             free(path);
         }
     }
     if (nsteps > 0) txn_queue_run_steps(t, steps, nsteps, 1);
+    for (int i = 0; i < nsteps; i++) {
+        const int owned[] = {1, 2};
+        free_argv(step_argvs[i], owned, 2);
+    }
+    free(step_argvs);
     free(steps);
     free_bsd_modes(arr, n);
+    if (nsteps == 0 && skipped)
+        ccs_fix_skip_reason_set("核心文件缺失/为符号链接/配置非法，未自动 chmod（见 scan 明细）");
+    return nsteps > 0 ? 0 : 2;
+}
+
+/* ================= 7. bsd_accounts_baseline 账户基线 =================
+ * master.passwd 真口令面（C-P1-3）+ toor 锁定口径 + wheel 主组
+ * 护栏 + 唯一管理员/当前用户保护（C-P1-10、C-P2-6）。 */
+static int shell_is_login(const char *shell)
+{
+    if (!shell || !*shell) return 0;
+    const char *base = strrchr(shell, '/');
+    base = base ? base + 1 : shell;
+    static const char *const nologin[] = {
+        "nologin", "false", "halt", "shutdown", "noshell", "sync", NULL
+    };
+    for (int i = 0; nologin[i]; i++)
+        if (strcmp(base, nologin[i]) == 0) return 0;
+    return 1;
+}
+
+static int is_current_user(const struct pw_ent *e)
+{
+    if (e->uid == (long)getuid()) return 1;
+    const char *u = getenv("SUDO_USER");
+    if (u && *u && strcmp(u, e->name) == 0) return 1;
+    u = getenv("USER");
+    if (u && *u && strcmp(u, e->name) == 0) return 1;
     return 0;
 }
 
-/* ================= 7. bsd_accounts_baseline 账户基线（M5） =================
- * [bsd.accounts] expected_users / wheel_members + UID0 唯一性。
- * wheel 成员 = /etc/group wheel 行成员 ∪ 主组为 wheel 的账户。 */
 static int scan_accounts_baseline(struct findings *out)
 {
     struct pw_list pw = {0};
@@ -881,42 +2186,114 @@ static int scan_accounts_baseline(struct findings *out)
         findings_add(out, F_UNSUPPORTED, "无法读取 /etc/passwd");
         return 0;
     }
-    for (int i = 0; i < pw.n; i++)
-        if (pw.v[i].uid == 0 && strcmp(pw.v[i].name, "root") != 0)
+    struct mp_list mp = {0};
+    int have_mp = mp_load(&mp) == 0;
+    if (!have_mp)
+        findings_add(out, F_UNSUPPORTED,
+                     "无法读取 /etc/master.passwd（需 root），空口令/弱哈希未判定");
+
+    for (int i = 0; i < pw.n; i++) {
+        if (pw.v[i].uid != 0 || strcmp(pw.v[i].name, "root") == 0) continue;
+        const struct mp_ent *me = have_mp ? mp_find(&mp, pw.v[i].name) : NULL;
+        int locked = me && mp_passwd_class(me->passwd) == 0;
+        if (strcmp(pw.v[i].name, "toor") == 0 && locked)
+            findings_add(out, F_WARN,
+                         "toor 为 FreeBSD 出厂 UID 0 账户且口令锁定（stock，保留观察）");
+        else if (strcmp(pw.v[i].name, "toor") == 0 && !have_mp)
+            findings_add(out, F_WARN,
+                         "toor 为 UID 0 账户，锁定状态未知（master.passwd 不可读）");
+        else
             findings_add(out, F_FAIL, "UID 0 账户不是 root：%s", pw.v[i].name);
-    for (int i = 0; i < pw.n; i++)
-        for (int j = i + 1; j < pw.n; j++)
-            if (pw.v[i].uid == pw.v[j].uid && pw.v[i].uid != 0)
-                findings_add(out, F_FAIL, "重复 UID %ld：%s 与 %s", pw.v[i].uid, pw.v[i].name, pw.v[j].name);
+    }
+    for (int i = 0; i < pw.n; i++) {
+        for (int j = i + 1; j < pw.n; j++) {
+            if (strcmp(pw.v[i].name, pw.v[j].name) == 0)
+                findings_add(out, F_FAIL, "重复用户名：%s", pw.v[i].name);
+            if (pw.v[i].uid == pw.v[j].uid) {
+                int stock_pair = pw.v[i].uid == 0 &&
+                    ((strcmp(pw.v[i].name, "root") == 0 &&
+                      strcmp(pw.v[j].name, "toor") == 0) ||
+                     (strcmp(pw.v[i].name, "toor") == 0 &&
+                      strcmp(pw.v[j].name, "root") == 0));
+                if (!stock_pair)
+                    findings_add(out, F_FAIL, "重复 UID %ld：%s 与 %s",
+                                 pw.v[i].uid, pw.v[i].name, pw.v[j].name);
+            }
+        }
+    }
     for (int i = 0; i < pw.n; i++) {
         if (pw.v[i].passwd && pw.v[i].passwd[0] == '\0')
             findings_add(out, F_FAIL, "/etc/passwd 中 %s 密码字段为空", pw.v[i].name);
         else if (pw.v[i].passwd && strcmp(pw.v[i].passwd, "*") != 0)
-            findings_add(out, F_WARN, "/etc/passwd 中 %s 密码字段为 '%s'（BSD 应为 *，哈希应在 master.passwd）",
+            findings_add(out, F_WARN,
+                         "/etc/passwd 中 %s 密码字段为 '%s'（BSD 应为 *，哈希应在 master.passwd）",
                          pw.v[i].name, pw.v[i].passwd);
+    }
+    if (have_mp) {
+        long now = (long)time(NULL);
+        for (int i = 0; i < mp.n; i++) {
+            int cls = mp_passwd_class(mp.v[i].passwd);
+            if (cls == 1)
+                findings_add(out, F_FAIL, "master.passwd 中 %s 空口令（可无口令登录）",
+                             mp.v[i].name);
+            else if (cls == 2)
+                findings_add(out, F_FAIL, "master.passwd 中 %s 弱哈希（DES/md5）",
+                             mp.v[i].name);
+            else if (cls == 4)
+                findings_add(out, F_WARN, "master.passwd 中 %s 哈希形态未知",
+                             mp.v[i].name);
+            if (mp.v[i].expire > 0 && mp.v[i].expire < now)
+                findings_add(out, F_FAIL, "master.passwd 中 %s 账户已过期（expire）",
+                             mp.v[i].name);
+            else if (mp.v[i].change > 0 && mp.v[i].change < now)
+                findings_add(out, F_WARN, "master.passwd 中 %s 口令已到强制更换期（change）",
+                             mp.v[i].name);
+        }
     }
 
     int nexp = 0;
     char **expected = cfg_get_list("bsd.accounts", "expected_users", &nexp);
     if (expected && nexp > 0) {
+        for (int i = 0; i < nexp; i++)
+            if (!valid_username(expected[i]))
+                findings_add(out, F_FAIL, "expected_users 条目非法：%s", expected[i]);
         for (int i = 0; i < pw.n; i++) {
-            if (pw.v[i].uid >= 1000 && strcmp(pw.v[i].name, "nobody") != 0 &&
-                !cfg_list_has(expected, nexp, pw.v[i].name))
-                findings_add(out, F_FAIL, "基线外普通用户：%s（uid=%ld）", pw.v[i].name, pw.v[i].uid);
+            if (strcmp(pw.v[i].name, "nobody") == 0) continue;
+            if (cfg_list_has(expected, nexp, pw.v[i].name)) continue;
+            if (pw.v[i].uid >= 500 && shell_is_login(pw.v[i].shell))
+                findings_add(out, F_FAIL, "基线外可登录用户：%s（uid=%ld）",
+                             pw.v[i].name, pw.v[i].uid);
+            else if (pw.v[i].uid >= 1000)
+                findings_add(out, F_WARN,
+                             "基线外服务账户（nologin shell）：%s（uid=%ld）",
+                             pw.v[i].name, pw.v[i].uid);
         }
         for (int i = 0; i < nexp; i++) {
-            int found = 0;
-            for (int j = 0; j < pw.n; j++) if (strcmp(pw.v[j].name, expected[i]) == 0) found = 1;
-            if (!found) findings_add(out, F_FAIL, "期望用户缺失：%s", expected[i]);
+            if (!valid_username(expected[i])) continue;
+            const struct pw_ent *found = NULL;
+            for (int j = 0; j < pw.n; j++)
+                if (strcmp(pw.v[j].name, expected[i]) == 0) found = &pw.v[j];
+            if (!found) {
+                findings_add(out, F_FAIL, "期望用户缺失：%s", expected[i]);
+            } else {
+                const struct mp_ent *me =
+                    have_mp ? mp_find(&mp, expected[i]) : NULL;
+                int locked = me && mp_passwd_class(me->passwd) == 0;
+                if (locked || !shell_is_login(found->shell))
+                    findings_add(out, F_WARN,
+                                 "期望用户 %s 存在但不可登录（口令锁定或 nologin shell，需人工设口令）",
+                                 expected[i]);
+            }
         }
     } else {
         int humans = 0;
         for (int i = 0; i < pw.n; i++) if (pw.v[i].uid >= 1000) humans++;
-        findings_add(out, F_PASS, "未配置 [bsd.accounts] expected_users 基线，仅 UID0 检查完成（普通用户 %d 个）", humans);
+        findings_add(out, F_WARN,
+                     "未配置 [bsd.accounts] expected_users 基线（普通用户 %d 个，仅 UID0/master.passwd 检查完成）",
+                     humans);
     }
     cfg_free_list(expected, nexp);
 
-    /* wheel 基线 */
     long wgid = -1;
     char **wmembers = NULL;
     int nwm = 0;
@@ -926,7 +2303,8 @@ static int scan_accounts_baseline(struct findings *out)
         struct strvec actual = {0};
         for (int i = 0; i < nwm; i++) sv_push_dup(&actual, wmembers[i]);
         for (int i = 0; i < pw.n; i++) {
-            if (pw.v[i].gid == wgid && !cfg_list_has(actual.v, (int)actual.n, pw.v[i].name))
+            if (pw.v[i].gid == wgid &&
+                !cfg_list_has(actual.v, (int)actual.n, pw.v[i].name))
                 sv_push_dup(&actual, pw.v[i].name);
         }
         int nwl = 0;
@@ -934,18 +2312,27 @@ static int scan_accounts_baseline(struct findings *out)
         if (wl && nwl > 0) {
             for (size_t i = 0; i < actual.n; i++) {
                 if (strcmp(actual.v[i], "root") == 0) continue;
+                if (strcmp(actual.v[i], "toor") == 0) {
+                    const struct mp_ent *me =
+                        have_mp ? mp_find(&mp, "toor") : NULL;
+                    if (me && mp_passwd_class(me->passwd) == 0) continue;
+                }
                 if (!cfg_list_has(wl, nwl, actual.v[i]))
-                    findings_add(out, F_FAIL, "wheel 组基线外成员：%s（可 su 至 root）", actual.v[i]);
+                    findings_add(out, F_FAIL, "wheel 组基线外成员：%s（可 su 至 root）",
+                                 actual.v[i]);
             }
-            for (int i = 0; i < nwl; i++) {
+            for (int i = 0; i < nwl; i++)
                 if (!cfg_list_has(actual.v, (int)actual.n, wl[i]))
                     findings_add(out, F_WARN, "期望 wheel 成员缺失：%s", wl[i]);
-            }
         } else {
             struct sbuf sb;
             sb_init(&sb);
-            for (size_t i = 0; i < actual.n; i++) { if (i) sb_add(&sb, ", "); sb_add(&sb, actual.v[i]); }
-            findings_add(out, F_WARN, "未配置 [bsd.accounts] wheel_members 基线；当前 wheel 成员：%s",
+            for (size_t i = 0; i < actual.n; i++) {
+                if (i) sb_add(&sb, ", ");
+                sb_add(&sb, actual.v[i]);
+            }
+            findings_add(out, F_WARN,
+                         "未配置 [bsd.accounts] wheel_members 基线；当前 wheel 成员：%s",
                          actual.n ? (sb.buf ? sb.buf : "") : "（无）");
             sb_free(&sb);
         }
@@ -953,6 +2340,7 @@ static int scan_accounts_baseline(struct findings *out)
         sv_free(&actual);
     }
     cfg_free_list(wmembers, nwm);
+    mp_free(&mp);
     pw_free(&pw);
     return 0;
 }
@@ -964,89 +2352,162 @@ static int fix_accounts_baseline(struct txn *t)
     const struct eng_platform *p = eng_probe();
     int is_freebsd = (p->os == OS_FREEBSD);
     struct txn_step *steps = NULL;
+    const char ***step_argvs = NULL;
     int nsteps = 0, capsteps = 0;
+    int queued = 0, skipped = 0;
 #define PUSH_STEP(av) do { \
         if (nsteps == capsteps) { capsteps = capsteps ? capsteps * 2 : 8; \
-            steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step)); } \
+            steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step)); \
+            step_argvs = xrealloc(step_argvs, (size_t)capsteps * sizeof(char **)); } \
         memset(&steps[nsteps], 0, sizeof(struct txn_step)); \
-        steps[nsteps].argv = (av); steps[nsteps].onfail = ONFAIL_ABORT; nsteps++; \
+        steps[nsteps].argv = (av); steps[nsteps].onfail = ONFAIL_ABORT; \
+        step_argvs[nsteps] = (av); nsteps++; queued = 1; \
     } while (0)
+
+    /* wheel 实际成员（唯一管理员护栏用） */
+    long wgid = -1;
+    char **wmembers = NULL;
+    int nwm = 0;
+    struct strvec wheel_actual = {0};
+    if (group_lookup("wheel", &wgid, &wmembers, &nwm) == 0) {
+        for (int i = 0; i < nwm; i++) sv_push_dup(&wheel_actual, wmembers[i]);
+        for (int i = 0; i < pw.n; i++)
+            if (pw.v[i].gid == wgid &&
+                !cfg_list_has(wheel_actual.v, (int)wheel_actual.n, pw.v[i].name))
+                sv_push_dup(&wheel_actual, pw.v[i].name);
+    }
+    cfg_free_list(wmembers, nwm);
+    int wheel_admins = 0;
+    for (size_t i = 0; i < wheel_actual.n; i++)
+        if (strcmp(wheel_actual.v[i], "root") != 0 &&
+            strcmp(wheel_actual.v[i], "toor") != 0) wheel_admins++;
 
     int nexp = 0;
     char **expected = cfg_get_list("bsd.accounts", "expected_users", &nexp);
     if (expected) {
         for (int i = 0; i < nexp; i++) {
+            if (!valid_username(expected[i])) { skipped = 1; continue; }
             int found = 0;
-            for (int j = 0; j < pw.n; j++) if (strcmp(pw.v[j].name, expected[i]) == 0) found = 1;
+            for (int j = 0; j < pw.n; j++)
+                if (strcmp(pw.v[j].name, expected[i]) == 0) found = 1;
             if (found) continue;
             if (is_freebsd) {
-                /* pw useradd -n <name> -m -s /bin/sh */
                 const char **av = xmalloc(8 * sizeof(char *));
-                av[0] = "pw"; av[1] = "useradd"; av[2] = "-n"; av[3] = xstrdup(expected[i]);
+                av[0] = "pw"; av[1] = "useradd"; av[2] = "-n";
+                av[3] = xstrdup(expected[i]);
                 av[4] = "-m"; av[5] = "-s"; av[6] = "/bin/sh"; av[7] = NULL;
-                PUSH_STEP((const char **)av);
+                PUSH_STEP(av);
             } else {
-                /* useradd -m -s /bin/sh <name>（OpenBSD/NetBSD 形态） */
-                const char **av = xmalloc(7 * sizeof(char *));
-                av[0] = "useradd"; av[1] = "-m"; av[2] = "-s"; av[3] = "/bin/sh";
-                av[4] = xstrdup(expected[i]); av[5] = NULL; av[6] = NULL;
-                PUSH_STEP((const char **)av);
+                const char **av = xmalloc(6 * sizeof(char *));
+                av[0] = "useradd"; av[1] = "-m"; av[2] = "-s";
+                av[3] = "/bin/sh"; av[4] = xstrdup(expected[i]); av[5] = NULL;
+                PUSH_STEP(av);
             }
         }
         int gate_del = cfg_get_bool("bsd.accounts", "remove_unexpected_users", 0) &&
                        cfg_get_bool("core", "destructive", 0);
         if (gate_del) {
             for (int i = 0; i < pw.n; i++) {
-                if (pw.v[i].uid >= 1000 && strcmp(pw.v[i].name, "nobody") != 0 &&
-                    !cfg_list_has(expected, nexp, pw.v[i].name)) {
-                    if (is_freebsd) {
-                        const char **av = xmalloc(7 * sizeof(char *));
-                        av[0] = "pw"; av[1] = "userdel"; av[2] = "-n"; av[3] = xstrdup(pw.v[i].name);
-                        av[4] = "-r"; av[5] = NULL; av[6] = NULL;
-                        PUSH_STEP((const char **)av);
-                    } else {
-                        const char **av = xmalloc(5 * sizeof(char *));
-                        av[0] = "userdel"; av[1] = "-r"; av[2] = xstrdup(pw.v[i].name);
-                        av[3] = NULL; av[4] = NULL;
-                        PUSH_STEP((const char **)av);
-                    }
+                if (pw.v[i].uid < 1000 ||
+                    strcmp(pw.v[i].name, "nobody") == 0 ||
+                    !shell_is_login(pw.v[i].shell) ||
+                    cfg_list_has(expected, nexp, pw.v[i].name)) continue;
+                if (is_current_user(&pw.v[i])) { skipped = 1; continue; }
+                int in_wheel = cfg_list_has(wheel_actual.v,
+                                            (int)wheel_actual.n, pw.v[i].name);
+                if (in_wheel && wheel_admins <= 1) { skipped = 1; continue; }
+                if (in_wheel) wheel_admins--;
+                if (is_freebsd) {
+                    const char **av = xmalloc(6 * sizeof(char *));
+                    av[0] = "pw"; av[1] = "userdel"; av[2] = "-n";
+                    av[3] = xstrdup(pw.v[i].name);
+                    av[4] = "-r"; av[5] = NULL;
+                    PUSH_STEP(av);
+                } else {
+                    const char **av = xmalloc(4 * sizeof(char *));
+                    av[0] = "userdel"; av[1] = "-r";
+                    av[2] = xstrdup(pw.v[i].name); av[3] = NULL;
+                    PUSH_STEP(av);
                 }
             }
         }
     }
     if (nsteps > 0) txn_queue_run_steps(t, steps, nsteps, 1);
+    for (int i = 0; i < nsteps; i++) {
+        /* 自有字符串：pw 形态下标 3，useradd/userdel 形态下标 4/2 */
+        const char **av = step_argvs[i];
+        int owned_idx = -1;
+        if (strcmp(av[0], "pw") == 0) owned_idx = 3;
+        else if (strcmp(av[0], "useradd") == 0) owned_idx = 4;
+        else if (strcmp(av[0], "userdel") == 0) owned_idx = 2;
+        if (owned_idx >= 0) {
+            const int owned[] = {owned_idx};
+            free_argv(av, owned, 1);
+        } else {
+            free((void *)av);
+        }
+    }
+    free(step_argvs);
     free(steps);
     cfg_free_list(expected, nexp);
 #undef PUSH_STEP
 
-    /* wheel 基线外成员：整文件过滤重写 /etc/group（FS_WRITE 自带备份/回滚） */
+    /* wheel 摘除：双门（destructive + remove_wheel_members）+
+     * 唯一管理员/当前用户护栏；主组成员无安全自动动作（改主组
+     * 影响文件属组语义），明示跳过。 */
     int nwl = 0;
     char **wl = cfg_get_list("bsd.accounts", "wheel_members", &nwl);
     if (wl && nwl > 0) {
+        for (int i = 0; i < pw.n; i++) {
+            if (wgid >= 0 && pw.v[i].gid == wgid &&
+                strcmp(pw.v[i].name, "root") != 0 &&
+                strcmp(pw.v[i].name, "toor") != 0 &&
+                !cfg_list_has(wl, nwl, pw.v[i].name))
+                skipped = 1;    /* 主组 wheel：需人工改主组 */
+        }
+        int gate = cfg_get_bool("bsd.accounts", "remove_wheel_members", 0) &&
+                   cfg_get_bool("core", "destructive", 0);
         char *gcontent = NULL;
-        if (eng_read(RP("/etc/group"), &gcontent, NULL) == 0) {
+        if (gate && eng_read(RP("/etc/group"), &gcontent, NULL) == 0) {
             int n = 0;
             char **lines = split_lines(gcontent, &n);
             struct sbuf sb;
             sb_init(&sb);
             int changed = 0;
+            int admins_left = wheel_admins;
             for (int i = 0; i < n; i++) {
                 char *copy = xstrdup(lines[i]);
                 char *f[4];
                 int nf = ccs_split_colon(copy, f, 4);
-                /* 恰好 4 段、成员段不含 ':'（多余字段视为畸形行，整行原样保留）。 */
-                if (nf == 4 && strchr(f[3], ':') == NULL && strcmp(f[0], "wheel") == 0) {
+                if (nf == 4 && strchr(f[3], ':') == NULL &&
+                    strcmp(f[0], "wheel") == 0) {
                     struct sbuf members;
                     sb_init(&members);
                     int kept = 0;
                     char *msave = NULL;
-                    for (char *m = strtok_r(f[3], ",", &msave); m; m = strtok_r(NULL, ",", &msave)) {
-                        if (strcmp(m, "root") != 0 && !cfg_list_has(wl, nwl, m)) { changed = 1; continue; }
+                    for (char *m = strtok_r(f[3], ",", &msave); m;
+                         m = strtok_r(NULL, ",", &msave)) {
+                        int remove = strcmp(m, "root") != 0 &&
+                                     strcmp(m, "toor") != 0 &&
+                                     !cfg_list_has(wl, nwl, m);
+                        if (remove) {
+                            const char *cu = getenv("SUDO_USER");
+                            if (!cu || !*cu) cu = getenv("USER");
+                            if ((cu && strcmp(cu, m) == 0) || admins_left <= 1) {
+                                remove = 0;
+                                skipped = 1;
+                            } else {
+                                admins_left--;
+                                changed = 1;
+                                continue;
+                            }
+                        }
                         if (kept) sb_add(&members, ",");
                         sb_add(&members, m);
                         kept = 1;
                     }
-                    sb_addf(&sb, "%s:%s:%s:%s\n", f[0], f[1], f[2], members.buf ? members.buf : "");
+                    sb_addf(&sb, "%s:%s:%s:%s\n", f[0], f[1], f[2],
+                            members.buf ? members.buf : "");
                     sb_free(&members);
                 } else {
                     sb_add(&sb, lines[i]);
@@ -1055,21 +2516,67 @@ static int fix_accounts_baseline(struct txn *t)
                 free(copy);
             }
             free_lines(lines, n);
-            if (changed) txn_queue_fs_write(t, RP("/etc/group"), sb.buf ? sb.buf : "");
+            if (changed) {
+                txn_queue_fs_write(t, RP("/etc/group"), sb.buf ? sb.buf : "");
+                queued = 1;
+            }
             sb_free(&sb);
             free(gcontent);
+        } else if (!gate) {
+            /* 有基线外 group 表成员但门未开：明示跳过 */
+            for (size_t i = 0; i < wheel_actual.n; i++)
+                if (strcmp(wheel_actual.v[i], "root") != 0 &&
+                    strcmp(wheel_actual.v[i], "toor") != 0 &&
+                    !cfg_list_has(wl, nwl, wheel_actual.v[i]))
+                    skipped = 1;
         }
     }
     cfg_free_list(wl, nwl);
+    sv_free(&wheel_actual);
     pw_free(&pw);
-    return 0;
+    if (skipped)
+        ccs_fix_skip_reason_set(
+            "部分账户动作被护栏跳过（主组 wheel/唯一管理员/当前用户/门未开/非法名），需人工处理");
+    return queued ? 0 : 2;
 }
 
-/* ================= 8. bsd_authorized_keys SSH 授权密钥（M5） ================= */
-/* 白名单判定走 util.c 的 ccs_ssh_key_authorized：只匹配完整 key blob 或
- * MD5 指纹（条目可带 "MD5:" 前缀），注释永不参与判定，无法解析的行视为
- * 未授权（fail-closed）。旧 key_line_authorized 的 strstr 子串匹配已删除
- * （注释里夹带白名单片段即可绕过）。 */
+/* ================= 8. bsd_authorized_keys SSH 授权密钥 =================
+ * 白名单判定走 ccs_ssh_key_authorized（完整 blob / MD5 指纹）。
+ * .ssh/authorized_keys 符号链接 scan FAIL、fix 明示跳过（C-P2-4）；
+ * key options 单独 WARN；sshd 自定义密钥来源 WARN 明示未覆盖。 */
+static int ak_line_has_options(const char *line)
+{
+    char tok[256];
+    if (line_token(line, 0, tok, sizeof(tok)) != 0) return 0;
+    static const char *const types[] = {
+        "ssh-rsa", "ssh-ed25519", "ssh-dss", "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
+        NULL
+    };
+    for (int i = 0; types[i]; i++)
+        if (strcmp(tok, types[i]) == 0) return 0;
+    if (strstr(tok, "-cert-")) return 0;
+    return 1;   /* 首 token 非密钥类型：options 前缀 */
+}
+
+static void ak_sshd_coverage_warn(struct findings *out)
+{
+    struct sshd_eff e;
+    if (sshd_load_eff(&e) != 0) { sshd_eff_free(&e); return; }
+    const struct sshd_kv *kv = sshd_eff_get(&e, "AuthorizedKeysFile");
+    if (kv && strcmp(kv->value, ".ssh/authorized_keys") != 0)
+        findings_add(out, F_WARN,
+                     "sshd AuthorizedKeysFile=%s 为自定义路径，本项只查 ~/.ssh/authorized_keys",
+                     kv->value);
+    if (sshd_eff_get(&e, "TrustedUserCAKeys"))
+        findings_add(out, F_WARN,
+                     "sshd 配置了 TrustedUserCAKeys（证书登录面本项未覆盖）");
+    if (sshd_eff_get(&e, "AuthorizedKeysCommand"))
+        findings_add(out, F_WARN,
+                     "sshd 配置了 AuthorizedKeysCommand（命令取钥面本项未覆盖）");
+    sshd_eff_free(&e);
+}
 
 static int scan_authorized_keys(struct findings *out)
 {
@@ -1080,6 +2587,7 @@ static int scan_authorized_keys(struct findings *out)
         cfg_free_list(wl, nwl);
         return 0;
     }
+    ak_sshd_coverage_warn(out);
     struct pw_list pw = {0};
     if (pw_load(&pw) != 0) {
         findings_add(out, F_UNSUPPORTED, "无法读取 /etc/passwd");
@@ -1087,21 +2595,37 @@ static int scan_authorized_keys(struct findings *out)
         return 0;
     }
     int bad = 0, total = 0;
+    struct strvec seen_paths = {0};
     for (int i = 0; i < pw.n; i++) {
         if (!pw.v[i].home || !pw.v[i].home[0]) continue;
+        char *full = str_fmt("%s/.ssh/authorized_keys", pw.v[i].home);
+        char *path = rp_alloc(full);
+        free(full);
+        if (cfg_list_has(seen_paths.v, (int)seen_paths.n, path)) {
+            free(path);
+            continue;   /* 共享 home 只查一次 */
+        }
+        sv_push_dup(&seen_paths, path);
         char *dirfull = str_fmt("%s/.ssh", pw.v[i].home);
         char *dirpath = rp_alloc(dirfull);
         free(dirfull);
         struct stat dst;
-        if (lstat(dirpath, &dst) == 0 && (dst.st_mode & 0077) != 0)
-            findings_add(out, F_WARN, "%s 权限 %04o 过宽（.ssh 目录应 ≤0700）",
-                         dirpath, (unsigned)(dst.st_mode & 07777));
+        if (lstat(dirpath, &dst) == 0) {
+            if (S_ISLNK(dst.st_mode)) {
+                findings_add(out, F_FAIL, ".ssh 是符号链接，拒绝跟随检查：%s", dirpath);
+                bad++;
+                free(dirpath);
+                free(path);
+                continue;
+            }
+            if (S_ISDIR(dst.st_mode) && (dst.st_mode & 0077) != 0)
+                findings_add(out, F_WARN, "%s 权限 %04o 过宽（.ssh 目录应 ≤0700）",
+                             dirpath, (unsigned)(dst.st_mode & 07777));
+            if (dst.st_uid != (uid_t)pw.v[i].uid && dst.st_uid != 0)
+                findings_add(out, F_WARN, "%s 属主 uid=%ld 非用户本人/root",
+                             dirpath, (long)dst.st_uid);
+        }
         free(dirpath);
-        char *full = str_fmt("%s/.ssh/authorized_keys", pw.v[i].home);
-        char *path = rp_alloc(full);
-        free(full);
-        /* 符号链接拒绝跟随检查（不得静默跳过、不得读目标内容）；存在但非
-         * 普通文件同样报 FAIL。缺失文件沿用旧行为：跳过该用户。 */
         struct stat kst;
         if (lstat(path, &kst) == 0) {
             if (S_ISLNK(kst.st_mode)) {
@@ -1116,31 +2640,34 @@ static int scan_authorized_keys(struct findings *out)
                 free(path);
                 continue;
             }
+            if ((kst.st_mode & 0077) != 0)
+                findings_add(out, F_WARN, "%s 权限 %04o 过宽（authorized_keys 应 ≤0600）",
+                             path, (unsigned)(kst.st_mode & 07777));
         }
         char *content = NULL;
         if (eng_read(path, &content, NULL) != 0) { free(path); continue; }
-        struct stat fst;
-        if (lstat(path, &fst) == 0 && (fst.st_mode & 0077) != 0)
-            findings_add(out, F_WARN, "%s 权限 %04o 过宽（authorized_keys 应 ≤0600）",
-                         path, (unsigned)(fst.st_mode & 07777));
         int n = 0;
         char **lines = split_lines(content, &n);
         for (int j = 0; j < n; j++) {
             if (!line_is_data(lines[j])) continue;
             total++;
             if (!ccs_ssh_key_authorized(lines[j], wl, nwl)) {
-                char comment[128] = "";
-                line_token(lines[j], 2, comment, sizeof(comment));
-                findings_add(out, F_FAIL, "未授权 SSH 密钥：%s 第 %d 行（%s%s）",
-                             path, j + 1, comment[0] ? "注释 " : "无注释", comment);
+                findings_add(out, F_FAIL, "未授权 SSH 密钥：%s 第 %d 行",
+                             path, j + 1);
                 bad++;
+            } else if (ak_line_has_options(lines[j])) {
+                findings_add(out, F_WARN,
+                             "authorized_keys 第 %d 行带 key options（command/from 等限制或强制命令需人工确认）：%s",
+                             j + 1, path);
             }
         }
         free_lines(lines, n);
         free(content);
         free(path);
     }
-    if (bad == 0) findings_add(out, F_PASS, "authorized_keys 共 %d 把密钥，全部在白名单内", total);
+    if (bad == 0)
+        findings_add(out, F_PASS, "authorized_keys 共 %d 把密钥，全部在白名单内", total);
+    sv_free(&seen_paths);
     pw_free(&pw);
     cfg_free_list(wl, nwl);
     return 0;
@@ -1150,21 +2677,33 @@ static int fix_authorized_keys(struct txn *t)
 {
     int nwl = 0;
     char **wl = cfg_get_list("bsd.ssh", "authorized_keys_whitelist", &nwl);
-    if (!wl || nwl == 0) { cfg_free_list(wl, nwl); return 2; } /* 无白名单不 wipe 全部密钥 */
+    if (!wl || nwl == 0) {
+        cfg_free_list(wl, nwl);
+        ccs_fix_skip_reason_set("未配置 authorized_keys 白名单，不自动删除密钥");
+        return 2;
+    }
     struct pw_list pw = {0};
     if (pw_load(&pw) != 0) { cfg_free_list(wl, nwl); return 1; }
+    int queued = 0, skipped = 0;
+    struct strvec seen_paths = {0};
     for (int i = 0; i < pw.n; i++) {
         if (!pw.v[i].home || !pw.v[i].home[0]) continue;
         char *full = str_fmt("%s/.ssh/authorized_keys", pw.v[i].home);
         char *path = rp_alloc(full);
         free(full);
-        /* 写前校验，任一不满足则跳过该用户（不排队写、不报错，复扫报 FAIL）：
-         * (a) lstat 须为普通文件且非符号链接；(b) 属主须为该用户或 root；
-         * (c) 父目录 ~/.ssh 须存在、为目录且非符号链接、属主为该用户或
-         * root、mode & 022 == 0。 */
+        if (cfg_list_has(seen_paths.v, (int)seen_paths.n, path)) {
+            free(path);
+            continue;
+        }
+        sv_push_dup(&seen_paths, path);
         struct stat kst;
-        if (lstat(path, &kst) != 0 || !S_ISREG(kst.st_mode)) { free(path); continue; }
-        if (kst.st_uid != (uid_t)pw.v[i].uid && kst.st_uid != 0) { free(path); continue; }
+        if (lstat(path, &kst) != 0) { free(path); continue; }
+        if (!S_ISREG(kst.st_mode) ||
+            (kst.st_uid != (uid_t)pw.v[i].uid && kst.st_uid != 0)) {
+            skipped = 1;
+            free(path);
+            continue;
+        }
         char *sdir = str_fmt("%s/.ssh", pw.v[i].home);
         char *dpath = rp_alloc(sdir);
         free(sdir);
@@ -1173,7 +2712,7 @@ static int fix_authorized_keys(struct txn *t)
                    (dst.st_uid == (uid_t)pw.v[i].uid || dst.st_uid == 0) &&
                    (dst.st_mode & 022) == 0);
         free(dpath);
-        if (!dok) { free(path); continue; }
+        if (!dok) { skipped = 1; free(path); continue; }
         char *content = NULL;
         if (eng_read(path, &content, NULL) != 0) { free(path); continue; }
         int n = 0;
@@ -1182,215 +2721,297 @@ static int fix_authorized_keys(struct txn *t)
         sb_init(&sb);
         int removed = 0;
         for (int j = 0; j < n; j++) {
-            if (line_is_data(lines[j]) && !ccs_ssh_key_authorized(lines[j], wl, nwl)) { removed++; continue; }
+            if (line_is_data(lines[j]) &&
+                !ccs_ssh_key_authorized(lines[j], wl, nwl)) {
+                removed++;
+                continue;
+            }
             sb_add(&sb, lines[j]);
             sb_add(&sb, "\n");
         }
         free_lines(lines, n);
         free(content);
-        if (removed > 0) txn_queue_fs_write_nofollow(t, path, sb.buf ? sb.buf : "");
+        if (removed > 0) {
+            txn_queue_fs_write_nofollow(t, path, sb.buf ? sb.buf : "");
+            queued = 1;
+        }
         sb_free(&sb);
         free(path);
     }
+    sv_free(&seen_paths);
     pw_free(&pw);
     cfg_free_list(wl, nwl);
-    return 0;
+    if (skipped)
+        ccs_fix_skip_reason_set(
+            "部分 authorized_keys 为符号链接/属主或目录校验失败，未自动修复（见 scan 明细）");
+    return queued ? 0 : 2;
 }
 
-/* ================= 9. bsd_cron_persistence cron 持久化（M5） =================
- * BSD 的 cron spool 是 /var/cron/tabs（FreeBSD/OpenBSD），兼容
- * /var/spool/cron/crontabs；周期脚本在 /etc/periodic/{daily,weekly,monthly}。 */
-static void bsd_cron_collect(struct strvec *line_files, struct strvec *script_files,
-                             struct strvec *hit_lines)
+/* ================= 9/10. cron 与 rc.local 持久化 =================
+ * 数据行子串判定（注释不计）、scan/fix 同口径、基础系统脚本
+ * WARN 不隔离、本地脚本隔离须 destructive+quarantine 双门
+ *（C-P1-9）；覆盖 OpenBSD/NetBSD daily/weekly/monthly(.local)、
+ * at 作业、二进制/NUL 明示（C-P2-5）。 */
+struct persist_collect {
+    struct strvec line_files;   /* 可 FS_COMMENT 的文件 */
+    struct strvec hits;         /* "path:line: 内容" */
+    struct strvec warn_files;   /* 基础系统/二进制：WARN 明示 */
+    struct strvec fail_files;   /* 本地脚本：FAIL，隔离候选 */
+};
+
+/* 读文件并逐数据行判定；NUL 替换为换行继续扫并记 binary。
+ * 返回 1=有命中。path 为已加根前缀的实际路径。 */
+static int persist_scan_file(const char *path, struct persist_collect *pc,
+                             int collect_hits)
 {
-    const char *cfiles[] = {"/etc/crontab", NULL};
-    for (int i = 0; cfiles[i]; i++) {
-        char *content = NULL;
-        if (eng_read(RP(cfiles[i]), &content, NULL) != 0) continue;
-        if (content_suspicious(content)) {
-            sv_push_dup(line_files, RP(cfiles[i]));
-            if (hit_lines) {
-                int n = 0; char **lines = split_lines(content, &n);
-                for (int j = 0; j < n; j++)
-                    if (content_suspicious(lines[j])) sv_push_dup(hit_lines, lines[j]);
-                free_lines(lines, n);
-            }
+    char *content = NULL;
+    size_t clen = 0;
+    if (eng_read(path, &content, &clen) != 0) return 0;
+    int binary = memchr(content, '\0', clen) != NULL;
+    if (binary)
+        for (size_t i = 0; i < clen; i++)
+            if (content[i] == '\0') content[i] = '\n';
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    int hit = 0;
+    for (int j = 0; j < n; j++) {
+        if (!line_suspicious(lines[j])) continue;
+        hit = 1;
+        if (collect_hits) {
+            char *s = str_fmt("%s:%d: %s", path, j + 1, lines[j]);
+            sv_push(&pc->hits, s);
         }
-        free(content);
     }
-    const char *dirs[] = {"/var/cron/tabs", "/var/spool/cron/crontabs", "/etc/cron.d", NULL};
-    for (int d = 0; dirs[d]; d++) {
-        char **names = NULL; size_t nn = 0;
-        if (eng_listdir(RP(dirs[d]), &names, &nn) != 0) continue;
-        for (size_t i = 0; i < nn; i++) {
-            char *p = str_fmt("%s/%s", RP(dirs[d]), names[i]);
-            char *content = NULL;
-            if (eng_read(p, &content, NULL) == 0) {
-                if (content_suspicious(content)) {
-                    sv_push_dup(line_files, p);
-                    if (hit_lines) {
-                        int n = 0; char **lines = split_lines(content, &n);
-                        for (int j = 0; j < n; j++)
-                            if (content_suspicious(lines[j])) sv_push_dup(hit_lines, lines[j]);
-                        free_lines(lines, n);
-                    }
-                }
-                free(content);
-            }
-            free(p);
-        }
-        eng_listdir_free(names, nn);
+    free_lines(lines, n);
+    free(content);
+    if (binary && hit) {
+        char *s = str_fmt("%s（二进制/NUL 内容）", path);
+        sv_push(&pc->warn_files, s);
     }
-    const char *sdirs[] = {"/etc/periodic/daily", "/etc/periodic/weekly", "/etc/periodic/monthly", NULL};
-    for (int d = 0; sdirs[d]; d++) {
-        char **names = NULL; size_t nn = 0;
-        if (eng_listdir(RP(sdirs[d]), &names, &nn) != 0) continue;
-        for (size_t i = 0; i < nn; i++) {
-            char *p = str_fmt("%s/%s", RP(sdirs[d]), names[i]);
-            char *content = NULL; size_t clen = 0;
-            if (eng_read(p, &content, &clen) == 0) {
-                if (!memchr(content, '\0', clen) && content_suspicious(content))
-                    sv_push_dup(script_files, p);
-                free(content);
-            }
-            free(p);
+    return hit;
+}
+
+static void persist_collect_line_file(struct persist_collect *pc,
+                                      const char *logical)
+{
+    char *path = rp_alloc(logical);
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+        if (persist_scan_file(path, pc, 1))
+            sv_push_dup(&pc->line_files, path);
+    }
+    free(path);
+}
+
+static void persist_collect_dir(struct persist_collect *pc, const char *logical,
+                                int kind)
+{
+    /* kind: 0=line files, 1=base scripts(WARN), 2=local scripts(FAIL) */
+    char **names = NULL;
+    size_t nn = 0;
+    if (eng_listdir(RP(logical), &names, &nn) != 0) return;
+    for (size_t i = 0; i < nn; i++) {
+        char *p = str_fmt("%s/%s", RP(logical), names[i]);
+        struct stat st;
+        if (lstat(p, &st) == 0 && S_ISREG(st.st_mode)) {
+            int hit = persist_scan_file(p, pc, kind == 0);
+            if (hit && kind == 0) sv_push_dup(&pc->line_files, p);
+            else if (hit && kind == 1) sv_push_dup(&pc->warn_files, p);
+            else if (hit && kind == 2) sv_push_dup(&pc->fail_files, p);
         }
-        eng_listdir_free(names, nn);
+        free(p);
+    }
+    eng_listdir_free(names, nn);
+}
+
+static void persist_collect_free(struct persist_collect *pc)
+{
+    sv_free(&pc->line_files);
+    sv_free(&pc->hits);
+    sv_free(&pc->warn_files);
+    sv_free(&pc->fail_files);
+}
+
+static void bsd_cron_collect(struct persist_collect *pc)
+{
+    memset(pc, 0, sizeof(*pc));
+    persist_collect_line_file(pc, "/etc/crontab");
+    /* OpenBSD/NetBSD 周期脚本（FreeBSD 无此文件，缺失静默） */
+    static const char *const daily[] = {
+        "/etc/daily", "/etc/weekly", "/etc/monthly",
+        "/etc/daily.local", "/etc/weekly.local", "/etc/monthly.local",
+        NULL
+    };
+    for (int i = 0; daily[i]; i++) persist_collect_line_file(pc, daily[i]);
+    persist_collect_dir(pc, "/var/cron/tabs", 0);
+    persist_collect_dir(pc, "/var/spool/cron/crontabs", 0);
+    persist_collect_dir(pc, "/var/at/jobs", 0);
+    /* periodic：基础系统 WARN，本地 FAIL */
+    static const char *const periods[] = {
+        "daily", "weekly", "monthly", "security", NULL
+    };
+    for (int i = 0; periods[i]; i++) {
+        char *d = str_fmt("/etc/periodic/%s", periods[i]);
+        persist_collect_dir(pc, d, 1);
+        free(d);
+        d = str_fmt("/usr/local/etc/periodic/%s", periods[i]);
+        persist_collect_dir(pc, d, 2);
+        free(d);
     }
 }
 
 static int scan_cron_persistence(struct findings *out)
 {
-    struct strvec lf = {0}, sf = {0}, hits = {0};
-    bsd_cron_collect(&lf, &sf, &hits);
-    for (size_t i = 0; i < hits.n && i < 10; i++)
-        findings_add(out, F_FAIL, "可疑 cron 行：%s", hits.v[i]);
-    for (size_t i = 0; i < sf.n; i++)
-        findings_add(out, F_FAIL, "可疑 periodic 脚本文件：%s", sf.v[i]);
-    if (hits.n == 0 && sf.n == 0)
-        findings_add(out, F_PASS, "crontab//var/cron/tabs/periodic 未发现可疑持久化条目");
-    sv_free(&lf); sv_free(&sf); sv_free(&hits);
+    struct persist_collect pc;
+    bsd_cron_collect(&pc);
+    for (size_t i = 0; i < pc.hits.n && i < 20; i++)
+        findings_add(out, F_FAIL, "可疑 cron/周期行：%s", pc.hits.v[i]);
+    for (size_t i = 0; i < pc.fail_files.n; i++)
+        findings_add(out, F_FAIL, "可疑本地 periodic 脚本：%s", pc.fail_files.v[i]);
+    for (size_t i = 0; i < pc.warn_files.n; i++)
+        findings_add(out, F_WARN,
+                     "基础系统/二进制周期脚本含可疑特征（audit-only，不自动隔离）：%s",
+                     pc.warn_files.v[i]);
+    if (pc.hits.n == 0 && pc.fail_files.n == 0 && pc.warn_files.n == 0)
+        findings_add(out, F_PASS, "crontab/cron tabs/periodic/at 未发现可疑持久化条目");
+    persist_collect_free(&pc);
     return 0;
+}
+
+static int persist_fix_common(struct txn *t, struct persist_collect *pc)
+{
+    int queued = 0, skipped = 0;
+    for (size_t i = 0; i < pc->line_files.n; i++) {
+        txn_queue_fs_comment(t, pc->line_files.v[i], SUSPICIOUS_ERE);
+        queued = 1;
+    }
+    if (pc->fail_files.n > 0) {
+        if (cfg_get_bool("core", "destructive", 0) &&
+            cfg_get_bool("core", "quarantine_enabled", 1)) {
+            for (size_t i = 0; i < pc->fail_files.n; i++)
+                txn_queue_quarantine(t, pc->fail_files.v[i]);
+            queued = 1;
+        } else {
+            skipped = 1;
+        }
+    }
+    if (skipped)
+        ccs_fix_skip_reason_set(
+            "本地可疑脚本隔离需 destructive+quarantine_enabled 双门，未自动隔离（scan 已列清单）");
+    return queued ? 0 : 2;
 }
 
 static int fix_cron_persistence(struct txn *t)
 {
-    struct strvec lf = {0}, sf = {0}, hits = {0};
-    bsd_cron_collect(&lf, &sf, &hits);
-    for (size_t i = 0; i < lf.n; i++)
-        txn_queue_fs_comment(t, lf.v[i], SUSPICIOUS_ERE);
-    if (cfg_get_bool("core", "quarantine_enabled", 1))
-        for (size_t i = 0; i < sf.n; i++)
-            txn_queue_quarantine(t, sf.v[i]);
-    if (cfg_get_bool("core", "destructive", 0) && hits.n > 0) {
+    struct persist_collect pc;
+    bsd_cron_collect(&pc);
+    int rc = persist_fix_common(t, &pc);
+    /* destructive 时杀掉命中的临时目录进程：token 须为具体文件
+     * 路径（非 /tmp/ 本身）且无正则元字符（C-P2-5）。 */
+    if (cfg_get_bool("core", "destructive", 0) && pc.hits.n > 0) {
         struct txn_step *steps = NULL;
+        const char ***step_argvs = NULL;
         int nsteps = 0, capsteps = 0;
         struct strvec seen = {0};
-        for (size_t i = 0; i < hits.n; i++) {
-            char *copy = xstrdup(hits.v[i]);
+        for (size_t i = 0; i < pc.hits.n; i++) {
+            char *copy = xstrdup(pc.hits.v[i]);
             char *save = NULL;
-            for (char *tok = strtok_r(copy, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
-                if (tok[0] != '/') continue;
-                if (!strstr(tok, "/tmp/") && !strstr(tok, "/dev/shm/")) continue;
-                int dup = 0;
-                for (size_t j = 0; j < seen.n; j++) if (strcmp(seen.v[j], tok) == 0) dup = 1;
-                if (dup) continue;
+            for (char *tok = strtok_r(copy, " \t", &save); tok;
+                 tok = strtok_r(NULL, " \t", &save)) {
+                if (!(starts_with(tok, "/tmp/") ||
+                      starts_with(tok, "/dev/shm/") ||
+                      starts_with(tok, "/var/tmp/"))) continue;
+                size_t tl = strlen(tok);
+                if (tl == 0 || tok[tl - 1] == '/') continue;
+                const char *rest = strchr(tok + 1, '/');
+                if (!rest || !rest[1]) continue;   /* 须有文件名 */
+                int charset_ok = 1;
+                for (size_t k = 0; k < tl; k++) {
+                    char c = tok[k];
+                    if (!isalnum((unsigned char)c) && c != '/' && c != '.' &&
+                        c != '_' && c != '-') charset_ok = 0;
+                }
+                if (!charset_ok) continue;
+                if (cfg_list_has(seen.v, (int)seen.n, tok)) continue;
                 sv_push_dup(&seen, tok);
                 if (nsteps == capsteps) {
                     capsteps = capsteps ? capsteps * 2 : 4;
                     steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step));
+                    step_argvs = xrealloc(step_argvs,
+                                          (size_t)capsteps * sizeof(char **));
                 }
                 const char **av = xmalloc(4 * sizeof(char *));
-                av[0] = "pkill"; av[1] = "-f"; av[2] = xstrdup(tok); av[3] = NULL;
+                av[0] = "pkill"; av[1] = "-f"; av[2] = xstrdup(tok);
+                av[3] = NULL;
                 memset(&steps[nsteps], 0, sizeof(struct txn_step));
-                steps[nsteps].argv = (const char **)av;
+                steps[nsteps].argv = av;
                 steps[nsteps].onfail = ONFAIL_CONTINUE;
+                step_argvs[nsteps] = av;
                 nsteps++;
             }
             free(copy);
         }
-        if (nsteps > 0) txn_queue_run_steps(t, steps, nsteps, 0);
+        if (nsteps > 0) {
+            txn_queue_run_steps(t, steps, nsteps, 0);
+            rc = 0;
+        }
+        for (int i = 0; i < nsteps; i++) {
+            const int owned[] = {2};
+            free_argv(step_argvs[i], owned, 1);
+        }
+        free(step_argvs);
         free(steps);
         sv_free(&seen);
     }
-    sv_free(&lf); sv_free(&sf); sv_free(&hits);
-    return 0;
+    persist_collect_free(&pc);
+    return rc;
 }
 
-/* ================= 10. bsd_rc_local rc.local / rc.d 持久化（M5） ================= */
+static void bsd_rc_collect(struct persist_collect *pc, int *rc_local_exists)
+{
+    memset(pc, 0, sizeof(*pc));
+    *rc_local_exists = eng_exists(RP("/etc/rc.local"));
+    persist_collect_line_file(pc, "/etc/rc.local");
+    persist_collect_dir(pc, "/etc/rc.d", 1);            /* 基础系统 WARN */
+    persist_collect_dir(pc, "/usr/local/etc/rc.d", 2);  /* 本地 FAIL */
+}
+
 static int scan_rc_local(struct findings *out)
 {
-    int any = 0;
-    char *content = NULL;
-    if (eng_read(RP("/etc/rc.local"), &content, NULL) == 0) {
-        any = 1;
-        if (content_suspicious(content)) {
-            int n = 0;
-            char **lines = split_lines(content, &n);
-            for (int j = 0; j < n; j++)
-                if (line_is_data(lines[j]) && content_suspicious(lines[j]))
-                    findings_add(out, F_FAIL, "/etc/rc.local 可疑行 %d：%s", j + 1, lines[j]);
-            free_lines(lines, n);
-        } else {
-            int n = 0;
-            char **lines = split_lines(content, &n);
-            findings_add(out, F_WARN, "/etc/rc.local 存在（%d 行），未命中可疑特征，需人工确认其启动项", n);
-            free_lines(lines, n);
-        }
-        free(content);
+    struct persist_collect pc;
+    int rc_local_exists = 0;
+    bsd_rc_collect(&pc, &rc_local_exists);
+    for (size_t i = 0; i < pc.hits.n && i < 20; i++)
+        findings_add(out, F_FAIL, "可疑 rc.local 行：%s", pc.hits.v[i]);
+    for (size_t i = 0; i < pc.fail_files.n; i++)
+        findings_add(out, F_FAIL, "可疑本地 rc.d 启动脚本：%s", pc.fail_files.v[i]);
+    for (size_t i = 0; i < pc.warn_files.n; i++)
+        findings_add(out, F_WARN,
+                     "基础系统 rc.d 脚本含可疑特征（audit-only，不自动隔离）：%s",
+                     pc.warn_files.v[i]);
+    if (pc.hits.n == 0 && pc.fail_files.n == 0 && pc.warn_files.n == 0) {
+        if (rc_local_exists)
+            findings_add(out, F_WARN,
+                         "/etc/rc.local 存在，未命中可疑特征，需人工确认其启动项");
+        else
+            findings_add(out, F_PASS, "无 /etc/rc.local，rc.d 未发现启动持久化");
     }
-    const char *rdirs[] = {"/usr/local/etc/rc.d", "/etc/rc.d", NULL};
-    for (int d = 0; rdirs[d]; d++) {
-        char **names = NULL; size_t nn = 0;
-        if (eng_listdir(RP(rdirs[d]), &names, &nn) != 0) continue;
-        for (size_t i = 0; i < nn; i++) {
-            char *p = str_fmt("%s/%s", RP(rdirs[d]), names[i]);
-            char *c = NULL; size_t clen = 0;
-            if (eng_read(p, &c, &clen) == 0) {
-                any = 1;
-                if (!memchr(c, '\0', clen) && content_suspicious(c))
-                    findings_add(out, F_FAIL, "可疑 rc.d 启动脚本：%s（临时目录/下载执行特征）", p);
-                free(c);
-            }
-            free(p);
-        }
-        eng_listdir_free(names, nn);
-    }
-    if (!any) findings_add(out, F_PASS, "无 /etc/rc.local 且 rc.d 目录不可枚举或为空，未发现启动持久化");
+    persist_collect_free(&pc);
     return 0;
 }
 
 static int fix_rc_local(struct txn *t)
 {
-    /* rc.local 只注释可疑行（保住启动文件本体）；rc.d 可疑脚本走隔离 */
-    char *content = NULL;
-    if (eng_read(RP("/etc/rc.local"), &content, NULL) == 0) {
-        if (content_suspicious(content))
-            txn_queue_fs_comment(t, RP("/etc/rc.local"), SUSPICIOUS_ERE);
-        free(content);
-    }
-    if (cfg_get_bool("core", "quarantine_enabled", 1)) {
-        const char *rdirs[] = {"/usr/local/etc/rc.d", "/etc/rc.d", NULL};
-        for (int d = 0; rdirs[d]; d++) {
-            char **names = NULL; size_t nn = 0;
-            if (eng_listdir(RP(rdirs[d]), &names, &nn) != 0) continue;
-            for (size_t i = 0; i < nn; i++) {
-                char *p = str_fmt("%s/%s", RP(rdirs[d]), names[i]);
-                char *c = NULL; size_t clen = 0;
-                if (eng_read(p, &c, &clen) == 0) {
-                    if (!memchr(c, '\0', clen) && content_suspicious(c))
-                        txn_queue_quarantine(t, p);
-                    free(c);
-                }
-                free(p);
-            }
-            eng_listdir_free(names, nn);
-        }
-    }
-    return 0;
+    struct persist_collect pc;
+    int rc_local_exists = 0;
+    bsd_rc_collect(&pc, &rc_local_exists);
+    (void)rc_local_exists;
+    int rc = persist_fix_common(t, &pc);
+    persist_collect_free(&pc);
+    return rc;
 }
 
-/* ================= 注册表（§4 首版 6 项 + M5 补齐 4 项顺序） ================= */
+/* ================= 注册表（10 项） ================= */
 const struct check_item bsd_checks[] = {
     {"bsd_login_conf",        "login.conf 账户策略",  "accounts",    RISK_MED,  scan_login_conf,        fix_login_conf},
     {"bsd_sshd_baseline",     "sshd 基线",            "ssh",         RISK_MED,  scan_sshd_baseline,     fix_sshd_baseline},

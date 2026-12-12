@@ -45,6 +45,7 @@ extern const char *profile_expected_value(const char *check_id, const char *key)
 #include <sys/stat.h>
 #include <dirent.h>
 #include <unistd.h>
+#include <time.h>
 
 #ifdef _WIN32
 /* MinGW 无 gethostname：GetComputerNameA 等价（本文件仅 hosts_parse
@@ -85,14 +86,20 @@ static int in_sandbox(void)
     return r && *r;
 }
 
+/* 逐行切分；行尾 \r 一律剥离（2026-12-12m V3：CRLF 文件的空行须被
+ * 识别为段分隔，值尾不得残留 \r；与 Windows 侧 split_lines 同口径）。
+ * 注意：以 split_lines 重组整文件写回的 fix 会把 CRLF 归一为 LF，
+ * undo 靠事务快照逐字节还原原文件，不受影响。 */
 static char **split_lines(const char *content, int *n_out)
 {
     struct strvec sv = {0};
     const char *p = content;
     while (*p) {
         const char *nl = strchr(p, '\n');
-        if (!nl) { sv_push_dup(&sv, p); break; }
-        sv_push(&sv, xstrndup(p, (size_t)(nl - p)));
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len > 0 && p[len - 1] == '\r') len--;
+        sv_push(&sv, xstrndup(p, len));
+        if (!nl) break;
         p = nl + 1;
     }
     *n_out = (int)sv.n;
@@ -361,6 +368,21 @@ static int read_file(const char *abs, char **out) { return eng_read(RP(abs), out
  * 目录语义用 dir_exists，可执行体用 exec_exists，符号链接本身
  * （systemd wants）用 link_exists。 */
 static int file_exists(const char *abs) { return eng_is_regular_file(RP(abs)); }
+
+/* deep10：profile EV scope 判定 + sshd Match 状态（与 checks.c 同口径） */
+static int ev_is_v1(const char *check, const char *key, const char *want)
+{
+    const char *ev = profile_expected_value(check, key);
+    return ev && *ev && strcmp(ev, want) == 0;
+}
+/* B-P1-1 关键服务端口：统一走 ccs_fw_critical_ports（checks_m2.c，
+ * deep11 E-P1-3/4/5、E-P2-1/2），本 TU 不再保留副本。返回端口串
+ * vec（"21/tcp" 形，ufw allow 参数）。 */
+static void fw_critical_ports_v1(struct strvec *out)
+{
+    ccs_fw_critical_ports(out);
+}
+
 static int dir_exists(const char *abs) { return eng_is_directory(RP(abs)); }
 static int exec_exists(const char *abs) { return eng_is_executable_file(RP(abs)); }
 static int link_exists(const char *abs)
@@ -512,32 +534,64 @@ static const struct gr_ent *gr_find(const struct gr_list *l, const char *name)
     return NULL;
 }
 
+/* group_members 专用：只认 /etc/group 成员表（AK 用 gpasswd/adduser 写成员表，
+ * 判分查成员表）；主组只对 admins/sudo 语义成立，两处口径分离（A-P2-4）。 */
+static char **group_members_table(const struct gr_list *gl, const char *gname, int *n_out)
+{
+    /* A-P2-9：重复 group 行 initgroups 读全部行，成员表须合并
+     * 全部同名行（旧 gr_find 只取首行漏报 wells 类成员）。 */
+    struct strvec sv = {0};
+    int found = 0;
+    for (int gi = 0; gi < gl->n; gi++) {
+        if (strcmp(gl->v[gi].name, gname) != 0) continue;
+        found = 1;
+        for (int i = 0; i < gl->v[gi].nmem; i++) {
+            int dup = 0;
+            for (size_t j = 0; j < sv.n; j++) if (strcmp(sv.v[j], gl->v[gi].members[i]) == 0) dup = 1;
+            if (!dup) sv_push_dup(&sv, gl->v[gi].members[i]);
+        }
+    }
+    if (!found) { *n_out = 0; return NULL; }
+    *n_out = (int)sv.n;
+    return sv.v;
+}
+
 /* 组成员 = group 附加成员 + 以该组为主组的用户（bash get_group_users，去重保序） */
 static char **group_users(const struct gr_list *gl, const struct pw_list *pw,
                           const char *gname, int *n_out)
 {
     struct strvec sv = {0};
-    const struct gr_ent *g = gr_find(gl, gname);
-    if (!g) { *n_out = 0; return NULL; }
-    for (int i = 0; i < g->nmem; i++) {
-        int dup = 0;
-        for (size_t j = 0; j < sv.n; j++) if (strcmp(sv.v[j], g->members[i]) == 0) dup = 1;
-        if (!dup) sv_push_dup(&sv, g->members[i]);
+    int found = 0;
+    for (int gi = 0; gi < gl->n; gi++) {
+        const struct gr_ent *g = &gl->v[gi];
+        if (strcmp(g->name, gname) != 0) continue;
+        found = 1;
+        for (int i = 0; i < g->nmem; i++) {
+            int dup = 0;
+            for (size_t j = 0; j < sv.n; j++) if (strcmp(sv.v[j], g->members[i]) == 0) dup = 1;
+            if (!dup) sv_push_dup(&sv, g->members[i]);
+        }
+        for (int i = 0; i < pw->n; i++) {
+            if (pw->v[i].gid != g->gid) continue;
+            int dup = 0;
+            for (size_t j = 0; j < sv.n; j++) if (strcmp(sv.v[j], pw->v[i].name) == 0) dup = 1;
+            if (!dup) sv_push_dup(&sv, pw->v[i].name);
+        }
     }
-    for (int i = 0; i < pw->n; i++) {
-        if (pw->v[i].gid != g->gid) continue;
-        int dup = 0;
-        for (size_t j = 0; j < sv.n; j++) if (strcmp(sv.v[j], pw->v[i].name) == 0) dup = 1;
-        if (!dup) sv_push_dup(&sv, pw->v[i].name);
-    }
+    if (!found) { *n_out = 0; return NULL; }
     *n_out = (int)sv.n;
     return sv.v;
 }
 
 static int is_login_shell_v1(const char *shell)
 {
-    if (!shell || !*shell) return 0;
-    return !ere_match("(nologin|false|sync|shutdown|halt)$", shell, 0);
+    /* A-P2-9：空 shell 默认 /bin/sh 可登录；basename 精确判定。 */
+    if (!shell || !*shell) return 1;
+    const char *base = strrchr(shell, '/');
+    base = base ? base + 1 : shell;
+    return strcmp(base, "nologin") != 0 && strcmp(base, "false") != 0 &&
+           strcmp(base, "sync") != 0 && strcmp(base, "shutdown") != 0 &&
+           strcmp(base, "halt") != 0;
 }
 
 /* bash real_users：UID>=1000、非 nobody(65534)、shell 可登录 */
@@ -642,8 +696,10 @@ static void collect_dir_files(const char *dir, const char *suffix,
  * bash chk_admins：管理组成员与 expected_admins 基线比对（sudo 全量 diff，
  * 其他组只报多余）；未配基线时仅列现状 WARN。powerful_groups 中出现
  * root/白名单之外成员 → WARN。 */
-static const char *const DEF_ADMIN_GROUPS[] = {"sudo", "adm", "wheel", NULL};
-static const char *const DEF_POWERFUL_GROUPS[] = {"shadow", "disk", "docker", "adm", "lxd", NULL};
+/* A-P1-7：adm 是日志读取组而非管理员组，首用户常在 adm；
+ * 默认管理员/高权组不再含 adm（显式配置仍可加入）。 */
+static const char *const DEF_ADMIN_GROUPS[] = {"sudo", "wheel", NULL};
+static const char *const DEF_POWERFUL_GROUPS[] = {"shadow", "disk", "docker", "lxd", NULL};
 static const char *const DEF_POWERFUL_MEMBERS[] = {"root", NULL};
 
 struct admins_state {
@@ -749,6 +805,42 @@ static int scan_admins(struct findings *out)
     return 0;
 }
 
+/* A-P1-7：组移除排队。primary group 成员 gpasswd -d 必失败且
+ * ONFAIL_ABORT 拖垮整批：先把主组改到安全回落组（同名组/users/
+ * nogroup），移除步改 ONFAIL_CONTINUE，失败由复扫暴露；同
+ * user:group 去重（admins 与 powerful 双路不重复排队）。 */
+static int queue_group_remove(struct txn *t, const struct pw_list *pw,
+                              const struct gr_list *gl,
+                              const char *user, const char *grp,
+                              struct strvec *done)
+{
+    if (!safe_ident(user) || !safe_ident(grp)) return 0;
+    char *tag = str_fmt("%s:%s", user, grp);
+    for (size_t i = 0; i < done->n; i++)
+        if (strcmp(done->v[i], tag) == 0) { free(tag); return 0; }
+    sv_push(done, tag);
+    long user_gid = -1;
+    for (int i = 0; i < pw->n; i++)
+        if (strcmp(pw->v[i].name, user) == 0) user_gid = pw->v[i].gid;
+    int is_primary = 0;
+    if (user_gid >= 0)
+        for (int i = 0; i < gl->n; i++)
+            if (strcmp(gl->v[i].name, grp) == 0 && gl->v[i].gid == user_gid)
+                is_primary = 1;
+    if (is_primary) {
+        const char *fallback = NULL;
+        static const char *const cands[] = {NULL, "users", "nogroup", NULL};
+        for (int i = 0; i < 3 && !fallback; i++) {
+            const char *cand = i == 0 ? user : cands[i];
+            if (strcmp(cand, grp) == 0) continue;
+            if (gr_find(gl, cand)) fallback = cand;
+        }
+        if (!fallback) return 0; /* 无安全回落组：不排必失败的 gpasswd */
+        q_step5(t, "usermod", "-g", fallback, "--", user, ONFAIL_CONTINUE, 0);
+    }
+    q_step4(t, "gpasswd", "-d", user, grp, ONFAIL_CONTINUE, 0);
+    return 1;
+}
 static int fix_admins(struct txn *t)
 {
     struct pw_list pw = {0};
@@ -761,6 +853,7 @@ static int fix_admins(struct txn *t)
     char **powg = load_list_or("linux.accounts", "powerful_groups", DEF_POWERFUL_GROUPS, &npow);
     char **powm = load_list_or("linux.accounts", "powerful_groups_members", DEF_POWERFUL_MEMBERS, &npmem);
     int queued = 0;
+    struct strvec done_rm = {0}; /* admins/powerful 双路去重 */
     if (nexp > 0) {
         struct admins_state st;
         admins_collect(&st, expected, nexp, groups, ngroups, &gl, &pw);
@@ -780,10 +873,9 @@ static int fix_admins(struct txn *t)
                 if (!colon) continue;
                 char *user = xstrndup(st.extra.v[i], (size_t)(colon - st.extra.v[i]));
                 const char *grp = colon + 1;
-                if (safe_ident(user) && safe_ident(grp))
-                    q_step4(t, "gpasswd", "-d", user, grp, ONFAIL_ABORT, 1);
+                if (queue_group_remove(t, &pw, &gl, user, grp, &done_rm))
+                    queued = 1;
                 free(user);
-                queued = 1;
             }
         }
         sv_free(&st.missing); sv_free(&st.extra);
@@ -795,13 +887,13 @@ static int fix_admins(struct txn *t)
             if (!mem) continue;
             for (int i = 0; i < nmem; i++) {
                 if (strcmp(mem[i], "root") == 0 || list_has(powm, npmem, mem[i])) continue;
-                if (safe_ident(mem[i]) && safe_ident(powg[gi]))
-                    q_step4(t, "gpasswd", "-d", mem[i], powg[gi], ONFAIL_ABORT, 1);
-                queued = 1;
+                if (queue_group_remove(t, &pw, &gl, mem[i], powg[gi], &done_rm))
+                    queued = 1;
             }
             cfg_free_list(mem, nmem);
         }
     }
+    sv_free(&done_rm);
     cfg_free_list(expected, nexp);
     cfg_free_list(groups, ngroups);
     cfg_free_list(powg, npow);
@@ -837,12 +929,21 @@ static int scan_group_members(struct findings *out)
         }
         char *user = xstrndup(req[i], (size_t)(colon - req[i]));
         const char *grp = colon + 1;
-        if (!gr_find(&gl, grp)) {
+        /* A-P2-9：ghost 成员（组表有名字但 passwd 无此用户）
+         * 不算满足基线。 */
+        int user_exists = 0;
+        for (int j = 0; j < pw.n; j++)
+            if (strcmp(pw.v[j].name, user) == 0) user_exists = 1;
+        if (!user_exists) {
+            findings_add(out, F_FAIL, "关键组成员 %s 不存在于 /etc/passwd（ghost 成员不算满足 %s 组基线）",
+                         user, grp);
+            bad = 1;
+        } else if (!gr_find(&gl, grp)) {
             findings_add(out, F_FAIL, "关键组 %s 不存在（基线要求 %s 加入）", grp, user);
             bad = 1;
         } else {
             int nmem = 0;
-            char **mem = group_users(&gl, &pw, grp, &nmem);
+            char **mem = group_members_table(&gl, grp, &nmem);
             if (!list_has(mem, nmem, user)) {
                 findings_add(out, F_FAIL, "关键组成员缺失：%s 应属于 %s 组", user, grp);
                 bad = 1;
@@ -878,13 +979,23 @@ static int fix_group_members(struct txn *t)
         if (!safe_ident(user) || !safe_ident(grp)) { free(user); continue; }
         int exists = gr_find(&gl, grp) != NULL;
         int nmem = 0;
-        char **mem = exists ? group_users(&gl, &pw, grp, &nmem) : NULL;
+        char **mem = exists ? group_members_table(&gl, grp, &nmem) : NULL;
         int member = mem && list_has(mem, nmem, user);
         cfg_free_list(mem, nmem);
         if (member) { free(user); continue; }
+        /* A-P2-9：不存在用户 usermod 必失败且 ABORT 拖垮整项；
+         * 跳过并明示，复扫 FAIL 暴露。 */
+        int user_exists = 0;
+        for (int j = 0; j < pw.n; j++)
+            if (strcmp(pw.v[j].name, user) == 0) user_exists = 1;
+        if (!user_exists) {
+            ccs_fix_skip_reason_set("required_group_members 用户不存在于 /etc/passwd，须先建账户或改基线");
+            free(user);
+            continue;
+        }
         /* D4-P2-17：组名/用户名是数据，置 "--" 之后。 */
         if (!exists) q_step3(t, "groupadd", "--", grp, ONFAIL_CONTINUE, 0);
-        q_step5(t, "usermod", "-aG", grp, "--", user, ONFAIL_ABORT, 1);
+        q_step5(t, "usermod", "-aG", grp, "--", user, ONFAIL_CONTINUE, 0);
         queued = 1;
         free(user);
     }
@@ -964,7 +1075,8 @@ static int scan_hidden_users(struct findings *out)
                         break;
                     }
             }
-            findings_add(out, F_WARN, "系统账户 %s (uid %ld) 拥有可登录 shell %s%s",
+            findings_add(out, strstr(state, "未锁定") ? F_FAIL : F_WARN,
+                         "系统账户 %s (uid %ld) 拥有可登录 shell %s%s",
                          e->name, e->uid, e->shell, state);
             any = 1;
         }
@@ -1026,8 +1138,11 @@ static int scan_root_lock(struct findings *out)
         return 0;
     }
     const char *rp = NULL;
+    int nroot = 0;
     for (int i = 0; i < sh.n; i++)
-        if (strcmp(sh.v[i].name, "root") == 0) rp = sh.v[i].pw;
+        if (strcmp(sh.v[i].name, "root") == 0) { if (!rp) rp = sh.v[i].pw; nroot++; }
+    if (nroot > 1)
+        findings_add(out, F_FAIL, "shadow 中 root 条目重复 %d 行（glibc 取首行；须人工删除重复行，auto fix 不会收敛）", nroot);
     if (!rp) {
         findings_add(out, F_WARN, "shadow 中无 root 条目，无法判定 root 锁定状态");
     } else if (rp[0] == '!' || rp[0] == '*') {
@@ -1053,12 +1168,21 @@ static int fix_root_lock(struct txn *t)
     cfg_free_list(fr, nfr);
     struct sh_list sh = {0};
     if (sh_load(&sh) != 0) return 1;
-    int locked = 0;
+    int locked = 0, seen_root = 0, nroot = 0;
     for (int i = 0; i < sh.n; i++)
-        if (strcmp(sh.v[i].name, "root") == 0 &&
-            (sh.v[i].pw[0] == '!' || sh.v[i].pw[0] == '*')) locked = 1;
+        if (strcmp(sh.v[i].name, "root") == 0) {
+            nroot++;
+            if (!seen_root) {
+                seen_root = 1;
+                if (sh.v[i].pw[0] == '!' || sh.v[i].pw[0] == '*') locked = 1;
+            }
+        }
     sh_free(&sh);
-    if (locked) return 2;
+    if (locked) {
+        if (nroot > 1)
+            ccs_fix_skip_reason_set("shadow 中 root 条目重复，须人工删除重复行（auto 不收敛）");
+        return 2;
+    }
     q_step3(t, "passwd", "-l", "root", ONFAIL_ABORT, 1);
     return 0;
 }
@@ -1102,6 +1226,17 @@ static int modprobe_blacklisted(const char *mod)
     return found;
 }
 
+/* B-P1-8：cp 画像下 usb-storage/squashfs/udf 只 WARN（U 盘取证/snap/ISO
+ * 依赖），不进黑名单、不 rmmod；其余画像保持 CIS 口径。 */
+static int kernel_cp_warn_only(const char *mod)
+{
+    const char *ev = profile_expected_value("kernel_modules", "cp_kernel");
+    int b;
+    if (!ev || !ccs_parse_bool(ev, &b) || !b) return 0;
+    return strcmp(mod, "usb-storage") == 0 || strcmp(mod, "squashfs") == 0 ||
+           strcmp(mod, "udf") == 0;
+}
+
 static int scan_kernel_modules(struct findings *out)
 {
     int nd = 0;
@@ -1120,10 +1255,20 @@ static int scan_kernel_modules(struct findings *out)
             if (list_has(danger, nd, t0)) sv_push_dup(&hits, t0);
         }
         if (hits.n) {
-            char *j = cap_join(hits.v, (int)hits.n, 8);
-            findings_add(out, F_FAIL, "/etc/modules 持久加载危险模块：%s", j);
-            free(j);
-            bad = 1;
+            struct strvec hard = {0}, soft = {0};
+            for (size_t k = 0; k < hits.n; k++)
+                sv_push_dup(kernel_cp_warn_only(hits.v[k]) ? &soft : &hard, hits.v[k]);
+            if (hard.n) {
+                char *j = cap_join(hard.v, (int)hard.n, 8);
+                findings_add(out, F_FAIL, "/etc/modules 持久加载危险模块：%s", j);
+                free(j); bad = 1;
+            }
+            if (soft.n) {
+                char *j = cap_join(soft.v, (int)soft.n, 8);
+                findings_add(out, F_WARN, "cp 画像仅提示：/etc/modules 持久加载 %s（usb-storage/squashfs/udf 不自动禁用）", j);
+                free(j);
+            }
+            sv_free(&hard); sv_free(&soft);
         }
         sv_free(&hits);
         free_lines(lines, n);
@@ -1143,10 +1288,20 @@ static int scan_kernel_modules(struct findings *out)
             if (list_has(danger, nd, t0)) sv_push_dup(&hits, t0);
         }
         if (hits.n) {
-            char *j = cap_join(hits.v, (int)hits.n, 8);
-            findings_add(out, F_FAIL, "危险模块当前已加载：%s", j);
-            free(j);
-            bad = 1;
+            struct strvec hard = {0}, soft = {0};
+            for (size_t k = 0; k < hits.n; k++)
+                sv_push_dup(kernel_cp_warn_only(hits.v[k]) ? &soft : &hard, hits.v[k]);
+            if (hard.n) {
+                char *j = cap_join(hard.v, (int)hard.n, 8);
+                findings_add(out, F_FAIL, "危险模块当前已加载：%s", j);
+                free(j); bad = 1;
+            }
+            if (soft.n) {
+                char *j = cap_join(soft.v, (int)soft.n, 8);
+                findings_add(out, F_WARN, "cp 画像仅提示：模块 %s 当前已加载（不 rmmod，保 U 盘/snap/ISO）", j);
+                free(j);
+            }
+            sv_free(&hard); sv_free(&soft);
         }
         sv_free(&hits);
         free_lines(lines, n);
@@ -1155,7 +1310,8 @@ static int scan_kernel_modules(struct findings *out)
     /* 黑名单缺失 */
     struct strvec miss = {0};
     for (int i = 0; i < nd; i++)
-        if (!modprobe_blacklisted(danger[i])) sv_push_dup(&miss, danger[i]);
+        if (!kernel_cp_warn_only(danger[i]) && !modprobe_blacklisted(danger[i]))
+            sv_push_dup(&miss, danger[i]);
     if (miss.n) {
         char *j = cap_join(miss.v, (int)miss.n, 8);
         findings_add(out, F_WARN, "危险模块未加入 modprobe 黑名单：%s", j);
@@ -1172,8 +1328,14 @@ static int scan_kernel_modules(struct findings *out)
 
 static int fix_kernel_modules(struct txn *t)
 {
-    int nd = 0;
-    char **danger = load_list_or("linux.system", "dangerous_modules", DEF_DANGEROUS_MODULES, &nd);
+    int nd0 = 0;
+    char **danger0 = load_list_or("linux.system", "dangerous_modules", DEF_DANGEROUS_MODULES, &nd0);
+    struct strvec keep = {0};
+    for (int i = 0; i < nd0; i++)
+        if (!kernel_cp_warn_only(danger0[i])) sv_push_dup(&keep, danger0[i]);
+    cfg_free_list(danger0, nd0);
+    char **danger = keep.v;
+    int nd = (int)keep.n;
     struct sbuf sb;
     sb_init(&sb);
     sb_add(&sb, "# ccs-audit 写入：危险模块黑名单（v1 移植 bash 规则）\n");
@@ -1212,7 +1374,7 @@ static int fix_kernel_modules(struct txn *t)
     if (file_exists("/etc/modules"))
         txn_queue_fs_comment(t, RP("/etc/modules"), pat.buf ? pat.buf : "");
     sb_free(&pat);
-    cfg_free_list(danger, nd);
+    sv_free(&keep);
     return 0;
 }
 
@@ -1635,12 +1797,23 @@ static int fix_mounts(struct txn *t)
             if (k) sb_add(&ob, ",");
             sb_add(&ob, toks.v[k]);
         }
-        /* 保留原行的 dump/pass 字段 */
+        /* 保留原行的 dump/pass 字段及第 7+ 字段与行尾注释（B-P2-9） */
         char f5[16] = "0", f6[16] = "0";
         line_token(L->raw, 4, f5, sizeof(f5));
         line_token(L->raw, 5, f6, sizeof(f6));
-        sb_addf(&sb, "%s %s %s %s %s %s\n", L->dev, L->point, L->type,
+        sb_addf(&sb, "%s %s %s %s %s %s", L->dev, L->point, L->type,
                 ob.buf ? ob.buf : "", f5, f6);
+        {
+            /* 跳过前 6 个 token，余下原文（含注释）原样保留 */
+            const char *rp2 = L->raw;
+            for (int tk = 0; tk < 6 && *rp2; tk++) {
+                while (*rp2 == ' ' || *rp2 == '\t') rp2++;
+                while (*rp2 && *rp2 != ' ' && *rp2 != '\t') rp2++;
+            }
+            while (*rp2 == ' ' || *rp2 == '\t') rp2++;
+            if (*rp2) sb_addf(&sb, " %s", rp2);
+        }
+        sb_add(&sb, "\n");
         sb_free(&ob);
         sv_free(&toks);
         sv_free(&add);
@@ -1675,9 +1848,14 @@ static int fix_mounts(struct txn *t)
     }
     /* 运行时重挂载（沙箱内跳过：/proc/mounts 与挂载点均为宿主机） */
     if (!in_sandbox() && changed) {
-        for (int i = 0; i < nh; i++)
+        for (int i = 0; i < nh; i++) {
+            /* /tmp 等 noexec 立即 remount 可能破正在运行的安装器：只落盘，
+             * 重启生效；其余挂载点 remount。 */
+            if (strcmp(hard[i], "/tmp") == 0 || strcmp(hard[i], "/var/tmp") == 0 ||
+                strcmp(hard[i], "/dev/shm") == 0) continue;
             if (fstab_find(arr, n, hard[i]))
                 q_step4(t, "mount", "-o", "remount", hard[i], ONFAIL_CONTINUE, 0);
+        }
     }
     fstab_free(arr, n);
     free(content);
@@ -2466,7 +2644,7 @@ static void orphan_collect(struct strvec *hits)
         struct v1_hits wh = {0};
         v1_walk(dirs[i], 0, NULL, 0, &wh, 20000);
         for (int j = 0; j < wh.n && (int)hits->n < 50; j++) {
-            if (wh.v[j].is_dir || wh.v[j].is_link) continue;
+            if (wh.v[j].is_dir) continue; /* 链接按 lstat 属主计入 */
             int uid_ok = 0, gid_ok = 0;
             for (int k = 0; k < pw.n; k++) if ((long)wh.v[j].uid == pw.v[k].uid) uid_ok = 1;
             for (int k = 0; k < gl.n; k++) if ((long)wh.v[j].gid == gl.v[k].gid) gid_ok = 1;
@@ -2683,7 +2861,7 @@ static int scan_listening_ports(struct findings *out)
      * pid 无意义，一律 unknown。 */
     {
         int nr = 0;
-        char **req = cfg_get_list("scenario", "required_services", &nr);
+        char **req = ccs_required_services_list(&nr);
         for (size_t i = 0; i < listeners.n; i++) {
             char *rec = listeners.v[i];
             char *tab1 = strchr(rec, '\t');
@@ -2780,10 +2958,13 @@ static const char *const DEF_PROHIB_LOOSE[] = {
     "msfvenom", "linpeas*", "pspy*", "chisel", "mimikatz*", "xmrig*",
     "*keylog*", "*backdoor*", "*rootkit*", "*reverse*shell*",
     /* P1-10（Mint Q22）：pyrdp 归档（/usr/games/pyrdp-master.zip） */
-    "pyrdp*", "doona", "xprobe", NULL
+    "pyrdp*", "doona", "xprobe",
+    /* A-P2-10：AK 定向散落物（/usr/share/zod/kneelB4zod.py、
+     * /usr/bin/nc.traditional） */
+    "kneel*", "*zod*", "nc.traditional", NULL
 };
 
-struct prohib_state { struct strvec pkgs, loose; };
+struct prohib_state { struct strvec pkgs, loose; int dpkg_rc; };
 
 static void prohib_collect(struct prohib_state *st)
 {
@@ -2797,14 +2978,16 @@ static void prohib_collect(struct prohib_state *st)
     };
     char *out = NULL;
     const char *av[] = {"dpkg-query", "-W", "-f=${Package} ${Status}\n", NULL};
-    if (run_cap(av, &out) == 0 && out) {
+    st->dpkg_rc = run_cap(av, &out);
+    if (st->dpkg_rc == 0 && out) {
         int n = 0;
         char **lines = split_lines(out, &n);
         for (int i = 0; i < n; i++) {
             char pkg[128], status[64];
             if (line_token(lines[i], 0, pkg, sizeof(pkg)) != 0) continue;
-            /* Status 形如 "install ok installed"：末词 installed 才算已安装 */
-            if (!ends_with(lines[i], "installed")) continue;
+            /* Status 须为 "install ok installed" 精确形态：
+             * half-installed 等以 installed 结尾但非已安装。 */
+            if (!strstr(lines[i], " install ok installed")) continue;
             (void)status;
             for (int k = 0; res[k].key; k++) {
                 const char *pat = cfg_get("linux.services", res[k].key);
@@ -2845,13 +3028,14 @@ static void prohib_collect(struct prohib_state *st)
     if (loose && nloose > 0) {
         static const char *const dirs[] = {
             "/usr/local/bin", "/usr/local/sbin", "/opt", "/root",
-            "/home", "/tmp", "/var/tmp", "/srv", "/usr/games", NULL
+            "/home", "/tmp", "/var/tmp", "/srv", "/usr/games",
+            "/usr/share/zod", NULL
         };
         for (int d = 0; dirs[d]; d++) {
             struct v1_hits hits = {0};
             v1_walk(dirs[d], 4, NULL, 0, &hits, 20000);
             for (int j = 0; j < hits.n && (int)st->loose.n < 50; j++) {
-                if (hits.v[j].is_dir || hits.v[j].is_link) continue;
+                if (hits.v[j].is_dir) continue; /* 链接按链接名计入 */
                 const char *base = strrchr(hits.v[j].orig, '/');
                 base = base ? base + 1 : hits.v[j].orig;
                 for (int k = 0; k < nloose; k++)
@@ -2864,6 +3048,13 @@ static void prohib_collect(struct prohib_state *st)
         }
     }
     cfg_free_list(loose, nloose);
+    /* /usr/bin 不整目录扫（正常 nc 链接会误报），只查定向名。 */
+    {
+        struct stat lst;
+        if (lstat(RP("/usr/bin/nc.traditional"), &lst) == 0)
+        if (!list_has(st->loose.v, (int)st->loose.n, "/usr/bin/nc.traditional"))
+            sv_push_dup(&st->loose, "/usr/bin/nc.traditional");
+    }
 }
 
 static int scan_prohibited_software(struct findings *out)
@@ -2880,7 +3071,11 @@ static int scan_prohibited_software(struct findings *out)
         findings_add(out, F_FAIL, "发现禁用工具散落文件：%s", j);
         free(j);
     }
-    if (!st.pkgs.n && !st.loose.n)
+    /* A-P2-10：dpkg-query 失败不可用 ≠ PASS。 */
+    if (st.dpkg_rc != 0)
+        findings_add(out, F_UNSUPPORTED,
+                     "dpkg-query 失败 rc=%d，无法判定禁用软件包（散落文件判定照常）", st.dpkg_rc);
+    else if (!st.pkgs.n && !st.loose.n)
         findings_add(out, F_PASS, "未发现禁用软件");
     sv_free(&st.pkgs); sv_free(&st.loose);
     return 0;
@@ -2901,7 +3096,7 @@ static int fix_prohibited_software(struct txn *t)
         /* q_step/txn 已深拷贝 argv；只释放数组本体——元素串仍归 st.pkgs
          * 所有，稍后由 sv_free 释放，不得在此释放。 */
         free((void *)av);
-        q_step2(t, "apt-get", "autoremove", ONFAIL_CONTINUE, 0);
+        q_step3(t, "apt-get", "autoremove", "-y", ONFAIL_CONTINUE, 0);
         queued = 1;
     }
     for (size_t i = 0; i < st.loose.n; i++) {
@@ -2961,10 +3156,9 @@ static void webroot_collect(struct webroot_state *st)
             if (strcmp(base, ".git") == 0) sv_push_dup(&st->bad, hits.v[j].orig);
             continue;
         }
-        if (hits.v[j].is_link) continue;
-        /* bash 两路独立：坏名命中不跳过 .php 内容扫描（shell.php 两边都报） */
+        /* 链接按链接名判坏名（只报不跟随）；内容扫描只对普通文件 */
         if (webroot_bad_name(base)) sv_push_dup(&st->bad, hits.v[j].orig);
-        if (ends_with(base, ".php")) {
+        if (!hits.v[j].is_link && ends_with(base, ".php")) {
             char *c = NULL;
             char *rp = rp_alloc(hits.v[j].orig);
             if (eng_read(rp, &c, NULL) == 0 && c) {
@@ -3024,28 +3218,25 @@ static int fix_web_root(struct txn *t)
         free(rp);
         queued = 1;
     }
-    if (dir_exists("/var/www/html") && (st.defaced.n || st.bad.n || st.shells.n)) {
-        char *rp = rp_alloc("/var/www/html");
-        const char **av = xmalloc(6 * sizeof(char *));
-        av[0] = "chown"; av[1] = "-R"; av[2] = "-h"; av[3] = "root:root"; av[4] = rp; av[5] = NULL;
-        q_step(t, av, ONFAIL_CONTINUE, 0);
-        free((void *)av);
-        /* bash 用 find 分别 chmod 目录 755/文件 644；此处以 argv 形式直传。
-         * -xdev 不跨越挂载点；-h（chown）与 find 默认不跟随符号链接。 */
-        const char **fv = xmalloc(12 * sizeof(char *));
-        fv[0] = "find"; fv[1] = rp; fv[2] = "-xdev"; fv[3] = "-type"; fv[4] = "d";
-        fv[5] = "-exec"; fv[6] = "chmod"; fv[7] = "755"; fv[8] = "{}";
-        fv[9] = "+"; fv[10] = NULL;
-        q_step(t, fv, ONFAIL_CONTINUE, 0);
-        free((void *)fv);
-        const char **fv2 = xmalloc(12 * sizeof(char *));
-        fv2[0] = "find"; fv2[1] = rp; fv2[2] = "-xdev"; fv2[3] = "-type"; fv2[4] = "f";
-        fv2[5] = "-exec"; fv2[6] = "chmod"; fv2[7] = "644"; fv2[8] = "{}";
-        fv2[9] = "+"; fv2[10] = NULL;
-        q_step(t, fv2, ONFAIL_CONTINUE, 0);
-        free((void *)fv2);
-        free(rp); /* txn 已深拷贝 argv 字符串，排队后可释放 */
-        queued = 1;
+    /* B-P2-8：不再 chown -R root + chmod 644 全站（.env/.htpasswd 变世界
+     * 可读、www-data 可写目录被收回）；只把已命中的高危文件收紧到 600，
+     * 其余文件属主/权限不动。删除仍走下方 destructive 门。 */
+    {
+        struct strvec all = {0};
+        for (size_t i = 0; i < st.bad.n; i++) sv_push_dup(&all, st.bad.v[i]);
+        for (size_t i = 0; i < st.shells.n; i++) sv_push_dup(&all, st.shells.v[i]);
+        for (size_t i = 0; i < all.n; i++) {
+            int dup = 0;
+            for (size_t j = 0; j < i; j++) if (strcmp(all.v[j], all.v[i]) == 0) dup = 1;
+            if (dup) continue;
+            char *rp = rp_alloc(all.v[i]);
+            struct stat wst;
+            if (lstat(rp, &wst) == 0 && S_ISREG(wst.st_mode) && (wst.st_mode & 0077))
+                q_step3(t, "chmod", "600", rp, ONFAIL_CONTINUE, 0);
+            free(rp);
+            queued = 1;
+        }
+        sv_free(&all);
     }
     if (destructive()) {
         /* bash 用 sort -u 合并坏文件与 webshell 两表后统一隔离/删除：
@@ -3470,8 +3661,10 @@ static void persist_collect(struct persist_state *st)
         int bad = 0;
         for (int j = 0; j < n; j++) {
             if (!line_is_data(lines[j])) continue;
+            /* pam_exec 须为模块 token（deep10 同类全扫：子串命中
+             * 行尾注释/参数里的 pam_exec.so 是假阳性） */
             if (ere_match("^[[:space:]]*auth[[:space:]]+(sufficient|\\[success=done[^]]*\\])[[:space:]]+pam_permit\\.so", lines[j], 0) ||
-                strstr(lines[j], "pam_exec.so")) bad = 1;
+                ere_match("^[[:space:]]*-?(auth|password|session|account)[[:space:]]+(\\[[^]]*\\]|[^[:space:]]+)[[:space:]]+([^[:space:]]*/)?pam_exec\\.so([[:space:]]|$)", lines[j], 0)) bad = 1;
         }
         free_lines(lines, n);
         free(c);
@@ -3616,19 +3809,66 @@ static int fix_persistence_shell(struct txn *t)
 }
 
 /* ================= v1-37. updates 待安装更新与 hold ================= */
-static int apt_pending_count(void)
+/* A-P1-4/B-P1-6：apt 模拟必须查 rc（源损坏 rc=100 不得报无更新）；
+ * 计数用 full-upgrade 模拟（含需新依赖的 kept-back 包，AK 口径）；
+ * kept-back 单报；lists 过旧 WARN；fix 与 scan 同口径、不 unhold 全部。 */
+struct apt_sim { int rc; int inst; int kept; char err[256]; struct strvec kept_names; };
+static void apt_simulate(struct apt_sim *sim)
 {
-    char *out = NULL;
-    const char *av[] = {"apt-get", "-s", "upgrade", NULL};
-    int rc = run_cap(av, &out);
-    if (rc < 0 || !out) { free(out); return -1; }
-    int n = 0, cnt = 0;
-    char **lines = split_lines(out, &n);
-    for (int i = 0; i < n; i++)
-        if (strncmp(lines[i], "Inst ", 5) == 0) cnt++;
-    free_lines(lines, n);
-    free(out);
-    return cnt;
+    memset(sim, 0, sizeof(*sim));
+    sim->rc = -1;
+    const char *av[] = {"apt-get", "-s", "full-upgrade", NULL};
+    EngResult r = eng_shell_argv((const char **)av);
+    sim->rc = r.rc;
+    const char *err = (r.err && *r.err) ? r.err : (r.out ? r.out : "");
+    /* stderr 摘要：取首个非空行，截断 */
+    while (*err == '\n' || *err == '\r') err++;
+    size_t el = strcspn(err, "\n\r");
+    if (el >= sizeof(sim->err)) el = sizeof(sim->err) - 1;
+    memcpy(sim->err, err, el);
+    sim->err[el] = '\0';
+    if (r.out) {
+        int n = 0, in_kept = 0;
+        char **lines = split_lines(r.out, &n);
+        for (int i = 0; i < n; i++) {
+            if (strncmp(lines[i], "Inst ", 5) == 0) sim->inst++;
+            if (strstr(lines[i], "have been kept back")) { in_kept = 1; continue; }
+            if (in_kept) {
+                if (lines[i][0] != ' ' && lines[i][0] != '\t') { in_kept = 0; continue; }
+                char *copy = xstrdup(lines[i]);
+                char *save = NULL;
+                for (char *tk = strtok_r(copy, " \t", &save); tk;
+                     tk = strtok_r(NULL, " \t", &save)) {
+                    sim->kept++;
+                    sv_push_dup(&sim->kept_names, tk);
+                }
+                free(copy);
+            }
+        }
+        free_lines(lines, n);
+    }
+    eng_result_free(&r);
+}
+/* lists 新鲜度：/var/lib/apt/lists 下最新文件 mtime；-1=无 lists/无法判定 */
+static long apt_lists_age_days(void)
+{
+    char **names = NULL; size_t nn = 0;
+    char *dir = rp_alloc("/var/lib/apt/lists");
+    long newest = -1;
+    if (eng_listdir(dir, &names, &nn) == 0) {
+        for (size_t i = 0; i < nn; i++) {
+            char *p = str_fmt("%s/%s", dir, names[i]);
+            struct stat st;
+            if (stat(p, &st) == 0 && (long)st.st_mtime > newest)
+                newest = (long)st.st_mtime;
+            free(p);
+        }
+        eng_listdir_free(names, nn);
+    }
+    free(dir);
+    if (newest < 0) return -1;
+    long age = (long)time(NULL) - newest;
+    return age < 0 ? 0 : age / 86400;
 }
 
 static void apt_holds(struct strvec *holds)
@@ -3644,24 +3884,63 @@ static void apt_holds(struct strvec *holds)
     free(out);
 }
 
+/* A-P2-4：kept-back 全部由 hold 造成时 auto 无法收敛（不
+ * unhold 钉版），scan 降 WARN、fix 不反复 full-upgrade。 */
+static int apt_kept_all_held(const struct apt_sim *sim, const struct strvec *holds)
+{
+    if (sim->kept == 0 || sim->kept_names.n == 0) return 0;
+    for (size_t i = 0; i < sim->kept_names.n; i++) {
+        const char *name = sim->kept_names.v[i];
+        int held = 0;
+        for (size_t j = 0; j < holds->n; j++) {
+            /* hold 名可带 :arch，kept 名亦然，剥 arch 比对 */
+            const char *h = holds->v[j];
+            size_t hl = strcspn(h, ":");
+            size_t nl = strcspn(name, ":");
+            if (hl == nl && strncmp(h, name, hl) == 0) held = 1;
+        }
+        if (!held) return 0;
+    }
+    return 1;
+}
 static int scan_updates(struct findings *out)
 {
     if (!cfg_get_bool("linux.updates", "update_check", 1)) {
         findings_add(out, F_PASS, "更新检查已关闭（update_check=false），跳过");
         return 0;
     }
-    int cnt = apt_pending_count();
-    if (cnt < 0)
-        findings_add(out, F_PASS, "apt-get -s upgrade 不可用（无 apt 或模拟失败），跳过更新计数");
-    else if (cnt > 0)
-        findings_add(out, F_FAIL, "存在待安装更新 %d 个", cnt);
-    else
-        findings_add(out, F_PASS, "无待安装更新");
+    struct apt_sim sim;
+    apt_simulate(&sim);
+    struct strvec holds0 = {0};
+    apt_holds(&holds0);
+    int kept_held = sim.rc == 0 && apt_kept_all_held(&sim, &holds0);
+    if (sim.rc != 0)
+        findings_add(out, F_FAIL,
+                     "apt-get -s full-upgrade 模拟失败 rc=%d（源损坏/依赖破裂，无法判定更新）：%s",
+                     sim.rc, sim.err[0] ? sim.err : "无 stderr");
+    else if (sim.inst > 0)
+        findings_add(out, F_FAIL, "存在待安装更新 %d 个（full-upgrade 模拟）", sim.inst);
+    else if (sim.kept == 0)
+        findings_add(out, F_PASS, "无待安装更新（full-upgrade 模拟）");
+    /* A-S-4：kept FAIL 时不再同屏 PASS「无待安装更新」。 */
+    if (sim.rc == 0 && sim.kept > 0) {
+        if (kept_held)
+            findings_add(out, F_WARN, "另有 %d 个包被 kept back 且全部被 hold 锁定（疑似场景钉版，auto 不 unhold，请人工确认）", sim.kept);
+        else
+            findings_add(out, F_FAIL, "另有 %d 个包被 kept back（需新依赖，普通 upgrade 不会安装）", sim.kept);
+    }
+    sv_free(&holds0);
+    sv_free(&sim.kept_names);
+    long age = apt_lists_age_days();
+    if (age < 0)
+        findings_add(out, F_WARN, "apt lists 不存在/为空，未 apt update 前更新判定不可信");
+    else if (age > 7)
+        findings_add(out, F_WARN, "apt lists 已 %ld 天未刷新（>7 天），更新判定可能过期，请 apt update", age);
     struct strvec holds = {0};
     apt_holds(&holds);
     if (holds.n) {
         char *j = cap_join(holds.v, (int)holds.n, 10);
-        findings_add(out, F_FAIL, "存在被 hold 锁定的包（不会自动升级）：%s", j);
+        findings_add(out, F_WARN, "存在被 hold 锁定的包（fix 不自动 unhold，请人工确认是否为场景钉版）：%s", j);
         free(j);
     }
     sv_free(&holds);
@@ -3670,32 +3949,42 @@ static int scan_updates(struct findings *out)
 
 static int fix_updates(struct txn *t)
 {
-    int queued = 0;
-    struct strvec holds = {0};
-    apt_holds(&holds);
-    for (size_t i = 0; i < holds.n; i++) {
-        if (!safe_ident(holds.v[i])) continue;
-        q_step3(t, "apt-mark", "unhold", holds.v[i], ONFAIL_ABORT, 1);
-        queued = 1;
-    }
-    sv_free(&holds);
+    /* B-P1-6：不 unhold 全部（hold 可能是场景钉版）；cp/通用同口径：
+     * 先 update 再 full-upgrade（与 scan 模拟一致，kept-back 也装）。
+     * 模拟失败不静默跳过：仍排队 update+full-upgrade 让 apt 大声失败，
+     * 或无更新时返回 2 明示。update_mode=off 时不做。 */
     const char *mode = cfg_get("linux.updates", "update_mode");
-    if (!mode || !*mode) mode = "ask";
-    if (strcmp(mode, "ask") == 0) {
-        int cnt = apt_pending_count();
-        if (cnt > 0) {
-            q_step2(t, "apt-get", "update", ONFAIL_ABORT, 1);
-            q_step3(t, "apt-get", "upgrade", "-y", ONFAIL_ABORT, 1);
-            queued = 1;
+    if (mode && strcmp(mode, "off") == 0) return 2;
+    struct apt_sim sim;
+    apt_simulate(&sim);
+    if (sim.rc == 0 && sim.inst == 0 && sim.kept == 0) {
+        long age = apt_lists_age_days();
+        if (age >= 0 && age <= 7) { sv_free(&sim.kept_names); return 2; }
+    }
+    /* A-P2-4：kept 全部被 hold 时 full-upgrade 永不收敛，
+     * 不反复排队，明示跳过。 */
+    if (sim.rc == 0 && sim.inst == 0 && sim.kept > 0) {
+        struct strvec holds = {0};
+        apt_holds(&holds);
+        int all_held = apt_kept_all_held(&sim, &holds);
+        sv_free(&holds);
+        if (all_held) {
+            sv_free(&sim.kept_names);
+            ccs_fix_skip_reason_set("kept-back 包全部被 hold 锁定，auto 不 unhold，请人工确认钉版");
+            return 2;
         }
     }
-    return queued ? 0 : 2;
+    sv_free(&sim.kept_names);
+    q_step2(t, "apt-get", "update", ONFAIL_ABORT, 1);
+    q_step3(t, "apt-get", "full-upgrade", "-y", ONFAIL_ABORT, 1);
+    return 0;
 }
 
 /* ================= v1-39. apt_sources 软件源 ================= */
 struct aptsrc_range { char *file; int start; int end; int strip_types_line; };
 struct aptsrc_state {
     struct strvec bad_trusted, bad_cdrom, bad_debsrc, bad_auth;
+    struct strvec bad_enabled; /* Enabled 值无法识别（V2 fail-closed 按停用 + WARN） */
     int has_security;
     struct aptsrc_range *ranges; /* .sources 坏段（P1-7 整段注释/改 Types） */
     int n_ranges, cap_ranges;
@@ -3745,7 +4034,7 @@ static int apt_kv_colon(const char *line, const char *key, char *val, size_t vsz
     const char *p = line;
     while (*p == ' ' || *p == '\t') p++;
     size_t kl = strlen(key);
-    if (strncmp(p, key, kl) != 0 || p[kl] != ':') return 0;
+    if (strncasecmp(p, key, kl) != 0 || p[kl] != ':') return 0; /* V4：deb822 字段名大小写不敏感 */
     p += kl + 1;
     while (*p == ' ' || *p == '\t') p++;
     snprintf(val, vsz, "%s", p);
@@ -3754,7 +4043,120 @@ static int apt_kv_colon(const char *line, const char *key, char *val, size_t vsz
     return 1;
 }
 
-/* deb822 .sources：按段判定（P1-7/P1-8 同类）。Enabled: no 段跳过；
+/* legacy .list 行的 [选项] 里 trusted 布尔判定（V2/V4 同类）：
+ * 选项键大小写不敏感、值走 apt 全取值集（trusted=on/enable/with 同
+ * trusted=yes）；无法识别的值 fail-closed 按 trusted 判。无 trusted
+ * 选项或假值返回 0。只看 deb/deb-src 行首个 [...] 选项组。 */
+static int apt_legacy_trusted_bad(const char *line)
+{
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    int is_src = strncmp(p, "deb-src", 7) == 0;
+    if (!is_src && strncmp(p, "deb", 3) != 0) return 0;
+    p += is_src ? 7 : 3;
+    if (*p != ' ' && *p != '\t') return 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '[') return 0;
+    const char *close = strchr(p, ']');
+    if (!close) return 0;
+    char *opts = xstrndup(p + 1, (size_t)(close - p - 1));
+    int bad = 0;
+    char *save = NULL;
+    for (char *tk = strtok_r(opts, " \t", &save); tk; tk = strtok_r(NULL, " \t", &save)) {
+        char *eq = strchr(tk, '=');
+        size_t kl = eq ? (size_t)(eq - tk) : strlen(tk);
+        if (kl != 7 || strncasecmp(tk, "trusted", 7) != 0) continue;
+        int b;
+        if (!eq || !ccs_parse_bool(eq + 1, &b) || b == 1) bad = 1;
+    }
+    free(opts);
+    return bad;
+}
+
+/* apt.conf.d 危险布尔开关判定（V2 同类）：键大小写不敏感、值走 apt
+ * 全取值集（可带引号）；Allow* 类真值危险、Verify-* 类假值危险；
+ * 无法识别的值 fail-closed 按危险判。返回 1=命中危险开关。 */
+static int apt_conf_bool_bad(const char *line)
+{
+    static const struct { const char *key; int danger_when_true; } keys[] = {
+        { "AllowUnauthenticated", 1 },
+        { "AllowInsecureRepositories", 1 },
+        { "AllowDowngradeToInsecureRepositories", 1 },
+        { "Verify-Peer", 0 },
+        { "Verify-Host", 0 },
+        { NULL, 0 }
+    };
+    for (int i = 0; keys[i].key; i++) {
+        size_t kl = strlen(keys[i].key);
+        for (const char *p = line; *p; p++) {
+            if (strncasecmp(p, keys[i].key, kl) != 0) continue;
+            /* 键边界：前须为行首/空白/':'（APT::Get::Key 形态），
+             * 后须为空白（防 AllowUnauthenticatedX 误命中）。 */
+            if (p > line && p[-1] != ' ' && p[-1] != '\t' && p[-1] != ':') continue;
+            const char *q = p + kl;
+            if (*q != ' ' && *q != '\t') continue;
+            while (*q == ' ' || *q == '\t') q++;
+            if (*q == '"' || *q == '\'') q++;
+            char val[32];
+            size_t vl = 0;
+            while (q[vl] && q[vl] != '"' && q[vl] != '\'' && q[vl] != ';' &&
+                   q[vl] != ' ' && q[vl] != '\t' && vl < sizeof(val) - 1) {
+                val[vl] = q[vl];
+                vl++;
+            }
+            val[vl] = '\0';
+            int b;
+            if (!ccs_parse_bool(val, &b)) return 1; /* 无法识别：fail-closed */
+            return b == keys[i].danger_when_true;
+        }
+    }
+    return 0;
+}
+
+/* A-P2-11：security 源判定按 suite token 精确匹配（token 以
+ * -security 结尾，剥 exact-path 尾斜杠），URI/注释里的
+ * security 子串不算。 */
+static int apt_suite_is_security(const char *tok)
+{
+    size_t l = strlen(tok);
+    while (l && tok[l - 1] == '/') l--;
+    const char *suf = "-security";
+    size_t sl = strlen(suf);
+    return l > sl && strncasecmp(tok + l - sl, suf, sl) == 0;
+}
+static int apt_suites_has_security(const char *suites)
+{
+    char *copy = xstrdup(suites);
+    char *save = NULL;
+    int hit = 0;
+    for (char *tk = strtok_r(copy, " \t", &save); tk;
+         tk = strtok_r(NULL, " \t", &save))
+        if (apt_suite_is_security(tk)) hit = 1;
+    free(copy);
+    return hit;
+}
+static int apt_legacy_line_has_security(const char *line)
+{
+    /* deb [选项] URI suite 组件...：suite 为 URI 后首 token。 */
+    char *copy = xstrdup(line);
+    char *save = NULL;
+    int idx = 0, hit = 0;
+    for (char *tk = strtok_r(copy, " \t", &save); tk;
+         tk = strtok_r(NULL, " \t", &save)) {
+        if (idx == 0) {
+            if (strcmp(tk, "deb") != 0) break;
+            idx = 1;
+            continue;
+        }
+        if (idx == 1 && tk[0] == '[') continue; /* 选项组（可含空格时近似跳过） */
+        if (idx == 1) { idx = 2; continue; }    /* URI */
+        hit = apt_suite_is_security(tk);
+        break;
+    }
+    free(copy);
+    return hit;
+}
+/* deb822 .sources：按段判定（P1-7/P1-8 同类）。Enabled 假值段跳过；
  * cdrom/Trusted 坏段整段注释；Types 含 deb-src 时只剥该 token
  *（仅 deb-src 段整段注释），绝不只注释 URIs/Suites/Types 一行
  * 留下缺必填键的段让 apt 拒绝整个文件。 */
@@ -3764,7 +4166,7 @@ static void aptsrc_collect_sources(struct aptsrc_state *st, const char *content,
     int n = 0;
     char **lines = split_lines(content, &n);
     char uris[1024] = "", suites[1024] = "", types[1024] = "", trusted[1024] = "";
-    int enabled = 1, stanza_start = -1, types_line = -1, last_key = 0;
+    int enabled = 1, stanza_start = -1, types_line = -1, last_key = 0, trusted_set = 0;
     for (int i = 0; i <= n; i++) {
         int blank = (i == n) || strspn(lines[i], " \t\r") == strlen(lines[i]);
         if (blank) {
@@ -3776,11 +4178,12 @@ static void aptsrc_collect_sources(struct aptsrc_state *st, const char *content,
                         if (strncmp(u, "cdrom:", 6) == 0) has_cdrom = 1;
                     free(copy);
                 }
-                int has_trusted = strcasecmp(trusted, "yes") == 0 ||
-                                  strcasecmp(trusted, "true") == 0 ||
-                                  strcmp(trusted, "1") == 0;
+                /* Trusted 走 apt 全取值集；无法识别 fail-closed 按 trusted。 */
+                int tb, has_trusted = 0;
+                if (trusted_set)
+                    has_trusted = !ccs_parse_bool(trusted, &tb) || tb == 1;
                 int has_debsrc = apt_token_list_has(types, "deb-src");
-                if (strstr(suites, "-security"))
+                if (apt_suites_has_security(suites))
                     st->has_security = 1;
                 if (f_cdrom && has_cdrom) aptsrc_note_file(&st->bad_cdrom, file);
                 if (f_trusted && has_trusted) aptsrc_note_file(&st->bad_trusted, file);
@@ -3796,6 +4199,7 @@ static void aptsrc_collect_sources(struct aptsrc_state *st, const char *content,
             }
             stanza_start = -1;
             uris[0] = suites[0] = types[0] = trusted[0] = '\0';
+            trusted_set = 0;
             enabled = 1;
             types_line = -1;
             last_key = 0;
@@ -3806,12 +4210,15 @@ static void aptsrc_collect_sources(struct aptsrc_state *st, const char *content,
         if (apt_kv_colon(lines[i], "URIs", v, sizeof(v))) { snprintf(uris, sizeof(uris), "%s", v); last_key = 1; }
         else if (apt_kv_colon(lines[i], "Suites", v, sizeof(v))) { snprintf(suites, sizeof(suites), "%s", v); last_key = 2; }
         else if (apt_kv_colon(lines[i], "Types", v, sizeof(v))) { snprintf(types, sizeof(types), "%s", v); types_line = i; last_key = 3; }
-        else if (apt_kv_colon(lines[i], "Trusted", v, sizeof(v))) { snprintf(trusted, sizeof(trusted), "%s", v); last_key = 0; }
+        else if (apt_kv_colon(lines[i], "Trusted", v, sizeof(v))) { snprintf(trusted, sizeof(trusted), "%s", v); trusted_set = 1; last_key = 0; }
         else if (apt_kv_colon(lines[i], "Enabled", v, sizeof(v))) {
-            if (strcasecmp(v, "no") == 0 || strcasecmp(v, "false") == 0 || strcmp(v, "0") == 0)
+            /* 无法识别的值 fail-closed 按停用（V2），记文件供 WARN。 */
+            int b;
+            if (ccs_parse_bool(v, &b)) enabled = b;
+            else {
                 enabled = 0;
-            else if (strcasecmp(v, "yes") == 0 || strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0)
-                enabled = 1;
+                aptsrc_note_file(&st->bad_enabled, file);
+            }
             last_key = 0;
         } else if ((lines[i][0] == ' ' || lines[i][0] == '\t') && last_key != 0) {
             const char *cv = lines[i];
@@ -3862,14 +4269,18 @@ static void aptsrc_collect(struct aptsrc_state *st)
         char **lines = split_lines(c, &n);
         for (int j = 0; j < n; j++) {
             if (!line_is_data(lines[j])) continue;
-            if (ere_match("security", lines[j], 1)) st->has_security = 1;
-            if (f_trusted && strstr(lines[j], "[trusted=yes]"))
+            if (apt_legacy_line_has_security(lines[j])) st->has_security = 1;
+            if (f_trusted && apt_legacy_trusted_bad(lines[j])) {
                 aptsrc_note_file(&st->bad_trusted, files.v[i]);
+                aptsrc_note_range(st, files.v[i], j, j, -1);
+            }
             const char *p = lines[j];
             while (*p == ' ' || *p == '\t') p++;
             int is_src = strncmp(p, "deb-src", 7) == 0;
-            if (f_debsrc && is_src)
+            if (f_debsrc && is_src) {
                 aptsrc_note_file(&st->bad_debsrc, files.v[i]);
+                aptsrc_note_range(st, files.v[i], j, j, -1);
+            }
             if (f_cdrom && (strncmp(p, "deb ", 4) == 0 || strncmp(p, "deb\t", 4) == 0 ||
                             strncmp(p, "deb-src ", 8) == 0 || strncmp(p, "deb-src\t", 8) == 0)) {
                 /* URI token（跳过 [选项]）以 cdrom: 开头才算 */
@@ -3879,8 +4290,10 @@ static void aptsrc_collect(struct aptsrc_state *st)
                     const char *close = strchr(q, ']');
                     if (close) { q = close + 1; while (*q == ' ' || *q == '\t') q++; }
                 }
-                if (strncmp(q, "cdrom:", 6) == 0)
+                if (strncmp(q, "cdrom:", 6) == 0) {
                     aptsrc_note_file(&st->bad_cdrom, files.v[i]);
+                    aptsrc_note_range(st, files.v[i], j, j, -1);
+                }
             }
         }
         free_lines(lines, n);
@@ -3917,14 +4330,17 @@ static int scan_apt_sources(struct findings *out)
         struct strvec rogue = {0};
         for (int i = 0; i < n; i++) {
             if (!strstr(lines[i], "local") && !strstr(lines[i], ",now")) continue;
-            if (strstr(lines[i], "hexchat") || strstr(lines[i], "mint") ||
-                strstr(lines[i], "local-apt-repo")) continue;
             char name[128];
-            if (line_token(lines[i], 0, name, sizeof(name)) == 0) {
-                char *slash = strchr(name, '/');
-                if (slash) *slash = '\0';
-                sv_push_dup(&rogue, name);
-            }
+            if (line_token(lines[i], 0, name, sizeof(name)) != 0) continue;
+            char *slash = strchr(name, '/');
+            if (slash) *slash = '\0';
+            /* A-P2-11：豁免按包名精确/前缀判定，不再整行子串
+             * （evil-mint-backdoor 类不再被 mint 子串豁免）。 */
+            if (strcmp(name, "hexchat") == 0 ||
+                strcmp(name, "local-apt-repo") == 0 ||
+                strncmp(name, "mint-", 5) == 0 ||
+                strcmp(name, "mint") == 0) continue;
+            sv_push_dup(&rogue, name);
         }
         if (rogue.n) {
             char *j = cap_join(rogue.v, (int)rogue.n, 8);
@@ -3938,8 +4354,11 @@ static int scan_apt_sources(struct findings *out)
     struct aptsrc_state st;
     aptsrc_collect(&st);
     if (st.bad_trusted.n)
-        findings_add(out, F_FAIL, "软件源含 trusted=yes（绕过签名校验）：%s",
+        findings_add(out, F_FAIL, "软件源含 trusted=yes 类选项（绕过签名校验）：%s",
                      st.bad_trusted.v[0]);
+    for (size_t i = 0; i < st.bad_enabled.n; i++)
+        findings_add(out, F_WARN, "软件源 Enabled 值无法识别：%s（已按停用处理、该段不计入有效源，请人工确认）",
+                     st.bad_enabled.v[i]);
     if (st.bad_cdrom.n)
         findings_add(out, F_FAIL, "软件源含 cdrom: 条目（离线介质源）：%s", st.bad_cdrom.v[0]);
     if (st.bad_debsrc.n)
@@ -3956,9 +4375,7 @@ static int scan_apt_sources(struct findings *out)
         char **lines = split_lines(c, &n);
         for (int j = 0; j < n; j++) {
             if (!line_is_data(lines[j])) continue;
-            if (ere_match("AllowUnauthenticated[[:space:]]+\"?true", lines[j], 1) ||
-                ere_match("AllowInsecureRepositories[[:space:]]+\"?true", lines[j], 1) ||
-                ere_match("Verify-(Peer|Host)[[:space:]]+\"?false", lines[j], 1))
+            if (apt_conf_bool_bad(lines[j]))
                 findings_add(out, F_FAIL, "%s 含关闭包校验的 APT 开关", cf.v[i]);
         }
         free_lines(lines, n);
@@ -3990,10 +4407,11 @@ static int scan_apt_sources(struct findings *out)
             sv_free(&gf);
         }
     }
-    if (!st.bad_trusted.n && !st.bad_cdrom.n && !st.bad_debsrc.n && !st.bad_auth.n)
+    if (!st.bad_trusted.n && !st.bad_cdrom.n && !st.bad_debsrc.n && !st.bad_auth.n &&
+        !st.bad_enabled.n)
         findings_add(out, F_PASS, "软件源无异常");
     sv_free(&st.bad_trusted); sv_free(&st.bad_cdrom);
-    sv_free(&st.bad_debsrc); sv_free(&st.bad_auth);
+    sv_free(&st.bad_debsrc); sv_free(&st.bad_auth); sv_free(&st.bad_enabled);
     aptsrc_free_ranges(&st);
     return 0;
 }
@@ -4005,28 +4423,11 @@ static int fix_apt_sources(struct txn *t)
     int queued = 0;
     /* .list：静态锚定模式注释整行；.sources：按段范围整段注释或
      * 剥 Types 的 deb-src token（P1-7，绝不单行注释损坏段）。 */
-    for (size_t i = 0; i < st.bad_trusted.n; i++) {
-        if (ends_with(st.bad_trusted.v[i], ".sources")) continue;
-        char *rp = rp_alloc(st.bad_trusted.v[i]);
-        txn_queue_fs_comment_nofollow(t, rp, "\\[trusted=yes\\]");
-        free(rp);
-        queued = 1;
-    }
-    for (size_t i = 0; i < st.bad_cdrom.n; i++) {
-        if (ends_with(st.bad_cdrom.v[i], ".sources")) continue;
-        char *rp = rp_alloc(st.bad_cdrom.v[i]);
-        txn_queue_fs_comment_nofollow(t, rp,
-            "^[[:space:]]*deb(-src)?([[:space:]]+\\[[^]]*\\])?[[:space:]]+cdrom:");
-        free(rp);
-        queued = 1;
-    }
-    for (size_t i = 0; i < st.bad_debsrc.n; i++) {
-        if (ends_with(st.bad_debsrc.v[i], ".sources")) continue;
-        char *rp = rp_alloc(st.bad_debsrc.v[i]);
-        txn_queue_fs_comment_nofollow(t, rp, "^[[:space:]]*deb-src([[:space:]]|$)");
-        free(rp);
-        queued = 1;
-    }
+    /* trusted 坏行/坏段一律走下方行范围整行/整段注释（V2：trusted=on
+     * 等取值与大小写变体无法用静态 ERE 穷举，按解析行号精确注释）。 */
+    /* cdrom/deb-src/trusted 坏行与坏段一律走下方行范围注释：
+     * 同一文件只排一个整文件 FS_WRITE，避免 FS_COMMENT 与 FS_WRITE
+     * 同文件多动作互相覆盖（2026-12-12m V2 同类修复时实测）。 */
     struct strvec done = {0};
     for (int i = 0; i < st.n_ranges; i++) {
         const char *f = st.ranges[i].file;
@@ -4085,7 +4486,7 @@ static int fix_apt_sources(struct txn *t)
         queued = 1;
     }
     sv_free(&st.bad_trusted); sv_free(&st.bad_cdrom);
-    sv_free(&st.bad_debsrc); sv_free(&st.bad_auth);
+    sv_free(&st.bad_debsrc); sv_free(&st.bad_auth); sv_free(&st.bad_enabled);
     aptsrc_free_ranges(&st);
     return queued ? 0 : 2;
 }
@@ -4099,9 +4500,7 @@ static int firewall_require_ufw(void)
 {
     const char *ev = profile_expected_value("firewall", "require_ufw");
     int def = 0;
-    if (ev && *ev)
-        def = strcasecmp(ev, "true") == 0 || strcasecmp(ev, "yes") == 0 ||
-              strcmp(ev, "1") == 0;
+    if (ev && *ev) { int b; if (ccs_parse_bool(ev, &b)) def = b; }
     return cfg_get_bool("linux.firewall", "require_ufw", def);
 }
 
@@ -4117,8 +4516,36 @@ static int scan_firewall(struct findings *out)
         char *sout = NULL;
         const char *av[] = {"ufw", "status", NULL};
         int rc = run_cap(av, &sout);
-        if (rc >= 0 && sout) {
-            if (strstr(sout, "Status: active"))
+        /* A-P2-10：rc≠0 或无行首 Status: 行（非 root/本地化）→ UNSUPPORTED，
+         * 不误报未启用；判定锚定行首，子串不算。 */
+        int has_status = 0, is_active = 0;
+        if (sout) {
+            int nl = 0; char **ls = split_lines(sout, &nl);
+            for (int i = 0; i < nl; i++) {
+                if (strncmp(ls[i], "Status:", 7) == 0) {
+                    has_status = 1;
+                    const char *v = ls[i] + 7;
+                    while (*v == ' ' || *v == '\t') v++;
+                    if (strncmp(v, "active", 6) == 0 &&
+                        (v[6] == '\0' || v[6] == ' ' || v[6] == '\t')) is_active = 1;
+                }
+            }
+            free_lines(ls, nl);
+        }
+        if (rc != 0 || !has_status) {
+            if (file_exists("/usr/sbin/ufw") || file_exists("/usr/bin/ufw")) {
+                findings_add(out, F_UNSUPPORTED,
+                             "ufw status 无法判定（rc=%d%s，需 root 且 LC_ALL=C 输出）",
+                             rc, has_status ? "" : "，无 Status 行");
+                free(sout);
+                return 0;
+            }
+            /* ufw 未安装：落入下方 FAIL 路径，fix 才会安装+启用 */
+            free(sout);
+            sout = NULL;
+        }
+        if (sout) {
+            if (is_active)
                 findings_add(out, F_PASS, "ufw 已启用");
             else
                 findings_add(out, F_FAIL, "ufw 未启用（Status 非 active）");
@@ -4130,31 +4557,37 @@ static int scan_firewall(struct findings *out)
                 if (!din || !*din) din = "deny";
                 const char *dout = cfg_get("linux.firewall", "default_outgoing");
                 if (!dout || !*dout) dout = "allow";
-                /* "Default: deny (incoming), allow (outgoing), ..." */
+                /* "Default: deny (incoming), allow (outgoing), ..."
+                 * A-P1-10：策略词与括号间有空格，先跳过空格再向左
+                 * 取词（旧代码提取恒空，default allow 假 PASS）。 */
                 const char *dp = strstr(vout, "Default:");
                 if (dp) {
-                    char inb[32] = "", outb[32] = "";
-                    const char *ip = strstr(dp, "(incoming)");
-                    if (ip) {
-                        const char *s = ip;
-                        while (s > dp && *(s - 1) != ' ' && *(s - 1) != ':') s--;
-                        snprintf(inb, sizeof(inb), "%.*s", (int)(ip - s) > 31 ? 31 : (int)(ip - s), s);
-                        /* 去掉尾部空格 */
-                        size_t L = strlen(inb);
-                        while (L && inb[L - 1] == ' ') inb[--L] = '\0';
-                    }
-                    const char *op = strstr(dp, "(outgoing)");
-                    if (op) {
-                        const char *s = op;
-                        while (s > dp && *(s - 1) != ' ' && *(s - 1) != ',') s--;
-                        snprintf(outb, sizeof(outb), "%.*s", (int)(op - s) > 31 ? 31 : (int)(op - s), s);
-                        size_t L = strlen(outb);
-                        while (L && outb[L - 1] == ' ') outb[--L] = '\0';
+                    char inb[32] = "", outb[32] = "", rout[32] = "";
+                    const char *marks[3] = {"(incoming)", "(outgoing)", "(routed)"};
+                    char *dsts[3] = {inb, outb, rout};
+                    for (int mi = 0; mi < 3; mi++) {
+                        const char *ip = strstr(dp, marks[mi]);
+                        if (!ip) continue;
+                        const char *e = ip;
+                        while (e > dp && (e[-1] == ' ' || e[-1] == '\t')) e--;
+                        const char *st = e;
+                        while (st > dp && st[-1] != ' ' && st[-1] != '\t' &&
+                               st[-1] != ':' && st[-1] != ',') st--;
+                        size_t wl = (size_t)(e - st);
+                        if (wl > 31) wl = 31;
+                        memcpy(dsts[mi], st, wl);
+                        dsts[mi][wl] = '\0';
                     }
                     if (*inb && strcasecmp(inb, din) != 0)
-                        findings_add(out, F_WARN, "ufw 默认入站策略为 %s（基线 %s）", inb, din);
+                        findings_add(out, F_FAIL, "ufw 默认入站策略为 %s（基线 %s）", inb, din);
                     if (*outb && strcasecmp(outb, dout) != 0)
                         findings_add(out, F_WARN, "ufw 默认出站策略为 %s（基线 %s）", outb, dout);
+                    const char *drout = cfg_get("linux.firewall", "default_routed");
+                    if (!drout || !*drout) drout = "disabled";
+                    if (*rout && strcasecmp(rout, drout) != 0)
+                        findings_add(out, F_WARN, "ufw 默认转发策略为 %s（基线 %s）", rout, drout);
+                    if (!*inb)
+                        findings_add(out, F_WARN, "ufw Default 行无法解析入站策略，须人工核查");
                 }
                 if (!strstr(vout, "Logging: on"))
                     findings_add(out, F_WARN, "ufw 日志未开启（Logging 非 on）");
@@ -4239,18 +4672,25 @@ static int fix_firewall(struct txn *t)
     q_step4(t, "ufw", "default", dout, "outgoing", ONFAIL_ABORT, 1);
     txn_queue_fs_set(t, RP("/etc/default/ufw"), "DEFAULT_FORWARD_POLICY",
                      "DEFAULT_FORWARD_POLICY=\"DROP\"");
-    int nports = 0;
-    char **ports = cfg_get_list("linux.firewall", "allow_ports", &nports);
+    /* B-P1-1：启用前放行关键服务端口（sshd 实际端口、Mint vsftpd
+     * 21+被动段、required_services 映射、配置 allow_ports），
+     * 不再只放行 22/tcp 就 --force enable 封死关键服务。 */
     struct strvec all = {0};
-    if (!ports || !list_has(ports, nports, "22/tcp")) sv_push_dup(&all, "22/tcp");
-    for (int i = 0; i < nports; i++) sv_push_dup(&all, ports[i]);
+    fw_critical_ports_v1(&all);
     for (size_t i = 0; i < all.n; i++)
         q_step3(t, "ufw", "allow", all.v[i], ONFAIL_ABORT, 1);
     sv_free(&all);
-    cfg_free_list(ports, nports);
+    /* E-P1-4：被动段钉回 vsftpd.conf，与放行段一致。 */
+    ccs_vsftpd_pin_pasv(t);
+    /* E-P1-8：IPV6=yes 须在 enable 前写入，否则 enable 时 ufw 不
+     * 管理 ip6tables，事后改配置不 reload 时 IPv6 面未受管而
+     * scan 按配置报 PASS。enable 后再 reload 一次兜底已 active
+     * 情形（reload 幂等）。 */
+    if (eng_exists(RP("/etc/default/ufw")))
+        txn_queue_fs_set(t, RP("/etc/default/ufw"), "IPV6", "IPV6=yes");
     q_step3(t, "ufw", "logging", "on", ONFAIL_CONTINUE, 0);
     q_step3(t, "ufw", "--force", "enable", ONFAIL_ABORT, 1);
-    txn_queue_fs_set(t, RP("/etc/default/ufw"), "IPV6", "IPV6=yes");
+    q_step2(t, "ufw", "reload", ONFAIL_CONTINUE, 0);
     return 0;
 }
 
@@ -4403,7 +4843,8 @@ static int scan_resolv(struct findings *out)
     int nexp = 0;
     char **expected = cfg_get_list("linux.network", "expected_dns", &nexp);
     if (!expected || nexp == 0) {
-        findings_add(out, F_PASS, "未配置 expected_dns 基线，跳过 DNS 比对");
+        /* D-P2-17：无基线未比对不得计 PASS（checklist 通过数虚高）。 */
+        findings_add(out, F_WARN, "未配置 expected_dns 基线，未做 DNS 比对（不计通过）");
         cfg_free_list(expected, nexp);
         return 0;
     }
@@ -4492,50 +4933,168 @@ static char *sshd_want(const struct sshd_param *p)
     return xstrdup(p->def);
 }
 
-/* sshd 配置文件顺序：drop-ins（排序后）在前、主配置在后（首个值生效） */
-static void sshd_files(struct strvec *files, int dropins_only)
+/* sshd 配置按 Include 实际展开（deep11 E-P1-3/E-P2-4）：旧口径
+ * 无条件 dropins 在前、主文件在后，无 Include 时误读 dropin、
+ * Include 在文件尾时误判首值、fix 写 00-mint-audit.conf 排不赢
+ * 00-aaa.conf。现按 sshd 语义在 Include 行处内联展开（glob 字典
+ * 序、相对模式按当前文件目录、递归 ≤4 层、防环），关键字首现
+ * 生效，fix 改写生效源文件本身。路径均为未 RP 化的绝对路径。 */
+struct sshd_entry {
+    char *line;
+    char *src;
+    int src_line; /* 在 src 文件内的行下标 */
+};
+static void sshd_expand_v1(struct sshd_entry **ents, int *n, int *cap,
+                           const char *path, int depth, struct strvec *seen)
 {
-    struct strvec d = {0};
-    collect_dir_files("/etc/ssh/sshd_config.d", ".conf", &d, 128);
-    for (size_t i = 0; i < d.n; i++) sv_push(files, d.v[i]);
-    free(d.v);
-    if (!dropins_only && file_exists("/etc/ssh/sshd_config"))
-        sv_push_dup(files, "/etc/ssh/sshd_config");
+    if (depth > 4) return;
+    for (size_t i = 0; i < seen->n; i++)
+        if (strcmp(seen->v[i], path) == 0) return;
+    sv_push_dup(seen, path);
+    char *content = NULL;
+    if (read_file(path, &content) != 0) return;
+    int nl = 0;
+    char **lines = split_lines(content, &nl);
+    for (int i = 0; i < nl; i++) {
+        const char *p = lines[i];
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncasecmp(p, "Include", 7) == 0 &&
+            (p[7] == ' ' || p[7] == '\t' || p[7] == '=')) {
+            const char *pat = p + 7;
+            while (*pat == ' ' || *pat == '\t' || *pat == '=') pat++;
+            char patbuf[PATH_MAX];
+            snprintf(patbuf, sizeof(patbuf), "%s", pat);
+            char *t = trim(patbuf);
+            char *save = NULL;
+            for (char *one = strtok_r(t, " \t", &save); one;
+                 one = strtok_r(NULL, " \t", &save)) {
+                char *full = NULL;
+                if (one[0] == '/') full = xstrdup(one);
+                else {
+                    const char *slash = strrchr(path, '/');
+                    full = slash
+                        ? str_fmt("%.*s/%s", (int)(slash - path), path, one)
+                        : xstrdup(one);
+                }
+                char *slash = strrchr(full, '/');
+                if (slash && strpbrk(slash + 1, "*?[") != NULL) {
+                    char *dir = xstrndup(full, (size_t)(slash - full));
+                    const char *base = slash + 1;
+                    char **names = NULL;
+                    size_t nn = 0;
+                    if (eng_listdir(RP(dir), &names, &nn) == 0) {
+                        for (size_t k = 0; k < nn; k++) {
+                            if (fnmatch(base, names[k], 0) != 0) continue;
+                            char *fp = str_fmt("%s/%s", dir, names[k]);
+                            sshd_expand_v1(ents, n, cap, fp, depth + 1, seen);
+                            free(fp);
+                        }
+                        eng_listdir_free(names, nn);
+                    }
+                    free(dir);
+                } else {
+                    sshd_expand_v1(ents, n, cap, full, depth + 1, seen);
+                }
+                free(full);
+            }
+            continue;
+        }
+        if (*n == *cap) {
+            *cap = *cap ? *cap * 2 : 64;
+            *ents = xrealloc(*ents, (size_t)*cap * sizeof(struct sshd_entry));
+        }
+        (*ents)[*n].line = xstrdup(lines[i]);
+        (*ents)[*n].src = xstrdup(path);
+        (*ents)[*n].src_line = i;
+        (*n)++;
+    }
+    free_lines(lines, nl);
+    free(content);
+}
+static int sshd_entries_load(struct sshd_entry **ents_out)
+{
+    struct sshd_entry *ents = NULL;
+    int n = 0, cap = 0;
+    struct strvec seen = {0};
+    sshd_expand_v1(&ents, &n, &cap, "/etc/ssh/sshd_config", 0, &seen);
+    sv_free(&seen);
+    *ents_out = ents;
+    return n;
+}
+static void sshd_entries_free(struct sshd_entry *ents, int n)
+{
+    for (int i = 0; i < n; i++) {
+        free(ents[i].line);
+        free(ents[i].src);
+    }
+    free(ents);
+}
+/* 关键字/值切分： "Key value" 与 "Key=value" 均合法。val 为整段
+ * trim 后文本（malloc'd 经 val_out，调用方 free）；注释/空行返回 0。 */
+static int sshd_kv_v1(const char *line, char *key, size_t ksz, char **val_out)
+{
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p || *p == '#') return 0;
+    const char *st = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '=') p++;
+    if (p == st) return 0;
+    snprintf(key, ksz, "%.*s", (int)(p - st), st);
+    while (*p == ' ' || *p == '\t' || *p == '=') p++;
+    if (val_out) *val_out = xstrdup(trim((char *)p));
+    return 1;
 }
 
-/* 在一组文件内容中按首现顺序查参数值（参数名不分大小写）；返回 malloc'd 或 NULL */
+/* 全局首现值（Include 展开序、Match 内不计）；返回 malloc'd 或 NULL */
 static char *sshd_static_value(const char *param)
 {
-    struct strvec files = {0};
-    sshd_files(&files, 0);
+    struct sshd_entry *ents = NULL;
+    int n = sshd_entries_load(&ents);
     char *result = NULL;
-    for (size_t i = 0; i < files.n && !result; i++) {
-        char *c = NULL;
-        if (read_file(files.v[i], &c) != 0) continue;
-        int n = 0;
-        char **lines = split_lines(c, &n);
-        for (int j = 0; j < n && !result; j++) {
-            if (!line_is_data(lines[j])) continue;
-            char t0[64];
-            if (line_token(lines[j], 0, t0, sizeof(t0)) != 0) continue;
-            if (strcasecmp(t0, param) != 0) continue;
-            const char *p = lines[j];
-            while (*p == ' ' || *p == '\t') p++;
-            p += strlen(t0);
-            while (*p == ' ' || *p == '\t') p++;
-            result = xstrdup(trim((char *)p));
+    int in_match = 0;
+    for (int i = 0; i < n && !result; i++) {
+        char key[64];
+        char *val = NULL;
+        if (!sshd_kv_v1(ents[i].line, key, sizeof(key), &val)) continue;
+        if (strcasecmp(key, "Match") == 0) {
+            in_match = strcasecmp(val, "all") != 0;
+            free(val);
+            continue;
         }
-        free_lines(lines, n);
-        free(c);
+        if (!in_match && strcasecmp(key, param) == 0) result = val;
+        else free(val);
     }
-    sv_free(&files);
+    sshd_entries_free(ents, n);
+    return result;
+}
+/* 全局首现的生效源文件（malloc'd）或 NULL（未设置） */
+static char *sshd_param_source(const char *param)
+{
+    struct sshd_entry *ents = NULL;
+    int n = sshd_entries_load(&ents);
+    char *result = NULL;
+    int in_match = 0;
+    for (int i = 0; i < n && !result; i++) {
+        char key[64];
+        char *val = NULL;
+        if (!sshd_kv_v1(ents[i].line, key, sizeof(key), &val)) continue;
+        if (strcasecmp(key, "Match") == 0) {
+            in_match = strcasecmp(val, "all") != 0;
+            free(val);
+            continue;
+        }
+        free(val);
+        if (!in_match && strcasecmp(key, param) == 0)
+            result = xstrdup(ents[i].src);
+    }
+    sshd_entries_free(ents, n);
     return result;
 }
 
 /* sshd -T 输出（仅在线模式、root、配置允许时）；返回 malloc'd 或 NULL */
 static char *sshd_t_output(void)
 {
-    if (in_sandbox()) return NULL; /* 离线/沙箱：静态解析（bash 离线模式同此口径问题，见报告） */
+    if (in_sandbox()) return NULL;
     if (!cfg_get_bool("linux.ssh", "sshd_use_t", 1)) return NULL;
     if (geteuid() != 0) return NULL;
     char *out = NULL;
@@ -4556,14 +5115,11 @@ static char *sshd_effective(const char *param, const char *t_out)
         char **lines = split_lines(t_out, &n);
         char *result = NULL;
         for (int i = 0; i < n && !result; i++) {
-            char t0[64];
-            if (line_token(lines[i], 0, t0, sizeof(t0)) != 0) continue;
-            if (strcasecmp(t0, param) != 0) continue;
-            const char *p = lines[i];
-            while (*p == ' ' || *p == '\t') p++;
-            p += strlen(t0);
-            while (*p == ' ' || *p == '\t') p++;
-            result = xstrdup(trim((char *)p));
+            char key[64];
+            char *val = NULL;
+            if (!sshd_kv_v1(lines[i], key, sizeof(key), &val)) continue;
+            if (strcasecmp(key, param) == 0) result = val;
+            else free(val);
         }
         free_lines(lines, n);
         return result;
@@ -4605,6 +5161,10 @@ static int sshd_is_algo_param(const char *t0)
            strcasecmp(t0, "HostKeyAlgorithms") == 0 ||
            strcasecmp(t0, "PubkeyAcceptedAlgorithms") == 0;
 }
+static int sshd_akf_bad(const char *val)
+{
+    return !strstr(val, "authorized_keys");
+}
 
 static int scan_sshd(struct findings *out)
 {
@@ -4615,7 +5175,20 @@ static int scan_sshd(struct findings *out)
     char *t_out = sshd_t_output();
     struct strvec bad = {0};
     char *banner_want = NULL;
+    /* deep10 A-P1-7/B-P1-2 + deep11 E-P1-7：cp scope 收窄覆盖
+     * 参数面与 AuthorizedKeysFile/弱算法面——scope 下 AKF/弱算法
+     * 只 WARN 且 fix 不写（中央 authorized_keys 布局被注释会把
+     * 密钥只在中央文件的用户锁在 SSH 外）；AuthorizedKeysCommand
+     * 任意发钥保留 FAIL 并明示与 scope 的关系。 */
+    int scope_only = ev_is_v1("sshd", "scope", "permitrootlogin-only");
+    int scope_warn = ev_is_v1("sshd", "scope", "warn-only");
+    int scoped = scope_only || scope_warn;
     for (int i = 0; SSHD_PARAMS[i].name; i++) {
+        if (scoped &&
+            strcmp(SSHD_PARAMS[i].name, "PermitRootLogin") != 0 &&
+            strcmp(SSHD_PARAMS[i].name, "PasswordAuthentication") != 0 &&
+            strcmp(SSHD_PARAMS[i].name, "KbdInteractiveAuthentication") != 0)
+            continue;
         char *want = sshd_want(&SSHD_PARAMS[i]);
         if (!*want) { free(want); continue; }
         if (strcmp(SSHD_PARAMS[i].name, "Banner") == 0) banner_want = xstrdup(want);
@@ -4633,82 +5206,85 @@ static int scan_sshd(struct findings *out)
         snprintf(wl, sizeof(wl), "%s", want);
         snprintf(cl, sizeof(cl), "%s", curbuf);
         str_lower(wl); str_lower(cl);
-        if (strcmp(wl, cl) != 0)
-            sv_push(&bad, str_fmt("%s=%s（应 %s）", SSHD_PARAMS[i].name, curbuf, want));
+        if (strcmp(wl, cl) != 0) {
+            int warn_only = scope_warn ||
+                (scoped && strcmp(SSHD_PARAMS[i].name, "PermitRootLogin") != 0);
+            if (warn_only)
+                findings_add(out, F_WARN, "sshd %s=%s（基线 %s；cp 画像只提示不修复，避免锁死 SSH）",
+                             SSHD_PARAMS[i].name, curbuf, want);
+            else
+                sv_push(&bad, str_fmt("%s=%s（应 %s）", SSHD_PARAMS[i].name, curbuf, want));
+        }
         free(want);
     }
     if (bad.n) {
         char *j = cap_join(bad.v, (int)bad.n, 15);
         findings_add(out, F_FAIL, "SSH 配置不符合基线：%s", j);
         free(j);
+    } else if (scope_warn) {
+        /* 建议17：warn-only 不得同屏 WARN 与 PASS「符合基线」矛盾 */
+        findings_add(out, F_PASS, "SSH 配置 cp 画像只提示（warn-only），未判定基线符合，fix 不写 sshd 参数");
+    } else if (scope_only) {
+        findings_add(out, F_PASS, "SSH 配置 PermitRootLogin 符合 cp 基线（其余参数只提示）");
     } else {
         findings_add(out, F_PASS, "SSH 配置符合基线");
     }
     sv_free(&bad);
-    /* AuthorizedKeysCommand / AuthorizedKeysFile */
-    struct strvec files = {0};
-    sshd_files(&files, 0);
-    int main_has_include = 0;
-    for (size_t i = 0; i < files.n; i++) {
-        char *c = NULL;
-        if (read_file(files.v[i], &c) != 0) continue;
-        int n = 0;
-        char **lines = split_lines(c, &n);
-        for (int j = 0; j < n; j++) {
-            if (!line_is_data(lines[j])) continue;
-            char t0[64];
-            if (line_token(lines[j], 0, t0, sizeof(t0)) != 0) continue;
-            if (strcasecmp(t0, "AuthorizedKeysCommand") == 0)
-                findings_add(out, F_FAIL, "%s 设置了 AuthorizedKeysCommand（可绕过 authorized_keys 任意发钥）", files.v[i]);
-            if (strcasecmp(t0, "AuthorizedKeysFile") == 0) {
-                const char *p = lines[j];
-                while (*p == ' ' || *p == '\t') p++;
-                p += strlen(t0);
-                if (!strstr(p, "authorized_keys"))
-                    findings_add(out, F_FAIL, "%s 的 AuthorizedKeysFile 指向非标准位置（%s）",
-                                 files.v[i], trim((char *)p));
+    /* AuthorizedKeysCommand / AuthorizedKeysFile / 弱算法：
+     * 只看 Include 实际展开到的文件（无 Include 的 dropin 不生效）。 */
+    {
+        struct sshd_entry *ents = NULL;
+        int n = sshd_entries_load(&ents);
+        int in_match = 0;
+        for (int i = 0; i < n; i++) {
+            char key[64];
+            char *val = NULL;
+            if (!sshd_kv_v1(ents[i].line, key, sizeof(key), &val)) continue;
+            if (strcasecmp(key, "Match") == 0) {
+                in_match = strcasecmp(val, "all") != 0;
+                free(val);
+                continue;
             }
-            if (sshd_is_algo_param(t0) && ere_match(SSHD_WEAK_RE, lines[j], 1))
-                findings_add(out, F_FAIL, "%s 启用了弱算法：%s", files.v[i], trim(lines[j]));
-            if (strcasecmp(t0, "Include") == 0 && strstr(lines[j], "sshd_config.d") &&
-                strcmp(files.v[i], "/etc/ssh/sshd_config") == 0)
-                main_has_include = 1;
-        }
-        free_lines(lines, n);
-        free(c);
-    }
-    /* drop-in 覆盖提示 */
-    if (main_has_include) {
-        for (size_t i = 0; i < files.n; i++) {
-            if (strcmp(files.v[i], "/etc/ssh/sshd_config") == 0) continue;
-            if (strstr(files.v[i], "00-mint-audit.conf")) continue;
-            char *c = NULL;
-            if (read_file(files.v[i], &c) != 0) continue;
-            int n = 0;
-            char **lines = split_lines(c, &n);
-            for (int j = 0; j < n; j++) {
-                if (!line_is_data(lines[j])) continue;
-                char t0[64];
-                if (line_token(lines[j], 0, t0, sizeof(t0)) != 0) continue;
-                for (int k = 0; SSHD_PARAMS[k].name; k++)
-                    if (strcasecmp(t0, SSHD_PARAMS[k].name) == 0) {
+            if (strcasecmp(key, "AuthorizedKeysCommand") == 0 &&
+                strcasecmp(val, "none") != 0)
+                findings_add(out, F_FAIL,
+                             "%s 设置了 AuthorizedKeysCommand（可绕过 authorized_keys 任意发钥%s）",
+                             ents[i].src,
+                             scoped ? "；cp scope 下仍判 FAIL 并修复" : "");
+            if (!in_match && strcasecmp(key, "AuthorizedKeysFile") == 0 &&
+                sshd_akf_bad(val))
+                findings_add(out, scoped ? F_WARN : F_FAIL,
+                             "%s 的 AuthorizedKeysFile 指向非标准位置（%s）%s",
+                             ents[i].src, val,
+                             scoped ? "；cp 画像只提示不修复，避免中央密钥用户被锁在 SSH 外" : "");
+            if (sshd_is_algo_param(key) && ere_match(SSHD_WEAK_RE, val, 1))
+                findings_add(out, scoped ? F_WARN : F_FAIL,
+                             "%s 启用了弱算法：%s %s%s",
+                             ents[i].src, key, val,
+                             scoped ? "；cp 画像只提示不修复" : "");
+            /* drop-in 覆盖提示（生效源非主文件且非本工具文件） */
+            if (!in_match && strcmp(ents[i].src, "/etc/ssh/sshd_config") != 0 &&
+                !strstr(ents[i].src, "00-mint-audit.conf")) {
+                for (int k = 0; SSHD_PARAMS[k].name; k++) {
+                    if (scoped &&
+                        strcmp(SSHD_PARAMS[k].name, "PermitRootLogin") != 0)
+                        continue;
+                    if (strcasecmp(key, SSHD_PARAMS[k].name) == 0) {
                         char *w = sshd_want(&SSHD_PARAMS[k]);
                         if (*w)
                             findings_add(out, F_WARN, "drop-in %s 设置了 %s（可能覆盖基线）",
-                                         files.v[i], SSHD_PARAMS[k].name);
+                                         ents[i].src, SSHD_PARAMS[k].name);
                         free(w);
                     }
+                }
             }
-            free_lines(lines, n);
-            free(c);
+            free(val);
         }
+        sshd_entries_free(ents, n);
     }
-    sv_free(&files);
-    /* Banner 文件存在性 */
     if (banner_want && *banner_want && !file_exists(banner_want))
         findings_add(out, F_FAIL, "sshd Banner 指向的文件不存在：%s", banner_want);
     free(banner_want);
-    /* issue 内容 */
     const char *mustnot = cfg_get("linux.ssh", "issue_must_not_contain");
     static const char *const issuef[] = {"/etc/issue", "/etc/issue.net", "/etc/motd", NULL};
     for (int i = 0; issuef[i]; i++) {
@@ -4730,88 +5306,151 @@ static int scan_sshd(struct findings *out)
     return 0;
 }
 
+/* fix 的逐文件编辑缓冲：同一文件多处改动合并为一次 FS_WRITE，
+ * 避免多次整文件写互相覆盖。 */
+struct sshd_edit {
+    char *path;
+    struct strvec lines;
+    int changed;
+};
+static struct sshd_edit *sshd_edit_for(struct sshd_edit **edits, int *n,
+                                       int *cap, const char *path)
+{
+    for (int i = 0; i < *n; i++)
+        if (strcmp((*edits)[i].path, path) == 0) return &(*edits)[i];
+    if (*n == *cap) {
+        *cap = *cap ? *cap * 2 : 8;
+        *edits = xrealloc(*edits, (size_t)*cap * sizeof(struct sshd_edit));
+    }
+    struct sshd_edit *e = &(*edits)[(*n)++];
+    memset(e, 0, sizeof(*e));
+    e->path = xstrdup(path);
+    char *content = NULL;
+    if (read_file(path, &content) == 0) {
+        int nl = 0;
+        char **ls = split_lines(content, &nl);
+        for (int i = 0; i < nl; i++) sv_push_dup(&e->lines, ls[i]);
+        free_lines(ls, nl);
+        free(content);
+    }
+    return e;
+}
+static void sshd_edit_set_line(struct sshd_edit *e, int idx, const char *line)
+{
+    if (idx < 0 || idx >= (int)e->lines.n) return;
+    if (strcmp(e->lines.v[idx], line) == 0) return;
+    free(e->lines.v[idx]);
+    e->lines.v[idx] = xstrdup(line);
+    e->changed = 1;
+}
+static void sshd_edit_comment_line(struct sshd_edit *e, int idx)
+{
+    if (idx < 0 || idx >= (int)e->lines.n) return;
+    const char *p = e->lines.v[idx];
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '#') return;
+    char *nl = str_fmt("#%s", e->lines.v[idx]);
+    free(e->lines.v[idx]);
+    e->lines.v[idx] = nl;
+    e->changed = 1;
+}
+
 static int fix_sshd(struct txn *t)
 {
     int queued = 0;
-    struct strvec files = {0};
-    sshd_files(&files, 0);
-    int main_has_include = 0;
-    char *mc = NULL;
-    if (read_file("/etc/ssh/sshd_config", &mc) == 0) {
-        int n = 0;
-        char **lines = split_lines(mc, &n);
-        for (int j = 0; j < n; j++)
-            if (line_is_data(lines[j]) && strstr(lines[j], "Include") &&
-                strstr(lines[j], "sshd_config.d")) main_has_include = 1;
-        free_lines(lines, n);
-        free(mc);
-    }
-    /* AKC / AKF / 弱算法逐文件处理 */
-    for (size_t i = 0; i < files.n; i++) {
-        char *c = NULL;
-        if (read_file(files.v[i], &c) != 0) continue;
-        int n = 0;
-        char **lines = split_lines(c, &n);
-        int has_akc = 0, has_akf_bad = 0, has_weak = 0;
-        char akc_target[PATH_MAX] = "";
-        for (int j = 0; j < n; j++) {
-            if (!line_is_data(lines[j])) continue;
-            char t0[64];
-            if (line_token(lines[j], 0, t0, sizeof(t0)) != 0) continue;
-            if (strcasecmp(t0, "AuthorizedKeysCommand") == 0) {
-                has_akc = 1;
-                char tgt[PATH_MAX];
-                if (line_token(lines[j], 1, tgt, sizeof(tgt)) == 0)
-                    snprintf(akc_target, sizeof(akc_target), "%s", tgt);
+    int scope_only = ev_is_v1("sshd", "scope", "permitrootlogin-only");
+    int scope_warn = ev_is_v1("sshd", "scope", "warn-only");
+    int scoped = scope_only || scope_warn;
+    struct sshd_edit *edits = NULL;
+    int n_edits = 0, cap_edits = 0;
+
+    /* AKC（任意 scope 注释）/ AKF / 弱算法（cp scope 不写，E-P1-7）。
+     * 弱算法只剥弱 token，同行强算法保留；全弱则注释整行。 */
+    {
+        struct sshd_entry *ents = NULL;
+        int n = sshd_entries_load(&ents);
+        int in_match = 0;
+        for (int i = 0; i < n; i++) {
+            char key[64];
+            char *val = NULL;
+            if (!sshd_kv_v1(ents[i].line, key, sizeof(key), &val)) continue;
+            if (strcasecmp(key, "Match") == 0) {
+                in_match = strcasecmp(val, "all") != 0;
+                free(val);
+                continue;
             }
-            if (strcasecmp(t0, "AuthorizedKeysFile") == 0 &&
-                !strstr(lines[j], "authorized_keys")) has_akf_bad = 1;
-            if (sshd_is_algo_param(t0) && ere_match(SSHD_WEAK_RE, lines[j], 1)) has_weak = 1;
-        }
-        free_lines(lines, n);
-        free(c);
-        char *rp = rp_alloc(files.v[i]);
-        if (has_akc) {
-            txn_queue_fs_comment(t, rp, "^[[:space:]]*[Aa]uthorized[Kk]eys[Cc]ommand");
-            queued = 1;
-            if (destructive() && akc_target[0]) {
-                if (strncmp(akc_target, "/tmp/", 5) == 0 ||
-                    strncmp(akc_target, "/home/", 6) == 0 ||
-                    strncmp(akc_target, "/dev/shm/", 9) == 0 ||
-                    strncmp(akc_target, "/usr/local/", 11) == 0)
-                    q_step3(t, "rm", "-f", akc_target, ONFAIL_ABORT, 1);
-                else if (strncmp(akc_target, "/etc/ssh/keys", 13) == 0) {
-                    /* M2：与文件内其余路径一致走 RP 前缀；生产无假根时即原路径。 */
-                    char *rpkeys = rp_alloc("/etc/ssh/keys");
-                    queue_recursive_delete(t, rpkeys, ONFAIL_ABORT, 1);
-                    free(rpkeys);
+            if (strcasecmp(key, "AuthorizedKeysCommand") == 0 &&
+                strcasecmp(val, "none") != 0) {
+                struct sshd_edit *e = sshd_edit_for(&edits, &n_edits,
+                                                    &cap_edits, ents[i].src);
+                sshd_edit_comment_line(e, ents[i].src_line);
+                if (destructive() && val[0]) {
+                    char tgt[PATH_MAX];
+                    if (line_token(val, 0, tgt, sizeof(tgt)) == 0) {
+                        if (strncmp(tgt, "/tmp/", 5) == 0 ||
+                            strncmp(tgt, "/home/", 6) == 0 ||
+                            strncmp(tgt, "/dev/shm/", 9) == 0 ||
+                            strncmp(tgt, "/usr/local/", 11) == 0)
+                            q_step3(t, "rm", "-f", tgt, ONFAIL_ABORT, 1);
+                        else if (strncmp(tgt, "/etc/ssh/keys", 13) == 0) {
+                            char *rpkeys = rp_alloc("/etc/ssh/keys");
+                            queue_recursive_delete(t, rpkeys, ONFAIL_ABORT, 1);
+                            free(rpkeys);
+                        }
+                    }
                 }
+            } else if (!scoped && !in_match &&
+                       strcasecmp(key, "AuthorizedKeysFile") == 0 &&
+                       sshd_akf_bad(val)) {
+                struct sshd_edit *e = sshd_edit_for(&edits, &n_edits,
+                                                    &cap_edits, ents[i].src);
+                sshd_edit_comment_line(e, ents[i].src_line);
+            } else if (!scoped && sshd_is_algo_param(key) &&
+                       ere_match(SSHD_WEAK_RE, val, 1)) {
+                struct sbuf kept;
+                sb_init(&kept);
+                char *copy = xstrdup(val);
+                char *save = NULL;
+                for (char *tok = strtok_r(copy, ",", &save); tok;
+                     tok = strtok_r(NULL, ",", &save)) {
+                    char *tt = trim(tok);
+                    if (!*tt || ere_match(SSHD_WEAK_RE, tt, 1)) continue;
+                    if (kept.buf) sb_add(&kept, ",");
+                    sb_add(&kept, tt);
+                }
+                free(copy);
+                struct sshd_edit *e = sshd_edit_for(&edits, &n_edits,
+                                                    &cap_edits, ents[i].src);
+                if (kept.buf) {
+                    char *nl = str_fmt("%s %s", key, kept.buf);
+                    sshd_edit_set_line(e, ents[i].src_line, nl);
+                    free(nl);
+                } else {
+                    sshd_edit_comment_line(e, ents[i].src_line);
+                }
+                sb_free(&kept);
             }
+            free(val);
         }
-        if (has_akf_bad) {
-            txn_queue_fs_comment(t, rp, "^[[:space:]]*[Aa]uthorized[Kk]eys[Ff]ile");
+        sshd_entries_free(ents, n);
+    }
+
+    /* Banner / issue（cp scope 不写 Banner） */
+    if (!scoped) {
+        char *banner_want = NULL;
+        for (int i = 0; SSHD_PARAMS[i].name; i++)
+            if (strcmp(SSHD_PARAMS[i].name, "Banner") == 0) {
+                banner_want = sshd_want(&SSHD_PARAMS[i]);
+                break;
+            }
+        if (banner_want && *banner_want && !file_exists(banner_want)) {
+            char *rp = rp_alloc(banner_want);
+            txn_queue_fs_write(t, rp, SSHD_BANNER_TEXT);
+            free(rp);
             queued = 1;
         }
-        if (has_weak) {
-            txn_queue_fs_comment(t, rp, SSHD_WEAK_RE);
-            queued = 1;
-        }
-        free(rp);
+        free(banner_want);
     }
-    /* Banner / issue */
-    char *banner_want = NULL;
-    for (int i = 0; SSHD_PARAMS[i].name; i++)
-        if (strcmp(SSHD_PARAMS[i].name, "Banner") == 0) {
-            banner_want = sshd_want(&SSHD_PARAMS[i]);
-            break;
-        }
-    if (banner_want && *banner_want && !file_exists(banner_want)) {
-        char *rp = rp_alloc(banner_want);
-        txn_queue_fs_write(t, rp, SSHD_BANNER_TEXT);
-        free(rp);
-        queued = 1;
-    }
-    free(banner_want);
     const char *mustnot = cfg_get("linux.ssh", "issue_must_not_contain");
     if (mustnot && *mustnot) {
         static const char *const issuef[] = {"/etc/issue", "/etc/issue.net", "/etc/motd", NULL};
@@ -4828,51 +5467,113 @@ static int fix_sshd(struct txn *t)
             }
         }
     }
-    /* 参数基线 */
-    struct sbuf pat;
-    sb_init(&pat);
-    sb_add(&pat, "^[[:space:]]*(");
-    int first = 1;
-    struct sbuf dropin;
-    sb_init(&dropin);
-    sb_add(&dropin, "# ccs-audit 写入：sshd 基线（本目录排序在前、首个值生效）\n");
-    for (int i = 0; SSHD_PARAMS[i].name; i++) {
-        char *want = sshd_want(&SSHD_PARAMS[i]);
-        if (!*want) { free(want); continue; }
-        if (!first) sb_add(&pat, "|");
-        sb_add(&pat, SSHD_PARAMS[i].name);
-        first = 0;
-        if (main_has_include)
-            sb_addf(&dropin, "%s %s\n", SSHD_PARAMS[i].name, want);
-        else {
+
+    /* 参数基线（E-P2-4）：改写生效源文件的首现行，未设置时写主
+     * 文件全局段（Match 前）。不再写 00-mint-audit.conf 猜排序——
+     * 00-aaa.conf 抢先或 Include 在文件尾时单独 --only sshd 也收敛。 */
+    if (!scope_warn) {
+        for (int i = 0; SSHD_PARAMS[i].name; i++) {
+            if (scope_only && strcmp(SSHD_PARAMS[i].name, "PermitRootLogin") != 0)
+                continue;
+            char *want = sshd_want(&SSHD_PARAMS[i]);
+            if (!*want) { free(want); continue; }
+            char *cur = sshd_static_value(SSHD_PARAMS[i].name);
+            int same = 0;
+            if (cur) {
+                char cb[256], wb[256];
+                snprintf(cb, sizeof(cb), "%s", cur);
+                snprintf(wb, sizeof(wb), "%s", want);
+                strip_quotes(cb);
+                str_lower(cb);
+                str_lower(wb);
+                same = strcmp(cb, wb) == 0;
+            }
+            free(cur);
+            if (same) { free(want); continue; }
             char *line = str_fmt("%s %s", SSHD_PARAMS[i].name, want);
-            txn_queue_fs_set(t, RP("/etc/ssh/sshd_config"), SSHD_PARAMS[i].name, line);
+            char *src = sshd_param_source(SSHD_PARAMS[i].name);
+            if (src) {
+                struct sshd_edit *e = sshd_edit_for(&edits, &n_edits,
+                                                    &cap_edits, src);
+                int in_match = 0, done = 0;
+                for (size_t j = 0; j < e->lines.n && !done; j++) {
+                    char key[64];
+                    char *val = NULL;
+                    if (!sshd_kv_v1(e->lines.v[j], key, sizeof(key), &val))
+                        continue;
+                    if (strcasecmp(key, "Match") == 0) {
+                        in_match = strcasecmp(val, "all") != 0;
+                        free(val);
+                        continue;
+                    }
+                    free(val);
+                    if (!in_match &&
+                        strcasecmp(key, SSHD_PARAMS[i].name) == 0) {
+                        sshd_edit_set_line(e, (int)j, line);
+                        done = 1;
+                    }
+                }
+                if (!done) {
+                    sv_push_dup(&e->lines, line);
+                    e->changed = 1;
+                }
+                free(src);
+            } else {
+                struct sshd_edit *e = sshd_edit_for(&edits, &n_edits,
+                                                    &cap_edits,
+                                                    "/etc/ssh/sshd_config");
+                int insert_at = -1;
+                for (size_t j = 0; j < e->lines.n; j++) {
+                    char key[64];
+                    if (sshd_kv_v1(e->lines.v[j], key, sizeof(key), NULL) &&
+                        strcasecmp(key, "Match") == 0) {
+                        insert_at = (int)j;
+                        break;
+                    }
+                }
+                if (insert_at >= 0) {
+                    sv_push_dup(&e->lines, "");
+                    for (int j = (int)e->lines.n - 1; j > insert_at; j--) {
+                        free(e->lines.v[j]);
+                        e->lines.v[j] = xstrdup(e->lines.v[j - 1]);
+                    }
+                    free(e->lines.v[insert_at]);
+                    e->lines.v[insert_at] = xstrdup(line);
+                } else {
+                    sv_push_dup(&e->lines, line);
+                }
+                e->changed = 1;
+            }
             free(line);
+            free(want);
         }
-        free(want);
+    }
+
+    for (int i = 0; i < n_edits; i++) {
+        if (!edits[i].changed) continue;
+        struct sbuf sb;
+        sb_init(&sb);
+        for (size_t j = 0; j < edits[i].lines.n; j++) {
+            sb_add(&sb, edits[i].lines.v[j]);
+            sb_add(&sb, "\n");
+        }
+        char *rp = rp_alloc(edits[i].path);
+        txn_queue_fs_write(t, rp, sb.buf ? sb.buf : "");
+        free(rp);
+        sb_free(&sb);
         queued = 1;
     }
-    sb_add(&pat, ")[[:space:]]");
-    if (main_has_include) {
-        q_mkdir_p(t, RP("/etc/ssh/sshd_config.d"));
-        txn_queue_fs_write(t, RP("/etc/ssh/sshd_config.d/00-mint-audit.conf"),
-                           dropin.buf ? dropin.buf : "");
-        for (size_t i = 0; i < files.n; i++) {
-            if (strcmp(files.v[i], "/etc/ssh/sshd_config") == 0) continue;
-            if (strstr(files.v[i], "00-mint-audit.conf")) continue;
-            char *rp = rp_alloc(files.v[i]);
-            txn_queue_fs_comment(t, rp, pat.buf ? pat.buf : "");
-            free(rp);
-        }
+    for (int i = 0; i < n_edits; i++) {
+        free(edits[i].path);
+        sv_free(&edits[i].lines);
     }
-    sb_free(&pat);
-    sb_free(&dropin);
-    sv_free(&files);
-    if (!in_sandbox()) {
+    free(edits);
+
+    if (queued && !in_sandbox()) {
         const char **iv = xmalloc(6 * sizeof(char *));
         iv[0] = "install"; iv[1] = "-d"; iv[2] = "-m"; iv[3] = "0755";
         iv[4] = "/run/sshd"; iv[5] = NULL;
-        q_step(t, iv, ONFAIL_CONTINUE, 0); /* sshd -t 需要 /run/sshd 存在 */
+        q_step(t, iv, ONFAIL_CONTINUE, 0);
         const char **vv = xmalloc(3 * sizeof(char *));
         vv[0] = "sshd"; vv[1] = "-t"; vv[2] = NULL;
         struct txn_step vst;
@@ -5227,10 +5928,35 @@ static const char *const DEF_MEDIA_EXCL_DIRS[] = {
 };
 static const char *const DEF_MEDIA_EXCL_PATHS[] = {"/opt/CyberPatriot", NULL};
 
-/* 返回 1 表示结果已截断（命中达 300 上限且仍有更多，或单目录遍历达 20000 上限）。 */
-static int media_collect(struct strvec *hits)
+/* A-P1-6/B-P1-5：cp 画像（EV cp_media）只判音频/视频，图片降 WARN，
+ * 排除 /srv 与 Desktop（取证图/公共 FTP），fix 拒 quarantine /srv；
+ * 符号链接按链接名扩展名计入（只报不跟随，fix 只隔离链接本身）。
+ * 非 cp 画像保持原口径（图片仍计入 FAIL 集合）。 */
+static int media_cp_mode(void)
+{
+    const char *ev = profile_expected_value("media_files", "cp_media");
+    int b;
+    return ev && ccs_parse_bool(ev, &b) && b;
+}
+static int media_path_excluded_cp(const char *orig)
+{
+    if (strncmp(orig, "/srv/", 5) == 0 || strcmp(orig, "/srv") == 0) return 1;
+    /* 任一路径组件为 Desktop（取证证据目录） */
+    const char *p = orig;
+    while ((p = strstr(p, "/Desktop")) != NULL) {
+        if (p[8] == '/' || p[8] == '\0') return 1;
+        p += 8;
+    }
+    return 0;
+}
+/* 返回 1 表示结果已截断。hits=FAIL 集合，imgs=图片 WARN 集合，
+ * excl_warn=cp 排除区（Desktop//srv）媒体 WARN 集合（均可 NULL）。
+ * A-P2-12：排除区媒体不再静默 PASS，明示 WARN 人工确认。 */
+static int media_collect2(struct strvec *hits, struct strvec *imgs,
+                          struct strvec *excl_warn)
 {
     int truncated = 0;
+    int cp = media_cp_mode();
     const char *raw = cfg_get("linux.files", "media_scan_dirs");
     if (raw && !*raw) return 0;
     int nd = 0, ne = 0, ni = 0, nx = 0, np = 0;
@@ -5239,15 +5965,14 @@ static int media_collect(struct strvec *hits)
     char **iexts = load_list_or("linux.files", "media_image_ext", DEF_MEDIA_IMG_EXT, &ni);
     char **excl = load_list_or("linux.files", "media_exclude_dirs", DEF_MEDIA_EXCL_DIRS, &nx);
     char **exclp = load_list_or("linux.files", "media_exclude_paths", DEF_MEDIA_EXCL_PATHS, &np);
-    struct strvec all_ext = {0};
-    for (int i = 0; i < ne; i++) sv_push_dup(&all_ext, exts[i]);
-    for (int i = 0; i < ni; i++) sv_push_dup(&all_ext, iexts[i]);
     for (int d = 0; d < nd && !truncated; d++) {
+        /* 排除区目录仍遍历以收集 WARN 明示（不进 FAIL 集合）。 */
         struct v1_hits wh = {0};
         v1_walk(dirs[d], 0, excl, nx, &wh, 20000);
-        if (wh.n >= 20000) truncated = 1; /* 单目录遍历上限：可能漏检 */
+        if (wh.n >= 20000) truncated = 1;
         for (int j = 0; j < wh.n; j++) {
-            if (wh.v[j].is_dir || wh.v[j].is_link) continue;
+            if (wh.v[j].is_dir) continue; /* 符号链接按链接名计入，不跟随 */
+            int in_excl_zone = cp && media_path_excluded_cp(wh.v[j].orig);
             int excluded = 0;
             for (int k = 0; k < np; k++) {
                 size_t L = strlen(exclp[k]);
@@ -5259,18 +5984,28 @@ static int media_collect(struct strvec *hits)
             const char *base = strrchr(wh.v[j].orig, '/');
             base = base ? base + 1 : wh.v[j].orig;
             const char *dot = strrchr(base, '.');
-            if (!dot || dot == base) continue;
+            if (!dot) continue;
+            /* A-P2-12：纯扩展名文件（.mp3）也算媒体。 */
             char ext[16];
             snprintf(ext, sizeof(ext), "%s", dot + 1);
             str_lower(ext);
-            if (list_has(all_ext.v, (int)all_ext.n, ext)) {
+            int is_media = list_has(exts, ne, ext);
+            int is_img = list_has(iexts, ni, ext);
+            if (in_excl_zone) {
+                if ((is_media || is_img) && excl_warn &&
+                    (int)excl_warn->n < 300)
+                    sv_push_dup(excl_warn, wh.v[j].orig);
+                continue;
+            }
+            if (is_media || (is_img && !cp)) {
                 if ((int)hits->n < 300) sv_push_dup(hits, wh.v[j].orig);
-                else { truncated = 1; break; } /* 300 是下界，不是精确计数 */
+                else { truncated = 1; break; }
+            } else if (is_img && cp && imgs) {
+                if ((int)imgs->n < 300) sv_push_dup(imgs, wh.v[j].orig);
             }
         }
         v1_hits_free(&wh);
     }
-    /* 在线模式：包提供的文件不算（离线沙箱跳过，dpkg 库口径不一致） */
     if (!in_sandbox() && hits->n) {
         const char *tav[] = {"dpkg-query", "-W", "-f=${Status}", "dpkg", NULL};
         char *tout = NULL;
@@ -5279,6 +6014,12 @@ static int media_collect(struct strvec *hits)
         if (have_dpkg) {
             struct strvec kept = {0};
             for (size_t i = 0; i < hits->n; i++) {
+                /* 符号链接不查 dpkg（链接本身非包文件口径，保留上报） */
+                char *rp = rp_alloc(hits->v[i]);
+                struct stat lst;
+                int is_link = lstat(rp, &lst) == 0 && S_ISLNK(lst.st_mode);
+                free(rp);
+                if (is_link) { sv_push(&kept, hits->v[i]); continue; }
                 const char *av[] = {"dpkg", "-S", hits->v[i], NULL};
                 char *o = NULL;
                 int rc = run_cap(av, &o);
@@ -5286,17 +6027,15 @@ static int media_collect(struct strvec *hits)
                 if (rc != 0) sv_push(&kept, hits->v[i]);
                 else free(hits->v[i]);
             }
-            /* kept 接管了未被包提供的文件串（被包提供的已逐个 free）；
-             * 原 hits->v 数组本身不再被引用，释放它（只释放数组）。 */
             free(hits->v);
             hits->v = kept.v; hits->n = kept.n; hits->cap = kept.cap;
         }
     }
     cfg_free_list(dirs, nd); cfg_free_list(exts, ne); cfg_free_list(iexts, ni);
     cfg_free_list(excl, nx); cfg_free_list(exclp, np);
-    sv_free(&all_ext);
     return truncated;
 }
+static int media_collect(struct strvec *hits) { return media_collect2(hits, NULL, NULL); }
 
 static int scan_media_files(struct findings *out)
 {
@@ -5305,8 +6044,8 @@ static int scan_media_files(struct findings *out)
         findings_add(out, F_PASS, "未配置扫描目录（media_scan_dirs 为空），跳过");
         return 0;
     }
-    struct strvec hits = {0};
-    int truncated = media_collect(&hits);
+    struct strvec hits = {0}, imgs = {0}, exclw = {0};
+    int truncated = media_collect2(&hits, &imgs, &exclw);
     if (hits.n) {
         char *j = cap_join(hits.v, (int)hits.n, 8);
         if (truncated)
@@ -5319,14 +6058,28 @@ static int scan_media_files(struct findings *out)
     } else {
         findings_add(out, F_PASS, "扫描目录内无媒体文件");
     }
-    sv_free(&hits);
+    if (imgs.n) {
+        char *j = cap_join(imgs.v, (int)imgs.n, 8);
+        findings_add(out, F_WARN, "图片文件 %d 个（cp 画像只提示不判媒体，可能是取证证据）：%s",
+                     (int)imgs.n, j);
+        free(j);
+    }
+    if (exclw.n) {
+        char *j = cap_join(exclw.v, (int)exclw.n, 8);
+        findings_add(out, F_WARN,
+                     "排除区（Desktop//srv）媒体 %d 个未隔离（取证证据区，人工确认是否应删）：%s",
+                     (int)exclw.n, j);
+        free(j);
+    }
+    sv_free(&hits); sv_free(&imgs); sv_free(&exclw);
     return 0;
 }
 
 static int fix_media_files(struct txn *t)
 {
     struct strvec hits = {0};
-    (void)media_collect(&hits); /* 截断时先处置已收集的 300，复扫再处理余下 */
+    int truncated = media_collect(&hits);
+    (void)truncated; /* 上限 300 明示见 scan；fix 先处置已收集部分 */
     if (!hits.n) { sv_free(&hits); return 2; }
     const char *action = cfg_get("linux.files", "media_action");
     if (!action || !*action) action = "quarantine";
@@ -5334,13 +6087,16 @@ static int fix_media_files(struct txn *t)
     if (strcmp(action, "delete") == 0) {
         if (!destructive()) { sv_free(&hits); return gate_skip_destructive(); }
         for (size_t i = 0; i < hits.n; i++) {
+            if (media_cp_mode() && media_path_excluded_cp(hits.v[i])) continue;
             char *rp = rp_alloc(hits.v[i]);
             q_step3(t, "rm", "-f", rp, ONFAIL_ABORT, 1);
+            free(rp);
             queued = 1;
         }
     } else {
         if (!quarantine_ok()) { sv_free(&hits); return gate_skip_quarantine(); }
         for (size_t i = 0; i < hits.n; i++) {
+            if (media_cp_mode() && media_path_excluded_cp(hits.v[i])) continue;
             char *rp = rp_alloc(hits.v[i]);
             txn_queue_quarantine(t, rp);
             free(rp);
@@ -6484,14 +7240,14 @@ static const char *SCREENLOCK_KEYS =
     "lock-delay=uint32 0\n"
     "\n"
     "[org/gnome/desktop/session]\n"
-    "idle-delay=uint32 300\n"
+    "idle-delay=uint32 900\n"
     "\n"
     "[org/cinnamon/desktop/screensaver]\n"
     "lock-enabled=true\n"
     "lock-delay=uint32 0\n"
     "\n"
     "[org/cinnamon/desktop/session]\n"
-    "idle-delay=uint32 300\n"
+    "idle-delay=uint32 900\n"
     "\n"
     "[org/mate/screensaver]\n"
     "lock-enabled=true\n"
@@ -6540,7 +7296,24 @@ static int fix_screen_lock(struct txn *t)
     if (!cfg_get_bool("linux.desktop", "enable_fix_desktop_lock", 1)) return 2;
     q_mkdir_p(t, RP("/etc/dconf/profile"));
     q_mkdir_p(t, RP("/etc/dconf/db/local.d/locks"));
-    txn_queue_fs_write(t, RP("/etc/dconf/profile/user"), "user-db:user\nsystem-db:local\n");
+    /* B-P2-9：dconf profile 不整文件覆写（丢 ibus 等其他 db）；保留原行，
+     * 只补缺失的 user-db:user / system-db:local 两行。 */
+    {
+        char *prof = NULL;
+        struct sbuf pb; sb_init(&pb);
+        int have_user = 0, have_local = 0;
+        if (read_file("/etc/dconf/profile/user", &prof) == 0 && prof) {
+            sb_add(&pb, prof);
+            if (pb.buf && pb.buf[0] && pb.buf[strlen(pb.buf) - 1] != '\n') sb_add(&pb, "\n");
+            have_user = strstr(prof, "user-db:user") != NULL;
+            have_local = strstr(prof, "system-db:local") != NULL;
+            free(prof);
+        }
+        if (!have_user) sb_add(&pb, "user-db:user\n");
+        if (!have_local) sb_add(&pb, "system-db:local\n");
+        txn_queue_fs_write(t, RP("/etc/dconf/profile/user"), pb.buf ? pb.buf : "");
+        sb_free(&pb);
+    }
     txn_queue_fs_write(t, RP("/etc/dconf/db/local.d/00-mint-audit-screenlock"), SCREENLOCK_KEYS);
     txn_queue_fs_write(t, RP("/etc/dconf/db/local.d/locks/00-mint-audit-screenlock"),
                        SCREENLOCK_LOCKS);
@@ -6591,8 +7364,8 @@ static void suspicious_collect(struct strvec *hits)
         struct v1_hits wh = {0};
         v1_walk(dirs[d], 0, excl, nx, &wh, 20000);
         for (int j = 0; j < wh.n && (int)hits->n < 100; j++) {
-            if (wh.v[j].is_dir || wh.v[j].is_link) continue;
-            if (wh.v[j].size >= maxkb * 1024) continue;
+            if (wh.v[j].is_dir) continue; /* 链接按链接名计入 */
+            if (!wh.v[j].is_link && wh.v[j].size >= maxkb * 1024) continue;
             const char *base = strrchr(wh.v[j].orig, '/');
             base = base ? base + 1 : wh.v[j].orig;
             const char *dot = strrchr(base, '.');
@@ -6615,7 +7388,7 @@ static void suspicious_collect(struct strvec *hits)
         struct v1_hits wh = {0};
         v1_walk(namedirs[d], 5, excl, nx, &wh, 20000);
         for (int j = 0; j < wh.n && (int)hits->n < 100; j++) {
-            if (wh.v[j].is_dir || wh.v[j].is_link) continue;
+            if (wh.v[j].is_dir) continue; /* 链接按链接名计入 */
             const char *base = strrchr(wh.v[j].orig, '/');
             base = base ? base + 1 : wh.v[j].orig;
             for (size_t k = 0; k < globs.n; k++)
@@ -6658,7 +7431,7 @@ static int scan_suspicious_files(struct findings *out)
     suspicious_collect(&hits);
     if (hits.n) {
         char *j = cap_join(hits.v, (int)hits.n, 10);
-        findings_add(out, F_FAIL, "发现可疑/敏感文件：%s", j);
+        findings_add(out, F_FAIL, "发现可疑/敏感文件 %d 个（上限 100，修复后请复扫）：%s", (int)hits.n, j);
         free(j);
     } else {
         findings_add(out, F_PASS, "扫描目录内无可疑文件");

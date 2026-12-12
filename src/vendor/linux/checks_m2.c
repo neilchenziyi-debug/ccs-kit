@@ -35,6 +35,12 @@
 #include "../../util.h"
 
 #include <ctype.h>
+#if defined(__has_include) && __has_include(<fnmatch.h>)
+#include <fnmatch.h>
+#else
+#include "../../compat.h" /* 平台缺 fnmatch.h（如 MinGW）：用 compat 实现 */
+#define fnmatch ccs_fnmatch
+#endif
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,14 +70,20 @@ static int in_sandbox(void)
     return r && *r;
 }
 
+/* 逐行切分；行尾 \r 一律剥离（2026-12-12m V3：CRLF 文件的空行须被
+ * 识别为段分隔，值尾不得残留 \r；与 Windows 侧 split_lines 同口径）。
+ * 注意：以 split_lines 重组整文件写回的 fix 会把 CRLF 归一为 LF，
+ * undo 靠事务快照逐字节还原原文件，不受影响。 */
 static char **split_lines(const char *content, int *n_out)
 {
     struct strvec sv = {0};
     const char *p = content;
     while (*p) {
         const char *nl = strchr(p, '\n');
-        if (!nl) { sv_push_dup(&sv, p); break; }
-        sv_push(&sv, xstrndup(p, (size_t)(nl - p)));
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len > 0 && p[len - 1] == '\r') len--;
+        sv_push(&sv, xstrndup(p, len));
+        if (!nl) break;
         p = nl + 1;
     }
     *n_out = (int)sv.n;
@@ -86,7 +98,7 @@ static void free_lines(char **v, int n)
 
 static const char *skip_sp(const char *s)
 {
-    while (*s == ' ' || *s == '\t') s++;
+    while (*s == ' ' || *s == '\t' || *s == '\r') s++; /* V3：\r 视为空白 */
     return s;
 }
 
@@ -112,14 +124,13 @@ static long expected_long(const char *id, const char *key, long def)
     return x;
 }
 
-/* 期望布尔：true/yes/1 → 1；false/no/0 → 0；未设置/不可解析 → -1。 */
+/* 期望布尔：ccs_parse_bool 取值集；未设置/不可解析 → -1。 */
 static int expected_bool(const char *id, const char *key)
 {
     const char *v = profile_expected_value(id, key);
+    int b;
     if (!v || !*v) return -1;
-    if (strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0 || strcmp(v, "1") == 0) return 1;
-    if (strcasecmp(v, "false") == 0 || strcasecmp(v, "no") == 0 || strcmp(v, "0") == 0) return 0;
-    return -1;
+    return ccs_parse_bool(v, &b) ? b : -1;
 }
 
 /* 期望列表：空白/逗号分隔；返回 malloc'd 数组（*n 为个数），未设置返回 NULL。 */
@@ -210,10 +221,24 @@ static int unit_file_exists(const char *svc)
 /* enabled：1=已启用，0=未启用，-1=无法查询。
  * eng_service 查询失败（无 systemd 运行时等）时回退到 wants 符号链接证据：
  * /etc/systemd/system/ 下某 target.wants 目录含该 unit 即视为已启用。 */
+/* enabled：1=已启用 0=未启用 2=static/indirect（不能 enable，active 即达标）
+ * 3=masked（须先 unmask 才能 enable/start，deep11 E-P1-6）
+ * -1=无法查询。A-P2-2。 */
 static int svc_enabled_state(const char *svc)
 {
     char unit[128];
     svc_unit_name(svc, unit, sizeof(unit));
+    if (eng_service(ENGSVC_IS_MASKED, unit, NULL) == 0) return 3;
+    if (!in_sandbox()) {
+        const char *av[] = {"systemctl", "is-enabled", "--", unit, NULL};
+        EngResult rr = eng_shell_argv(av);
+        if (rr.out) {
+            char *t = trim(rr.out);
+            int is_static = strcmp(t, "static") == 0 || strcmp(t, "indirect") == 0;
+            eng_result_free(&rr);
+            if (is_static) return 2;
+        } else eng_result_free(&rr);
+    }
     int r = eng_service(ENGSVC_IS_ENABLED, unit, NULL);
     if (r == 0) return 1;
     if (r == 1) return 0;
@@ -243,19 +268,437 @@ static int svc_active_state(const char *svc)
     return -1;
 }
 
+/* A-P2-3：socket 激活模型（Debian 12 ssh.socket 默认）。
+ * <base>.socket unit 存在且 enabled+active 时服务可由连接拉起，
+ * service 本身 disabled/inactive 是正常形态。 */
+static void svc_socket_name(const char *svc, char *out, size_t n)
+{
+    const char *dot = strrchr(svc, '.');
+    if (dot && strcmp(dot, ".service") == 0)
+        snprintf(out, n, "%.*s.socket", (int)(dot - svc), svc);
+    else if (!dot)
+        snprintf(out, n, "%s.socket", svc);
+    else
+        snprintf(out, n, "%s", svc);
+}
+static int unit_named_file_exists(const char *unit)
+{
+    static const char *const dirs[] = {
+        "/lib/systemd/system", "/usr/lib/systemd/system", "/etc/systemd/system",
+        "/run/systemd/system", NULL };
+    for (int i = 0; dirs[i]; i++) {
+        char *p = str_fmt("%s/%s", dirs[i], unit);
+        int ok = eng_is_regular_file(RP(p));
+        free(p);
+        if (ok) return 1;
+    }
+    return 0;
+}
+static int svc_socket_ok(const char *svc, int *exists_out)
+{
+    char sock[128];
+    svc_socket_name(svc, sock, sizeof(sock));
+    int exists = unit_named_file_exists(sock);
+    if (exists_out) *exists_out = exists;
+    if (!exists) return 0;
+    int en = svc_enabled_state(sock);
+    int ac = svc_active_state(sock);
+    return (en == 1 || en == 2) && ac == 1;
+}
+/* RP 化路径的 malloc 版（调用方释放）。 */
+static char *rp_alloc_m2(const char *abs)
+{
+    const char *root = ccs_audit_root();
+    if (!root || !*root) return xstrdup(abs);
+    return str_fmt("%s%s", root, abs);
+}
+
+/* deep11 E-P2-1：required 清单统一入口 = [scenario] ∪ profile EV
+ * 预声明（cp-mint: vsftpd,ssh；cp-debian: chromium）。旧口径
+ * scenario 一声明就整表替换 EV，操作员加一个服务即失去 vsftpd/ssh
+ * 预声明保护，且 EV 只被 required 检查自身消费，firewall/strict/
+ * deny 看不到。全部消费方共用本入口。返回数组用 cfg_free_list
+ * 释放（strvec 拷贝，兼容 free）。 */
+static int svc_name_eq_m2(const char *a, const char *b)
+{
+    char ba[256], bb[256];
+    snprintf(ba, sizeof(ba), "%s", a);
+    snprintf(bb, sizeof(bb), "%s", b);
+    char *d;
+    if ((d = strstr(ba, ".service")) && d[8] == '\0') *d = '\0';
+    if ((d = strstr(bb, ".service")) && d[8] == '\0') *d = '\0';
+    return strcasecmp(ba, bb) == 0;
+}
+static char **required_list_fallback(const char *scenario_key, const char *check_id,
+                                     const char *ev_key, int *n_out)
+{
+    struct strvec sv = {0};
+    int n = 0;
+    char **list = cfg_get_list("scenario", scenario_key, &n);
+    for (int i = 0; i < n; i++) {
+        int dup = 0;
+        for (size_t j = 0; j < sv.n; j++)
+            if (svc_name_eq_m2(sv.v[j], list[i])) dup = 1;
+        if (!dup) sv_push_dup(&sv, list[i]);
+    }
+    cfg_free_list(list, n);
+    int ne = 0;
+    char **ev = expected_list(check_id, ev_key, &ne);
+    for (int i = 0; i < ne; i++) {
+        int dup = 0;
+        for (size_t j = 0; j < sv.n; j++)
+            if (svc_name_eq_m2(sv.v[j], ev[i])) dup = 1;
+        if (!dup) sv_push_dup(&sv, ev[i]);
+    }
+    cfg_free_list(ev, ne);
+    *n_out = (int)sv.n;
+    return sv.v;
+}
+
+char **ccs_required_services_list(int *n_out)
+{
+    return required_list_fallback("required_services", "required_services",
+                                  "required_services", n_out);
+}
+int ccs_required_service_has(const char *name)
+{
+    int n = 0;
+    char **list = ccs_required_services_list(&n);
+    int hit = 0;
+    for (int i = 0; i < n; i++)
+        if (svc_name_eq_m2(list[i], name)) hit = 1;
+    cfg_free_list(list, n);
+    return hit;
+}
+
+/* ---------- firewall 关键端口统一收集（deep11 E-P1-3/4/5、E-P2-2） ----------
+ * checks.c firewall_rules 与 checks_v1.c firewall 共用，杜绝两份
+ * 副本同缺陷。sshd 端口按 Include 实际展开收集全部 Port（累积
+ * 语义）与 ListenAddress 端口，认 "Port=2200" 等号形态，Match
+ * 块内不计；无 Include 时 dropin 不读。 */
+static int fw_parse_long(const char *s, long *out)
+{
+    if (!s || !*s) return 0;
+    char *e = NULL;
+    long v = strtol(s, &e, 10);
+    if (e == s || *e != '\0') return 0;
+    *out = v;
+    return 1;
+}
+static void fw_add_port_m2(struct strvec *v, const char *port)
+{
+    for (size_t i = 0; i < v->n; i++)
+        if (strcmp(v->v[i], port) == 0) return;
+    sv_push_dup(v, port);
+}
+static void fw_add_tcp_port(struct strvec *v, long port)
+{
+    if (port <= 0 || port >= 65536) return;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%ld/tcp", port);
+    fw_add_port_m2(v, buf);
+}
+
+/* sshd Include 展开（与 checks.c sshd_expand_lines 同口径）：
+ * Include 行处 glob 字典序内联，相对模式按当前文件目录解析，
+ * 递归 ≤4 层，已访问不重复。path 须为已 RP 化路径。 */
+static void fw_sshd_expand(struct strvec *lines, const char *path,
+                           int depth, struct strvec *seen)
+{
+    if (depth > 4) return;
+    for (size_t i = 0; i < seen->n; i++)
+        if (strcmp(seen->v[i], path) == 0) return;
+    sv_push_dup(seen, path);
+    char *content = NULL;
+    if (eng_read(path, &content, NULL) != 0) return;
+    int n = 0;
+    char **ls = split_lines(content, &n);
+    for (int i = 0; i < n; i++) {
+        const char *p = ls[i];
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncasecmp(p, "Include", 7) == 0 &&
+            (p[7] == ' ' || p[7] == '\t' || p[7] == '=')) {
+            const char *pat = p + 7;
+            while (*pat == ' ' || *pat == '\t' || *pat == '=') pat++;
+            char patbuf[PATH_MAX];
+            snprintf(patbuf, sizeof(patbuf), "%s", pat);
+            char *t = trim(patbuf);
+            /* Include 可带多个模式，逐个展开 */
+            char *save = NULL;
+            for (char *one = strtok_r(t, " \t", &save); one;
+                 one = strtok_r(NULL, " \t", &save)) {
+                char *full_pat = NULL;
+                if (one[0] == '/') full_pat = rp_alloc_m2(one);
+                else {
+                    const char *slash = strrchr(path, '/');
+                    full_pat = slash
+                        ? str_fmt("%.*s/%s", (int)(slash - path), path, one)
+                        : xstrdup(one);
+                }
+                char *slash = strrchr(full_pat, '/');
+                if (slash && strpbrk(slash + 1, "*?[") != NULL) {
+                    char *dir = xstrndup(full_pat, (size_t)(slash - full_pat));
+                    const char *base = slash + 1;
+                    char **names = NULL;
+                    size_t nn = 0;
+                    if (eng_listdir(dir, &names, &nn) == 0) {
+                        for (size_t k = 0; k < nn; k++) {
+                            if (fnmatch(base, names[k], 0) != 0) continue;
+                            char *fp = str_fmt("%s/%s", dir, names[k]);
+                            fw_sshd_expand(lines, fp, depth + 1, seen);
+                            free(fp);
+                        }
+                        eng_listdir_free(names, nn);
+                    }
+                    free(dir);
+                } else {
+                    fw_sshd_expand(lines, full_pat, depth + 1, seen);
+                }
+                free(full_pat);
+            }
+            continue;
+        }
+        sv_push_dup(lines, ls[i]);
+    }
+    free_lines(ls, n);
+    free(content);
+}
+
+/* 关键字/值切分：sshd 语法 "Key value" 与 "Key=value" 均合法。
+ * 返回 1 并填 key/val（val 为行内指针，trim 后首 token）。 */
+static int fw_sshd_kv(const char *line, char *key, size_t ksz,
+                      char *val, size_t vsz)
+{
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p || *p == '#') return 0;
+    const char *st = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '=') p++;
+    if (p == st) return 0;
+    snprintf(key, ksz, "%.*s", (int)(p - st), st);
+    while (*p == ' ' || *p == '\t' || *p == '=') p++;
+    st = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    snprintf(val, vsz, "%.*s", (int)(p - st), st);
+    return 1;
+}
+
+static void fw_sshd_ports(struct strvec *out)
+{
+    struct strvec lines = {0}, seen = {0};
+    fw_sshd_expand(&lines, RP("/etc/ssh/sshd_config"), 0, &seen);
+    int in_match = 0, found = 0;
+    for (size_t i = 0; i < lines.n; i++) {
+        char key[64], val[256];
+        if (!fw_sshd_kv(lines.v[i], key, sizeof(key), val, sizeof(val)))
+            continue;
+        if (strcasecmp(key, "Match") == 0) {
+            in_match = strcasecmp(val, "all") != 0;
+            continue;
+        }
+        if (in_match) continue;
+        long v;
+        if (strcasecmp(key, "Port") == 0) {
+            if (fw_parse_long(val, &v)) { fw_add_tcp_port(out, v); found = 1; }
+        } else if (strcasecmp(key, "ListenAddress") == 0) {
+            /* host:port / [ipv6]:port / 纯 host（端口取 Port/缺省） */
+            const char *colon = strrchr(val, ':');
+            if (colon && colon[1] && fw_parse_long(colon + 1, &v)) {
+                fw_add_tcp_port(out, v);
+                found = 1;
+            }
+        }
+    }
+    sv_free(&lines);
+    sv_free(&seen);
+    if (!found) fw_add_tcp_port(out, 22);
+}
+
+static int fw_is_mint_m2(void)
+{
+    if (eng_is_regular_file(RP("/etc/linuxmint/info"))) return 1;
+    char *c = NULL;
+    int mint = 0;
+    if (eng_read(RP("/etc/os-release"), &c, NULL) == 0) {
+        int n = 0;
+        char **lines = split_lines(c, &n);
+        for (int i = 0; i < n; i++)
+            if (strcmp(lines[i], "ID=linuxmint") == 0 ||
+                strcmp(lines[i], "ID=\"linuxmint\"") == 0) mint = 1;
+        free_lines(lines, n);
+        free(c);
+    }
+    return mint;
+}
+
+int ccs_vsftpd_wanted(void)
+{
+    /* E-P2-2：Debian 上 vsftpd 是 deny 服务，残留 conf 不得触发
+     * 放行 21+被动段 10001 个端口；只认 required 声明或 Mint。 */
+    return fw_is_mint_m2() || ccs_required_service_has("vsftpd") ||
+           ccs_required_service_has("ftp");
+}
+
+/* vsftpd.conf 取值（严格 key=value，末行生效）；未配置返回 -1。 */
+static long fw_vsftpd_conf_long(const char *key)
+{
+    char *c = NULL;
+    long result = -1;
+    if (eng_read(RP("/etc/vsftpd.conf"), &c, NULL) != 0) return -1;
+    size_t kl = strlen(key);
+    int n = 0;
+    char **lines = split_lines(c, &n);
+    for (int i = 0; i < n; i++) {
+        if (strncmp(lines[i], key, kl) != 0 || lines[i][kl] != '=') continue;
+        long v;
+        char *t = trim(lines[i] + kl + 1);
+        if (fw_parse_long(t, &v) && v > 0 && v < 65536) result = v;
+    }
+    free_lines(lines, n);
+    free(c);
+    return result;
+}
+/* 被动段有效范围：已配置的界保留，缺失界补 40000/50000 并由
+ * fix 钉回 conf（E-P1-4：只开防火墙不钉配置时 vsftpd 默认走
+ * 内核临时段 32768-60999，约六成数据连接落在放行段外）。 */
+static void fw_vsftpd_pasv_range(long *lo_out, long *hi_out)
+{
+    long lo = fw_vsftpd_conf_long("pasv_min_port");
+    long hi = fw_vsftpd_conf_long("pasv_max_port");
+    if (lo < 0) lo = 40000;
+    if (hi < 0) hi = 50000;
+    if (hi < lo) hi = lo;
+    *lo_out = lo;
+    *hi_out = hi;
+}
+int ccs_vsftpd_pasv_pinned(void)
+{
+    if (!ccs_vsftpd_wanted()) return 1;
+    return fw_vsftpd_conf_long("pasv_min_port") > 0 &&
+           fw_vsftpd_conf_long("pasv_max_port") > 0;
+}
+void ccs_vsftpd_pin_pasv(struct txn *t)
+{
+    if (!ccs_vsftpd_wanted()) return;
+    if (!eng_is_regular_file(RP("/etc/vsftpd.conf"))) return;
+    long lo, hi;
+    fw_vsftpd_pasv_range(&lo, &hi);
+    char line[64];
+    if (fw_vsftpd_conf_long("pasv_min_port") < 0) {
+        snprintf(line, sizeof(line), "pasv_min_port=%ld", lo);
+        txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), "pasv_min_port", line);
+    }
+    if (fw_vsftpd_conf_long("pasv_max_port") < 0) {
+        snprintf(line, sizeof(line), "pasv_max_port=%ld", hi);
+        txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), "pasv_max_port", line);
+    }
+}
+
+void ccs_fw_critical_ports(struct strvec *out)
+{
+    fw_sshd_ports(out);
+    int nr = 0;
+    char **req = ccs_required_services_list(&nr);
+    static const struct { const char *svc; const char *port; } map[] = {
+        {"apache2", "80/tcp"}, {"apache2", "443/tcp"},
+        {"httpd", "80/tcp"}, {"httpd", "443/tcp"},
+        {"nginx", "80/tcp"}, {"nginx", "443/tcp"},
+        {"mysql", "3306/tcp"}, {"mariadb", "3306/tcp"},
+        {"postgresql", "5432/tcp"},
+        {"smbd", "445/tcp"}, {"smbd", "139/tcp"},
+        {"samba", "445/tcp"}, {"samba", "139/tcp"},
+        {"nfs-server", "2049/tcp"},
+        {"dovecot", "143/tcp"}, {"dovecot", "993/tcp"},
+        {"dovecot", "110/tcp"}, {"dovecot", "995/tcp"},
+        {"postfix", "25/tcp"}, {"postfix", "587/tcp"},
+        {"bind9", "53/udp"}, {"bind9", "53/tcp"},
+        {"named", "53/udp"}, {"named", "53/tcp"},
+        {NULL, NULL}
+    };
+    for (int i = 0; i < nr; i++)
+        for (int m = 0; map[m].svc; m++)
+            if (svc_name_eq_m2(req[i], map[m].svc))
+                fw_add_port_m2(out, map[m].port);
+    cfg_free_list(req, nr);
+    if (ccs_vsftpd_wanted()) {
+        long ctrl = fw_vsftpd_conf_long("listen_port");
+        fw_add_tcp_port(out, ctrl > 0 ? ctrl : 21);
+        long lo, hi;
+        fw_vsftpd_pasv_range(&lo, &hi);
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%ld:%ld/tcp", lo, hi);
+        fw_add_port_m2(out, buf);
+    }
+    int np = 0;
+    char **ports = cfg_get_list("linux.firewall", "allow_ports", &np);
+    for (int i = 0; i < np; i++) fw_add_port_m2(out, ports[i]);
+    cfg_free_list(ports, np);
+}
+
+/* E-P1-5：方向与来源都须核对。"22/tcp ALLOW OUT Anywhere" 不是
+ * 入站放行；"ALLOW IN 192.168.1.0/24" 来源受限，计分器从其他
+ * 网段连接仍被拒，只算 restricted 不算已放行。ufw status 行形如
+ * "22/tcp  ALLOW IN  Anywhere" / "22/tcp (v6)  ALLOW IN  Anywhere (v6)"。 */
+int ccs_ufw_rule_present(const char *status, const char *rule,
+                         int *restricted_out)
+{
+    if (restricted_out) *restricted_out = 0;
+    if (!status || !rule) return 0;
+    /* rule 形如 "allow 22/tcp"；目标取第二 token */
+    char target[64] = "";
+    {
+        const char *p = rule;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        while (*p == ' ' || *p == '\t') p++;
+        const char *st = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        if (p == st) return 0;
+        snprintf(target, sizeof(target), "%.*s", (int)(p - st), st);
+    }
+    int n = 0, found = 0;
+    char **lines = split_lines(status, &n);
+    for (int i = 0; i < n && !found; i++) {
+        /* token 化：首 token 须精确等于目标（防 22/tcp 被 222/tcp 误判） */
+        char toks[8][64];
+        int nt = 0;
+        const char *p = lines[i];
+        while (*p && nt < 8) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p) break;
+            const char *st = p;
+            while (*p && *p != ' ' && *p != '\t') p++;
+            snprintf(toks[nt], sizeof(toks[nt]), "%.*s", (int)(p - st), st);
+            nt++;
+        }
+        if (nt < 3 || strcmp(toks[0], target) != 0) continue;
+        int k = 1;
+        if (k < nt && strcmp(toks[k], "(v6)") == 0) k++;
+        if (k + 1 >= nt) continue;
+        if (strcmp(toks[k], "ALLOW") != 0) continue;
+        if (strcmp(toks[k + 1], "IN") != 0) continue; /* OUT/FWD 不算 */
+        const char *from = (k + 2 < nt) ? toks[k + 2] : "";
+        if (strcmp(from, "Anywhere") == 0) found = 1;
+        else if (restricted_out) *restricted_out = 1;
+    }
+    free_lines(lines, n);
+    return found;
+}
+
+
 /* ================= 1. required_services 必需服务正向验证 =================
  * 设计 §3.3：对 [scenario] required_services 声明的必需服务做
  * “已安装+enabled+active”正向验证（与 services_strict 的“多余服务”
- * 语义分离）。未声明时 INFO 不误报；只读优先，fix 只排队 ENABLE/START，
+ * 语义分离）。未声明（scenario 与 EV 均无）WARN 未验证（A-P1-5）；只读优先，fix 只排队 ENABLE/START，
  * 绝不默认 RESTART/STOP/KILL 关键服务。
  * difficulty: base。fix_tier 建议：cp-core（必需服务保活是满分防线，
  * 与 §7.5 Chromium 必需软件正向保护同理）。 */
 static int scan_required_services(struct findings *out)
 {
     int n = 0;
-    char **list = cfg_get_list("scenario", "required_services", &n);
+    char **list = required_list_fallback("required_services", "required_services",
+                                         "required_services", &n);
     if (!list || n == 0) {
-        findings_add(out, F_PASS, "INFO：未声明 [scenario] required_services，本项不适用（声明后做正向验证）");
+        findings_add(out, F_WARN, "未声明 required_services（scenario 与 profile EV 均无），必需服务存活未验证");
         cfg_free_list(list, n);
         return 0;
     }
@@ -264,18 +707,38 @@ static int scan_required_services(struct findings *out)
         /* 已安装只凭 unit 文件/init 脚本判定：eng_service 的 IS_ENABLED 在
          * 旧版 systemctl 上对不存在的 unit 也返回“未启用”，不能据此反推已安装。 */
         int installed = unit_file_exists(svc);
-        if (!installed) {
+        int sock_exists = 0;
+        int sock_ok = svc_socket_ok(svc, &sock_exists);
+        if (!installed && !sock_exists) {
             findings_add(out, F_FAIL, "必需服务 %s 未安装（无 unit 文件/init 脚本，服务管理器亦未知）", svc);
             continue;
         }
         int en = svc_enabled_state(svc);
+        if (sock_ok && en != 3) {
+            char sock[128];
+            svc_socket_name(svc, sock, sizeof(sock));
+            findings_add(out, F_PASS,
+                         "必需服务 %s：socket 激活（%s 已启用且监听，连接时拉起服务）",
+                         svc, sock);
+            continue;
+        }
         int ac = svc_active_state(svc);
-        if (en == 0)
+        if (en == 2 && ac == 1) {
+            findings_add(out, F_PASS, "必需服务 %s：static 单元正在运行（static 不能 enable，active 即达标）", svc);
+            continue;
+        }
+        if (en == 3)
+            findings_add(out, F_FAIL, "必需服务 %s 已被 masked（屏蔽），须先 unmask 再启用", svc);
+        else if (en == 0)
             findings_add(out, F_FAIL, "必需服务 %s 已安装但未启用", svc);
         else if (en < 0)
             findings_add(out, F_WARN, "必需服务 %s 启用状态无法查询（无 systemd 运行时/查询失败），请人工确认已启用", svc);
         if (ac == 0)
-            findings_add(out, F_FAIL, "必需服务 %s 已启用但未运行", svc);
+            /* deep11 建议16：文案按 en 状态，不再 disabled/masked 时
+             * 仍写「已启用但未运行」自相矛盾。 */
+            findings_add(out, F_FAIL, "必需服务 %s 未运行（启用状态：%s）", svc,
+                         en == 1 ? "已启用" : en == 3 ? "masked" :
+                         en == 2 ? "static" : en == 0 ? "未启用" : "未知");
         else if (ac < 0)
             findings_add(out, F_WARN, "必需服务 %s 运行状态无法查询（无 systemd 运行时/查询失败），请人工确认正在运行", svc);
         else if (en == 1)
@@ -289,16 +752,38 @@ static int fix_required_services(struct txn *t)
 {
     int queued = 0;
     int n = 0;
-    char **list = cfg_get_list("scenario", "required_services", &n);
+    char **list = required_list_fallback("required_services", "required_services",
+                                         "required_services", &n);
     if (!list || n == 0) { cfg_free_list(list, n); return 2; }
     for (int i = 0; i < n; i++) {
         const char *svc = list[i];
-        if (!unit_file_exists(svc)) continue;   /* 未安装：enable 无从谈起 */
+        int sock_exists = 0;
+        int sock_ok = svc_socket_ok(svc, &sock_exists);
+        if (sock_ok) continue; /* socket 激活已达标，不 enable service */
+        if (!unit_file_exists(svc) && !sock_exists) continue;
+        /* socket 存在但未启用、service unit 缺失时走 socket 路径；
+         * service 模型为默认时仍 enable service（不改变 Mint 形态）。 */
+        if (sock_exists && !unit_file_exists(svc)) {
+            char sock[128];
+            svc_socket_name(svc, sock, sizeof(sock));
+            int sen = svc_enabled_state(sock);
+            int sac = svc_active_state(sock);
+            if (sen == 3) txn_queue_svc(t, ENGSVC_UNMASK, sock);
+            if (sen == 3 || sen == 0) { txn_queue_svc(t, ENGSVC_ENABLE, sock); queued = 1; }
+            if (sac == 0 && sen != -1) { txn_queue_svc(t, ENGSVC_START, sock); queued = 1; }
+            continue;
+        }
         int en = svc_enabled_state(svc);
         char unit[128];
         svc_unit_name(svc, unit, sizeof(unit));
         int ac = svc_active_state(svc);
-        if (en == 0) {
+        if (en == 3) {
+            /* E-P1-6：masked 单元 systemctl enable 直接失败，须先
+             * unmask 再 enable/start，否则 fix 必然不收敛。 */
+            txn_queue_svc(t, ENGSVC_UNMASK, unit);
+            txn_queue_svc(t, ENGSVC_ENABLE, unit);
+            queued = 1;
+        } else if (en == 0) {
             txn_queue_svc(t, ENGSVC_ENABLE, unit);
             queued = 1;
         }
@@ -316,7 +801,7 @@ static int fix_required_services(struct txn *t)
  * 设计 §3.3：对 [scenario] required_software 声明的必需软件做“已安装”
  * 正向验证（与 prohibited_software 的“禁用软件”语义分离；B2：此前
  * 注册表无此项，M7 步骤 09 的 --only required_software 直接退出 1）。
- * 未声明时 INFO 不误报（与 required_services 同款零配置语义）。
+ * 未声明（scenario 与 EV 均无）WARN 未验证（A-P1-5，与 required_services 同款）。
  * 判定（U4 修订）：区分两种证据、不合并成单一"已安装"结论——
  * dpkg 已登记（install ok installed）报"包已安装"；仅同名可执行体
  * 存在报"同名可执行体存在（dpkg 未登记）"并 WARN（便携/手工安装
@@ -330,9 +815,10 @@ static int fix_required_services(struct txn *t)
 static int scan_required_software(struct findings *out)
 {
     int n = 0;
-    char **list = cfg_get_list("scenario", "required_software", &n);
+    char **list = required_list_fallback("required_software", "required_software",
+                                         "required_software", &n);
     if (!list || n == 0) {
-        findings_add(out, F_PASS, "INFO：未声明 [scenario] required_software，本项不适用（声明后做正向验证）");
+        findings_add(out, F_WARN, "未声明 required_software（scenario 与 profile EV 均无），必需软件未验证");
         cfg_free_list(list, n);
         return 0;
     }
@@ -421,7 +907,14 @@ static int shadow_field_for(const char *content, const char *user, int idx, char
 
 static int shell_is_nologin(const char *sh)
 {
-    return strstr(sh, "nologin") != NULL || strstr(sh, "/false") != NULL;
+    /* A-P2-8/9：空 shell 默认 /bin/sh 可登录；basename 精确判定
+     *（/usr/bin/falsey 类不算 nologin）。 */
+    if (!sh || !*sh) return 0;
+    const char *base = strrchr(sh, '/');
+    base = base ? base + 1 : sh;
+    return strcmp(base, "nologin") == 0 || strcmp(base, "false") == 0 ||
+           strcmp(base, "sync") == 0 || strcmp(base, "shutdown") == 0 ||
+           strcmp(base, "halt") == 0;
 }
 
 static int scan_user_password_age(struct findings *out)
@@ -461,29 +954,58 @@ static int scan_user_password_age(struct findings *out)
             nusers++;
             continue;
         }
-        if (pwfield[0] == '!' || strcmp(pwfield, "*") == 0) continue;  /* 锁定/无口令登录 */
+        /* A-P2-4：锁定不跳过 max 判定（AK 查 max 字段与锁定无关）；
+         * 锁定用户只判 max，不判年龄超龄。 */
+        int locked = pwfield[0] == '!' || strcmp(pwfield, "*") == 0;
         nusers++;
         char last_s[32], max_s[32];
         int has_last = shadow_field_for(sh, user, 2, last_s, sizeof(last_s));
         int has_max = shadow_field_for(sh, user, 4, max_s, sizeof(max_s));
         if (!has_last || !*last_s) {
-            findings_add(out, F_WARN, "用户 %s 未设置 last-change（密码年龄未知）", user);
-            bad++;
+            if (!locked) {
+                findings_add(out, F_WARN, "用户 %s 未设置 last-change（密码年龄未知）", user);
+                bad++;
+            }
+            /* 锁定用户仍继续判 max（下方） */
+            long maxv0 = (has_max && *max_s) ? strtol(max_s, NULL, 10) : -1;
+            if (maxv0 <= 0 || maxv0 >= 99999 || maxv0 > max_days) {
+                findings_add(out, F_FAIL, "用户 %s shadow max=%s 超过上限 %ld 天（锁定不豁免）",
+                             user, has_max ? max_s : "(未设置)", max_days);
+                bad++;
+            }
             continue;
         }
         long last = strtol(last_s, NULL, 10);
+        long maxv = (has_max && *max_s) ? strtol(max_s, NULL, 10) : -1;
+        int never = maxv < 0 || maxv >= 99999;
+        /* A-P2-8：last=0/未来不再跳过 max 判定；max=0 语义异常
+         *（立即过期）判 FAIL，不再当正确设置。 */
+        if (maxv == 0) {
+            findings_add(out, F_FAIL, "用户 %s shadow max=0（语义异常/立即过期，目标 ≤%ld 天）",
+                         user, max_days);
+            bad++;
+        }
         if (last == 0) {
             findings_add(out, F_WARN, "用户 %s 密码已标记下次登录强制更换（last-change=0），请确认用户已知晓", user);
             bad++;
+            if (never || maxv > max_days) {
+                findings_add(out, F_FAIL, "用户 %s shadow max=%s 超过上限 %ld 天（last-change=0 不豁免）",
+                             user, has_max ? max_s : "(未设置)", max_days);
+                bad++;
+            }
             continue;
         }
         if (last > today) {
-            findings_add(out, F_WARN, "用户 %s last-change 在未来（%ld 天后），疑似时钟异常", user, last - today);
+            findings_add(out, F_FAIL, "用户 %s last-change 在未来（%ld 天后，密码年龄判定被绕过，fix 将校正为今天）",
+                         user, last - today);
             bad++;
+            if (never || maxv > max_days) {
+                findings_add(out, F_FAIL, "用户 %s shadow max=%s 超过上限 %ld 天",
+                             user, has_max ? max_s : "(未设置)", max_days);
+                bad++;
+            }
             continue;
         }
-        long maxv = (has_max && *max_s) ? strtol(max_s, NULL, 10) : -1;
-        int never = maxv < 0 || maxv >= 99999;
         long age = today - last;
         if (never) {
             findings_add(out, F_FAIL, "用户 %s 密码永不过期（shadow max=%s），且已 %ld 天未改",
@@ -493,7 +1015,7 @@ static int scan_user_password_age(struct findings *out)
             findings_add(out, F_FAIL, "用户 %s shadow max=%ld 天，超过上限 %ld 天（chage -M %ld）",
                          user, maxv, max_days, max_days);
             bad++;
-        } else if (age > maxv) {
+        } else if (!locked && age > maxv) {
             /* max 字段正确但口令已超龄：WARN 提示，不 FAIL、不强制改密。 */
             findings_add(out, F_WARN, "用户 %s 密码已 %ld 天未改（shadow max=%ld 天已正确设置，口令已超龄，请提示用户改密）",
                          user, age, maxv);
@@ -545,12 +1067,28 @@ static int fix_user_password_age(struct txn *t)
         if (shell_is_nologin(shell)) continue;
         char pwfield[256];
         if (!shadow_field_for(sh, user, 1, pwfield, sizeof(pwfield))) continue;
-        if (pwfield[0] == '!' || strcmp(pwfield, "*") == 0) continue;
-        char max_s[32];
+        /* 锁定用户同样修 max（A-P2-4） */
+        char max_s[32], last_s[32];
+        int has_last = shadow_field_for(sh, user, 2, last_s, sizeof(last_s));
         int has_max = shadow_field_for(sh, user, 4, max_s, sizeof(max_s));
         long maxv = (has_max && *max_s) ? strtol(max_s, NULL, 10) : -1;
-        /* P1-12：只修 max 字段；年龄超限但 max 正确时绝不 chage -d 0。 */
-        if (maxv >= 0 && maxv < 99999 && maxv <= max_days) continue;
+        long last0 = (has_last && *last_s) ? strtol(last_s, NULL, 10) : 0;
+        int future_last = last0 > days_today();
+        /* P1-12：只修 max 字段；年龄超限但 max 正确时绝不 chage -d 0。
+         * A-P2-8：max=0 与未来 last-change 例外修复。 */
+        if (maxv > 0 && maxv < 99999 && maxv <= max_days && !future_last) continue;
+        if (future_last && maxv > 0 && maxv < 99999 && maxv <= max_days) {
+            char *dbuf = str_fmt("%ld", days_today());
+            struct txn_step stf;
+            memset(&stf, 0, sizeof(stf));
+            stf.onfail = ONFAIL_CONTINUE;
+            const char *avf[] = {"chage", "-d", dbuf, "--", user, NULL};
+            stf.argv = avf;
+            txn_queue_run_steps(t, &stf, 1, 0);
+            free(dbuf);
+            queued = 1;
+            continue;
+        }
         struct txn_step st;
         memset(&st, 0, sizeof(st));
         st.onfail = ONFAIL_CONTINUE;
@@ -559,6 +1097,21 @@ static int fix_user_password_age(struct txn *t)
         st.argv = av;
         txn_queue_run_steps(t, &st, 1, 0);
         free(maxbuf);
+        /* B-P2-10：老镜像密码年龄已超上限时，chage -M 会当场过期；
+         * 同步把 last-change 调到留 7 天宽限（today-(max-7)），
+         * 避免下次 sudo/登录被迫改密锁死。 */
+        long last = (has_last && *last_s) ? strtol(last_s, NULL, 10) : 0;
+        long today = days_today();
+        if (last > 0 && today - last > max_days && max_days > 7) {
+            char *dbuf = str_fmt("%ld", today - (max_days - 7));
+            struct txn_step st2;
+            memset(&st2, 0, sizeof(st2));
+            st2.onfail = ONFAIL_CONTINUE;
+            const char *av2[] = {"chage", "-d", dbuf, "--", user, NULL};
+            st2.argv = av2;
+            txn_queue_run_steps(t, &st2, 1, 0);
+            free(dbuf);
+        }
         queued = 1;
     }
     free_lines(lines, ln);
@@ -578,7 +1131,8 @@ static int fix_user_password_age(struct txn *t)
  * difficulty: mid（共享有效权限组合语义）。fix_tier 建议：cp-core。 */
 static int smb_bool_yes(const char *v)
 {
-    return strcasecmp(v, "yes") == 0 || strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0;
+    int b;
+    return ccs_parse_bool(v, &b) && b == 1; /* V2：共享取值集（含 on/enable） */
 }
 
 /* smb.conf 行取值：key 后可跟 '=' 或空白分隔（samba 两种写法都接受）。 */
@@ -1222,7 +1776,10 @@ static int fix_linux_av_status(struct txn *t)
     if (unit_file_exists("clamav-daemon")) {
         int ac = svc_active_state("clamav-daemon");
         if (ac == 0) {
-            if (svc_enabled_state("clamav-daemon") == 0)
+            int clam_en = svc_enabled_state("clamav-daemon");
+            if (clam_en == 3)
+                txn_queue_svc(t, ENGSVC_UNMASK, "clamav-daemon.service");
+            if (clam_en == 0 || clam_en == 3)
                 txn_queue_svc(t, ENGSVC_ENABLE, "clamav-daemon.service");
             txn_queue_svc(t, ENGSVC_START, "clamav-daemon.service");
             queued = 1;

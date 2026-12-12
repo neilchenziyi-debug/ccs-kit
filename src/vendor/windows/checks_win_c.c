@@ -157,7 +157,10 @@ static EngResult run_av(const char *const *argv)
  * 无 profile；动态值不得直接拼进 script）。 */
 static EngResult run_ps_static(const char *script)
 {
-    char *enc = win_ps_encoded_command(script);
+    /* deep12 B-P2-2：注入 ccsE 转义函数供 pipe 字段拼接使用 */
+    char *full = str_fmt("%s%s", WIN_PS_PIPE_ESCAPE_FN, script);
+    char *enc = win_ps_encoded_command(full);
+    free(full);
     if (!enc) {
         EngResult r;
         r.rc = -1; r.out = xstrdup(""); r.err = xstrdup("encoded command failed");
@@ -229,8 +232,12 @@ static int win_c_reg_query(const char *key, const char *name,
                            char *data_out, size_t dsz)
 {
     const char *av[7];
-    av[0] = "reg.exe"; av[1] = "query"; av[2] = key; av[3] = "/v";
-    av[4] = name; av[5] = NULL;
+    av[0] = "reg.exe"; av[1] = "query"; av[2] = key;
+    if (!name || !*name) {
+        av[3] = "/ve"; av[4] = NULL; /* deep10 D-07 同类：默认值 /ve */
+    } else {
+        av[3] = "/v"; av[4] = name; av[5] = NULL;
+    }
     EngResult r = run_av(av);
     if (r.rc != 0 || !r.out) {
         int absent = (r.err && find_ci(r.err, "unable to find the specified registry")) ||
@@ -238,28 +245,8 @@ static int win_c_reg_query(const char *key, const char *name,
         eng_result_free(&r);
         return absent ? 1 : -1;
     }
-    int n = 0, rc = 1;
-    char **lines = split_lines(r.out, &n);
-    for (int i = 0; i < n && rc != 0; i++) {
-        const char *p = lines[i];
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) continue;
-        char t0[256], t1[64];
-        const char *q = p;
-        size_t tl = 0;
-        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t0) - 1) t0[tl++] = *q++;
-        t0[tl] = '\0';
-        while (*q == ' ' || *q == '\t') q++;
-        tl = 0;
-        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t1) - 1) t1[tl++] = *q++;
-        t1[tl] = '\0';
-        while (*q == ' ' || *q == '\t') q++;
-        if (strcasecmp(t0, name) != 0 || t1[0] == '\0') continue;
-        if (type_out) snprintf(type_out, tsz, "%s", t1);
-        if (data_out) snprintf(data_out, dsz, "%s", q);
-        rc = 0;
-    }
-    free_lines(lines, n);
+    int rc = win_a_parse_reg_value(r.out, name, type_out, tsz,
+                                   data_out, dsz) == 0 ? 0 : 1;
     eng_result_free(&r);
     return rc;
 }
@@ -303,36 +290,14 @@ int win_c_parse_reg_sz(const char *text, const char *name,
 {
     if (!text || !name || !out || outsz == 0) return -1;
     out[0] = '\0';
-    int n = 0;
-    char **lines = split_lines(text, &n);
-    int rc = -1;
-    for (int i = 0; i < n && rc != 0; i++) {
-        const char *p = lines[i];
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) continue;
-        char t0[256], t1[64];
-        const char *q = p;
-        size_t tl = 0;
-        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t0) - 1) t0[tl++] = *q++;
-        t0[tl] = '\0';
-        while (*q == ' ' || *q == '\t') q++;
-        tl = 0;
-        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t1) - 1) t1[tl++] = *q++;
-        t1[tl] = '\0';
-        while (*q == ' ' || *q == '\t') q++;
-        if (strcasecmp(t0, name) != 0) continue;
-        if (strcasecmp(t1, "REG_SZ") != 0 && strcasecmp(t1, "REG_EXPAND_SZ") != 0)
-            continue;
-        /* 值取行尾 trim 后的全部内容（ProxyServer 可含 ';' 与 '='，不切分）。 */
-        size_t len = strlen(q);
-        while (len > 0 && (q[len - 1] == ' ' || q[len - 1] == '\t' || q[len - 1] == '\r')) len--;
-        if (len >= outsz) len = outsz - 1;
-        memcpy(out, q, len);
-        out[len] = '\0';
-        rc = 0;
-    }
-    free_lines(lines, n);
-    return rc;
+    char type[64];
+    if (win_a_parse_reg_value(text, name, type, sizeof(type),
+                              out, outsz) != 0)
+        return -1;
+    if (strcasecmp(type, "REG_SZ") != 0 &&
+        strcasecmp(type, "REG_EXPAND_SZ") != 0)
+        return -1;
+    return 0;
 }
 
 int win_c_parse_netsh_proxy(const char *text,
@@ -681,7 +646,15 @@ int win_c_hosts_row_hijack(const char *host)
 {
     if (!host || !*host) return 0;
     for (int i = 0; WIN_C_HOSTS_WATCHLIST[i]; i++)
-        if (find_ci(host, WIN_C_HOSTS_WATCHLIST[i])) return 1;
+        /* 域名边界匹配：watchlist 项须为完整主机名或其父域后缀，
+         * 防 evilgoogle.com / google.com.evil 式子串误判 */
+        {
+            const char *w = WIN_C_HOSTS_WATCHLIST[i];
+            size_t hl = strlen(host), wl = strlen(w);
+            if (hl == wl && strcasecmp(host, w) == 0) return 1;
+            if (hl > wl && host[hl - wl - 1] == '.' &&
+                strcasecmp(host + hl - wl, w) == 0) return 1;
+        }
     return 0;
 }
 
@@ -864,6 +837,15 @@ static int scan_win_scenario_baseline(struct findings *out)
     if (v == F_WARN && missing == nkeys)
         findings_add(out, F_WARN,
                      "TIP：未提供任何场景输入，本次仅执行通用安全基线");
+    /* deep12 建议1：AK 手工项清单化——工具不判定、须人工完成的
+     * 计分面集中明示，避免误以为全绿即满分。 */
+    findings_add(out, F_PASS,
+                 "INFO：AK 手工项清单（工具不判定，须人工核查）："
+                 "#1/#2/#3 取证答题、#5/#8 密码本身（长度/复杂度策略外）、"
+                 "#9/#10 自定义组与成员、#26 Notepad++ 版本、"
+                 "Chrome/Notepad++ 默认安装位置 penalty；"
+                 "密码历史目标 24 与最小长度 14 严于 AK（5/8），"
+                 "相关 FAIL 为加固口径、非 AK 未达标");
     return 0;
 }
 
@@ -880,7 +862,7 @@ static int fix_win_scenario_baseline(struct txn *t)
     "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
 #define WIN_C_REG_IE_MACHINE \
     "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
-#define WIN_C_HOSTS_REL_PATH "C:\\Windows\\System32\\drivers\\etc\\hosts"
+/* hosts 路径由 win_verified_system_root 拼（deep10 D-37，不硬编码 C 盘） */
 
 struct win_c_proxy_state {
     /* IE HKCU/HKLM：enabled 1=启用，0=禁用/未设置，-1=查询失败 */
@@ -972,10 +954,23 @@ static int collect_proxy_state(struct win_c_proxy_state *st)
     }
     eng_result_free(&nr);
 
-    /* hosts 直读（只读采集；本项绝不写 hosts）。 */
-    char *hpath = rp_alloc(WIN_C_HOSTS_REL_PATH);
+    /* hosts 直读（只读采集；本项绝不写 hosts）。系统根取经校验值，
+     * 不可用时 hosts_ok=0 诚实降级，不猜 C:\\Windows。 */
+    char *hpath = NULL;
+#ifdef _WIN32
+    {
+        char root[512];
+        if (win_verified_system_root(root, sizeof(root)) == 0) {
+            char *full = str_fmt("%s\\System32\\drivers\\etc\\hosts", root);
+            hpath = rp_alloc(full);
+            free(full);
+        }
+    }
+#else
+    hpath = rp_alloc("C:\\Windows\\System32\\drivers\\etc\\hosts");
+#endif
     char *content = NULL;
-    if (eng_read(hpath, &content, NULL) == 0 && content) {
+    if (hpath && eng_read(hpath, &content, NULL) == 0 && content) {
         st->n_hosts = win_c_parse_hosts_rows(content, &st->hosts, &st->n_hosts);
         st->hosts_ok = 1;
         free(content);

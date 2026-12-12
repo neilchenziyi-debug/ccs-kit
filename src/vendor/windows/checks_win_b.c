@@ -70,6 +70,7 @@
 #include "../../engine/winutil.h"
 #include "../../util.h"
 #include "checks_win_a.h"
+#include "checks_server.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -154,7 +155,7 @@ static int csv_has_substr(const char *csv, const char *name)
     csv_tokens(csv, &tv);
     int found = 0;
     for (size_t i = 0; i < tv.n; i++)
-        if (find_ci(name, tv.v[i]) || find_ci(tv.v[i], name)) found = 1;
+        if (find_ci(name, tv.v[i])) found = 1; /* 单向：清单项是子串才命中，反向不命中 */
     sv_free(&tv);
     return found;
 }
@@ -168,7 +169,10 @@ static EngResult run_av(const char *const *argv)
  * 无 profile；动态值不得直接拼进 script，须先经 ps_sq_escape 转义）。 */
 static EngResult run_ps_static(const char *script)
 {
-    char *enc = win_ps_encoded_command(script);
+    /* deep12 B-P2-2：注入 ccsE 转义函数供 pipe 字段拼接使用 */
+    char *full = str_fmt("%s%s", WIN_PS_PIPE_ESCAPE_FN, script);
+    char *enc = win_ps_encoded_command(full);
+    free(full);
     if (!enc) {
         EngResult r;
         r.rc = -1; r.out = xstrdup(""); r.err = xstrdup("encoded command failed");
@@ -255,28 +259,8 @@ static void win_b_unsupported(struct findings *out, const char *what)
 /* "K=V" 字段取值：seg 为 "A=1|B=2" 形式的行内段，key 不含 '='。 */
 static int field_value(const char *seg, const char *key, char *out, size_t sz)
 {
-    if (out && sz) out[0] = '\0';
-    if (!seg || !key) return -1;
-    size_t klen = strlen(key);
-    const char *p = seg;
-    while (*p) {
-        if (strncasecmp(p, key, klen) == 0 && p[klen] == '=') {
-            const char *v = p + klen + 1;
-            const char *bar = strchr(v, '|');
-            size_t len = bar ? (size_t)(bar - v) : strlen(v);
-            while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
-            if (len >= sz) len = sz - 1;
-            if (out && sz) {
-                memcpy(out, v, len);
-                out[len] = '\0';
-            }
-            return 0;
-        }
-        const char *bar = strchr(p, '|');
-        if (!bar) break;
-        p = bar + 1;
-    }
-    return -1;
+    /* deep12 B-P2-2：末次命中 + ccsE 解码（winutil 共享实现） */
+    return win_pipe_field_value(seg, key, out, sz);
 }
 
 static int field_bool(const char *seg, const char *key)
@@ -310,6 +294,7 @@ static void first_field(const char *seg, char *out, size_t sz)
     if (out && sz) {
         memcpy(out, seg, len);
         out[len] = '\0';
+        win_pipe_unescape(out); /* deep12 B-P2-2 */
     }
 }
 
@@ -334,6 +319,9 @@ static long win_b_expected_int(const char *check_id, const char *key,
 #define WIN_B_PS_PREAMBLE \
     "$OutputEncoding=[System.Text.Encoding]::UTF8;" \
     "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+
+static void win_b_norm_app_name_fwd(const char *name, char *out, size_t sz);
+int win_b_default_prohibited_app(const char *name);
 
 /* ---------- 纯文本解析器（无系统接触；供 scan 与自检共用） ---------- */
 
@@ -729,9 +717,22 @@ int win_b_path_is_system(const char *path)
     /* 裸名（如 "svchost.exe"）且为系统二进制名：视为 System32 引用 */
     if (!strchr(path, '\\') && !strchr(path, '/'))
         return win_b_is_system_binary_name(path);
-    if (find_ci(path, "\\Windows\\System32\\") ||
-        find_ci(path, "\\Windows\\SysWOW64\\") ||
-        find_ci(path, "%SystemRoot%\\System32\\"))
+    /* 锚定首分量（deep10 D-17 同类）：C:\\evil\\windows\\system32\\
+     * 不得冒充系统目录。系统目录名按 Windows 事实（SystemRoot 下
+     * System32/SysWOW64）；盘符不限。 */
+    if (path[0] && path[1] == ':' && (path[2] == '\\' || path[2] == '/')) {
+        const char *rest = path + 3;
+        if (strncasecmp(rest, "Windows\\System32\\", 17) == 0 ||
+            strncasecmp(rest, "Windows/System32/", 17) == 0 ||
+            strncasecmp(rest, "Windows\\SysWOW64\\", 17) == 0 ||
+            strncasecmp(rest, "Windows/SysWOW64/", 17) == 0)
+            return 1;
+        return 0;
+    }
+    if (strncasecmp(path, "%SystemRoot%\\System32\\", 22) == 0 ||
+        strncasecmp(path, "%SystemRoot%\\SysWOW64\\", 22) == 0 ||
+        strncasecmp(path, "%windir%\\System32\\", 18) == 0 ||
+        strncasecmp(path, "%windir%\\SysWOW64\\", 18) == 0)
         return 1;
     return 0;
 }
@@ -803,6 +804,106 @@ int win_b_fw_group_builtin(const char *group)
     return 0;
 }
 
+int win_b_parse_service_path(const char *pathname, const char *sysroot,
+                             char *out, size_t sz)
+{
+    if (out && sz) out[0] = '\0';
+    if (!pathname || !*pathname || !out || sz == 0) return -1;
+    const char *p = pathname;
+    while (*p == ' ' || *p == '\t') p++;
+    char buf[1024];
+    size_t len = 0;
+    if (*p == '"') {
+        p++;
+        while (*p && *p != '"' && len < sizeof(buf) - 1) buf[len++] = *p++;
+    } else {
+        /* 未加引号：取到第一个可执行后缀边界（含空格路径不截断） */
+        static const char *const EXTS[] = {
+            ".exe", ".sys", ".dll", ".com", NULL
+        };
+        const char *best = NULL;
+        for (int i = 0; EXTS[i]; i++) {
+            size_t el = strlen(EXTS[i]);
+            for (const char *s = p; *s; s++) {
+                if (strncasecmp(s, EXTS[i], el) == 0 &&
+                    (s[el] == '\0' || s[el] == ' ' || s[el] == '\t' ||
+                     s[el] == '"' || s[el] == '-' || s[el] == '/')) {
+                    if (!best || s < best) best = s + el;
+                    break;
+                }
+            }
+        }
+        const char *e = best;
+        if (!e) {
+            e = p;
+            while (*e && *e != ' ' && *e != '\t') e++;
+        }
+        len = (size_t)(e - p);
+        if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+        memcpy(buf, p, len);
+    }
+    buf[len] = '\0';
+    while (len > 0 && (buf[len - 1] == ' ' || buf[len - 1] == '\t'))
+        buf[--len] = '\0';
+    if (!buf[0]) return -1;
+    /* %SystemRoot%/%windir% 展开（deep10 D-18） */
+    const char *rest = NULL;
+    if (strncasecmp(buf, "%SystemRoot%", 12) == 0) rest = buf + 12;
+    else if (strncasecmp(buf, "%windir%", 8) == 0) rest = buf + 8;
+    if (rest && sysroot && *sysroot) {
+        char root[512];
+        snprintf(root, sizeof(root), "%s", sysroot);
+        size_t rl = strlen(root);
+        while (rl > 0 && (root[rl - 1] == '\\' || root[rl - 1] == '/'))
+            root[--rl] = '\0';
+        snprintf(out, sz, "%s%s", root, rest);
+    } else {
+        snprintf(out, sz, "%s", buf);
+    }
+    return 0;
+}
+
+/* deep12 B-P1-4：应用是否判禁止（scan/fix 共用同一判定，声明
+ * 对称）——required 声明优先于 prohibited 与默认禁止清单：
+ * 场景必需的 Wireshark 不判 FAIL、fix 不卸载。required/prohibited
+ * 为逗号串（可为 NULL），按子串匹配（与 scan 旧口径一致）。 */
+int win_b_app_is_prohibited(const char *name, const char *required_csv,
+                            const char *prohibited_csv)
+{
+    if (!name || !*name) return 0;
+    if (required_csv && csv_has_substr(required_csv, name)) return 0;
+    if (prohibited_csv && csv_has_substr(prohibited_csv, name)) return 1;
+    return win_b_default_prohibited_app(name);
+}
+
+int win_b_default_prohibited_app(const char *name)
+{
+    if (!name || !*name) return 0;
+    static const char *const NAMES[] = {
+        "WildTangent", "WinDirStat", "Wireshark", NULL
+    };
+    /* 规范化后按词边界前缀匹配：名本身或名+空白/括号/版本号 */
+    char norm[512];
+    win_b_norm_app_name_fwd(name, norm, sizeof(norm));
+    for (int i = 0; NAMES[i]; i++) {
+        size_t nl = strlen(NAMES[i]);
+        if (strncasecmp(norm, NAMES[i], nl) == 0 &&
+            (norm[nl] == '\0' || norm[nl] == ' ' || norm[nl] == '(' ||
+             norm[nl] == '-'))
+            return 1;
+    }
+    return 0;
+}
+
+int win_b_listener_is_system_or_ephemeral(long pid, const char *proto,
+                                          long port)
+{
+    if (pid == 4) return 1; /* System 内核监听（SMB 445/139 等） */
+    if (proto && strcasecmp(proto, "UDP") == 0 && port >= 49152)
+        return 1; /* UDP 临时客户端端点，非服务端监听 */
+    return 0;
+}
+
 /* ================= 1. win_installed_apps 已安装软件清点 =================
  * 设计 §3.7/§5.2/§3.2.1（未授权软件行）：合并注册表卸载项、winget
  * list（可用时，无不装）、桌面/开始菜单快捷方式，和场景必需软件
@@ -819,23 +920,31 @@ static const char *const WIN_B_APPS_PS =
     "foreach($k in $keys){if(Test-Path $k){"
     "Get-ItemProperty \"$k\\*\" -ErrorAction SilentlyContinue|"
     "Where-Object{$_.DisplayName}|"
-    "ForEach-Object{'APP='+$_.DisplayName+'|VER='+$_.DisplayVersion+"
-    "'|PUB='+$_.Publisher+'|UNINST='+$_.UninstallString+'|LOC='+$_.InstallLocation}}}"
+    "ForEach-Object{'APP='+(ccsE $_.DisplayName)+'|VER='+(ccsE $_.DisplayVersion)+"
+    "'|PUB='+(ccsE $_.Publisher)+'|UNINST='+(ccsE $_.UninstallString)+'|LOC='+(ccsE $_.InstallLocation)}}}"
     "$roots=@([Environment]::GetFolderPath('Desktop'),"
     "[Environment]::GetFolderPath('CommonDesktopDirectory'),"
     "\"$env:USERPROFILE\\Downloads\");"
+    /* deep12 B-P2-6：其他用户 Desktop/Downloads 的 lnk/exe 一并清点 */
+    "Get-ChildItem -Force -Path \"$env:SystemDrive\\Users\" -Directory -ErrorAction SilentlyContinue|"
+    "Where-Object{$_.Name -notin @('Public','Default','Default User','All Users')}|"
+    "ForEach-Object{$roots+=@(($_.FullName+'\\Desktop'),($_.FullName+'\\Downloads'))};"
+    "$roots=@($roots|Where-Object{$_});"
+    "$shell=$null;try{$shell=New-Object -ComObject WScript.Shell}catch{};"
     "foreach($r in $roots){if(Test-Path $r){"
-    "Get-ChildItem -Path $r -Filter *.lnk -ErrorAction SilentlyContinue|"
-    "ForEach-Object{$t='';try{$t=(New-Object -ComObject WScript.Shell).CreateShortcut($_.FullName).TargetPath}catch{};"
-    "'LNK='+$_.FullName+'|TARGET='+$t};"
-    "Get-ChildItem -Path $r -Filter *.exe -ErrorAction SilentlyContinue|"
+    "Get-ChildItem -Force -Path $r -Filter *.lnk -ErrorAction SilentlyContinue|"
+    "ForEach-Object{$t='';try{if($shell){$t=$shell.CreateShortcut($_.FullName).TargetPath}}catch{};"
+    "'LNK='+(ccsE $_.FullName)+'|TARGET='+(ccsE $t)};"
+    "Get-ChildItem -Force -Path $r -Filter *.exe -ErrorAction SilentlyContinue|"
     "ForEach-Object{'EXE='+$_.FullName}}}"
+    "$mfc=[Environment]::SystemDirectory+'\\mfc.exe';"
+    "if(Test-Path $mfc){'MFC='+$mfc};"
     "$sms=@([Environment]::GetFolderPath('CommonPrograms'),"
     "[Environment]::GetFolderPath('Programs'));"
     "foreach($r in $sms){if(Test-Path $r){"
-    "Get-ChildItem -Path $r -Recurse -Filter *.lnk -ErrorAction SilentlyContinue|"
-    "ForEach-Object{$t='';try{$t=(New-Object -ComObject WScript.Shell).CreateShortcut($_.FullName).TargetPath}catch{};"
-    "'LNK='+$_.FullName+'|TARGET='+$t}}}";
+    "Get-ChildItem -Force -Path $r -Recurse -Filter *.lnk -ErrorAction SilentlyContinue|"
+    "ForEach-Object{$t='';try{if($shell){$t=$shell.CreateShortcut($_.FullName).TargetPath}}catch{};"
+    "'LNK='+(ccsE $_.FullName)+'|TARGET='+(ccsE $t)}}}";
 
 /* winget list 输出解析：跳过表头（首行含 Name）与分隔行（---），
  * 其余行按 2+ 空格切列，取 Name/Id/Version 三列；切不出 3 列的行
@@ -922,6 +1031,24 @@ static char *resolve_winget_path(void)
         free_lines(lines, nl);
     }
     eng_result_free(&w);
+    if (found) return found;
+    /* deep10 D-23：净化 PATH 无 WindowsApps 时 where 找不到 winget
+     * 别名。回落：经 PS 按 LocalApplicationData 拼 WindowsApps 路径
+     * 并验存在（不依赖被净化的环境变量），仍须过可信路径校验。 */
+    EngResult ps = run_ps_static(
+        WIN_B_PS_PREAMBLE
+        "$p=[Environment]::GetFolderPath('LocalApplicationData')+"
+        "'\\Microsoft\\WindowsApps\\winget.exe';"
+        "if(Test-Path $p){'WINGET='+$p}");
+    if (ps.rc == 0 && ps.out) {
+        char **vals = NULL;
+        int nv = win_a_parse_kv_lines(ps.out, "WINGET", &vals);
+        for (int i = 0; i < nv && !found; i++)
+            if (win_winget_path_is_trusted(vals[i])) found = xstrdup(vals[i]);
+        for (int i = 0; i < nv; i++) free(vals[i]);
+        free(vals);
+    }
+    eng_result_free(&ps);
     return found;
 }
 
@@ -948,6 +1075,17 @@ static int collect_installed_apps(struct win_b_app **apps_out, int *n_apps,
     int nl = win_a_parse_kv_lines(r.out, "LNK", &lnks);
     char **exes = NULL;
     int ne = win_a_parse_kv_lines(r.out, "EXE", &exes);
+    /* AK #31 netcat 后门 System32\mfc.exe：并入 standalone 清单，
+     * scan/fix 按系统目录+mfc.exe 名识别（deep10 D-44）。 */
+    {
+        char **mfc = NULL;
+        int nm = win_a_parse_kv_lines(r.out, "MFC", &mfc);
+        for (int i = 0; i < nm; i++) {
+            exes = xrealloc(exes, (size_t)(ne + 1) * sizeof(char *));
+            exes[ne++] = mfc[i];
+        }
+        free(mfc);
+    }
     eng_result_free(&r);
     /* winget 增强输入：where 解析可信绝对路径后才执行（P1-3），
      * 缺失/不可信即降级（不作硬依赖，绝不裸名执行）。 */
@@ -964,8 +1102,17 @@ static int collect_installed_apps(struct win_b_app **apps_out, int *n_apps,
             /* 去重：名已在注册表清点内（大小写不敏感精确匹配）则丢弃 */
             for (int i = 0; i < nw; i++) {
                 int dup = 0;
-                for (int j = 0; j < na; j++)
-                    if (strcasecmp(wapps[i].name, apps[j].name) == 0) dup = 1;
+                for (int j = 0; j < na; j++) {
+                    if (strcasecmp(wapps[i].name, apps[j].name) != 0) continue;
+                    dup = 1;
+                    /* deep12 B-P2-8：注册表项为 NSIS 时 fix 无结构化
+                     * 路径——把 winget id 合并进注册表项，不随去重丢弃。 */
+                    if ((!apps[j].winget_id || !apps[j].winget_id[0]) &&
+                        wapps[i].winget_id && wapps[i].winget_id[0]) {
+                        free(apps[j].winget_id);
+                        apps[j].winget_id = xstrdup(wapps[i].winget_id);
+                    }
+                }
                 if (dup) continue;
                 apps = xrealloc(apps, (size_t)(na + 1) * sizeof(struct win_b_app));
                 apps[na++] = wapps[i];
@@ -998,14 +1145,28 @@ static int collect_installed_apps(struct win_b_app **apps_out, int *n_apps,
  * 报 WARN 人工核查，不假阴性。Linux 侧由 svc_config 覆盖。 */
 static const char *const WIN_B_APACHE_PS =
     WIN_B_PS_PREAMBLE
+    /* deep10 D-24：不依赖已被净化的 ProgramFiles 环境变量——由
+     * SystemDrive（PS 内 [Environment] 取，净化环境不影响）拼
+     * Program Files 路径；跟随 Include/IncludeOptional 一层
+     * （相对路径按 ServerRoot/配置目录解析，glob 展开）。 */
+    "$sd=[Environment]::GetEnvironmentVariable('SystemDrive');"
+    "if(-not $sd){$sd='C:'};"
     "$paths=@('C:\\Apache24\\conf\\httpd.conf','C:\\Apache2\\conf\\httpd.conf',"
     "'C:\\xampp\\apache\\conf\\httpd.conf',"
-    "\"$env:ProgramFiles\\Apache Software Foundation\\Apache2.4\\conf\\httpd.conf\","
-    "\"${env:ProgramFiles(x86)}\\Apache Software Foundation\\Apache2.4\\conf\\httpd.conf\");"
+    "\"$sd\\Program Files\\Apache Software Foundation\\Apache2.4\\conf\\httpd.conf\","
+    "\"$sd\\Program Files (x86)\\Apache Software Foundation\\Apache2.4\\conf\\httpd.conf\");"
     "$found=0;foreach($p in $paths){if(Test-Path $p){$found=1;"
-    "$ss=Select-String -Path $p -Pattern '^\\s*ServerSignature\\s+' -ErrorAction SilentlyContinue;"
-    "if($ss){foreach($m in $ss){'APACHESS='+$p+'|'+$m.Line.Trim()}}"
-    "else{'APACHESS='+$p+'|'}}};"
+    "$files=@($p);$dir=Split-Path $p -Parent;"
+    "$root=Split-Path $dir -Parent;"
+    "foreach($line in (Get-Content $p -ErrorAction SilentlyContinue)){"
+    "if($line -match '^\\s*Include(Optional)?\\s+\"?([^\"\\s]+)\"?'){"
+    "$inc=$Matches[2];"
+    "if(-not [IO.Path]::IsPathRooted($inc)){$inc=Join-Path $root $inc};"
+    "foreach($f in (Get-ChildItem -Force -Path $inc -File -ErrorAction SilentlyContinue)){$files+=$f.FullName}}};"
+    "foreach($cf in $files){"
+    "$ss=Select-String -Path $cf -Pattern '^\\s*ServerSignature\\s+' -ErrorAction SilentlyContinue;"
+    "if($ss){foreach($m in $ss){'APACHESS='+(ccsE $cf)+'|'+(ccsE $m.Line.Trim())}}"
+    "else{'APACHESS='+(ccsE $cf)+'|'}}}};"
     "if(-not $found){'APACHENONE=1'}";
 
 static void scan_apache_serversignature(struct findings *out)
@@ -1025,7 +1186,7 @@ static void scan_apache_serversignature(struct findings *out)
         eng_result_free(&r);
         return;
     }
-    int nl = 0, checked = 0;
+    int nl = 0, checked = 0, any_off = 0, any_bad = 0;
     char **lines = split_lines(r.out, &nl);
     for (int i = 0; i < nl; i++) {
         char *t = trim(lines[i]);
@@ -1038,24 +1199,34 @@ static void scan_apache_serversignature(struct findings *out)
         if (pl >= sizeof(path)) pl = sizeof(path) - 1;
         memcpy(path, seg, pl);
         path[pl] = '\0';
-        int v = win_b_apache_serversignature_off(bar + 1);
+        win_pipe_unescape(path);
+        char *ssline = xstrdup(bar + 1);
+        win_pipe_unescape(ssline);
+        int v = win_b_apache_serversignature_off(ssline);
         checked++;
-        if (v == 1)
-            findings_add(out, F_PASS, "Apache ServerSignature Off：%s", path);
-        else if (v == 0)
+        if (v == 1) any_off = 1;
+        else if (v == 0) {
+            any_bad = 1;
             findings_add(out, F_FAIL,
                          "Apache ServerSignature 非 Off（%s：%s），"
-                         "应设为 ServerSignature Off", path, bar + 1);
-        else
-            findings_add(out, F_FAIL,
-                         "Apache 未设置 ServerSignature（%s，默认 On），"
-                         "应添加 ServerSignature Off", path);
+                         "应设为 ServerSignature Off", path, ssline);
+        }
+        free(ssline);
+        /* v==-1：该文件（含 Include 文件）无指令，不单独判——
+         * 主文件/其他 Include 可能已设（D-24 跟随 Include 后聚合判定） */
     }
     free_lines(lines, nl);
     if (!checked)
         findings_add(out, F_WARN,
                      "Apache ServerSignature 核查无结果，请人工确认 "
                      "httpd.conf 中 ServerSignature Off");
+    else if (any_off && !any_bad)
+        findings_add(out, F_PASS,
+                     "Apache ServerSignature Off（主配置及 Include 文件已核查）");
+    else if (!any_off && !any_bad)
+        findings_add(out, F_FAIL,
+                     "Apache 未设置 ServerSignature（主配置及 Include 文件均无，"
+                     "默认 On），应添加 ServerSignature Off");
     eng_result_free(&r);
 }
 
@@ -1087,23 +1258,40 @@ static int scan_win_installed_apps(struct findings *out)
     if (!required && !prohibited)
         findings_add(out, F_PASS,
                      "INFO：未声明场景软件基线（required_apps/prohibited_apps），"
-                     "仅按默认规则判定（禁止表为空时不误判 FAIL）");
+                     "按默认禁止清单（WildTangent/WinDirStat/Wireshark）判定");
     if (required) {
         struct strvec tv = {0};
         csv_tokens(required, &tv);
-        for (size_t i = 0; i < tv.n; i++) {
-            int found = 0;
-            for (int j = 0; j < na; j++)
-                if (csv_has_substr(tv.v[i], apps[j].name)) found = 1;
-            if (!found)
-                findings_add(out, F_FAIL, "场景必需软件未安装：%s", tv.v[i]);
+        char **miss = NULL;
+        int nmiss = win_b_required_software_missing(apps, na, tv.v,
+                                                    (int)tv.n, &miss);
+        for (int i = 0; i < nmiss; i++) {
+            findings_add(out, F_FAIL, "场景必需软件未安装：%s", miss[i]);
+            free(miss[i]);
         }
+        free(miss);
         sv_free(&tv);
     }
     int nbad = 0;
     for (int i = 0; i < na; i++) {
+        if (required && csv_has_substr(required, apps[i].name) &&
+            ((prohibited && csv_has_substr(prohibited, apps[i].name)) ||
+             win_b_default_prohibited_app(apps[i].name))) {
+            findings_add(out, F_PASS,
+                         "软件 %s 在 required_apps 必需清单内，豁免禁止判定",
+                         apps[i].name);
+            continue;
+        }
         if (prohibited && csv_has_substr(prohibited, apps[i].name)) {
             findings_add(out, F_FAIL, "场景禁止软件已安装：%s %s",
+                         apps[i].name, apps[i].ver);
+            nbad++;
+        } else if (win_b_default_prohibited_app(apps[i].name)) {
+            /* deep10 D-44：默认禁止清单（AK #28-#30 名称级），
+             * EV 未声明时也能发现。 */
+            findings_add(out, F_FAIL,
+                         "默认禁止软件已安装：%s %s（WildTangent/WinDirStat/"
+                         "Wireshark 类，须卸载；场景必需请以 required_apps 声明）",
                          apps[i].name, apps[i].ver);
             nbad++;
         }
@@ -1126,7 +1314,14 @@ static int scan_win_installed_apps(struct findings *out)
     int nstand = 0;
     for (int i = 0; i < ne; i++) {
         nstand++;
-        if (win_b_is_system_binary_name(exes[i]))
+        if (win_b_path_is_system(exes[i]) &&
+            strcasecmp(exes[i] + strlen(exes[i]) -
+                       (strlen(exes[i]) >= 7 ? 7 : strlen(exes[i])),
+                       "mfc.exe") == 0)
+            findings_add(out, F_FAIL,
+                         "疑似 netcat 后门：%s（System32 下 mfc.exe，AK #31，"
+                         "须删除；合法 mfc 组件为 DLL 非 exe）", exes[i]);
+        else if (win_b_is_system_binary_name(exes[i]))
             findings_add(out, F_FAIL,
                          "伪装系统名 standalone 可执行体：%s（§3.2.1 deep："
                          "未注册安装且与系统二进制同名；误报面：便携开发工具，"
@@ -1155,14 +1350,35 @@ static int scan_win_installed_apps(struct findings *out)
 
 /* 从 UninstallString 中提取 MSI GUID（{...}）：成功返回 malloc'd GUID，
  * 否则返回 NULL。 */
+int win_b_msi_guid_is_valid(const char *guid)
+{
+    /* {8-4-4-4-12} 十六进制形态校验（deep12 B-P2-8） */
+    if (!guid) return 0;
+    size_t len = strlen(guid);
+    if (len != 38 || guid[0] != '{' || guid[37] != '}') return 0;
+    for (size_t i = 1; i < 37; i++) {
+        char ch = guid[i];
+        if (i == 9 || i == 14 || i == 19 || i == 24) {
+            if (ch != '-') return 0;
+        } else if (!isxdigit((unsigned char)ch)) return 0;
+    }
+    return 1;
+}
+
 static char *msi_guid_of(const char *uninst)
 {
     if (!uninst) return NULL;
+    /* deep12 B-P2-8：只认 msiexec 卸载串中的产品 GUID——旧实现取
+     * 首个 {...}，任意花括号内容（或 pipe 伪造字段）即可让 fix
+     * 排队卸载任意 MSI。须含 msiexec 且 GUID 形态合法。 */
+    if (!find_ci(uninst, "msiexec")) return NULL;
     const char *b = strchr(uninst, '{');
     if (!b) return NULL;
     const char *e = strchr(b, '}');
     if (!e || e <= b) return NULL;
-    return xstrndup(b, (size_t)(e - b + 1));
+    char *guid = xstrndup(b, (size_t)(e - b + 1));
+    if (!win_b_msi_guid_is_valid(guid)) { free(guid); return NULL; }
+    return guid;
 }
 
 static int fix_win_installed_apps(struct txn *t)
@@ -1181,9 +1397,15 @@ static int fix_win_installed_apps(struct txn *t)
     if (collect_installed_apps(&apps, &na, NULL, NULL, &exes, &ne, NULL) != 0)
         return 1;
     char *prohibited = win_a_scenario_list("win_installed_apps", "prohibited_apps");
+    char *required = win_a_scenario_list("win_installed_apps", "required_apps");
     int queued = 0;
+    /* deep12 B-P2-8：无结构化卸载路径（NSIS/自定义卸载串）的禁止
+     * 软件记入未覆盖清单——以 echo 记录动作排队进修复日志/dry-run
+     * 清单明示须人工卸载，不再静默留 FAIL 假装已处理。 */
+    struct strvec uncovered = {0};
     for (int i = 0; i < na; i++) {
-        if (!prohibited || !csv_has_substr(prohibited, apps[i].name)) continue;
+        if (!win_b_app_is_prohibited(apps[i].name, required, prohibited))
+            continue;
         /* MSI：msiexec /x {GUID} /quiet /norestart（绝不重启） */
         char *guid = msi_guid_of(apps[i].uninst);
         if (guid) {
@@ -1213,13 +1435,39 @@ static int fix_win_installed_apps(struct txn *t)
             }
             /* winget 不可信/缺失：不排队，留人工卸载 */
         }
-        /* 其余卸载串不自动执行：人工确认后手动卸载。 */
+        /* 其余卸载串不自动执行（NSIS/自定义）：记未覆盖清单。 */
+        sv_push_dup(&uncovered, apps[i].name);
     }
-    /* standalone exe：隔离（quarantine，可经 txn undo 还原），不直接删除。 */
+    if (uncovered.n > 0) {
+        struct sbuf ub;
+        sb_init(&ub);
+        sb_add(&ub, "ccs-audit: fix 未覆盖、须人工卸载的禁止软件（无 MSI/winget 结构化路径）：");
+        for (size_t i = 0; i < uncovered.n; i++) {
+            if (i) sb_add(&ub, ", ");
+            sb_add(&ub, uncovered.v[i]);
+        }
+        const char *eav[5];
+        eav[0] = "cmd.exe"; eav[1] = "/c"; eav[2] = "echo";
+        eav[3] = ub.buf ? ub.buf : ""; eav[4] = NULL;
+        q_argv(t, eav, 0, ONFAIL_CONTINUE);
+        sb_free(&ub);
+        queued = 1;
+    }
+    sv_free(&uncovered);
+    /* standalone exe 隔离范围收窄（deep10 D-39）：只隔离伪装系统名、
+     * System32\mfc.exe 后门、或命中禁止清单名的 exe；其余 Desktop/
+     * Downloads exe 只报告不隔离。 */
     for (int i = 0; i < ne; i++) {
+        int is_mfc = win_b_path_is_system(exes[i]) &&
+            strlen(exes[i]) >= 7 &&
+            strcasecmp(exes[i] + strlen(exes[i]) - 7, "mfc.exe") == 0;
+        if (!is_mfc && !win_b_is_system_binary_name(exes[i]) &&
+            !win_b_app_is_prohibited(exes[i], required, prohibited))
+            continue;
         if (txn_queue_quarantine(t, exes[i]) == 0) queued = 1;
     }
     free(prohibited);
+    free(required);
     win_b_free_apps(apps, na);
     for (int i = 0; i < ne; i++) free(exes[i]);
     free(exes);
@@ -1236,18 +1484,27 @@ static int fix_win_installed_apps(struct txn *t)
  * 单个服务验签失败只记 SIG=ERR，不否定整项。 */
 static const char *const WIN_B_SERVICES_PS =
     WIN_B_PS_PREAMBLE
+    /* deep10 D-18/D-45：PathName 未加引号含空格时按可执行后缀边界
+     * 取路径（不截成 C:\Program）；%SystemRoot% 等环境变量展开；
+     * 验签按路径缓存（svchost 等同路径只验一次）。 */
+    "$sigcache=@{};"
     "$svcs=Get-CimInstance Win32_Service -ErrorAction Stop;"
     "foreach($s in $svcs){$p=$s.PathName;$exe='';"
-    "if($p){if($p.StartsWith('\"')){$e=$p.IndexOf('\"',1);if($e -gt 0){$exe=$p.Substring(1,$e-1)}}"
+    "if($p){$p=[Environment]::ExpandEnvironmentVariables($p);"
+    "if($p.StartsWith('\"')){$e=$p.IndexOf('\"',1);if($e -gt 0){$exe=$p.Substring(1,$e-1)}}"
+    "elseif($p -match '^(.+?\\.(?:exe|sys|dll|com))(\\s|$)'){$exe=$Matches[1]}"
     "else{$exe=($p -split ' ')[0]}};"
     "$sig='';$ms='False';"
     "if($exe -and ($exe -like '*.exe' -or $exe -like '*.sys')){"
-    "if($exe -like \"$env:SystemRoot\\*\"){$sig='SYS';$ms='True'}"
+    "if($sigcache.ContainsKey($exe)){$sig=$sigcache[$exe].Sig;$ms=$sigcache[$exe].Ms}"
+    "else{"
+    "if($exe -like \"$([Environment]::SystemDirectory)\\*\"){$sig='SYS';$ms='True'}"
     "else{try{$sg=Get-AuthenticodeSignature -FilePath $exe -ErrorAction Stop;"
     "$sig=$sg.Status;if($sg.SignerCertificate -and $sg.SignerCertificate.Subject -like '*Microsoft*'){$ms='True'}}"
-    "catch{$sig='ERR'}}};" /* 验签失败只记 ERR，不中断枚举 */
-    "'SVC='+$s.Name+'|DISP='+$s.DisplayName+'|PATH='+$exe+'|START='+$s.StartMode+"
-    "'|STATE='+$s.State+'|STARTNAME='+$s.StartName+'|SIG='+$sig+'|MS='+$ms}";
+    "catch{$sig='ERR'}};"
+    "$sigcache[$exe]=@{Sig=$sig;Ms=$ms}}};"
+    "'SVC='+(ccsE $s.Name)+'|DISP='+(ccsE $s.DisplayName)+'|PATH='+(ccsE $exe)+'|START='+(ccsE $s.StartMode)+"
+    "'|STATE='+(ccsE $s.State)+'|STARTNAME='+(ccsE $s.StartName)+'|SIG='+(ccsE $sig)+'|MS='+$ms}";
 
 /* 服务二进制是否位于热点用户可写目录（Temp/AppData/Public/
  * Downloads/Desktop）。ProgramData 不在此列：合法更新器常驻
@@ -1320,9 +1577,9 @@ static int scan_win_service_baseline(struct findings *out)
             nbad++;
             continue;
         }
-        /* 角色相关服务：名出现在 windows.roles/features 内时只 INFO，
-         * 不按第三方分层误判。 */
-        if ((roles && find_ci(roles, name)) || (feats && find_ci(feats, name))) {
+        /* 角色相关服务（deep12 B-P1-8：经角色→服务映射判定，
+         * LanmanServer↔FS-FileServer 等；旧直比基本永不命中） */
+        if (win_server_service_protected_by_role(name, roles, feats)) {
             findings_add(out, F_PASS, "角色相关服务：%s（%s）", name, svcs[i].state);
             continue;
         }
@@ -1392,19 +1649,24 @@ static int fix_win_service_baseline(struct txn *t)
     /* 只对场景明确禁止的服务排队禁用+停止；伪装名/可疑路径服务
      * 绝不自动禁用（误报面宽，人工研判）。 */
     char *prohibited = win_a_scenario_list("win_service_baseline", "prohibited_services");
-    if (!prohibited) return 2;
+    /* deep12 B-P1-4：allowed 与 scan 同口径优先于 prohibited——
+     * 同时在两表中的服务 scan PASS，fix 不得禁用。 */
+    char *allowed = win_a_scenario_list("win_service_baseline", "allowed_services");
+    if (!prohibited) { free(allowed); return 2; }
     struct win_b_service *svcs = NULL;
     int n = 0;
-    if (collect_services(&svcs, &n) != 0) { free(prohibited); return 1; }
+    if (collect_services(&svcs, &n) != 0) {
+        free(prohibited); free(allowed); return 1;
+    }
     const struct fact_set *fs = facts_collect_cached();
     const char *roles = fact_get(fs, "windows.roles");
     const char *feats = fact_get(fs, "windows.features");
     int queued = 0;
     for (int i = 0; i < n; i++) {
         if (!csv_has(prohibited, svcs[i].name)) continue;
-        /* 角色相关服务不自动禁用（事实保护）。 */
-        if ((roles && find_ci(roles, svcs[i].name)) ||
-            (feats && find_ci(feats, svcs[i].name)))
+        if (allowed && csv_has(allowed, svcs[i].name)) continue;
+        /* 角色相关服务不自动禁用（经映射判定，B-P1-8）。 */
+        if (win_server_service_protected_by_role(svcs[i].name, roles, feats))
             continue;
         if (strcasecmp(svcs[i].state, "Running") == 0) {
             txn_queue_svc(t, ENGSVC_STOP, svcs[i].name);
@@ -1414,6 +1676,7 @@ static int fix_win_service_baseline(struct txn *t)
         queued = 1;
     }
     free(prohibited);
+    free(allowed);
     win_b_free_services(svcs, n);
     return queued ? 0 : 2;
 }
@@ -1432,29 +1695,26 @@ static const char *const WIN_B_LISTENERS_PS =
     "try{$conns=Get-NetTCPConnection -State Listen -ErrorAction Stop}"
     "catch{'LISTEN_ERR=1';return};"
     "try{$ucons=Get-NetUDPEndpoint -ErrorAction Stop}catch{$ucons=@()};"
-    "$procs=@{};"
+    "$procs=@{};$sigcache=@{};"
     "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue|"
     "ForEach-Object{$procs[$_.ProcessId]=@{Name=$_.Name;Parent=$_.ParentProcessId;Path=$_.ExecutablePath}};"
-    "foreach($c in $conns){"
+    /* deep10 D-26/D-45：PID 4 与 UDP 临时端点不验签（C 侧只计数）；
+     * 其余按路径缓存验签结果。 */
+    "$emit={param($c,$proto)"
     "$p=$procs[$c.OwningProcess];$path='';$proc='';$ppid=-1;$pp='';"
     "if($p){$path=$p.Path;$proc=$p.Name;$ppid=$p.Parent;"
     "if($procs.ContainsKey($ppid)){$pp=$procs[$ppid].Name}};"
     "$sig='';$ms='False';"
-    "if($path){try{$sg=Get-AuthenticodeSignature -FilePath $path -ErrorAction Stop;"
+    "$skip=($c.OwningProcess -eq 4) -or ($proto -eq 'UDP' -and $c.LocalPort -ge 49152);"
+    "if($path -and -not $skip){"
+    "if($sigcache.ContainsKey($path)){$sig=$sigcache[$path].Sig;$ms=$sigcache[$path].Ms}"
+    "else{try{$sg=Get-AuthenticodeSignature -FilePath $path -ErrorAction Stop;"
     "$sig=$sg.Status;if($sg.SignerCertificate -and $sg.SignerCertificate.Subject -like '*Microsoft*'){$ms='True'}}"
-    "catch{$sig='ERR'}};"
-    "'LISTEN='+$c.LocalAddress+':'+$c.LocalPort+'|PROTO=TCP|PID='+$c.OwningProcess+"
-    "'|PROC='+$proc+'|PATH='+$path+'|PPID='+$ppid+'|PPROC='+$pp+'|SIG='+$sig+'|MS='+$ms};"
-    "foreach($c in $ucons){"
-    "$p=$procs[$c.OwningProcess];$path='';$proc='';$ppid=-1;$pp='';"
-    "if($p){$path=$p.Path;$proc=$p.Name;$ppid=$p.Parent;"
-    "if($procs.ContainsKey($ppid)){$pp=$procs[$ppid].Name}};"
-    "$sig='';$ms='False';"
-    "if($path){try{$sg=Get-AuthenticodeSignature -FilePath $path -ErrorAction Stop;"
-    "$sig=$sg.Status;if($sg.SignerCertificate -and $sg.SignerCertificate.Subject -like '*Microsoft*'){$ms='True'}}"
-    "catch{$sig='ERR'}};"
-    "'LISTEN='+$c.LocalAddress+':'+$c.LocalPort+'|PROTO=UDP|PID='+$c.OwningProcess+"
-    "'|PROC='+$proc+'|PATH='+$path+'|PPID='+$ppid+'|PPROC='+$pp+'|SIG='+$sig+'|MS='+$ms}";
+    "catch{$sig='ERR'};$sigcache[$path]=@{Sig=$sig;Ms=$ms}}};"
+    "'LISTEN='+$c.LocalAddress+':'+$c.LocalPort+'|PROTO='+$proto+'|PID='+$c.OwningProcess+"
+    "'|PROC='+(ccsE $proc)+'|PATH='+(ccsE $path)+'|PPID='+$ppid+'|PPROC='+(ccsE $pp)+'|SIG='+(ccsE $sig)+'|MS='+$ms};"
+    "foreach($c in $conns){& $emit $c 'TCP'};"
+    "foreach($c in $ucons){& $emit $c 'UDP'}";
 
 /* 地址是否为回环（127.0.0.0/8、::1）。 */
 static int win_b_is_loopback(const char *local)
@@ -1499,6 +1759,13 @@ static int scan_win_process_listeners(struct findings *out)
     int nsys = 0, nthird = 0, nloop = 0;
     for (int i = 0; i < n; i++) {
         if (win_b_is_loopback(ls[i].local)) { nloop++; continue; }
+        /* deep10 D-26：PID 4 内核监听（SMB 445/139）与 UDP 临时
+         * 客户端端点只计数，不报"进程已退出/未签名"。 */
+        if (win_b_listener_is_system_or_ephemeral(ls[i].pid, ls[i].proto,
+                                                  ls[i].port)) {
+            nsys++;
+            continue;
+        }
         char portstr[32];
         snprintf(portstr, sizeof(portstr), "%ld", ls[i].port);
         if (allowed && csv_has(allowed, portstr)) {
@@ -1738,8 +2005,9 @@ static int fix_win_windows_update_scan(struct txn *t)
  * 系统下 Everyone/Guests 等显示名本地化，名比对会漏判）。 */
 static const char *const WIN_B_ACL_PS =
     WIN_B_PS_PREAMBLE
-    "$roots=@('C:\\Users\\Public','C:\\ProgramData','C:\\Windows\\Temp',"
-    "'C:\\Windows\\System32\\config');"
+    "$roots=@($env:PUBLIC,$env:ProgramData,"
+    "([Environment]::SystemDirectory+'\\..\\Temp'),"
+    "([Environment]::SystemDirectory+'\\config'));"
     "try{$shares=Get-SmbShare -ErrorAction Stop|Where-Object{$_.Path -and $_.Name -notlike '*$'}|ForEach-Object{$_.Path}}"
     "catch{$shares=@();'SHARE_ERR=1'};"
     "foreach($r in ($roots+$shares)){"
@@ -1757,7 +2025,7 @@ static const char *const WIN_B_ACL_PS =
     "if($sid -eq 'S-1-1-0'){if($w){$ew=$true}else{if($rd){$er=$true}}};"
     "if($sid -eq 'S-1-5-32-546'){if($w){$gw=$true}};"
     "if($sid -eq 'S-1-5-7'){if($w){$aw=$true}}};"
-    "'ACL='+$r+'|OWNER='+$owner+'|EW='+$(if($ew){'True'}else{'False'})+"
+    "'ACL='+(ccsE $r)+'|OWNER='+(ccsE $owner)+'|EW='+$(if($ew){'True'}else{'False'})+"
     "'|GW='+$(if($gw){'True'}else{'False'})+"
     "'|ER='+$(if($er){'True'}else{'False'})+"
     "'|AW='+$(if($aw){'True'}else{'False'})}";
@@ -1957,18 +2225,27 @@ static const char *const WIN_B_FW_PS =
     WIN_B_PS_PREAMBLE
     "try{$rules=Get-NetFirewallRule -ErrorAction Stop}"
     "catch{'FW_ERR=1';return};"
+    /* deep10 D-45：三类 filter 一次批量取回按 InstanceID 建表，
+     * 不再逐规则 3 次 Get-NetFirewall*Filter。 */
+    "$appmap=@{};try{Get-NetFirewallApplicationFilter -All -ErrorAction Stop|"
+    "ForEach-Object{$appmap[$_.InstanceID]=$_.Program}}catch{};"
+    "$portmap=@{};try{Get-NetFirewallPortFilter -All -ErrorAction Stop|"
+    "ForEach-Object{$portmap[$_.InstanceID]=@($_.LocalPort,$_.Protocol)}}catch{};"
+    "$addrmap=@{};try{Get-NetFirewallAddressFilter -All -ErrorAction Stop|"
+    "ForEach-Object{$addrmap[$_.InstanceID]=$_.RemoteAddress}}catch{};"
     "foreach($r in $rules){"
     "if($r.Enabled -ne 'True'){continue};"
     "if($r.Action -ne 'Allow'){continue};"
     "if($r.Direction -ne 'Inbound'){continue};"
     "$app='';$port='';$proto='';$remote='';$ex=1;"
-    "try{$af=Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $r -ErrorAction Stop;$app=$af.Program}catch{};"
-    "try{$pf=Get-NetFirewallPortFilter -AssociatedNetFirewallRule $r -ErrorAction Stop;$port=$pf.LocalPort;$proto=$pf.Protocol}catch{};"
-    "try{$af2=Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $r -ErrorAction Stop;$remote=$af2.RemoteAddress}catch{};"
-    "if($app){$ex=Test-Path $app};"
-    "'RULE='+$r.Name+'|DISP='+$r.DisplayName+'|DIR='+$r.Direction+'|ACT='+$r.Action+"
-    "'|EN=1|PROF='+$r.Profile+'|PROG='+$app+'|SVC='+$r.ServiceName+'|PROTO='+$proto+"
-    "'|PORT='+$port+'|REMOTE='+$remote+'|GRP='+$r.Group+'|EXISTS='+$(if($ex){'True'}else{'False'})}";
+    "if($appmap.ContainsKey($r.InstanceID)){$app=$appmap[$r.InstanceID]};"
+    "if($portmap.ContainsKey($r.InstanceID)){$port=$portmap[$r.InstanceID][0];$proto=$portmap[$r.InstanceID][1]};"
+    "if($addrmap.ContainsKey($r.InstanceID)){$remote=$addrmap[$r.InstanceID]};"
+    /* deep10 D-25：%SystemRoot%/%ProgramFiles% 展开后再 Test-Path */
+    "if($app){$ex=Test-Path ([Environment]::ExpandEnvironmentVariables($app))};"
+    "'RULE='+(ccsE $r.Name)+'|DISP='+(ccsE $r.DisplayName)+'|DIR='+(ccsE $r.Direction)+'|ACT='+(ccsE $r.Action)+"
+    "'|EN=1|PROF='+(ccsE $r.Profile)+'|PROG='+(ccsE $app)+'|SVC='+(ccsE $r.ServiceName)+'|PROTO='+(ccsE $proto)+"
+    "'|PORT='+(ccsE $port)+'|REMOTE='+(ccsE $remote)+'|GRP='+(ccsE $r.Group)+'|EXISTS='+$(if($ex){'True'}else{'False'})}";
 
 static int collect_fw_rules(struct win_b_fw_rule **rules_out, int *n_out)
 {
@@ -2102,8 +2379,12 @@ static int fix_win_firewall_rules(struct txn *t)
     int n = 0;
     if (collect_fw_rules(&rules, &n) != 0) return 1;
     char *prohibited = win_a_scenario_list("win_firewall_rules", "prohibited_rules");
+    /* deep12 B-P1-4：allowed_rules 与 scan 同口径——已豁免规则
+     * 即使程序在用户可写目录/缺失也不禁用。 */
+    char *allowed = win_a_scenario_list("win_firewall_rules", "allowed_rules");
     int queued = 0;
     for (int i = 0; i < n; i++) {
+        if (allowed && fw_rule_matches(allowed, &rules[i])) continue;
         int fail = 0;
         if (prohibited && fw_rule_matches(prohibited, &rules[i])) fail = 1;
         else if (win_b_fw_group_builtin(rules[i].group)) fail = 0;
@@ -2123,6 +2404,7 @@ static int fix_win_firewall_rules(struct txn *t)
         queued = 1;
     }
     free(prohibited);
+    free(allowed);
     win_b_free_fw_rules(rules, n);
     return queued ? 0 : 2;
 }
@@ -2146,32 +2428,16 @@ static int reg_query_value_b(const char *key, const char *name,
                              char *data_out, size_t dsz)
 {
     const char *av[7];
-    av[0] = "reg.exe"; av[1] = "query"; av[2] = key; av[3] = "/v";
-    av[4] = name; av[5] = NULL;
+    av[0] = "reg.exe"; av[1] = "query"; av[2] = key;
+    if (!name || !*name) {
+        av[3] = "/ve"; av[4] = NULL; /* deep10 D-07：默认值须 /ve */
+    } else {
+        av[3] = "/v"; av[4] = name; av[5] = NULL;
+    }
     EngResult r = run_av(av);
     if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
-    int n = 0, found = -1;
-    char **lines = split_lines(r.out, &n);
-    for (int i = 0; i < n && found != 0; i++) {
-        const char *p = lines[i];
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) continue;
-        char t0[256], t1[64];
-        const char *q = p;
-        size_t tl = 0;
-        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t0) - 1) t0[tl++] = *q++;
-        t0[tl] = '\0';
-        while (*q == ' ' || *q == '\t') q++;
-        tl = 0;
-        while (*q && *q != ' ' && *q != '\t' && tl < sizeof(t1) - 1) t1[tl++] = *q++;
-        t1[tl] = '\0';
-        while (*q == ' ' || *q == '\t') q++;
-        if (strcasecmp(t0, name) != 0 || t1[0] == '\0') continue;
-        if (type_out) snprintf(type_out, tsz, "%s", t1);
-        if (data_out) snprintf(data_out, dsz, "%s", q);
-        found = 0;
-    }
-    free_lines(lines, n);
+    int found = win_a_parse_reg_value(r.out, name, type_out, tsz,
+                                      data_out, dsz);
     eng_result_free(&r);
     return found;
 }
@@ -2209,13 +2475,20 @@ static int reg_list_values_b(const char *key, char ***vals_out, int *n_out)
         if (!*p) continue;
         /* 键头行以 "HKEY" 开头（reg query 回显键路径），跳过 */
         if (strncasecmp(p, "HKEY", 4) == 0) continue;
-        /* 值行：<值名> <类型> <数据>；数据取类型之后整段 */
-        const char *q = p;
-        while (*q && *q != ' ' && *q != '\t') q++;
-        if (!*q) continue;
-        while (*q == ' ' || *q == '\t') q++;
-        while (*q && *q != ' ' && *q != '\t') q++;
-        if (!*q) continue;
+        /* 值行：<值名> <REG_类型> <数据>；值名可含空格/为 (Default)，
+         * 故定位被空白包围的 REG_* 类型 token，数据取其后整段。 */
+        const char *q = NULL;
+        for (const char *s = p; *s; s++) {
+            if (*s != ' ' && *s != '\t') continue;
+            const char *t = s;
+            while (*t == ' ' || *t == '\t') t++;
+            if (strncasecmp(t, "REG_", 4) != 0) continue;
+            const char *e = t;
+            while (*e && *e != ' ' && *e != '\t') e++;
+            q = e;
+            break;
+        }
+        if (!q) continue;
         while (*q == ' ' || *q == '\t') q++;
         if (!*q) continue;
         sv_push_dup(&sv, q);
@@ -2249,13 +2522,20 @@ static int win_b_browser_installed(const char *app_paths_key)
 /* 扩展 forcelist 条目判定：命中 prohibited_extensions（子串）即 FAIL，
  * 其余只 WARN（扩展删除只提示，绝不自动删除）。 */
 static void check_forcelist(struct findings *out, const char *browser,
-                            const char *key, const char *prohibited)
+                            const char *key, const char *prohibited,
+                            const char *allowed)
 {
     char **vals = NULL;
     int n = 0;
     if (reg_list_values_b(key, &vals, &n) != 0) return; /* 无 forcelist 键 */
     for (int i = 0; i < n; i++) {
-        if (prohibited && csv_has_substr(prohibited, vals[i]))
+        /* deep12 B-P1-4：allowed_extensions 真正消费——已声明允许
+         * 的扩展不 WARN（allowed 优先于 prohibited，与其余面同口径） */
+        if (allowed && csv_has_substr(allowed, vals[i])) {
+            findings_add(out, F_PASS,
+                         "强制安装的扩展（%s）：%s（在 allowed_extensions 内）",
+                         browser, vals[i]);
+        } else if (prohibited && csv_has_substr(prohibited, vals[i]))
             findings_add(out, F_FAIL,
                          "场景禁止的强制安装扩展（%s）：%s——请人工删除",
                          browser, vals[i]);
@@ -2335,7 +2615,7 @@ static int scan_win_browser_policies(struct findings *out)
                                   "SmartScreenEnabled", NULL);
         check_download_restrictions(out, "Edge", WIN_B_EDGE_POLICY, NULL);
         check_forcelist(out, "Edge", WIN_B_EDGE_POLICY "\\ExtensionInstallForcelist",
-                        prohibited);
+                        prohibited, allowed);
     } else {
         findings_add(out, F_PASS, "INFO：Edge 未安装，跳过 Edge 策略");
     }
@@ -2344,7 +2624,7 @@ static int scan_win_browser_policies(struct findings *out)
                                   "SafeBrowsingEnabled", NULL);
         check_download_restrictions(out, "Chrome", WIN_B_CHROME_POLICY, NULL);
         check_forcelist(out, "Chrome", WIN_B_CHROME_POLICY "\\ExtensionInstallForcelist",
-                        prohibited);
+                        prohibited, allowed);
     } else {
         findings_add(out, F_PASS, "INFO：Chrome 未安装，跳过 Chrome 策略");
     }
@@ -2359,7 +2639,7 @@ static int scan_win_browser_policies(struct findings *out)
         else
             check_forcelist(out, "Firefox",
                             WIN_B_FIREFOX_POLICY "\\Extensions\\Install",
-                            prohibited);
+                            prohibited, allowed);
     } else {
         findings_add(out, F_PASS, "INFO：Firefox 未安装，跳过 Firefox 策略");
     }
@@ -2486,7 +2766,7 @@ int win_b_apache_serversignature_off(const char *conf_text)
 /* 名称规范化：trim、折叠连续空白、剥离尾部括号限定
  * （" (64-bit x64)"）与尾部版本号 token（" 8.9.8.1"/" v2.0"），
  * 结果写入 out（截断安全）。比较时大小写不敏感。 */
-static void win_b_norm_app_name(const char *name, char *out, size_t outsz)
+static void win_b_norm_app_name_fwd(const char *name, char *out, size_t outsz)
 {
     if (!out || outsz == 0) return;
     out[0] = '\0';
@@ -2569,11 +2849,11 @@ static int win_b_required_one_met(const struct win_b_app *apps, int na,
         snprintf(req_name, sizeof(req_name), "%s", required);
     }
     char want[512];
-    win_b_norm_app_name(req_name, want, sizeof(want));
+    win_b_norm_app_name_fwd(req_name, want, sizeof(want));
     if (!want[0]) return 0;
     for (int j = 0; j < na; j++) {
         char have[512];
-        win_b_norm_app_name(apps[j].name, have, sizeof(have));
+        win_b_norm_app_name_fwd(apps[j].name, have, sizeof(have));
         if (strcasecmp(want, have) != 0) continue;
         if (path_prefix) {
             if (win_b_loc_has_prefix(apps[j].loc, path_prefix)) return 1;

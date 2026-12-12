@@ -18,7 +18,7 @@ expect_rc() { # 名称 期望rc 命令...
     "$@" >/dev/null 2>&1 </dev/null; rc=$?
     [ "$rc" = "$want" ] && ok "$name (rc=$rc)" || bad "$name (rc=$rc, 期望 $want)"
 }
-expect_rc "未知子命令"              1 "$BIN" bogus
+expect_rc "未知子命令"              2 "$BIN" bogus
 expect_rc "--version"               0 "$BIN" --version
 expect_rc "--only 不存在的 id"      1 "$BIN" scan --only nosuch_check_id
 expect_rc "--skip 不存在的 id"      1 "$BIN" scan --skip nosuch_check_id
@@ -32,6 +32,74 @@ if command -v python3 >/dev/null 2>&1; then
     python3 -c "import json,sys; d=json.load(open('out.json')); assert isinstance(d,list) and all(set(x)=={'id','sev','msg'} for x in d)" \
         && ok "--json 为 [{id,sev,msg}] 纯净数组" || bad "--json 契约"
 fi
+
+# ---- deep11 分片 B：CLI 语义与输出 ----
+expect_rc "空 --only 不变全量"      2 "$BIN" scan --only ""
+expect_rc "逗号 --only"             2 "$BIN" scan --only ","
+expect_rc "空格 --only"             2 "$BIN" scan --only " "
+expect_rc "重复空 --only"           2 "$BIN" scan --only root_lock --only ","
+expect_rc "空 --profile"            2 "$BIN" scan --profile ""
+expect_rc "空 --custom-checks"      2 "$BIN" scan --custom-checks ""
+expect_rc "未知选项"                2 "$BIN" scan --bogus
+expect_rc "值吞已知选项"            2 "$BIN" scan --config --json
+expect_rc "缺值"                    2 "$BIN" scan --only
+expect_rc "--opt=value"             0 "$BIN" scan --only=root_lock --quiet
+expect_rc "scan -h"                 0 "$BIN" scan -h
+expect_rc "--version 不吞 bogus"    2 "$BIN" scan --version --bogus
+expect_rc "--version 带多余参数"    2 "$BIN" --version extra
+expect_rc "undo 无参"               2 "$BIN" undo
+expect_rc "undo 后 --bogus"         2 "$BIN" undo /tmp --bogus
+expect_rc "ff -- -foo"              0 "$BIN" ff -- -foo
+expect_rc "pack 无参用法错误"       2 "$BIN" pack
+expect_rc "pack validate 忽略 -o"   2 "$BIN" pack x.conf --validate-only -o out.com
+expect_rc "list-checks 坏 config"   1 "$BIN" list-checks --config /nonexistent/x.conf
+expect_rc "list-checks all 坏 custom" 1 "$BIN" list-checks --platform all --custom-checks /nonexistent/c.txt
+expect_rc "forensics 不适用选项"    2 "$BIN" forensics users --output x
+expect_rc "forensics 多余参数"      2 "$BIN" forensics users extra
+expect_rc "forensics limit 溢出"    2 "$BIN" forensics users --limit 99999999999999999999
+expect_rc "guesser limit 0"         2 "$BIN" guesser --limit 0
+expect_rc "recent 24abc"            2 "$BIN" recent 24abc
+expect_rc "recent 0"                2 "$BIN" recent 0 .
+expect_rc "子目录显式 profile"      0 "$BIN" scan --profile cp-debian --only root_lock --quiet
+# 重复 --only 取并集（两项都扫）
+"$BIN" scan --json --quiet --only sysctl --only root_lock >union.json 2>/dev/null </dev/null
+if command -v python3 >/dev/null 2>&1; then
+    python3 -c "import json; d=json.load(open('union.json')); ids={x['id'] for x in d}; assert {'sysctl','root_lock'} <= ids, ids" \
+        && ok "重复 --only 并集" || bad "重复 --only 并集"
+    # guesser --json 预算耗尽仍为单 JSON 文档
+    "$BIN" guesser --json --time-budget 0.001 --pattern unauthorized_user >g.json 2>/dev/null </dev/null
+    python3 -c "import json; d=json.load(open('g.json')); assert d['budget_exceeded'] is True" \
+        && ok "guesser --json 预算字段" || bad "guesser --json 预算字段"
+    # forensics --json 单文档
+    "$BIN" forensics decode --json aGVsbG8= >f.json 2>/dev/null </dev/null
+    python3 -c "import json; d=json.load(open('f.json')); assert d['subcommand']=='decode'" \
+        && ok "forensics --json" || bad "forensics --json"
+fi
+# fix/auto 跳过 FAIL 退出 2；dry-run 不建输出目录
+mkdir dryb && cd dryb
+"$BIN" fix --dry-run --only sysctl --override sysctl >/dev/null 2>&1 </dev/null; rc=$?
+[ "$rc" = 2 ] && ok "fix 跳过 FAIL rc=2" || bad "fix 跳过 FAIL rc=$rc"
+[ ! -e ccs-audit-out ] && ok "dry-run 不建输出目录" || bad "dry-run 建了输出目录"
+"$BIN" auto --dry-run --only sysctl --override sysctl >/dev/null 2>&1 </dev/null; rc=$?
+[ "$rc" = 2 ] && ok "auto 跳过 FAIL rc=2" || bad "auto 跳过 FAIL rc=$rc"
+cd "$T"
+# forensics report：空 NDJSON 不崩；同路径拒绝；写失败非零
+mkdir frb && cd frb
+"$BIN" forensics report --time-budget 0.001 --ndjson-output nd.txt >/dev/null 2>&1 </dev/null; rc=$?
+[ "$rc" = 0 ] && ok "report 空 NDJSON rc=0" || bad "report 空 NDJSON rc=$rc"
+expect_rc "report 三输出同路径"     1 "$BIN" forensics report --force --output same.txt --json-output same.txt
+echo old > exist.json
+"$BIN" forensics report --time-budget 0.001 --output rep.txt --json-output exist.json >fr.out 2>&1 </dev/null; rc=$?
+[ "$rc" = 1 ] && ! grep -q "机读 JSON 已写入" fr.out \
+    && ok "report 写失败 rc=1 且不报已写入" || bad "report 写失败 rc=$rc"
+cd "$T"
+# stdout 写失败不假成功
+"$BIN" --help > /dev/full 2>/dev/null; rc=$?
+[ "$rc" != 0 ] && ok "--help 写 /dev/full 非零 (rc=$rc)" || bad "--help 写 /dev/full rc=0"
+# diff-scan 比 msg
+printf '[{"id":"a","sev":"FAIL","msg":"x"}]' > d1.json
+printf '[{"id":"a","sev":"FAIL","msg":"y"}]' > d2.json
+expect_rc "diff-scan msg 变化"      1 "$BIN" diff-scan d1.json d2.json
 # 输出目录被符号链接劫持时必须拒绝（不得跟随）
 mkdir hij && cd hij && ln -s /tmp ccs-audit-out
 "$BIN" scan --only sysctl --quiet >/dev/null 2>&1 </dev/null; rc=$?

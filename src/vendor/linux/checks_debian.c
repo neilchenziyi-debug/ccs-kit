@@ -83,14 +83,20 @@ static int in_sandbox(void)
     return r && *r;
 }
 
+/* 逐行切分；行尾 \r 一律剥离（2026-12-12m V3：CRLF 文件的空行须被
+ * 识别为段分隔，值尾不得残留 \r；与 Windows 侧 split_lines 同口径）。
+ * 注意：以 split_lines 重组整文件写回的 fix 会把 CRLF 归一为 LF，
+ * undo 靠事务快照逐字节还原原文件，不受影响。 */
 static char **split_lines(const char *content, int *n_out)
 {
     struct strvec sv = {0};
     const char *p = content;
     while (*p) {
         const char *nl = strchr(p, '\n');
-        if (!nl) { sv_push_dup(&sv, p); break; }
-        sv_push(&sv, xstrndup(p, (size_t)(nl - p)));
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len > 0 && p[len - 1] == '\r') len--;
+        sv_push(&sv, xstrndup(p, len));
+        if (!nl) break;
         p = nl + 1;
     }
     *n_out = (int)sv.n;
@@ -105,7 +111,7 @@ static void free_lines(char **v, int n)
 
 static const char *skip_sp(const char *s)
 {
-    while (*s == ' ' || *s == '\t') s++;
+    while (*s == ' ' || *s == '\t' || *s == '\r') s++; /* V3：\r 视为空白 */
     return s;
 }
 
@@ -150,18 +156,8 @@ static int kv_line_value(const char *line, const char *key, char *val, size_t vs
     return 1;
 }
 
-static int parse_bool_val(const char *v, int *out)
-{
-    if (strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0 || strcmp(v, "1") == 0) {
-        *out = 1;
-        return 1;
-    }
-    if (strcasecmp(v, "false") == 0 || strcasecmp(v, "no") == 0 || strcmp(v, "0") == 0) {
-        *out = 0;
-        return 1;
-    }
-    return 0;
-}
+/* 布尔解析用 util 共享实现 ccs_parse_bool（V2：apt 全取值集，
+ * 与 checks_mint 共用一份，不再各存拷贝）。 */
 
 /* dconf 数值可能是 "uint32 300" 或纯数字；取首个整数。
  * 注意 "uint32" 本身含数字 3、2：必须先跳过类型前缀再找数字，
@@ -494,7 +490,10 @@ struct debsrc_state {
     struct strvec disabled_official_files; /* 官方安全源被注释禁用的文件 */
     struct strvec disabled_official_stanzas; /* 官方安全源段被 Enabled: no 停用的 .sources 文件 */
     struct strvec custom_mirrors;       /* 用户自定义镜像 URI（只记录，不修） */
+    struct strvec bad_enabled_files;    /* Enabled 值无法识别（V2：fail-closed 按停用 + WARN） */
+    struct strvec lookalike_uris;       /* 后缀仿冒官方域名的 URI（V5：只 WARN，不修） */
     struct strvec unclassified_files;   /* 未归类仓库（P2-38：只 WARN 未校验，不修） */
+    struct strvec insecure_files;       /* A-P1-5：trusted/allow-insecure/异地 signed-by，不计入存在性 */
     struct strvec unclassified_suites;  /* 与上者平行 */
     struct debsrc_bad_stanza *bad_stanzas; /* .sources 坏段（供 fix 整段注释） */
     int n_bad_stanzas, cap_bad_stanzas;
@@ -547,9 +546,14 @@ static void debsrc_note_mirror(struct debsrc_state *st, const char *uri)
 }
 
 /* 套件是否属于当前 Debian 代号的有效套件。 */
-static int suite_is_debian_valid(const char *suite, const char *cod)
+static int suite_is_debian_valid(const char *suite_in, const char *cod)
 {
     if (!cod || !*cod) return 1; /* 无法判定不误报 */
+    char sbuf[128];
+    snprintf(sbuf, sizeof(sbuf), "%s", suite_in);
+    size_t sl2 = strlen(sbuf);
+    while (sl2 > 1 && sbuf[sl2 - 1] == '/') sbuf[--sl2] = '\0';
+    const char *suite = sbuf;
     if (strcmp(suite, cod) == 0) return 1;
     static const char *const suffixes[] = {
         "-security", "-updates", "-backports", "-proposed-updates", NULL };
@@ -680,6 +684,25 @@ static int uri_is_debian_security_official(const char *uri)
     return uri_host(uri, host, sizeof(host)) &&
            strcasecmp(host, "security.debian.org") == 0;
 }
+/* V5：URI host 是否后缀仿冒官方域名（官方域名作为完整标签序列嵌在
+ * 非后缀位置，如 security.debian.org.evil.example）。命中记入状态供
+ * scan WARN；不改变存在性/修复判定（不自动禁用、不注释），合法
+ * 自定义镜像（debian-mirror.example.com 等）不命中。返回 1=仿冒。 */
+static int debsrc_note_lookalike(struct debsrc_state *st, const char *uri)
+{
+    static const char *const official[] = {
+        "debian.org", "ubuntu.com", "linuxmint.com", "launchpad.net", NULL };
+    char host[256];
+    if (!uri_host(uri, host, sizeof(host))) return 0;
+    for (int i = 0; official[i]; i++) {
+        if (!ccs_host_lookalike_domain(host, official[i])) continue;
+        for (size_t k = 0; k < st->lookalike_uris.n; k++)
+            if (strcmp(st->lookalike_uris.v[k], uri) == 0) return 1;
+        sv_push_dup(&st->lookalike_uris, uri);
+        return 1;
+    }
+    return 0;
+}
 /* 空格分隔的 URIs 串里是否有任一官方安全源 URI。 */
 static int uris_have_security_official(const char *uris)
 {
@@ -692,6 +715,64 @@ static int uris_have_security_official(const char *uris)
     return found;
 }
 
+/* A-P1-5：源存在性资格。suite 名对了不等于源可用：组件须含
+ * main（exact-path suite 以 / 结尾除外），且不得带
+ * trusted/allow-insecure 类绕过签名选项，signed-by 须指向
+ * 标准 keyring 目录。 */
+static int debsrc_signed_by_ok(const char *path)
+{
+    static const char *const dirs[] = {
+        "/usr/share/keyrings/", "/etc/apt/keyrings/",
+        "/etc/apt/trusted.gpg.d/", NULL
+    };
+    for (int i = 0; dirs[i]; i++)
+        if (strncmp(path, dirs[i], strlen(dirs[i])) == 0) return 1;
+    return 0;
+}
+static int debsrc_options_insecure(const char *opts)
+{
+    /* opts 为 [] 内原文或 deb822 字段拼串，token 形如 key=value。 */
+    if (!opts) return 0;
+    char *copy = xstrdup(opts);
+    char *save = NULL;
+    int bad = 0;
+    for (char *tk = strtok_r(copy, " \t", &save); tk;
+         tk = strtok_r(NULL, " \t", &save)) {
+        char *eq = strchr(tk, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *val = eq + 1;
+        int b;
+        int is_true = ccs_parse_bool(val, &b) ? b : 1;
+        if ((strcasecmp(tk, "trusted") == 0 ||
+             strcasecmp(tk, "allow-insecure") == 0 ||
+             strcasecmp(tk, "allow-weak") == 0 ||
+             strcasecmp(tk, "allow-downgrade-to-insecure") == 0) && is_true)
+            bad = 1;
+        if (strcasecmp(tk, "signed-by") == 0 && !debsrc_signed_by_ok(val))
+            bad = 1;
+    }
+    free(copy);
+    return bad;
+}
+static int debsrc_components_have_main(const char *comps)
+{
+    if (!comps) return 0;
+    char *copy = xstrdup(comps);
+    char *save = NULL;
+    int hit = 0;
+    for (char *tk = strtok_r(copy, " \t", &save); tk;
+         tk = strtok_r(NULL, " \t", &save))
+        if (strcmp(tk, "main") == 0) hit = 1;
+    free(copy);
+    return hit;
+}
+static void debsrc_suite_norm(const char *suite, char *buf, size_t n)
+{
+    snprintf(buf, n, "%s", suite);
+    size_t l = strlen(buf);
+    while (l > 1 && buf[l - 1] == '/') buf[--l] = '\0';
+}
 /* 检查一条 deb/deb-src 行（已去注释）。is_deb_src 时不计入存在性。
  * 坏行按 (文件,行号) 记录供 fix 精确注释该行（U1：绝不把不可信
  * suite 当 ERE 模式）。 */
@@ -704,9 +785,11 @@ static void debsrc_check_deb_line(struct debsrc_state *st, const char *line, con
     if ((p[is_src ? 7 : 3] != ' ' && p[is_src ? 7 : 3] != '\t')) return;
     p += is_src ? 7 : 3;
     p = skip_sp(p);
+    char *opts = NULL;
     if (*p == '[') {
         const char *close = strchr(p, ']');
         if (!close) return;
+        opts = xstrndup(p + 1, (size_t)(close - (p + 1)));
         p = skip_sp(close + 1);
     }
     const char *uri_beg = p;
@@ -717,13 +800,25 @@ static void debsrc_check_deb_line(struct debsrc_state *st, const char *line, con
         debsrc_note_file(&st->bad_cdrom_files, file);
         debsrc_note_stanza(st, file, line_no, line_no);
         free(uri);
+        free(opts);
         return;
     }
     p = skip_sp(p);
     const char *suite_beg = p;
     while (*p && *p != ' ' && *p != '\t') p++;
-    if (p == suite_beg) { free(uri); return; }
+    if (p == suite_beg) { free(uri); free(opts); return; }
     char *suite = xstrndup(suite_beg, (size_t)(p - suite_beg));
+    const char *comps = skip_sp(p);
+    int exact_path = suite[0] && suite[strlen(suite) - 1] == '/';
+    int insecure = debsrc_options_insecure(opts);
+    int eligible = !insecure &&
+                   (exact_path || debsrc_components_have_main(comps));
+    if (insecure) {
+        debsrc_note_file(&st->insecure_files, file);
+        debsrc_note_stanza(st, file, line_no, line_no);
+    }
+    char suite_n[128];
+    debsrc_suite_norm(suite, suite_n, sizeof(suite_n));
     char token[256];
     if (uri_is_wrong_distro(uri, token, sizeof(token))) {
         debsrc_note_bad(&st->bad_distro_files, &st->bad_distro_tokens, file, token);
@@ -731,19 +826,20 @@ static void debsrc_check_deb_line(struct debsrc_state *st, const char *line, con
         if (!suite_is_debian_valid(suite, cod))
             debsrc_note_bad(&st->bad_codename_files, &st->bad_codename_suites, file, suite);
     } else {
-        int is_distro = uri_is_debian_official(uri) || suite_is_known_debian_suite(suite);
-        if (!is_src) {
-            if (cod && *cod && strcmp(suite, cod) == 0) st->have_main = 1;
+        int is_distro = uri_is_debian_official(uri) || suite_is_known_debian_suite(suite_n);
+        if (!is_src && eligible) {
+            if (cod && *cod && strcmp(suite_n, cod) == 0) st->have_main = 1;
             if (cod && *cod) {
                 char upd[96];
                 snprintf(upd, sizeof(upd), "%s-updates", cod);
-                if (strcmp(suite, upd) == 0) st->have_updates = 1;
+                if (strcmp(suite_n, upd) == 0) st->have_updates = 1;
             }
-            if (sec_suite && *sec_suite && strcmp(suite, sec_suite) == 0) {
+            if (sec_suite && *sec_suite && strcmp(suite_n, sec_suite) == 0) {
                 st->have_security = 1;
                 if (uri_is_debian_security_official(uri)) st->security_via_official = 1;
             }
-            if (!uri_is_debian_official(uri)) debsrc_note_mirror(st, uri);
+            if (!debsrc_note_lookalike(st, uri) && !uri_is_debian_official(uri))
+                debsrc_note_mirror(st, uri);
         }
         /* A3：错代号只对能 positively 认定为 Debian 发行版源的条目判；
          * 未归类（供应商 stable 等，P2-38）只 WARN 未校验、不修。 */
@@ -756,6 +852,7 @@ static void debsrc_check_deb_line(struct debsrc_state *st, const char *line, con
     }
     free(uri);
     free(suite);
+    free(opts);
 }
 
 /* deb822 .sources 文件：按 URIs/Suites 段检查。
@@ -764,7 +861,9 @@ static void debsrc_check_deb_line(struct debsrc_state *st, const char *line, con
  * 供 fix 整段注释；0=无错误或段不完整（URIs/Suites 缺一即跳过，
  * 与 apt 对缺字段段的处理一致——不完整段不判定、不修）。 */
 static int debsrc_check_one_stanza(struct debsrc_state *st, const char *uris, const char *suites,
-                                   const char *types, int enabled, const char *file, const char *cod, const char *sec_suite)
+                                   const char *types, const char *components,
+                                   const char *opts, int enabled, const char *file,
+                                   const char *cod, const char *sec_suite)
 {
     if (!uris || !*uris || !suites || !*suites) return 0;
     if (!enabled) {
@@ -791,6 +890,11 @@ static int debsrc_check_one_stanza(struct debsrc_state *st, const char *uris, co
         if (cd) { debsrc_note_file(&st->bad_cdrom_files, file); return 1; }
     }
     int bad = 0;
+    int insecure = debsrc_options_insecure(opts);
+    if (insecure) {
+        debsrc_note_file(&st->insecure_files, file);
+        bad = 1; /* 整段注释，fix 补官方源 */
+    }
     /* 本段是否为 Debian 发行版源（审查 A3）：任一 URI 属 debian.org，
      * 或任一套件是已知 Debian 代号/代号派生套件。未明确归类的段（供应
      * 商自有套件）只提示，不判错代号、不修。 */
@@ -833,21 +937,26 @@ static int debsrc_check_one_stanza(struct debsrc_state *st, const char *uris, co
             debsrc_note_bad(&st->bad_distro_files, &st->bad_distro_tokens, file, token);
             bad = 1;
             any_wrong_distro = 1;
-        } else if (!uri_is_debian_official(u))
+        } else if (!debsrc_note_lookalike(st, u) && !uri_is_debian_official(u))
             debsrc_note_mirror(st, u);
     }
     free(ucopy);
     char *scopy = xstrdup(suites);
     save = NULL;
     for (char *suite = strtok_r(scopy, " \t", &save); suite; suite = strtok_r(NULL, " \t", &save)) {
-        if (is_binary) {
-            if (cod && *cod && strcmp(suite, cod) == 0) st->have_main = 1;
+        char suite_n[128];
+        debsrc_suite_norm(suite, suite_n, sizeof(suite_n));
+        int exact_path = suite[0] && suite[strlen(suite) - 1] == '/';
+        int eligible = !insecure &&
+                       (exact_path || debsrc_components_have_main(components));
+        if (is_binary && eligible) {
+            if (cod && *cod && strcmp(suite_n, cod) == 0) st->have_main = 1;
             if (cod && *cod) {
                 char upd[96];
                 snprintf(upd, sizeof(upd), "%s-updates", cod);
-                if (strcmp(suite, upd) == 0) st->have_updates = 1;
+                if (strcmp(suite_n, upd) == 0) st->have_updates = 1;
             }
-            if (sec_suite && *sec_suite && strcmp(suite, sec_suite) == 0) {
+            if (sec_suite && *sec_suite && strcmp(suite_n, sec_suite) == 0) {
                 st->have_security = 1;
                 if (uris_have_security_official(uris)) st->security_via_official = 1;
             }
@@ -869,7 +978,7 @@ static int kv_colon_line_value(const char *line, const char *key, char *val, siz
 {
     const char *p = skip_sp(line);
     size_t kl = strlen(key);
-    if (strncmp(p, key, kl) != 0) return 0;
+    if (strncasecmp(p, key, kl) != 0) return 0; /* V4：deb822 字段名大小写不敏感 */
     p += kl;
     if (*p != ':') return 0;
     p = skip_sp(p + 1);
@@ -885,18 +994,20 @@ static void debsrc_check_sources_file(struct debsrc_state *st, const char *conte
     int n = 0;
     char **lines = split_lines(content, &n);
     char uris[1024] = "", suites[1024] = "", types[1024] = "";
-    int enabled = 1; /* deb822 缺省启用（apt 同款）；Enabled: no/false/0 整段停用 */
+    char components[1024] = "", opts[1024] = "";
+    int enabled = 1; /* deb822 缺省启用（apt 同款）；Enabled 假值（no/off/disable 等）整段停用 */
     int stanza_start = -1; /* 本段首行行号（-1=段外/空行间） */
-    int last_key = 0;      /* 1=URIs 2=Suites 3=Types（供续行并入） */
+    int last_key = 0;      /* 1=URIs 2=Suites 3=Types 4=Components（供续行并入） */
     for (int i = 0; i <= n; i++) {
         int blank = (i == n) || (skip_sp(lines[i])[0] == '\0');
         if (blank) {
             if (stanza_start >= 0) {
-                if (debsrc_check_one_stanza(st, uris, suites, types, enabled, file, cod, sec_suite))
+                if (debsrc_check_one_stanza(st, uris, suites, types, components,
+                                            opts, enabled, file, cod, sec_suite))
                     debsrc_note_stanza(st, file, stanza_start, i - 1);
                 stanza_start = -1;
             }
-            uris[0] = suites[0] = types[0] = '\0';
+            uris[0] = suites[0] = types[0] = components[0] = opts[0] = '\0';
             enabled = 1;
             last_key = 0;
             continue;
@@ -912,18 +1023,39 @@ static void debsrc_check_sources_file(struct debsrc_state *st, const char *conte
         } else if (kv_colon_line_value(lines[i], "Types", v, sizeof(v))) {
             snprintf(types, sizeof(types), "%s", v);
             last_key = 3;
+        } else if (kv_colon_line_value(lines[i], "Components", v, sizeof(v))) {
+            snprintf(components, sizeof(components), "%s", v);
+            last_key = 4;
+        } else if (kv_colon_line_value(lines[i], "Signed-By", v, sizeof(v))) {
+            size_t ol = strlen(opts);
+            snprintf(opts + ol, sizeof(opts) - ol, "%ssigned-by=%.200s", ol ? " " : "", v);
+            last_key = 0;
+        } else if (kv_colon_line_value(lines[i], "Trusted", v, sizeof(v))) {
+            size_t ol = strlen(opts);
+            snprintf(opts + ol, sizeof(opts) - ol, "%strusted=%.200s", ol ? " " : "", v);
+            last_key = 0;
+        } else if (kv_colon_line_value(lines[i], "Allow-Insecure", v, sizeof(v))) {
+            size_t ol = strlen(opts);
+            snprintf(opts + ol, sizeof(opts) - ol, "%sallow-insecure=%.200s", ol ? " " : "", v);
+            last_key = 0;
         } else if (kv_colon_line_value(lines[i], "Enabled", v, sizeof(v))) {
-            /* Enabled 单值布尔，不并入续行；解析失败保持缺省启用（旧行为），
-             * 不把整段静默丢掉。 */
+            /* Enabled 单值布尔，不并入续行。无法识别的值 fail-closed
+             * 按停用处理（V2：绝不把不明段当启用计入安全源造成
+             * false PASS），并记文件供 scan WARN 明示。 */
             int b;
-            if (parse_bool_val(v, &b)) enabled = b;
+            if (ccs_parse_bool(v, &b)) enabled = b;
+            else {
+                enabled = 0;
+                debsrc_note_file(&st->bad_enabled_files, file);
+            }
             last_key = 0;
         } else if (lines[i][0] == ' ' || lines[i][0] == '\t') {
             /* deb822 续行（行首空白）：并入上一键的值；上一键不是
              * URIs/Suites/Types 时忽略。 */
             if (last_key != 0) {
                 const char *cv = skip_sp(lines[i]);
-                char *dst = last_key == 1 ? uris : last_key == 2 ? suites : types;
+                char *dst = last_key == 1 ? uris : last_key == 2 ? suites :
+                            last_key == 4 ? components : types;
                 size_t dl = strlen(dst), cl = strlen(cv);
                 /* 续行折叠：上一值以 . / - 结尾时为同一 token 被折行，
                  * 直接拼接（如 security. + ubuntu.com）；否则空格分隔。 */
@@ -1005,8 +1137,11 @@ static void debsrc_free(struct debsrc_state *st)
     sv_free(&st->bad_distro_tokens);
     sv_free(&st->disabled_official_files);
     sv_free(&st->disabled_official_stanzas);
+    sv_free(&st->bad_enabled_files);
+    sv_free(&st->lookalike_uris);
     sv_free(&st->custom_mirrors);
     sv_free(&st->unclassified_files);
+    sv_free(&st->insecure_files);
     sv_free(&st->unclassified_suites);
     for (int i = 0; i < st->n_bad_stanzas; i++) free(st->bad_stanzas[i].file);
     free(st->bad_stanzas);
@@ -1049,6 +1184,10 @@ static int scan_debian_security_sources(struct findings *out)
     else
         findings_add(out, F_PASS, "Debian 安全源存在（%s，经自定义镜像提供，已保留）",
                      sec_suite ? sec_suite : "?");
+    for (size_t i = 0; i < st.insecure_files.n; i++)
+        findings_add(out, F_FAIL,
+                     "软件源带 trusted/allow-insecure 或 signed-by 指向非标准 keyring 路径，不计入有效源：%s（fix 可注释并补官方源）",
+                     st.insecure_files.v[i]);
     for (size_t i = 0; i < st.bad_cdrom_files.n; i++)
         findings_add(out, F_FAIL, "软件源含过期 CD-ROM 条目：%s（fix 可注释该行）", st.bad_cdrom_files.v[i]);
     for (size_t i = 0; i < st.bad_codename_files.n; i++)
@@ -1063,6 +1202,12 @@ static int scan_debian_security_sources(struct findings *out)
     for (size_t i = 0; i < st.disabled_official_stanzas.n; i++)
         findings_add(out, F_WARN, "官方安全源已停用：%s（deb822 段设为 Enabled: no，需人工确认是否恢复）",
                      st.disabled_official_stanzas.v[i]);
+    for (size_t i = 0; i < st.bad_enabled_files.n; i++)
+        findings_add(out, F_WARN, "软件源 Enabled 值无法识别：%s（已按停用处理、该段不计入有效源，请人工确认）",
+                     st.bad_enabled_files.v[i]);
+    for (size_t i = 0; i < st.lookalike_uris.n; i++)
+        findings_add(out, F_WARN, "疑似仿冒官方域名：%s（官方域名嵌在非后缀位置、并非官方子域名，未自动修改，请人工确认该源可信）",
+                     st.lookalike_uris.v[i]);
     for (size_t i = 0; i < st.unclassified_files.n; i++)
         findings_add(out, F_WARN,
                      "未归类仓库（非官方 URI 且套件 %s 非已知 Debian 代号）：%s 未校验代号、未修改（第三方仓库只提示，人工确认）",
@@ -1139,6 +1284,34 @@ static int fix_debian_security_sources(struct txn *t)
         }
     }
     sv_free(&done);
+    /* A-P1-5：缺源时补官方行（旧 fix 只注释坏行，缺 main/
+     * updates/security 永不收敛）。代号未知时不猜、不补。 */
+    {
+        char cbuf[64], sbuf[96];
+        const char *cod = expected_debian_codename(&di, cbuf, sizeof(cbuf));
+        const char *sec_suite = expected_security_suite(&di, sbuf, sizeof(sbuf));
+        if (cod && *cod) {
+            if (!st.have_main) {
+                char *line = str_fmt("deb http://deb.debian.org/debian %s main", cod);
+                txn_queue_fs_append(t, RP("/etc/apt/sources.list"), line);
+                free(line);
+                queued = 1;
+            }
+            if (!st.have_updates) {
+                char *line = str_fmt("deb http://deb.debian.org/debian %s-updates main", cod);
+                txn_queue_fs_append(t, RP("/etc/apt/sources.list"), line);
+                free(line);
+                queued = 1;
+            }
+            if (!st.have_security && sec_suite && *sec_suite) {
+                char *line = str_fmt("deb http://security.debian.org/debian-security %s main",
+                                     sec_suite);
+                txn_queue_fs_append(t, RP("/etc/apt/sources.list"), line);
+                free(line);
+                queued = 1;
+            }
+        }
+    }
     debsrc_free(&st);
     return queued ? 0 : 2;
 }
@@ -1182,19 +1355,19 @@ static void gdm3_collect(struct gdm3_state *st)
         char v[128];
         if (ini_get(c, "daemon", "TimedLoginEnable", v, sizeof(v))) {
             int b;
-            if (parse_bool_val(v, &b)) st->timed_enable = b;
+            if (ccs_parse_bool(v, &b)) st->timed_enable = b;
         }
         if (ini_get(c, "daemon", "TimedLogin", v, sizeof(v)))
             snprintf(st->timed_user, sizeof(st->timed_user), "%s", v);
         if (ini_get(c, "daemon", "WaylandEnable", v, sizeof(v))) {
             int b;
-            if (parse_bool_val(v, &b) && b == 0) st->wayland_disabled = 1;
+            if (ccs_parse_bool(v, &b) && b == 0) st->wayland_disabled = 1;
         }
         if (ini_get(c, "daemon", "DefaultSession", v, sizeof(v)))
             snprintf(st->default_session, sizeof(st->default_session), "%s", v);
         if (ini_get(c, "security", "DisallowTCP", v, sizeof(v))) {
             int b;
-            if (parse_bool_val(v, &b) && b == 0) st->disallow_tcp_off = 1;
+            if (ccs_parse_bool(v, &b) && b == 0) st->disallow_tcp_off = 1;
         }
         free(c);
     }
@@ -1203,11 +1376,11 @@ static void gdm3_collect(struct gdm3_state *st)
         char v[128];
         if (ini_get(cc, "daemon", "TimedLoginEnable", v, sizeof(v))) {
             int b;
-            if (parse_bool_val(v, &b) && b == 1) st->custom_timed = 1;
+            if (ccs_parse_bool(v, &b) && b == 1) st->custom_timed = 1;
         }
         if (ini_get(cc, "security", "DisallowTCP", v, sizeof(v))) {
             int b;
-            if (parse_bool_val(v, &b) && b == 0) st->custom_tcp_off = 1;
+            if (ccs_parse_bool(v, &b) && b == 0) st->custom_tcp_off = 1;
         }
         free(cc);
     }
@@ -1401,7 +1574,7 @@ static void debdesk_collect(struct debdesk_state *st)
         st->xfce_present = 1;
         char v[64];
         int b;
-        if (xfconf_prop_value(xc, "lock-enabled", v, sizeof(v)) && parse_bool_val(v, &b)) st->xfce_lock = b;
+        if (xfconf_prop_value(xc, "lock-enabled", v, sizeof(v)) && ccs_parse_bool(v, &b)) st->xfce_lock = b;
         long tmp;
         if (xfconf_prop_value(xc, "idle-activation-delay", v, sizeof(v)) && parse_uint_val(v, &tmp))
             st->xfce_idle_min = tmp; /* xfce4-screensaver 空闲延迟单位为分钟 */
@@ -1413,8 +1586,8 @@ static void debdesk_collect(struct debdesk_state *st)
     if (read_text("/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/thunar-volman.xml", &tv) == 0) {
         char v[64];
         int b;
-        if ((xfconf_prop_value(tv, "automount-drives", v, sizeof(v)) && parse_bool_val(v, &b) && b == 1) ||
-            (xfconf_prop_value(tv, "automount-media", v, sizeof(v)) && parse_bool_val(v, &b) && b == 1))
+        if ((xfconf_prop_value(tv, "automount-drives", v, sizeof(v)) && ccs_parse_bool(v, &b) && b == 1) ||
+            (xfconf_prop_value(tv, "automount-media", v, sizeof(v)) && ccs_parse_bool(v, &b) && b == 1))
             st->xfce_automount = 1;
         free(tv);
     }
@@ -1425,10 +1598,10 @@ static void debdesk_collect(struct debdesk_state *st)
         char v[64];
         int b;
         long tmp;
-        if (ini_get(kc, "Daemon", "Autolock", v, sizeof(v)) && parse_bool_val(v, &b)) st->kde_autolock = b;
+        if (ini_get(kc, "Daemon", "Autolock", v, sizeof(v)) && ccs_parse_bool(v, &b)) st->kde_autolock = b;
         if (ini_get(kc, "Daemon", "Timeout", v, sizeof(v)) && parse_uint_val(v, &tmp))
             st->kde_timeout_min = tmp; /* kscreenlocker 超时单位为分钟 */
-        if (ini_get(kc, "Daemon", "LockOnResume", v, sizeof(v)) && parse_bool_val(v, &b)) st->kde_lock_on_resume = b;
+        if (ini_get(kc, "Daemon", "LockOnResume", v, sizeof(v)) && ccs_parse_bool(v, &b)) st->kde_lock_on_resume = b;
         free(kc);
     }
 }

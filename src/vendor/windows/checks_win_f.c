@@ -89,7 +89,10 @@
 #include <strings.h>
 
 #define WIN_F_IFEO_KEY "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options"
+#define WIN_F_IFEO_KEY_WOW "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options"
+#define WIN_F_SILENT_KEY "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SilentProcessExit"
 #define WIN_F_WINDOWS_KEY "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows"
+#define WIN_F_WINDOWS_KEY_WOW "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Windows"
 
 /* ---------- 通用辅助（与 vendor/windows/checks_win_b.c 同口径的小副本） ---------- */
 
@@ -141,7 +144,10 @@ static EngResult run_av(const char *const *argv)
  * 无 profile；动态值不得直接拼进 script，须先经 ps_sq_escape 转义）。 */
 static EngResult run_ps_static(const char *script)
 {
-    char *enc = win_ps_encoded_command(script);
+    /* deep12 B-P2-2：注入 ccsE 转义函数供 pipe 字段拼接使用 */
+    char *full = str_fmt("%s%s", WIN_PS_PIPE_ESCAPE_FN, script);
+    char *enc = win_ps_encoded_command(full);
+    free(full);
     if (!enc) {
         EngResult r;
         r.rc = -1; r.out = xstrdup(""); r.err = xstrdup("encoded command failed");
@@ -358,6 +364,7 @@ int win_f_parse_wmi(const char *text, struct win_f_wmi_sub **subs_out,
     int nf = 0, nc = 0, nb = 0, cf = 0, cc = 0, cb = 0;
     char pending_name[128] = "";
     char pending_class[128] = "";
+    char pending_cmd[512] = "";
     char pending_bfilter[128] = "";
     int nl = 0;
     char **lines = split_lines(text, &nl);
@@ -397,6 +404,8 @@ int win_f_parse_wmi(const char *text, struct win_f_wmi_sub **subs_out,
                 win_f_rest_after(t, "CommandLineTemplate=", cmd, sizeof(cmd));
             else if (strstr(t, "ScriptText="))
                 win_f_rest_after(t, "ScriptText=", cmd, sizeof(cmd));
+            else if (strstr(t, "ExecutablePath="))
+                win_f_rest_after(t, "ExecutablePath=", cmd, sizeof(cmd));
             win_f_add_consumer(&consumers, &nc, &cc, nm, cmd, cl);
         } else if (strncasecmp(t, "Consumer :", 10) == 0) {
             /* Format-List Binding 块：Consumer : <引用>，补全一条 Binding */
@@ -407,10 +416,16 @@ int win_f_parse_wmi(const char *text, struct win_f_wmi_sub **subs_out,
                 pending_bfilter[0] = '\0';
             }
         } else if (strncasecmp(t, "Name :", 6) == 0) {
-            /* 新块开始：旧 pending_class 作废 */
+            /* 新块开始：先 flush 旧 consumer 块（deep12 B-P2-1：
+             * 载荷全空的 consumer 此前不入表，binding 永不完整只
+             * WARN；有 Class 行的块必为 consumer，空载荷也入表） */
+            if (pending_name[0] && pending_class[0])
+                win_f_add_consumer(&consumers, &nc, &cc, pending_name,
+                                   pending_cmd, pending_class);
             char *v = trim(t + 6);
             snprintf(pending_name, sizeof(pending_name), "%s", v);
             pending_class[0] = '\0';
+            pending_cmd[0] = '\0';
         } else if (strncasecmp(t, "Class :", 7) == 0) {
             char *v = trim(t + 7);
             snprintf(pending_class, sizeof(pending_class), "%s", v);
@@ -420,26 +435,26 @@ int win_f_parse_wmi(const char *text, struct win_f_wmi_sub **subs_out,
             pending_name[0] = '\0';
             pending_class[0] = '\0';
         } else if (strncasecmp(t, "CommandLineTemplate :", 20) == 0 ||
-                   strncasecmp(t, "CommandLine :", 14) == 0) {
+                   strncasecmp(t, "CommandLine :", 14) == 0 ||
+                   strncasecmp(t, "ExecutablePath :", 16) == 0 ||
+                   strncasecmp(t, "ScriptText :", 12) == 0 ||
+                   strncasecmp(t, "ScriptFilename :", 16) == 0 ||
+                   strncasecmp(t, "Filename :", 10) == 0 ||
+                   strncasecmp(t, "ToLine :", 8) == 0) {
+            /* 载荷字段（deep12 B-P2-1 补 Filename/ScriptFilename/
+             * ToLine：LogFile/SMTP/ActiveScript 载荷此前不采集，
+             * consumer 不入表、binding 不完整只 WARN）。首个非空
+             * 载荷记入 pending_cmd，块结束时 flush。 */
             const char *v = strchr(t, ':') + 1;
             char *tv = trim((char *)v);
-            if (*tv) {
-                win_f_add_consumer(&consumers, &nc, &cc, pending_name, tv, pending_class);
-                pending_name[0] = '\0';
-                pending_class[0] = '\0';
-            }
-            /* 空模板时不收 consumer、不清 pending：后随的 ScriptText
-             * 行（ActiveScript 消费）仍可补上同一 consumer。 */
-        } else if (strncasecmp(t, "ScriptText :", 12) == 0) {
-            const char *v = strchr(t, ':') + 1;
-            char *tv = trim((char *)v);
-            if (*tv) {
-                win_f_add_consumer(&consumers, &nc, &cc, pending_name, tv, pending_class);
-                pending_name[0] = '\0';
-                pending_class[0] = '\0';
-            }
+            if (*tv && !pending_cmd[0])
+                snprintf(pending_cmd, sizeof(pending_cmd), "%s", tv);
         }
     }
+    /* EOF flush 最后一个 consumer 块 */
+    if (pending_name[0] && pending_class[0])
+        win_f_add_consumer(&consumers, &nc, &cc, pending_name,
+                           pending_cmd, pending_class);
     free_lines(lines, nl);
     /* 组装：每条 Binding 一条订阅；再把未绑定的 Filter/Consumer
      * 各补一条孤儿订阅（complete=0）。 */
@@ -524,13 +539,12 @@ int win_f_parse_ifeo(const char *text, struct win_f_ifeo **out, int *n_out)
     struct win_f_ifeo *arr = NULL;
     int n = 0, cap = 0;
     char cur_image[256] = "";
+    int cur_wow = 0;
     int nl = 0;
     char **lines = split_lines(text, &nl);
     for (int i = 0; i < nl; i++) {
         char *t = trim(lines[i]);
         if (!*t) continue;
-        /* 两种字面量："Image File Execution Options"（reg query 输出）
-         * 与 "ImageFileExecutionOptions"（紧凑单行式），与 forensics 同。 */
         const char *ifeo = NULL;
         size_t ifeo_len = 0;
         const char *s1 = strstr(t, "Image File Execution Options");
@@ -542,22 +556,48 @@ int win_f_parse_ifeo(const char *text, struct win_f_ifeo **out, int *n_out)
             ifeo = s2;
             ifeo_len = strlen("ImageFileExecutionOptions");
         }
-        if (ifeo && strstr(t, "Debugger") == NULL) {
-            /* 子键头行：取 IFEO 标记后的映像名（去首个反斜杠） */
+        int is_header = ifeo && strstr(t, "Debugger") == NULL &&
+                        strstr(t, "GlobalFlag") == NULL;
+        if (is_header) {
             const char *img = ifeo + ifeo_len;
             if (*img == '\\') img++;
-            snprintf(cur_image, sizeof(cur_image), "%s", img);
+            /* 子键头后可能还有更深分量，只取映像名一段 */
+            char tmp[256];
+            snprintf(tmp, sizeof(tmp), "%s", img);
+            char *bs = strchr(tmp, '\\');
+            if (bs) *bs = '\0';
+            snprintf(cur_image, sizeof(cur_image), "%s", tmp);
+            cur_wow = strstr(t, "WOW6432Node") != NULL;
             continue;
         }
-        if (strstr(t, "Debugger") == NULL || strstr(t, "REG_") == NULL) continue;
+        /* 值行须锚定行首值名（防值数据里含 Debugger 子串误判） */
+        int is_dbg = strncasecmp(t, "Debugger", 8) == 0 &&
+                     (t[8] == ' ' || t[8] == '\t');
+        int is_gf = strncasecmp(t, "GlobalFlag", 10) == 0 &&
+                    (t[10] == ' ' || t[10] == '\t');
+        if (!is_dbg && !is_gf) {
+            /* 紧凑单行式：...\<映像>\Debugger REG_SZ <命令> */
+            if (!ifeo || strstr(t, "\\Debugger") == NULL) continue;
+            is_dbg = 1;
+        }
         const char *reg = strstr(t, "REG_SZ");
         size_t reg_len = 6;
         if (!reg) {
             reg = strstr(t, "REG_EXPAND_SZ");
             reg_len = 13;
         }
-        if (!reg) continue;
-        const char *val = trim((char *)reg + reg_len);
+        long gf = -1;
+        const char *val = "";
+        if (is_gf) {
+            const char *rd = strstr(t, "REG_DWORD");
+            if (!rd) continue;
+            char *end = NULL;
+            gf = strtol(trim((char *)rd + 9), &end, 0);
+            if (end == trim((char *)rd + 9)) continue;
+        } else {
+            if (!reg) continue;
+            val = trim((char *)reg + reg_len);
+        }
         char image[256] = "";
         if (cur_image[0]) {
             snprintf(image, sizeof(image), "%s", cur_image);
@@ -571,17 +611,82 @@ int win_f_parse_ifeo(const char *text, struct win_f_ifeo **out, int *n_out)
             image[ll] = '\0';
         }
         if (!image[0]) snprintf(image, sizeof(image), "unknown");
-        /* 同一映像去重（reg /s 输出每子键只出现一次；紧凑行重复时留首条） */
-        int dup = 0;
+        int wow = cur_wow || strstr(t, "WOW6432Node") != NULL;
+        /* 同映像+同面合并（Debugger 与 GlobalFlag 两行合成一条） */
+        int idx = -1;
         for (int j = 0; j < n; j++)
-            if (strcasecmp(arr[j].image, image) == 0) dup = 1;
-        if (dup) continue;
+            if (strcasecmp(arr[j].image, image) == 0 && arr[j].wow64 == wow)
+                idx = j;
+        if (idx < 0) {
+            if (n == cap) {
+                cap = cap ? cap * 2 : 8;
+                arr = xrealloc(arr, (size_t)cap * sizeof(struct win_f_ifeo));
+            }
+            idx = n++;
+            arr[idx].image = xstrdup(image);
+            arr[idx].debugger = xstrdup("");
+            arr[idx].wow64 = wow;
+            arr[idx].global_flag = -1;
+        }
+        if (is_gf) {
+            arr[idx].global_flag = gf;
+        } else if (!arr[idx].debugger[0]) {
+            free(arr[idx].debugger);
+            arr[idx].debugger = xstrdup(val);
+        }
+    }
+    free_lines(lines, nl);
+    if (out) *out = arr;
+    else win_f_free_ifeo(arr, n);
+    if (n_out) *n_out = n;
+    return n;
+}
+
+int win_f_parse_silent_exit(const char *text, struct win_f_ifeo **out,
+                            int *n_out)
+{
+    if (out) *out = NULL;
+    if (n_out) *n_out = 0;
+    if (!text) return 0;
+    struct win_f_ifeo *arr = NULL;
+    int n = 0, cap = 0;
+    char cur_image[256] = "";
+    int nl = 0;
+    char **lines = split_lines(text, &nl);
+    for (int i = 0; i < nl; i++) {
+        char *t = trim(lines[i]);
+        if (!*t) continue;
+        const char *k = strstr(t, "SilentProcessExit");
+        if (k && strstr(t, "MonitorProcess") == NULL) {
+            const char *img = k + strlen("SilentProcessExit");
+            if (*img == '\\') img++;
+            char tmp[256];
+            snprintf(tmp, sizeof(tmp), "%s", img);
+            char *bs = strchr(tmp, '\\');
+            if (bs) *bs = '\0';
+            if (tmp[0]) snprintf(cur_image, sizeof(cur_image), "%s", tmp);
+            continue;
+        }
+        if (strncasecmp(t, "MonitorProcess", 14) != 0 ||
+            (t[14] != ' ' && t[14] != '\t'))
+            continue;
+        const char *reg = strstr(t, "REG_SZ");
+        size_t reg_len = 6;
+        if (!reg) {
+            reg = strstr(t, "REG_EXPAND_SZ");
+            reg_len = 13;
+        }
+        if (!reg) continue;
+        const char *val = trim((char *)reg + reg_len);
+        if (!*val) continue;
         if (n == cap) {
             cap = cap ? cap * 2 : 8;
             arr = xrealloc(arr, (size_t)cap * sizeof(struct win_f_ifeo));
         }
-        arr[n].image = xstrdup(image);
+        arr[n].image = xstrdup(cur_image[0] ? cur_image : "unknown");
         arr[n].debugger = xstrdup(val);
+        arr[n].wow64 = 0;
+        arr[n].global_flag = -1;
         n++;
     }
     free_lines(lines, nl);
@@ -605,21 +710,34 @@ int win_f_parse_appinit(const char *text, struct win_f_appinit *out)
     out->load = -1;
     out->have_dlls = 0;
     out->have_load = 0;
+    out->require_signed = -1;
+    out->have_require_signed = 0;
     if (!text) return -1;
     int nl = 0;
     char **lines = split_lines(text, &nl);
     for (int i = 0; i < nl; i++) {
         char *t = trim(lines[i]);
         if (!*t) continue;
-        /* 先判 LoadAppInit_DLLs：它含 "AppInit_DLLs" 子串，后判会误吞 */
-        if (strstr(t, "LoadAppInit_DLLs") && strstr(t, "REG_DWORD")) {
+        /* 值名锚定行首：RequireSignedAppInit_DLLs / LoadAppInit_DLLs
+         * 都含 "AppInit_DLLs" 子串，子串定位会误吞（D-34） */
+        if (strncasecmp(t, "RequireSignedAppInit_DLLs", 25) == 0 &&
+            strstr(t, "REG_DWORD")) {
+            const char *reg = strstr(t, "REG_DWORD");
+            const char *v = trim((char *)reg + 9);
+            char *end = NULL;
+            long lv = strtol(v, &end, 0);
+            out->require_signed = (end == v) ? -1 : (lv != 0 ? 1 : 0);
+            out->have_require_signed = 1;
+        } else if (strncasecmp(t, "LoadAppInit_DLLs", 16) == 0 &&
+                   strstr(t, "REG_DWORD")) {
             const char *reg = strstr(t, "REG_DWORD");
             const char *v = trim((char *)reg + 9);
             char *end = NULL;
             long lv = strtol(v, &end, 0);
             out->load = (end == v) ? -1 : (lv != 0 ? 1 : 0);
             out->have_load = 1;
-        } else if (strstr(t, "AppInit_DLLs") && strstr(t, "REG_")) {
+        } else if (strncasecmp(t, "AppInit_DLLs", 12) == 0 &&
+                   (t[12] == ' ' || t[12] == '\t') && strstr(t, "REG_")) {
             const char *reg = strstr(t, "REG_SZ");
             size_t reg_len = 6;
             if (!reg) {
@@ -713,13 +831,33 @@ int win_f_wmi_is_system_sub(const char *filter, const char *consumer,
     if (!consumer) consumer = "";
     if (!consumer_class) consumer_class = "";
     if (!cmd) cmd = "";
-    if (strcasecmp(filter, "BVTFilter") == 0 &&
-        strcasecmp(consumer, "BVTConsumer") == 0)
-        return 1;
-    if (strcasecmp(consumer, "SCM Event Log Consumer") == 0)
-        return 1;
+    /* deep12 B-P2-1：豁免验身份不验名字——旧实现按 consumer 名
+     * 豁免，同名冒充（SCM Event Log Consumer + CommandLine 载荷、
+     * BVTFilter/BVTConsumer + 任意 cmd）全部 PASS。现要求
+     * class 与载荷形态同时符合系统订阅：
+     * - NTEventLogEventConsumer 且载荷为空（SCM 真身形态）；
+     * - BVT 对：class=CommandLineEventConsumer 且 cmd 锚定系统
+     *   System32\\wbem\\ 下（BVT 真身形态；收紧后最坏 audit-only
+     *   误 FAIL，不再 false PASS）。 */
     if (strcasecmp(consumer_class, "NTEventLogEventConsumer") == 0 && !*cmd)
         return 1;
+    if (strcasecmp(filter, "BVTFilter") == 0 &&
+        strcasecmp(consumer, "BVTConsumer") == 0 &&
+        strcasecmp(consumer_class, "CommandLineEventConsumer") == 0) {
+        char low[512];
+        size_t li = 0;
+        while (cmd[li] == ' ' || cmd[li] == '\t' || cmd[li] == '"') cmd++;
+        for (; cmd[li] && li < sizeof(low) - 1; li++) {
+            char c = cmd[li] == '/' ? '\\' : cmd[li];
+            low[li] = (char)tolower((unsigned char)c);
+        }
+        low[li] = '\0';
+        if (low[0] && low[1] == ':' && low[2] == '\\' &&
+            strncmp(low + 3, "windows\\system32\\wbem\\", 22) == 0)
+            return 1;
+        if (strncmp(low, "%systemroot%\\system32\\wbem\\", 27) == 0)
+            return 1;
+    }
     return 0;
 }
 
@@ -735,34 +873,56 @@ int win_f_wmi_sub_is_suspicious(const struct win_f_wmi_sub *s)
 int win_f_debugger_is_system(const char *cmd)
 {
     if (!cmd || !*cmd) return 1;
-    char *low = xstrdup(cmd);
-    for (char *p = low; *p; p++) *p = (char)tolower((unsigned char)*p);
-    int sys = 0;
-    if (strstr(low, "\\windows\\system32\\") ||
-        strstr(low, "\\windows\\syswow64\\"))
-        sys = 1;
-    else if (strncmp(low, "%systemroot%\\system32\\",
-                     strlen("%systemroot%\\system32\\")) == 0 ||
-             strncmp(low, "%systemroot%\\syswow64\\",
-                     strlen("%systemroot%\\syswow64\\")) == 0)
-        sys = 1;
-    else if (strncmp(low, "system32\\", strlen("system32\\")) == 0 ||
-             strncmp(low, "syswow64\\", strlen("syswow64\\")) == 0)
-        sys = 1;
-    free(low);
-    if (sys) return 1;
-    /* 裸名系统调试器（无路径分量时才按名判；带路径的非系统目录名不算） */
     char first[512];
     win_f_first_token(cmd, first, sizeof(first));
-    if (!strchr(first, '\\') && !strchr(first, '/') && !strchr(first, ':')) {
-        static const char *const SYS_DEBUGGERS[] = {
-            "vsjitdebugger.exe", "ntsd.exe", "cdb.exe",
-            "windbg.exe", "windbgx.exe",
-            NULL
-        };
-        for (int i = 0; SYS_DEBUGGERS[i]; i++)
-            if (strcasecmp(first, SYS_DEBUGGERS[i]) == 0) return 1;
+    char *p = first;
+    while (*p == ' ' || *p == '\t' || *p == '"') p++;
+    char low[512];
+    size_t li = 0;
+    for (; p[li] && li < sizeof(low) - 1; li++) {
+        char c = p[li] == '/' ? '\\' : p[li];
+        low[li] = (char)tolower((unsigned char)c);
     }
+    low[li] = '\0';
+    while (li && (low[li - 1] == '"' || low[li - 1] == ' ')) low[--li] = '\0';
+    /* deep12 B-P1-5：豁免验身份不验目录——basename 必须是已知
+     * 调试器且路径锚定系统目录。旧实现按目录豁免，System32\\
+     * cmd.exe /c evil、rundll32.exe evil.dll、mshta.exe http://...
+     * 与相对 system32\\cmd.exe 全部 PASS。 */
+    static const char *const DEBUGGERS[] = {
+        "vsjitdebugger.exe", "ntsd.exe", "cdb.exe",
+        "windbg.exe", "windbgx.exe", NULL
+    };
+    const char *base = strrchr(low, '\\');
+    base = base ? base + 1 : low;
+    int known = 0;
+    for (int i = 0; DEBUGGERS[i]; i++)
+        if (strcmp(base, DEBUGGERS[i]) == 0) known = 1;
+    if (!known) return 0;
+    if (base == low) return 1; /* 裸名已知调试器 */
+    /* 目录部分须恰为系统目录（相对 system32\\ 不豁免：解析目录
+     * 不确定；C:\\evil\\windows\\system32\\ 不豁免） */
+    size_t dirlen = (size_t)(base - low);
+    static const char *const SYS_DIRS[] = {
+        "%systemroot%\\system32\\", "%systemroot%\\syswow64\\",
+        "%windir%\\system32\\", "%windir%\\syswow64\\", NULL
+    };
+    for (int i = 0; SYS_DIRS[i]; i++)
+        if (dirlen == strlen(SYS_DIRS[i]) &&
+            strncmp(low, SYS_DIRS[i], dirlen) == 0)
+            return 1;
+    if (dirlen == 20 && isalpha((unsigned char)low[0]) &&
+        low[1] == ':' && low[2] == '\\' &&
+        (strncmp(low + 3, "windows\\system32\\", 17) == 0 ||
+         strncmp(low + 3, "windows\\syswow64\\", 17) == 0))
+        return 1;
+    /* Debugging Tools / Windows Kits 默认安装目录（windbg/cdb） */
+    if (low[0] && low[1] == ':' &&
+        (strstr(low, ":\\program files\\windows kits\\") ||
+         strstr(low, ":\\program files (x86)\\windows kits\\") ||
+         strstr(low, ":\\program files\\debugging tools for windows") ||
+         strstr(low, ":\\program files (x86)\\debugging tools for windows")))
+        return 1;
     return 0;
 }
 
@@ -822,6 +982,38 @@ int win_f_count_suspicious_appinit_dlls(const char *dlls,
     return n;
 }
 
+char *win_f_filter_appinit_dlls(const char *dlls, const char *allowed_csv)
+{
+    struct sbuf sb;
+    sb_init(&sb);
+    if (dlls && *dlls) {
+        const char *p = dlls;
+        int kept = 0;
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == ',' || *p == ';') p++;
+            if (!*p) break;
+            char tok[1024];
+            size_t len = 0;
+            if (*p == '"') {
+                p++;
+                while (*p && *p != '"' && len < sizeof(tok) - 1) tok[len++] = *p++;
+                if (*p == '"') p++;
+            } else {
+                while (*p && *p != ' ' && *p != '\t' && *p != ',' && *p != ';' &&
+                       len < sizeof(tok) - 1)
+                    tok[len++] = *p++;
+            }
+            tok[len] = '\0';
+            if (len > 0 && win_f_csv_match_path(allowed_csv, tok)) {
+                if (kept) sb_add(&sb, " ");
+                sb_add(&sb, tok);
+                kept++;
+            }
+        }
+    }
+    return sb.buf ? sb.buf : xstrdup("");
+}
+
 /* ================= 1. win_wmi_persistence WMI 事件订阅持久化 =================
  * 设计 §3.2.1（持久化行 deep 第 2 项：WMI event subscription）+ forensics
  * D1 转正。deep 项，audit-only 默认（§5.5）：fix 恒返 2。
@@ -835,7 +1027,7 @@ static const char *const WIN_F_WMI_PS =
     "-ErrorAction Stop | Format-List Name,Query | Out-String -Width 4096;"
     "Get-CimInstance -Namespace root/subscription -ClassName __EventConsumer "
     "-ErrorAction Stop | Format-List Name,"
-    "@{n='Class';e={$_.CimClass.CimClassName}},CommandLineTemplate,ScriptText "
+    "@{n='Class';e={$_.CimClass.CimClassName}},CommandLineTemplate,ScriptText,ExecutablePath,Filename,ScriptFilename,ToLine "
     "| Out-String -Width 4096;"
     "Get-CimInstance -Namespace root/subscription "
     "-ClassName __FilterToConsumerBinding "
@@ -929,11 +1121,11 @@ static int fix_win_wmi_persistence(struct txn *t)
  * F_UNSUPPORTED；AppInit 不可读→WARN 后仅按 IFEO 判定。 */
 
 /* reg.exe query /s 取 IFEO 全树文本：成功返回 0 并填 *out；失败返回 -1。 */
-static int collect_ifeo_text(char **out)
+static int collect_reg_s_text(const char *key, char **out)
 {
     if (out) *out = NULL;
     const char *av[5];
-    av[0] = "reg.exe"; av[1] = "query"; av[2] = WIN_F_IFEO_KEY;
+    av[0] = "reg.exe"; av[1] = "query"; av[2] = key;
     av[3] = "/s"; av[4] = NULL;
     EngResult r = run_av(av);
     if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
@@ -944,10 +1136,10 @@ static int collect_ifeo_text(char **out)
 }
 
 /* IFEO 键是否存在（无 /s 的单键查询）：存在返回 1。 */
-static int ifeo_key_exists(void)
+static int reg_key_exists(const char *key)
 {
     const char *av[4];
-    av[0] = "reg.exe"; av[1] = "query"; av[2] = WIN_F_IFEO_KEY; av[3] = NULL;
+    av[0] = "reg.exe"; av[1] = "query"; av[2] = key; av[3] = NULL;
     EngResult r = run_av(av);
     int ok = (r.rc == 0);
     eng_result_free(&r);
@@ -956,24 +1148,30 @@ static int ifeo_key_exists(void)
 
 /* 两次 /v 查询的输出拼接（AppInit_DLLs + LoadAppInit_DLLs）：至少一次
  * 成功返回 0 并填 *out；两次都失败返回 -1（键不可读）。 */
-static int collect_appinit_text(char **out)
+static int collect_appinit_text_key(const char *key, char **out)
 {
     if (out) *out = NULL;
     struct sbuf sb;
     sb_init(&sb);
     int ok = 0;
     const char *av1[6];
-    av1[0] = "reg.exe"; av1[1] = "query"; av1[2] = WIN_F_WINDOWS_KEY;
+    av1[0] = "reg.exe"; av1[1] = "query"; av1[2] = key;
     av1[3] = "/v"; av1[4] = "AppInit_DLLs"; av1[5] = NULL;
     EngResult r1 = run_av(av1);
     if (r1.rc == 0 && r1.out) { sb_add(&sb, r1.out); ok = 1; }
     eng_result_free(&r1);
     const char *av2[6];
-    av2[0] = "reg.exe"; av2[1] = "query"; av2[2] = WIN_F_WINDOWS_KEY;
+    av2[0] = "reg.exe"; av2[1] = "query"; av2[2] = key;
     av2[3] = "/v"; av2[4] = "LoadAppInit_DLLs"; av2[5] = NULL;
     EngResult r2 = run_av(av2);
     if (r2.rc == 0 && r2.out) { sb_add(&sb, r2.out); ok = 1; }
     eng_result_free(&r2);
+    const char *av3[6];
+    av3[0] = "reg.exe"; av3[1] = "query"; av3[2] = key;
+    av3[3] = "/v"; av3[4] = "RequireSignedAppInit_DLLs"; av3[5] = NULL;
+    EngResult r3 = run_av(av3);
+    if (r3.rc == 0 && r3.out) sb_add(&sb, r3.out);
+    eng_result_free(&r3);
     if (!ok) { sb_free(&sb); return -1; }
     if (out) *out = sb.buf ? sb.buf : xstrdup("");
     else sb_free(&sb);
@@ -1001,67 +1199,133 @@ static int scan_win_ifeo_hijack(struct findings *out)
     char *allowed_dbg = win_a_scenario_list("win_ifeo_hijack", "allowed_debuggers");
     char *allowed_dlls = win_a_scenario_list("win_ifeo_hijack", "allowed_appinit_dlls");
     int nbad = 0;
-    /* ---- IFEO ---- */
-    char *ifeo_text = NULL;
-    if (collect_ifeo_text(&ifeo_text) == 0) {
-        struct win_f_ifeo *ents = NULL;
-        int ne = win_f_parse_ifeo(ifeo_text, &ents, NULL);
-        free(ifeo_text);
-        for (int i = 0; i < ne; i++) {
-            if (win_f_ifeo_is_suspicious(&ents[i], allowed_dbg)) {
-                findings_add(out, F_FAIL,
-                             "IFEO 调试器劫持：%s Debugger=%s（非系统调试器且不在场景白名单；"
-                             "执行该程序将被重定向到调试器命令）",
-                             ents[i].image, ents[i].debugger);
-                nbad++;
-            } else {
-                findings_add(out, F_PASS,
-                             "IFEO 调试器在系统目录/场景白名单内：%s Debugger=%s",
-                             ents[i].image, ents[i].debugger);
+    /* ---- IFEO 双面（64 位 + WOW6432Node，deep10 D-17） ---- */
+    static const char *const IFEO_KEYS[2] = { WIN_F_IFEO_KEY, WIN_F_IFEO_KEY_WOW };
+    for (int face = 0; face < 2; face++) {
+        char *ifeo_text = NULL;
+        if (collect_reg_s_text(IFEO_KEYS[face], &ifeo_text) == 0) {
+            struct win_f_ifeo *ents = NULL;
+            int ne = win_f_parse_ifeo(ifeo_text, &ents, NULL);
+            free(ifeo_text);
+            int ndbg = 0;
+            for (int i = 0; i < ne; i++) {
+                if (ents[i].debugger && *ents[i].debugger) {
+                    ndbg++;
+                    if (win_f_ifeo_is_suspicious(&ents[i], allowed_dbg)) {
+                        findings_add(out, F_FAIL,
+                                     "IFEO 调试器劫持%s：%s Debugger=%s（非系统调试器且不在场景白名单；"
+                                     "执行该程序将被重定向到调试器命令）",
+                                     face ? "（WOW6432Node）" : "",
+                                     ents[i].image, ents[i].debugger);
+                        nbad++;
+                    } else {
+                        findings_add(out, F_PASS,
+                                     "IFEO 调试器在系统目录/场景白名单内%s：%s Debugger=%s",
+                                     face ? "（WOW6432Node）" : "",
+                                     ents[i].image, ents[i].debugger);
+                    }
+                }
+                if (ents[i].global_flag >= 0 &&
+                    (ents[i].global_flag & 0x200)) {
+                    findings_add(out, F_WARN,
+                                 "IFEO GlobalFlag 含静默退出监控位（0x200）%s：%s "
+                                 "GlobalFlag=0x%lx（进程静默退出时将触发 MonitorProcess，"
+                                 "请与 SilentProcessExit 键一并核查）",
+                                 face ? "（WOW6432Node）" : "",
+                                 ents[i].image, ents[i].global_flag);
+                }
             }
+            if (ndbg == 0)
+                findings_add(out, F_PASS, "INFO：IFEO%s 下无 Debugger 值（无劫持项）",
+                             face ? "（WOW6432Node）" : "");
+            win_f_free_ifeo(ents, ne);
+        } else if (reg_key_exists(IFEO_KEYS[face])) {
+            findings_add(out, F_UNSUPPORTED,
+                         "无法枚举 IFEO 子键%s（reg query /s 执行失败），请人工核查",
+                         face ? "（WOW6432Node）" : "");
+        } else {
+            findings_add(out, F_PASS, "INFO：IFEO 注册表键%s不存在，无劫持项",
+                         face ? "（WOW6432Node）" : "");
         }
-        if (ne == 0)
-            findings_add(out, F_PASS, "INFO：IFEO 下无 Debugger 值（无劫持项）");
-        win_f_free_ifeo(ents, ne);
-    } else if (ifeo_key_exists()) {
-        findings_add(out, F_UNSUPPORTED,
-                     "无法枚举 IFEO 子键（reg query /s 执行失败：权限或注册表访问问题），"
-                     "请人工执行 reg query \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\"
-                     "CurrentVersion\\Image File Execution Options\" /s 核查");
-    } else {
-        findings_add(out, F_PASS, "INFO：IFEO 注册表键不存在，无劫持项");
     }
-    /* ---- AppInit ---- */
-    char *app_text = NULL;
-    if (collect_appinit_text(&app_text) == 0) {
-        struct win_f_appinit ai;
-        memset(&ai, 0, sizeof(ai));
-        if (win_f_parse_appinit(app_text, &ai) == 0) {
-            char loadbuf[64];
-            appinit_load_str(&ai, loadbuf, sizeof(loadbuf));
-            if (ai.dlls && *ai.dlls) {
-                int nbad_dlls = win_f_count_suspicious_appinit_dlls(ai.dlls, allowed_dlls);
-                if (nbad_dlls > 0) {
+    /* ---- SilentProcessExit（MonitorProcess 劫持面，D-17） ---- */
+    {
+        char *sil_text = NULL;
+        if (collect_reg_s_text(WIN_F_SILENT_KEY, &sil_text) == 0) {
+            struct win_f_ifeo *ents = NULL;
+            int ne = win_f_parse_silent_exit(sil_text, &ents, NULL);
+            free(sil_text);
+            for (int i = 0; i < ne; i++) {
+                if (win_f_ifeo_is_suspicious(&ents[i], allowed_dbg)) {
                     findings_add(out, F_FAIL,
-                                 "AppInit_DLLs 注入：%s（LoadAppInit_DLLs=%s；其中 %d 个 DLL "
-                                 "不在场景白名单内，将随 user32.dll 注入全部进程）",
-                                 ai.dlls, loadbuf, nbad_dlls);
+                                 "SilentProcessExit 监控劫持：%s MonitorProcess=%s"
+                                 "（非系统程序且不在场景白名单）",
+                                 ents[i].image, ents[i].debugger);
                     nbad++;
                 } else {
                     findings_add(out, F_PASS,
-                                 "AppInit_DLLs 全部在场景白名单内：%s（LoadAppInit_DLLs=%s）",
-                                 ai.dlls, loadbuf);
+                                 "SilentProcessExit MonitorProcess 在系统目录/白名单内："
+                                 "%s MonitorProcess=%s",
+                                 ents[i].image, ents[i].debugger);
                 }
-            } else {
-                findings_add(out, F_PASS, "INFO：AppInit_DLLs 为空（未配置注入 DLL）");
             }
+            if (ne == 0)
+                findings_add(out, F_PASS,
+                             "INFO：SilentProcessExit 下无 MonitorProcess 值");
+            win_f_free_ifeo(ents, ne);
+        } else if (!reg_key_exists(WIN_F_SILENT_KEY)) {
+            findings_add(out, F_PASS,
+                         "INFO：SilentProcessExit 注册表键不存在，无监控劫持项");
+        } else {
+            findings_add(out, F_UNSUPPORTED,
+                         "无法枚举 SilentProcessExit 子键，请人工核查");
         }
-        win_f_free_appinit(&ai);
-        free(app_text);
-    } else {
-        findings_add(out, F_WARN,
-                     "无法读取 AppInit 配置（Windows 键不可读），仅按 IFEO 判定；"
-                     "请人工核查 AppInit_DLLs/LoadAppInit_DLLs");
+    }
+    /* ---- AppInit ---- */
+    static const char *const WIN_KEYS[2] = { WIN_F_WINDOWS_KEY, WIN_F_WINDOWS_KEY_WOW };
+    for (int face = 0; face < 2; face++) {
+        char *app_text = NULL;
+        if (collect_appinit_text_key(WIN_KEYS[face], &app_text) == 0) {
+            struct win_f_appinit ai;
+            memset(&ai, 0, sizeof(ai));
+            if (win_f_parse_appinit(app_text, &ai) == 0) {
+                char loadbuf[64];
+                appinit_load_str(&ai, loadbuf, sizeof(loadbuf));
+                if (ai.dlls && *ai.dlls) {
+                    int nbad_dlls = win_f_count_suspicious_appinit_dlls(ai.dlls, allowed_dlls);
+                    if (nbad_dlls > 0) {
+                        findings_add(out, F_FAIL,
+                                     "AppInit_DLLs 注入%s：%s（LoadAppInit_DLLs=%s；其中 %d 个 DLL "
+                                     "不在场景白名单内，将随 user32.dll 注入全部进程）",
+                                     face ? "（WOW6432Node）" : "",
+                                     ai.dlls, loadbuf, nbad_dlls);
+                        nbad++;
+                    } else {
+                        findings_add(out, F_PASS,
+                                     "AppInit_DLLs 全部在场景白名单内%s：%s（LoadAppInit_DLLs=%s）",
+                                     face ? "（WOW6432Node）" : "",
+                                     ai.dlls, loadbuf);
+                    }
+                    if (ai.load == 1 && ai.require_signed != 1)
+                        findings_add(out, F_WARN,
+                                     "AppInit 已启用但 RequireSignedAppInit_DLLs 未要求签名%s"
+                                     "（未签名 DLL 也可注入）",
+                                     face ? "（WOW6432Node）" : "");
+                } else {
+                    findings_add(out, F_PASS, "INFO：AppInit_DLLs%s 为空（未配置注入 DLL）",
+                                 face ? "（WOW6432Node）" : "");
+                }
+            }
+            win_f_free_appinit(&ai);
+            free(app_text);
+        } else if (face == 0) {
+            findings_add(out, F_WARN,
+                         "无法读取 AppInit 配置（Windows 键不可读），仅按 IFEO 判定；"
+                         "请人工核查 AppInit_DLLs/LoadAppInit_DLLs");
+        } else {
+            findings_add(out, F_PASS,
+                         "INFO：WOW6432Node Windows 键不可读/不存在，无 32 位 AppInit 配置");
+        }
     }
     findings_add(out, F_PASS, "IFEO/AppInit 枚举完成：判 FAIL %d 项", nbad);
     free(allowed_dbg);
@@ -1083,80 +1347,118 @@ static int fix_win_ifeo_hijack(struct txn *t)
      * 备份失败时 throw 阻断后续删除（q_ps 为 ONFAIL_ABORT）。
      * D4-P1-7：备份名改 96 位随机后缀，不再是可预测的 -<seq>；脚本内写前
      * 判存在、写后判重解析点。随机源失败即整项失败。未在真机验证。 */
-    char *ifeo_text = NULL;
-    if (collect_ifeo_text(&ifeo_text) == 0) {
-        struct win_f_ifeo *ents = NULL;
-        int ne = win_f_parse_ifeo(ifeo_text, &ents, NULL);
-        free(ifeo_text);
-        for (int i = 0; i < ne; i++) {
-            if (!win_f_ifeo_is_suspicious(&ents[i], allowed_dbg)) continue;
-            char *key = str_fmt("%s\\%s", WIN_F_IFEO_KEY, ents[i].image);
-            char *esc = ps_sq_escape(key);
-            char rnd[25];
-            if (ccs_random_hex(rnd, 24) != 0) {
-                free(esc);
-                free(key);
-                win_f_free_ifeo(ents, ne);
-                free(allowed_dbg);
-                free(allowed_dlls);
-                return 1;
+    /* IFEO 双面 + SilentProcessExit：先 reg export 备份整子键，再删
+     * 判 FAIL 的 Debugger/MonitorProcess 值。 */
+    static const char *const IFEO_KEYS[2] = { WIN_F_IFEO_KEY, WIN_F_IFEO_KEY_WOW };
+    for (int face = 0; face < 2; face++) {
+        char *ifeo_text = NULL;
+        if (collect_reg_s_text(IFEO_KEYS[face], &ifeo_text) == 0) {
+            struct win_f_ifeo *ents = NULL;
+            int ne = win_f_parse_ifeo(ifeo_text, &ents, NULL);
+            free(ifeo_text);
+            for (int i = 0; i < ne; i++) {
+                if (!ents[i].debugger || !*ents[i].debugger) continue;
+                if (!win_f_ifeo_is_suspicious(&ents[i], allowed_dbg)) continue;
+                char *key = str_fmt("%s\\%s", IFEO_KEYS[face], ents[i].image);
+                char *esc = ps_sq_escape(key);
+                char rnd[25];
+                if (ccs_random_hex(rnd, 24) != 0) {
+                    free(esc); free(key);
+                    win_f_free_ifeo(ents, ne);
+                    free(allowed_dbg); free(allowed_dlls);
+                    return 1;
+                }
+                char *script = str_fmt(
+                    "$k='%s';$b=\"$env:TEMP\\ccs-ifeo-%s.reg\";"
+                    "if(Test-Path $b){throw 'reg export backup path already exists: '+$b};"
+                    "reg.exe export $k $b /y | Out-Null;"
+                    "if($LASTEXITCODE -ne 0){throw 'reg export failed: '+$k};"
+                    "if(([System.IO.File]::GetAttributes($b) -band [System.IO.FileAttributes]::ReparsePoint)){throw 'reg export backup is a reparse point: '+$b};"
+                    "reg.exe delete $k /v Debugger /f | Out-Null;"
+                    "if($LASTEXITCODE -ne 0){throw 'reg delete Debugger failed: '+$k}",
+                    esc, rnd);
+                free(esc); free(key);
+                q_ps(t, script, 1);
+                free(script);
+                queued = 1;
             }
-            char *script = str_fmt(
-                "$k='%s';$b=\"$env:TEMP\\ccs-ifeo-%s.reg\";"
-                "if(Test-Path $b){throw 'reg export backup path already exists: '+$b};"
-                "reg.exe export $k $b /y | Out-Null;"
-                "if($LASTEXITCODE -ne 0){throw 'reg export failed: '+$k};"
-                "if(([System.IO.File]::GetAttributes($b) -band [System.IO.FileAttributes]::ReparsePoint)){throw 'reg export backup is a reparse point: '+$b};"
-                "reg.exe delete $k /v Debugger /f | Out-Null;"
-                "if($LASTEXITCODE -ne 0){throw 'reg delete Debugger failed: '+$k}",
-                esc, rnd);
-            free(esc);
-            free(key);
-            q_ps(t, script, 1);
-            free(script);
-            queued = 1;
+            win_f_free_ifeo(ents, ne);
+        } else if (face == 0 && reg_key_exists(IFEO_KEYS[face])) {
+            free(allowed_dbg); free(allowed_dlls);
+            return 1;
         }
-        win_f_free_ifeo(ents, ne);
-    } else if (ifeo_key_exists()) {
-        /* IFEO 键存在但枚举失败：无法确定 FAIL 项，整体失败（不静默跳过） */
-        free(allowed_dbg);
-        free(allowed_dlls);
-        return 1;
     }
-    /* AppInit：先 reg export 备份 Windows 键，再清空 AppInit_DLLs。
-     * AppInit 读失败不阻断 IFEO 部分：已排队的仍提交。 */
-    char *app_text = NULL;
-    if (collect_appinit_text(&app_text) == 0) {
-        struct win_f_appinit ai;
-        memset(&ai, 0, sizeof(ai));
-        if (win_f_parse_appinit(app_text, &ai) == 0 && ai.dlls && *ai.dlls &&
-            win_f_count_suspicious_appinit_dlls(ai.dlls, allowed_dlls) > 0) {
-            char *esc = ps_sq_escape(WIN_F_WINDOWS_KEY);
-            char rnd[25];
-            if (ccs_random_hex(rnd, 24) != 0) {
-                free(esc);
-                win_f_free_appinit(&ai);
-                free(app_text);
-                free(allowed_dbg);
-                free(allowed_dlls);
-                return 1;
+    {
+        char *sil_text = NULL;
+        if (collect_reg_s_text(WIN_F_SILENT_KEY, &sil_text) == 0) {
+            struct win_f_ifeo *ents = NULL;
+            int ne = win_f_parse_silent_exit(sil_text, &ents, NULL);
+            free(sil_text);
+            for (int i = 0; i < ne; i++) {
+                if (!win_f_ifeo_is_suspicious(&ents[i], allowed_dbg)) continue;
+                char *key = str_fmt("%s\\%s", WIN_F_SILENT_KEY, ents[i].image);
+                char *esc = ps_sq_escape(key);
+                char rnd[25];
+                if (ccs_random_hex(rnd, 24) != 0) {
+                    free(esc); free(key);
+                    win_f_free_ifeo(ents, ne);
+                    free(allowed_dbg); free(allowed_dlls);
+                    return 1;
+                }
+                char *script = str_fmt(
+                    "$k='%s';$b=\"$env:TEMP\\ccs-silentexit-%s.reg\";"
+                    "if(Test-Path $b){throw 'reg export backup path already exists: '+$b};"
+                    "reg.exe export $k $b /y | Out-Null;"
+                    "if($LASTEXITCODE -ne 0){throw 'reg export failed: '+$k};"
+                    "if(([System.IO.File]::GetAttributes($b) -band [System.IO.FileAttributes]::ReparsePoint)){throw 'reg export backup is a reparse point: '+$b};"
+                    "reg.exe delete $k /v MonitorProcess /f | Out-Null;"
+                    "if($LASTEXITCODE -ne 0){throw 'reg delete MonitorProcess failed: '+$k}",
+                    esc, rnd);
+                free(esc); free(key);
+                q_ps(t, script, 1);
+                free(script);
+                queued = 1;
             }
-            char *script = str_fmt(
-                "$k='%s';$b=\"$env:TEMP\\ccs-appinit-%s.reg\";"
-                "if(Test-Path $b){throw 'reg export backup path already exists: '+$b};"
-                "reg.exe export $k $b /y | Out-Null;"
-                "if($LASTEXITCODE -ne 0){throw 'reg export failed: '+$k};"
-                "if(([System.IO.File]::GetAttributes($b) -band [System.IO.FileAttributes]::ReparsePoint)){throw 'reg export backup is a reparse point: '+$b};"
-                "reg.exe add $k /v AppInit_DLLs /t REG_SZ /d '' /f | Out-Null;"
-                "if($LASTEXITCODE -ne 0){throw 'reg clear AppInit_DLLs failed: '+$k}",
-                esc, rnd);
-            free(esc);
-            q_ps(t, script, 1);
-            free(script);
-            queued = 1;
+            win_f_free_ifeo(ents, ne);
         }
-        win_f_free_appinit(&ai);
-        free(app_text);
+    }
+    /* AppInit 双面：备份后写回仅白名单 DLL（不清白名单，D-34）。 */
+    static const char *const WIN_KEYS[2] = { WIN_F_WINDOWS_KEY, WIN_F_WINDOWS_KEY_WOW };
+    for (int face = 0; face < 2; face++) {
+        char *app_text = NULL;
+        if (collect_appinit_text_key(WIN_KEYS[face], &app_text) == 0) {
+            struct win_f_appinit ai;
+            memset(&ai, 0, sizeof(ai));
+            if (win_f_parse_appinit(app_text, &ai) == 0 && ai.dlls && *ai.dlls &&
+                win_f_count_suspicious_appinit_dlls(ai.dlls, allowed_dlls) > 0) {
+                char *kept = win_f_filter_appinit_dlls(ai.dlls, allowed_dlls);
+                char *esc = ps_sq_escape(WIN_KEYS[face]);
+                char *esc_kept = ps_sq_escape(kept);
+                char rnd[25];
+                if (ccs_random_hex(rnd, 24) != 0) {
+                    free(esc); free(esc_kept); free(kept);
+                    win_f_free_appinit(&ai);
+                    free(app_text);
+                    free(allowed_dbg); free(allowed_dlls);
+                    return 1;
+                }
+                char *script = str_fmt(
+                    "$k='%s';$b=\"$env:TEMP\\ccs-appinit-%s.reg\";"
+                    "if(Test-Path $b){throw 'reg export backup path already exists: '+$b};"
+                    "reg.exe export $k $b /y | Out-Null;"
+                    "if($LASTEXITCODE -ne 0){throw 'reg export failed: '+$k};"
+                    "if(([System.IO.File]::GetAttributes($b) -band [System.IO.FileAttributes]::ReparsePoint)){throw 'reg export backup is a reparse point: '+$b};"
+                    "reg.exe add $k /v AppInit_DLLs /t REG_SZ /d '%s' /f | Out-Null;"
+                    "if($LASTEXITCODE -ne 0){throw 'reg write AppInit_DLLs failed: '+$k}",
+                    esc, rnd, esc_kept);
+                free(esc); free(esc_kept); free(kept);
+                q_ps(t, script, 1);
+                free(script);
+                queued = 1;
+            }
+            win_f_free_appinit(&ai);
+            free(app_text);
+        }
     }
     free(allowed_dbg);
     free(allowed_dlls);

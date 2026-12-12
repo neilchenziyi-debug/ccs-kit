@@ -47,7 +47,9 @@ int win_a_parse_group_members(const char *text, const char *group_sid,
 
 /* 本地用户枚举文本取账户记录：行格式
  *   USER=<名>|ENABLED=<True/False>|PASSREQ=<True/False>|
- *   PASSEXP=<True/False>|NEVEREXP=<True/False>|LASTSETDAYS=<天数|-1>
+ *   PASSEXP=<日期串|空>|NEVEREXP=<True/False>|LASTSETDAYS=<天数|-1>
+ * PASSEXP 是 Get-LocalUser.PasswordExpires 的日期/空值（非布尔，
+ * deep10 D-10）；password_expires 由 NEVEREXP 派生。
  * LASTSETDAYS 为密码年龄（天），-1 表示从未设置/未知。
  * 返回记录个数（users_out 为 malloc'd 数组，调用方调
  * win_a_free_users 释放；无命中返回 0）。 */
@@ -65,12 +67,13 @@ void win_a_free_users(struct win_a_user *v, int n);
 
 /* 可选功能枚举文本取功能记录：行格式
  *   FEATURE=<名>|STATE=<Enabled/Disabled/...>
- * state：1=Enabled，0=Disabled，-1=其他/待定。
+ * state：1=Enabled，0=Disabled（含 DisabledWithPayloadRemoved），
+ * 2=EnablePending，3=DisablePending，-1=其他/未知（deep10 D-15）。
  * 返回记录个数（feats_out 为 malloc'd 数组，调用方调
  * win_a_free_features 释放；无命中返回 0）。 */
 struct win_a_feature {
     char *name;
-    int state; /* 1=Enabled，0=Disabled，-1=其他/待定 */
+    int state; /* 1/0/2/3/-1，见 win_a_feature_state */
 };
 int win_a_parse_features(const char *text, struct win_a_feature **feats_out,
                          int *n_out);
@@ -80,6 +83,31 @@ void win_a_free_features(struct win_a_feature *v, int n);
  * 找到且类型为 REG_DWORD 时返回 0 并填 *out；否则返回 -1。 */
 int win_a_parse_reg_dword(const char *text, const char *name, long *out);
 
+/* reg.exe query 输出取单值（deep10 D-07 同类全扫）：name 为空串或
+ * "(Default)" 时匹配默认值行（真实输出显示 "(Default)"，本地化系统
+ * 为本地化名称，故按"行首 token 后跟 REG_* 类型"识别，不比对字面名）；
+ * name 含空格时按整名前缀 + 空白 + REG_* 类型匹配（D-22 同类）。
+ * 成功返回 0 并填 type_out/data_out（可为 NULL 跳过）；否则 -1。 */
+int win_a_parse_reg_value(const char *text, const char *name,
+                          char *type_out, size_t tsz,
+                          char *data_out, size_t dsz);
+
+/* 可选功能状态串 → state（deep10 D-15）：Enabled=1；
+ * Disabled/DisabledWithPayloadRemoved=0（载荷已移除仍是禁用）；
+ * EnablePending=2、DisablePending=3（待重启生效，判定方按方向处理）；
+ * 其余/NULL=-1。 */
+int win_a_feature_state(const char *state);
+
+/* Pending 状态判定（deep11 E-P2-7）：state 2/3 且 want_disabled
+ * （禁用表/禁止=1、必需=0）时返回 2=FAIL（方向错误且待重启）、
+ * 1=WARN（方向正确但待重启生效）；非 Pending 返回 0（走常规判定）。
+ * fix 不在 Pending 态反向排 DISM，须重启后复扫。 */
+int win_a_feature_pending_verdict(int state, int want_disabled);
+
+/* 屏幕保护超时判定（deep10 D-27）：0=不触发（FAIL 级，返回 1）；
+ * 1..max=PASS（0）；>max=FAIL（1）；<0 缺失=WARN（2）。 */
+int win_a_screensave_timeout_verdict(long timeout, long max_timeout);
+
 /* ---- 纯判定辅助（数据表驱动，无系统接触） ---- */
 
 /* 路径后缀是否为默认违规媒体后缀（音频/视频/种子/镜像）：
@@ -88,6 +116,10 @@ int win_a_parse_reg_dword(const char *text, const char *name, long *out);
  * 注意：已安装游戏的清点（注册表卸载项/开始菜单）属 M5 win_installed_apps，
  * 本项只按后缀清点文件。 */
 int win_a_is_media_ext(const char *path);
+
+/* 路径是否位于 <盘>:\Windows\ 或 <盘>:\Program Files[(x86)]\
+ * （锚定首分量；C:\evil\Windows\ 不算）。 */
+int win_a_path_is_system_dir(const char *path);
 
 /* 功能名是否在默认禁用表（TelnetClient、TFTP、SMB1Protocol 家族、
  * PowerShell v2 引擎）：启用即 FAIL，与场景声明无关。name 为 NULL 返回 0。 */

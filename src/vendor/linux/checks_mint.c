@@ -79,14 +79,20 @@ static int in_sandbox(void)
     return r && *r;
 }
 
+/* 逐行切分；行尾 \r 一律剥离（2026-12-12m V3：CRLF 文件的空行须被
+ * 识别为段分隔，值尾不得残留 \r；与 Windows 侧 split_lines 同口径）。
+ * 注意：以 split_lines 重组整文件写回的 fix 会把 CRLF 归一为 LF，
+ * undo 靠事务快照逐字节还原原文件，不受影响。 */
 static char **split_lines(const char *content, int *n_out)
 {
     struct strvec sv = {0};
     const char *p = content;
     while (*p) {
         const char *nl = strchr(p, '\n');
-        if (!nl) { sv_push_dup(&sv, p); break; }
-        sv_push(&sv, xstrndup(p, (size_t)(nl - p)));
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len > 0 && p[len - 1] == '\r') len--;
+        sv_push(&sv, xstrndup(p, len));
+        if (!nl) break;
         p = nl + 1;
     }
     *n_out = (int)sv.n;
@@ -101,7 +107,7 @@ static void free_lines(char **v, int n)
 
 static const char *skip_sp(const char *s)
 {
-    while (*s == ' ' || *s == '\t') s++;
+    while (*s == ' ' || *s == '\t' || *s == '\r') s++; /* V3：\r 视为空白 */
     return s;
 }
 
@@ -159,18 +165,8 @@ static int text_kv(const char *content, const char *key, char *val, size_t vsz)
     return found;
 }
 
-static int parse_bool_val(const char *v, int *out)
-{
-    if (strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0 || strcmp(v, "1") == 0) {
-        *out = 1;
-        return 1;
-    }
-    if (strcasecmp(v, "false") == 0 || strcasecmp(v, "no") == 0 || strcmp(v, "0") == 0) {
-        *out = 0;
-        return 1;
-    }
-    return 0;
-}
+/* 布尔解析用 util 共享实现 ccs_parse_bool（V2：apt 全取值集，
+ * 与 checks_debian 共用一份，不再各存拷贝）。 */
 
 /* dconf 数值可能是 "uint32 300" 或纯数字；取首个整数。
  * 注意 "uint32" 本身含数字 3、2：必须先跳过类型前缀再找数字，
@@ -506,27 +502,27 @@ static void mintupdate_dconf_file(const char *abs_path, void *ctx)
     if (ini_get(c, "com/linuxmint/updates", "security-updates-are-visible", v, sizeof(v))) {
         any = 1;
         int b;
-        if (parse_bool_val(v, &b)) st->sec_visible = b;
+        if (ccs_parse_bool(v, &b)) st->sec_visible = b;
     }
     if (ini_get(c, "com/linuxmint/updates", "security-updates-are-safe", v, sizeof(v))) {
         any = 1;
         int b;
-        if (parse_bool_val(v, &b)) st->sec_safe = b;
+        if (ccs_parse_bool(v, &b)) st->sec_safe = b;
     }
     if (ini_get(c, "com/linuxmint/updates", "level1-is-safe", v, sizeof(v))) {
         any = 1;
         int b;
-        if (parse_bool_val(v, &b)) st->l1_safe = b;
+        if (ccs_parse_bool(v, &b)) st->l1_safe = b;
     }
     if (ini_get(c, "com/linuxmint/updates", "level2-is-safe", v, sizeof(v))) {
         any = 1;
         int b;
-        if (parse_bool_val(v, &b)) st->l2_safe = b;
+        if (ccs_parse_bool(v, &b)) st->l2_safe = b;
     }
     if (ini_get(c, "com/linuxmint/updates", "level3-is-safe", v, sizeof(v))) {
         any = 1;
         int b;
-        if (parse_bool_val(v, &b)) st->l3_safe = b;
+        if (ccs_parse_bool(v, &b)) st->l3_safe = b;
     }
     long d = -1, h = -1, m = -1;
     if (ini_get(c, "com/linuxmint/updates", "autorefresh-days", v, sizeof(v))) { any = 1; parse_uint_val(v, &d); }
@@ -564,11 +560,11 @@ static void mintupdate_collect(struct mintupdate_state *st)
         st->have_mintupdate = 1;
         char v[128];
         int b;
-        if (ini_get(legacy, "levels", "security_safe", v, sizeof(v)) && parse_bool_val(v, &b)) st->sec_safe = b;
-        if (ini_get(legacy, "levels", "security_visible", v, sizeof(v)) && parse_bool_val(v, &b)) st->sec_visible = b;
-        if (ini_get(legacy, "levels", "level1_safe", v, sizeof(v)) && parse_bool_val(v, &b)) st->l1_safe = b;
-        if (ini_get(legacy, "levels", "level2_safe", v, sizeof(v)) && parse_bool_val(v, &b)) st->l2_safe = b;
-        if (ini_get(legacy, "levels", "level3_safe", v, sizeof(v)) && parse_bool_val(v, &b)) st->l3_safe = b;
+        if (ini_get(legacy, "levels", "security_safe", v, sizeof(v)) && ccs_parse_bool(v, &b)) st->sec_safe = b;
+        if (ini_get(legacy, "levels", "security_visible", v, sizeof(v)) && ccs_parse_bool(v, &b)) st->sec_visible = b;
+        if (ini_get(legacy, "levels", "level1_safe", v, sizeof(v)) && ccs_parse_bool(v, &b)) st->l1_safe = b;
+        if (ini_get(legacy, "levels", "level2_safe", v, sizeof(v)) && ccs_parse_bool(v, &b)) st->l2_safe = b;
+        if (ini_get(legacy, "levels", "level3_safe", v, sizeof(v)) && ccs_parse_bool(v, &b)) st->l3_safe = b;
         long d = -1, h = -1, m = -1, tmp;
         if (ini_get(legacy, "refresh", "autorefresh_days", v, sizeof(v)) && parse_uint_val(v, &tmp)) d = tmp;
         if (ini_get(legacy, "refresh", "autorefresh_hours", v, sizeof(v)) && parse_uint_val(v, &tmp)) h = tmp;
@@ -744,6 +740,8 @@ struct mintsrc_state {
     struct strvec bad_codename_files;
     struct strvec bad_codename_suites;
     struct strvec disabled_official_files;
+    struct strvec bad_enabled_files;    /* Enabled 值无法识别（V2：fail-closed 按停用 + WARN） */
+    struct strvec lookalike_uris;       /* 后缀仿冒官方域名的 URI（V5：只 WARN，不修） */
     struct mintsrc_bad_range *bad_ranges; /* 坏行/坏段行范围（U1/P1-6 精确修复） */
     int n_bad_ranges, cap_bad_ranges;
 };
@@ -819,6 +817,24 @@ static enum mint_host_class mint_classify_uri(const char *uri)
     if (mint_uri_host_is(uri, "security.ubuntu.com")) return MHC_UBUNTU_SECURITY;
     if (mint_uri_host_is(uri, "ubuntu.com")) return MHC_UBUNTU;
     return MHC_OTHER; /* 第三方（含路径含 ubuntu 者）：不判定、不修改 */
+}
+/* V5：URI host 是否后缀仿冒官方域名（packages.linuxmint.com.evil.example
+ * 类）。命中记入状态供 scan WARN；不改变存在性/修复判定，合法镜像
+ * （ubuntu-mirror.example.com 等）不命中。返回 1=仿冒。 */
+static int mintsrc_note_lookalike(struct mintsrc_state *st, const char *uri)
+{
+    static const char *const official[] = {
+        "linuxmint.com", "ubuntu.com", "debian.org", "launchpad.net", NULL };
+    char host[256];
+    if (!mint_uri_host(uri, host, sizeof(host))) return 0;
+    for (int i = 0; official[i]; i++) {
+        if (!ccs_host_lookalike_domain(host, official[i])) continue;
+        for (size_t k = 0; k < st->lookalike_uris.n; k++)
+            if (strcmp(st->lookalike_uris.v[k], uri) == 0) return 1;
+        sv_push_dup(&st->lookalike_uris, uri);
+        return 1;
+    }
+    return 0;
 }
 static int token_list_has(const char *list, const char *want)
 {
@@ -907,6 +923,7 @@ static void mintsrc_check_deb_line(struct mintsrc_state *st, const char *line, c
     while (*p && *p != ' ' && *p != '\t') p++;
     if (p == suite_beg) { free(uri); return; }
     char *suite = xstrndup(suite_beg, (size_t)(p - suite_beg));
+    mintsrc_note_lookalike(st, uri);
     /* P2-11：deb-src 不计入仓库存在性（is_binary=0），错代号仍判。 */
     if (mintsrc_check_suite(st, mint_classify_uri(uri), suite, p, !is_src,
                             file, mint_codename, ucod))
@@ -952,6 +969,12 @@ static int mintsrc_check_one_stanza(struct mintsrc_state *st, const char *uris, 
         }
         return 0;
     }
+    {
+        char *copy = xstrdup(uris); char *save = NULL;
+        for (char *u = strtok_r(copy, " \t", &save); u; u = strtok_r(NULL, " \t", &save))
+            mintsrc_note_lookalike(st, u);
+        free(copy);
+    }
     if (has_cdrom) {
         mintsrc_note_file(&st->bad_cdrom_files, file);
         return 1;
@@ -976,7 +999,7 @@ static int kv_colon_line_value(const char *line, const char *key, char *val, siz
 {
     const char *p = skip_sp(line);
     size_t kl = strlen(key);
-    if (strncmp(p, key, kl) != 0) return 0;
+    if (strncasecmp(p, key, kl) != 0) return 0; /* V4：deb822 字段名大小写不敏感 */
     p += kl;
     if (*p != ':') return 0;
     p = skip_sp(p + 1);
@@ -1015,8 +1038,13 @@ static void mintsrc_check_sources_file(struct mintsrc_state *st, const char *con
         else if (kv_colon_line_value(lines[i], "Components", v, sizeof(v))) { snprintf(comps, sizeof(comps), "%s", v); last_key = 3; }
         else if (kv_colon_line_value(lines[i], "Types", v, sizeof(v))) { snprintf(types, sizeof(types), "%s", v); last_key = 4; }
         else if (kv_colon_line_value(lines[i], "Enabled", v, sizeof(v))) {
+            /* 无法识别的值 fail-closed 按停用（V2），记文件供 WARN。 */
             int b;
-            if (parse_bool_val(v, &b)) enabled = b;
+            if (ccs_parse_bool(v, &b)) enabled = b;
+            else {
+                enabled = 0;
+                mintsrc_note_file(&st->bad_enabled_files, file);
+            }
             last_key = 0;
         } else if ((lines[i][0] == ' ' || lines[i][0] == '\t') && last_key != 0) {
             const char *cv = skip_sp(lines[i]);
@@ -1093,6 +1121,8 @@ static void mintsrc_free(struct mintsrc_state *st)
     sv_free(&st->bad_codename_files);
     sv_free(&st->bad_codename_suites);
     sv_free(&st->disabled_official_files);
+    sv_free(&st->bad_enabled_files);
+    sv_free(&st->lookalike_uris);
     for (int i = 0; i < st->n_bad_ranges; i++) free(st->bad_ranges[i].file);
     free(st->bad_ranges);
     st->bad_ranges = NULL;
@@ -1134,6 +1164,12 @@ static int scan_mint_sources_policy(struct findings *out)
     for (size_t i = 0; i < st.disabled_official_files.n; i++)
         findings_add(out, F_WARN, "官方源被注释/停用禁用：%s（需人工确认是否恢复）",
                      st.disabled_official_files.v[i]);
+    for (size_t i = 0; i < st.bad_enabled_files.n; i++)
+        findings_add(out, F_WARN, "软件源 Enabled 值无法识别：%s（已按停用处理、该段不计入有效源，请人工确认）",
+                     st.bad_enabled_files.v[i]);
+    for (size_t i = 0; i < st.lookalike_uris.n; i++)
+        findings_add(out, F_WARN, "疑似仿冒官方域名：%s（官方域名嵌在非后缀位置、并非官方子域名，未自动修改，请人工确认该源可信）",
+                     st.lookalike_uris.v[i]);
     if (st.mint_missing_upstream)
         findings_add(out, F_WARN, "Mint 官方源行缺少 upstream 组件（正常应为 main upstream import backport）");
     mintsrc_free(&st);
@@ -1397,15 +1433,15 @@ static void cinnamon_dconf_file(const char *abs_path, void *ctx)
     char v[128];
     int b;
     long n;
-    if (ini_get(c, "org/cinnamon/desktop/screensaver", "lock-enabled", v, sizeof(v)) && parse_bool_val(v, &b))
+    if (ini_get(c, "org/cinnamon/desktop/screensaver", "lock-enabled", v, sizeof(v)) && ccs_parse_bool(v, &b))
         st->lock_enabled = b;
-    if (ini_get(c, "org/cinnamon/desktop/screensaver", "idle-activation-enabled", v, sizeof(v)) && parse_bool_val(v, &b))
+    if (ini_get(c, "org/cinnamon/desktop/screensaver", "idle-activation-enabled", v, sizeof(v)) && ccs_parse_bool(v, &b))
         st->idle_activation = b;
     if (ini_get(c, "org/cinnamon/desktop/screensaver", "lock-delay", v, sizeof(v)) && parse_uint_val(v, &n))
         st->lock_delay = n;
     if (ini_get(c, "org/cinnamon/desktop/session", "idle-delay", v, sizeof(v)) && parse_uint_val(v, &n))
         st->idle_delay = n;
-    if (ini_get(c, "org/cinnamon/desktop/lockdown", "disable-lock-screen", v, sizeof(v)) && parse_bool_val(v, &b))
+    if (ini_get(c, "org/cinnamon/desktop/lockdown", "disable-lock-screen", v, sizeof(v)) && ccs_parse_bool(v, &b))
         st->disable_lock_screen = b;
     free(c);
 }
@@ -1728,23 +1764,23 @@ static void lightdm_collect(struct lightdm_state *st)
                 snprintf(st->autologin_user, sizeof(st->autologin_user), "%s", v);
                 if (is_main) st->main_sets_autologin = 1;
             }
-            if (ini_get(c, sections[s], "autologin-guest", v, sizeof(v)) && parse_bool_val(v, &b))
+            if (ini_get(c, sections[s], "autologin-guest", v, sizeof(v)) && ccs_parse_bool(v, &b))
                 st->autologin_guest = b;
-            if (ini_get(c, sections[s], "allow-guest", v, sizeof(v)) && parse_bool_val(v, &b)) {
+            if (ini_get(c, sections[s], "allow-guest", v, sizeof(v)) && ccs_parse_bool(v, &b)) {
                 st->allow_guest = b;
                 if (is_main) st->main_sets_allow_guest = 1;
             }
-            if (ini_get(c, sections[s], "greeter-allow-guest", v, sizeof(v)) && parse_bool_val(v, &b)) {
+            if (ini_get(c, sections[s], "greeter-allow-guest", v, sizeof(v)) && ccs_parse_bool(v, &b)) {
                 st->greeter_allow_guest = b;
                 if (is_main) st->main_sets_greeter_allow_guest = 1;
             }
-            if (ini_get(c, sections[s], "greeter-hide-users", v, sizeof(v)) && parse_bool_val(v, &b)) {
+            if (ini_get(c, sections[s], "greeter-hide-users", v, sizeof(v)) && ccs_parse_bool(v, &b)) {
                 st->greeter_hide_users = b;
                 if (is_main) st->main_sets_hide_users = 1;
             }
-            if (ini_get(c, sections[s], "greeter-show-manual-login", v, sizeof(v)) && parse_bool_val(v, &b))
+            if (ini_get(c, sections[s], "greeter-show-manual-login", v, sizeof(v)) && ccs_parse_bool(v, &b))
                 st->greeter_manual = b;
-            if (ini_get(c, sections[s], "greeter-show-remote-login", v, sizeof(v)) && parse_bool_val(v, &b))
+            if (ini_get(c, sections[s], "greeter-show-remote-login", v, sizeof(v)) && ccs_parse_bool(v, &b))
                 st->greeter_remote = b;
             if (ini_get(c, sections[s], "user-session", v, sizeof(v)))
                 snprintf(st->user_session, sizeof(st->user_session), "%s", v);
@@ -1772,7 +1808,8 @@ static int scan_lightdm_slick_security(struct findings *out)
     }
     const char *allowed_auto = exp_str("lightdm_slick_security", "allow_autologin_user");
     const char *allow_guest_exp = exp_str("lightdm_slick_security", "allow_guest");
-    int guest_exempt = allow_guest_exp && strcasecmp(allow_guest_exp, "true") == 0;
+    int guest_exempt = 0;
+    if (allow_guest_exp) { int gb; if (ccs_parse_bool(allow_guest_exp, &gb)) guest_exempt = gb; }
     if (st.autologin_user[0]) {
         if (allowed_auto && strcmp(st.autologin_user, allowed_auto) == 0)
             findings_add(out, F_PASS, "自动登录用户 %s 为场景要求（profile 已声明 allow_autologin_user），保留",
@@ -1842,7 +1879,8 @@ static int fix_lightdm_slick_security(struct txn *t)
     if (!st.present) return 2;
     const char *allowed_auto = exp_str("lightdm_slick_security", "allow_autologin_user");
     const char *allow_guest_exp = exp_str("lightdm_slick_security", "allow_guest");
-    int guest_exempt = allow_guest_exp && strcasecmp(allow_guest_exp, "true") == 0;
+    int guest_exempt = 0;
+    if (allow_guest_exp) { int gb; if (ccs_parse_bool(allow_guest_exp, &gb)) guest_exempt = gb; }
     int bad_auto = st.autologin_user[0] && !(allowed_auto && strcmp(st.autologin_user, allowed_auto) == 0);
     int bad_guest = st.allow_guest == 1 && !guest_exempt;
     int bad_greeter_guest = st.greeter_allow_guest == 1;
@@ -1920,7 +1958,48 @@ struct vsftpd_state {
     char anonymous_enable[256];
     char local_enable[256];
     char anon_root[256];
+    /* A-P1-9：匿名写相关危险键与监听键（末行生效）。 */
+    char write_enable[256];
+    char anon_upload_enable[256];
+    char anon_mkdir_write_enable[256];
+    char anon_other_write_enable[256];
+    char chown_uploads[256];
+    char listen[256];
+    char listen_ipv6[256];
 };
+static const struct { const char *key; size_t off; } VSFTPD_KEYS[] = {
+    {"anonymous_enable", offsetof(struct vsftpd_state, anonymous_enable)},
+    {"local_enable", offsetof(struct vsftpd_state, local_enable)},
+    {"anon_root", offsetof(struct vsftpd_state, anon_root)},
+    {"write_enable", offsetof(struct vsftpd_state, write_enable)},
+    {"anon_upload_enable", offsetof(struct vsftpd_state, anon_upload_enable)},
+    {"anon_mkdir_write_enable", offsetof(struct vsftpd_state, anon_mkdir_write_enable)},
+    {"anon_other_write_enable", offsetof(struct vsftpd_state, anon_other_write_enable)},
+    {"chown_uploads", offsetof(struct vsftpd_state, chown_uploads)},
+    {"listen", offsetof(struct vsftpd_state, listen)},
+    {"listen_ipv6", offsetof(struct vsftpd_state, listen_ipv6)},
+    {NULL, 0}
+};
+/* A-P2-5：vsftpd.conf 严格格式 option=value，等号两侧空格不被 vsftpd
+ * 接受（行不识别）；ini 类检查仍用宽容 kv_line_value，唯 vsftpd 严格。 */
+static int vsftpd_kv_strict(const char *line, const char *key, char *val, size_t vsz)
+{
+    const char *p = line; /* 行首空白 vsftpd 亦不接受 */
+    size_t kl = strlen(key);
+    if (strncmp(p, key, kl) != 0) return 0;
+    if (p[kl] != '=') return 0;
+    const char *v = p + kl + 1;
+    if (*v == ' ' || *v == '\t') return 0;
+    snprintf(val, vsz, "%s", v);
+    char *e = val + strlen(val);
+    while (e > val && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) *--e = '\0';
+    return 1;
+}
+static int anon_root_ok(const char *v)
+{
+    /* 尾斜杠归一：/var/ftp/ 与 /var/ftp 等价 */
+    return strcmp(v, "/var/ftp") == 0 || strcmp(v, "/var/ftp/") == 0;
+}
 static void vsftpd_collect(struct vsftpd_state *st)
 {
     memset(st, 0, sizeof(*st));
@@ -1933,15 +2012,30 @@ static void vsftpd_collect(struct vsftpd_state *st)
     for (int i = 0; i < n; i++) {
         if (!line_is_data(lines[i])) continue;
         char v[256];
-        if (kv_line_value(lines[i], "anonymous_enable", v, sizeof(v)))
-            snprintf(st->anonymous_enable, sizeof(st->anonymous_enable), "%s", v);
-        else if (kv_line_value(lines[i], "local_enable", v, sizeof(v)))
-            snprintf(st->local_enable, sizeof(st->local_enable), "%s", v);
-        else if (kv_line_value(lines[i], "anon_root", v, sizeof(v)))
-            snprintf(st->anon_root, sizeof(st->anon_root), "%s", v);
+        for (int k = 0; VSFTPD_KEYS[k].key; k++)
+            if (vsftpd_kv_strict(lines[i], VSFTPD_KEYS[k].key, v, sizeof(v))) {
+                snprintf((char *)st + VSFTPD_KEYS[k].off, 256, "%s", v);
+                break;
+            }
     }
     free_lines(lines, n);
     free(c);
+}
+static int vsftpd_is_yes(const char *v) { return strcasecmp(v, "YES") == 0; }
+static int vsftpd_danger_bad(const struct vsftpd_state *st)
+{
+    return vsftpd_is_yes(st->write_enable) ||
+           vsftpd_is_yes(st->anon_upload_enable) ||
+           vsftpd_is_yes(st->anon_mkdir_write_enable) ||
+           vsftpd_is_yes(st->anon_other_write_enable) ||
+           vsftpd_is_yes(st->chown_uploads);
+}
+static int vsftpd_listen_bad(const struct vsftpd_state *st)
+{
+    /* listen 缺省 YES（vsftpd 默认独立监听）；显式 NO 且
+     * listen_ipv6 非 YES 时无监听，服务等于没开。 */
+    return strcasecmp(st->listen, "NO") == 0 &&
+           !vsftpd_is_yes(st->listen_ipv6);
 }
 static int scan_mint_vsftpd_anon(struct findings *out)
 {
@@ -1968,11 +2062,45 @@ static int scan_mint_vsftpd_anon(struct findings *out)
                      st.local_enable[0] ? st.local_enable : "未设置");
     else
         findings_add(out, F_PASS, "vsftpd local_enable=NO");
-    if (strcmp(st.anon_root, "/var/ftp") != 0)
+    if (!anon_root_ok(st.anon_root))
         findings_add(out, F_FAIL, "vsftpd anon_root=%s（目标 /var/ftp）",
                      st.anon_root[0] ? st.anon_root : "未设置");
     else
         findings_add(out, F_PASS, "vsftpd anon_root=/var/ftp");
+    /* A-P1-9：三键对但匿名可写 = 匿名上传后门。 */
+    {
+        const struct { const char *key; const char *val; } danger[] = {
+            {"write_enable", st.write_enable},
+            {"anon_upload_enable", st.anon_upload_enable},
+            {"anon_mkdir_write_enable", st.anon_mkdir_write_enable},
+            {"anon_other_write_enable", st.anon_other_write_enable},
+            {"chown_uploads", st.chown_uploads},
+            {NULL, NULL}
+        };
+        for (int i = 0; danger[i].key; i++)
+            if (vsftpd_is_yes(danger[i].val))
+                findings_add(out, F_FAIL,
+                             "vsftpd %s=YES（匿名可写/上传，Q25 仅匿名只读被绕过）",
+                             danger[i].key);
+    }
+    if (vsftpd_listen_bad(&st))
+        findings_add(out, F_FAIL,
+                     "vsftpd listen=NO 且 listen_ipv6 非 YES（无监听，关键服务实际未提供）");
+    /* anon_root 目录状态：缺失/可写根 vsftpd 拒绝启动或拒绝登录。 */
+    {
+        struct stat dst;
+        if (stat(RP("/var/ftp"), &dst) != 0 || !S_ISDIR(dst.st_mode))
+            findings_add(out, F_FAIL, "vsftpd anon_root 目录 /var/ftp 不存在（服务启动将失败）");
+        else {
+            if (dst.st_mode & 0022)
+                findings_add(out, F_FAIL,
+                             "vsftpd anon_root /var/ftp 组/他人可写（%04o，vsftpd 拒绝可写 chroot 根）",
+                             (unsigned)(dst.st_mode & 07777));
+            if (dst.st_uid != 0)
+                findings_add(out, F_WARN, "vsftpd anon_root /var/ftp 属主 uid=%u（应为 root/ftp）",
+                             (unsigned)dst.st_uid);
+        }
+    }
     return 0;
 }
 static int fix_mint_vsftpd_anon(struct txn *t)
@@ -1983,15 +2111,64 @@ static int fix_mint_vsftpd_anon(struct txn *t)
     struct vsftpd_state st;
     vsftpd_collect(&st);
     if (!st.have_conf) return 2; /* 无配置文件不凭空创建，scan 已 FAIL 提示 */
-    if (strcasecmp(st.anonymous_enable, "YES") == 0 &&
-        strcasecmp(st.local_enable, "NO") == 0 &&
-        strcmp(st.anon_root, "/var/ftp") == 0)
-        return 2;
-    txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), "anonymous_enable", "anonymous_enable=YES");
-    txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), "local_enable", "local_enable=NO");
-    txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), "anon_root", "anon_root=/var/ftp");
-    if (!in_sandbox())
+    int conf_ok = strcasecmp(st.anonymous_enable, "YES") == 0 &&
+                  strcasecmp(st.local_enable, "NO") == 0 &&
+                  anon_root_ok(st.anon_root) &&
+                  !vsftpd_danger_bad(&st) && !vsftpd_listen_bad(&st);
+    struct stat dst;
+    int dir_ok = stat(RP("/var/ftp"), &dst) == 0 && S_ISDIR(dst.st_mode) &&
+                 !(dst.st_mode & 0022);
+    /* A-S-3：全对时不 mkdir、不 reload 关键服务。 */
+    if (conf_ok && dir_ok) return 2;
+    if (!dir_ok) {
+        const char **av = xmalloc(4 * sizeof(char *));
+        av[0] = "mkdir"; av[1] = "-p"; av[2] = RP("/var/ftp"); av[3] = NULL;
+        struct txn_step stp;
+        memset(&stp, 0, sizeof(stp));
+        stp.argv = av; stp.onfail = ONFAIL_ABORT;
+        txn_queue_run_steps(t, &stp, 1, 1);
+        free((void *)av);
+        /* mkdir 受 umask 影响可能建出 0770，恒 chmod 755 收敛。 */
+        {
+            const char **cv = xmalloc(4 * sizeof(char *));
+            cv[0] = "chmod"; cv[1] = "755"; cv[2] = RP("/var/ftp"); cv[3] = NULL;
+            struct txn_step cst;
+            memset(&cst, 0, sizeof(cst));
+            cst.argv = cv; cst.onfail = ONFAIL_CONTINUE;
+            txn_queue_run_steps(t, &cst, 1, 0);
+            free((void *)cv);
+        }
+    }
+    if (!conf_ok) {
+        if (strcasecmp(st.anonymous_enable, "YES") != 0)
+            txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), "anonymous_enable", "anonymous_enable=YES");
+        if (strcasecmp(st.local_enable, "NO") != 0)
+            txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), "local_enable", "local_enable=NO");
+        if (!anon_root_ok(st.anon_root))
+            txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), "anon_root", "anon_root=/var/ftp");
+        const struct { const char *key; const char *val; } danger[] = {
+            {"write_enable", st.write_enable},
+            {"anon_upload_enable", st.anon_upload_enable},
+            {"anon_mkdir_write_enable", st.anon_mkdir_write_enable},
+            {"anon_other_write_enable", st.anon_other_write_enable},
+            {"chown_uploads", st.chown_uploads},
+            {NULL, NULL}
+        };
+        for (int i = 0; danger[i].key; i++)
+            if (vsftpd_is_yes(danger[i].val)) {
+                char *line = str_fmt("%s=NO", danger[i].key);
+                txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), danger[i].key, line);
+                free(line);
+            }
+        if (vsftpd_listen_bad(&st))
+            txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), "listen", "listen=YES");
+    }
+    if (!in_sandbox()) {
+        if (eng_service(ENGSVC_IS_MASKED, "vsftpd", NULL) == 0)
+            txn_queue_svc(t, ENGSVC_UNMASK, "vsftpd");
+        txn_queue_svc(t, ENGSVC_ENABLE, "vsftpd");
         txn_queue_svc(t, ENGSVC_RELOAD, "vsftpd");
+    }
     return 0;
 }
 

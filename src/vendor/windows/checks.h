@@ -41,4 +41,62 @@ char *win_nodetype_evidence(int present, long value);
  * 调用方释放。 */
 char *win_llmnr_merge_detail(const char *llmnr_detail, const char *netbios_detail);
 
+/* ---- deep10 D 分片纯函数（供自检直接断言；见 checks.c） ---- */
+
+/* 持久化命令分类（D-13 收窄）：0=干净（含 OneDrive/Teams/Discord/
+ * Spotify 等合法 AppData 自启、Startup 文件夹路径本身），
+ * 1=可疑（强标记：Temp/Public 落点、-EncodedCommand、下载 cradle、
+ * mshta/bitsadmin 等，合法路径也不能豁免强标记），
+ * 2=弱信号（AppData/ProgramData 落点的未知程序，仅 WARN 不删）。 */
+int win_persistence_classify(const char *data);
+
+/* 内置 Administrator 禁用安全性（D-16）：members_text 为每行
+ * "名|Enabled(True/False/unknown)|SID" 的管理员成员表；
+ * 存在 builtin_name 之外、Enabled=True 且 SID 非 RID500 的成员
+ * 返回 1（可安全禁用），否则 0（WARN 不自动禁）。 */
+int win_admin_disable_safe(const char *members_text, const char *builtin_name);
+
+/* 密码复杂度 fix 的静态 PowerShell 脚本（D-01，secedit 路径）：
+ * 返回静态串（勿释放），含 PasswordComplexity = 1 与
+ * secedit /configure /areas SECURITYPOLICY。 */
+const char *win_password_complexity_fix_script(void);
+
+/* 锁定阈值判定（D-19）：1=PASS（5..10），0=FAIL（<5 含未设置/
+ * 1..4，AK penalty；>10 过高），-1=无法解析。v 为 net accounts
+ * 字段数值（-3=None）。 */
+int win_lockout_threshold_verdict(long v);
+
+/* AUOptions 判定（D-40）：1=PASS（3/4/5 自动下载），
+ * 0=WARN（2=仅通知不自动，或其他异常值）。 */
+int win_auoptions_verdict(long v);
+
+/* ---- deep12 B 片纯函数（供自检断言；见 checks.c） ---- */
+
+/* 共享是否系统必需/默认保护（B-P0-1）：SYSVOL/NETLOGON（AD 必需，
+ * 删除中断组策略与登录脚本分发）、print$（打印服务器）、IPC$、
+ * ADMIN$ 与单字母盘符管理共享（C$ 等）一律保护：scan 不判 FAIL、
+ * fix 永不排队删除。name 为 NULL 返回 0。 */
+int win_share_is_protected(const char *name);
+
+/* RDP 有效拒绝判定（B-P1-6）：组策略键 fDenyTSConnections 已设置时
+ * 以策略键为准（gpedit/AK 操作面，策略优先于 Control 键）；策略键
+ * 缺失时以 Control 键为准；两键均缺失按系统默认拒绝。返回
+ * 1=有效拒绝连接，0=有效允许连接。 */
+int win_rdp_effective_deny(long control, int has_control,
+                           long policy, int has_policy);
+
+/* RDP 场景要求模式（B-P1-3/B-P1-6）：declared 为 scenario_baseline
+ * EV / [scenario] rdp_requirement 声明串（可为 NULL）；
+ * rds_installed 为 RDS 角色已安装事实。返回 0=要求禁用（缺省）、
+ * 1=要求保留远程桌面（声明 enabled/allow/required/yes，或 RDS
+ * 角色已安装且未声明禁用）、2=冲突（声明禁用但 RDS 角色已安装，
+ * fix 不得关远程桌面，须人工裁决）、-1=声明无法识别（按禁用
+ * 缺省判定但 scan 须 WARN 提示声明无效）。 */
+int win_rdp_requirement_mode(const char *declared, int rds_installed);
+
+/* UAC ConsentPromptBehaviorAdmin 判定（B-P2-3）：1（安全桌面输
+ * 凭据，比 2 更严）与 2（安全桌面确认）均 PASS；其余 FAIL。
+ * 返回 1=PASS，0=FAIL。 */
+int win_uac_consent_verdict(long v);
+
 #endif /* CCS_WINDOWS_CHECKS_H */

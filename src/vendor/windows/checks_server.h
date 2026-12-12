@@ -55,6 +55,19 @@ char *win_server_scenario_roles(const char *key);
  * 时返回 0（不豁免）。 */
 int win_server_service_exempt(const char *svc, char *role_out, size_t role_sz);
 
+/* 服务是否属已安装角色的必需服务（deep12 B-P1-8 纯函数）：roles_csv/
+ * feats_csv 为 windows.roles / windows.features 逗号串，逐角色查
+ * ROLE_SVC_MAP 映射比对服务名（LanmanServer↔FS-FileServer 等），
+ * 不再把服务名与角色名直比。任一为 NULL 按空处理；命中返回 1。 */
+int win_server_service_protected_by_role(const char *svc,
+                                         const char *roles_csv,
+                                         const char *feats_csv);
+
+/* RDS 角色是否已安装（deep12 B-P1-6）：windows.roles/features 含
+ * Remote-Desktop-Services / RDS-RD-Server / RDS-Gateway /
+ * RDS-Connection-Broker / RDS-Web-Access 任一即 1；事实缺失返回 0。 */
+int win_server_rds_installed(void);
+
 /* ---- 纯文本解析器（无系统接触； hardening 各面的检测语义） ---- */
 
 /* sc.exe qc <svc> 输出取 BINARY_PATH_NAME：成功返回 0 并填 path_out
@@ -75,6 +88,9 @@ int win_server_parse_iis_names(const char *text, const char *kind,
 /* WMI 事件订阅枚举文本：统计 __FilterToConsumerBinding 行数（n_bindings）
  * 与含可疑命令行的消费者数（n_suspicious，bad_out 回填首个可疑消费者
  * 的类名/命令行摘要）；text 为 NULL 返回 -1。 */
+int win_server_parse_wmi2(const char *text, int *n_bindings,
+                          int *n_suspicious, int *n_orphan_suspicious,
+                          char *bad_out, size_t bad_sz);
 int win_server_parse_wmi(const char *text, int *n_bindings, int *n_suspicious,
                          char *bad_out, size_t bad_sz);
 

@@ -83,7 +83,9 @@ void win_f_free_wmi_subs(struct win_f_wmi_sub *v, int n);
  * 无命中返回 0）。 */
 struct win_f_ifeo {
     char *image;    /* 被劫持的目标映像名，如 notepad.exe；未知时为 "unknown" */
-    char *debugger; /* Debugger 值（命令）；可含参数 */
+    char *debugger; /* Debugger 值（命令）；可含参数；SilentProcessExit 条目为 MonitorProcess */
+    int wow64;      /* 1=来自 WOW6432Node 32 位面（deep10 D-17） */
+    long global_flag; /* IFEO GlobalFlag 值；-1=未读到（0x200=静默退出监控） */
 };
 int win_f_parse_ifeo(const char *text, struct win_f_ifeo **out, int *n_out);
 void win_f_free_ifeo(struct win_f_ifeo *v, int n);
@@ -99,6 +101,8 @@ struct win_f_appinit {
     long load;      /* 1=启用，0=未启用，-1=未读到 */
     int have_dlls;  /* 1=读到 AppInit_DLLs 行 */
     int have_load;  /* 1=读到 LoadAppInit_DLLs 行 */
+    long require_signed; /* RequireSignedAppInit_DLLs：1/0/-1 未读到（D-34） */
+    int have_require_signed;
 };
 int win_f_parse_appinit(const char *text, struct win_f_appinit *out);
 void win_f_free_appinit(struct win_f_appinit *v);
@@ -142,6 +146,16 @@ int win_f_ifeo_is_suspicious(const struct win_f_ifeo *e,
  * 判定就是“非空且含非白名单 DLL 即 FAIL”，系统目录 DLL 同样须进
  * 白名单才放行（见 checks_win_f.c 注释与 F 片汇报 §5.5 备注）。
  * dlls 为 NULL/空返回 0。 */
+/* SilentProcessExit 解析（deep10 D-17）：reg query /s 输出中
+ * SilentProcessExit\\<映像> 子键的 MonitorProcess 值，条目复用
+ * win_f_ifeo（debugger=MonitorProcess 命令）。 */
+int win_f_parse_silent_exit(const char *text, struct win_f_ifeo **out,
+                            int *n_out);
+
+/* AppInit fix 过滤（deep10 D-34）：只保留白名单 DLL，返回 malloc'd
+ * 空格分隔串（全被移除时为空串）；白名单 DLL 不连带清掉。 */
+char *win_f_filter_appinit_dlls(const char *dlls, const char *allowed_csv);
+
 int win_f_count_suspicious_appinit_dlls(const char *dlls,
                                         const char *allowed_csv);
 

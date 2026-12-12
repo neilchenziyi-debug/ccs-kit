@@ -178,6 +178,13 @@ char *win_e_utf16le_to_utf8(const unsigned char *buf, size_t len);
  * exempt_holders，逗号串；未声明返回 0）。 */
 int win_e_holder_exempt(const char *holder);
 
+/* user_rights fix 收窄（deep10 D-32）：给定当前持有者与允许/豁免清单，
+ * 返回保留持有者逗号串（malloc'd；无违规时返回 NULL 表示不改写该权限）。
+ * 只移除违规持有者，合法/豁免持有者原样保留，不重置为默认表。 */
+char *win_e_filter_holders(char **holders, int n_holders,
+                           const char *allowed_csv,
+                           const char *exempt_csv);
+
 /* ---- WinRM（结构化行解析 + 策略/监听器判定） ---- */
 
 /* WinRM 监听器记录：行格式（Get-WSManInstance 结构化输出）

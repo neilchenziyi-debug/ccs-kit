@@ -42,6 +42,7 @@
  *   EV win_server_role_hardening.allowed_app_pools（缺省 "DefaultAppPool"）
  */
 #include "checks_server.h"
+#include "checks_win_b.h"
 #include "../../config.h"
 #include "../../core/facts.h"
 #include "../../core/profile.h"
@@ -148,7 +149,12 @@ static EngResult run_av(const char *const *argv)
 
 static EngResult run_ps_static(const char *script)
 {
-    char *enc = win_ps_encoded_command(script);
+    /* deep10 D-37：与 win_a–f 同口径的 UTF-8 前缀，防本地化输出乱码 */
+    char *full = str_fmt(
+        "$OutputEncoding=[Console]::OutputEncoding="
+        "[System.Text.Encoding]::UTF8;" WIN_PS_PIPE_ESCAPE_FN "%s", script);
+    char *enc = win_ps_encoded_command(full);
+    free(full);
     if (!enc) {
         EngResult r;
         r.rc = -1; r.out = xstrdup(""); r.err = xstrdup("encoded command failed");
@@ -170,16 +176,49 @@ static EngResult run_ps_static(const char *script)
 
 struct role_svc_map {
     const char *role;
-    const char *services[4];
+    const char *services[6];
     int n_services;
 };
 
+/* deep12 B-P1-8：角色名以 Get-WindowsFeature 的 Name 为准——旧表
+ * 含死名 WSUS（真实名 UpdateServices，永不命中）与 FTP（与
+ * Web-Ftp-Server 重复），且缺 UpdateServices/ADFS/FS-Resource-
+ * Manager/FS-iSCSITarget-Server/Failover-Clustering/RDS-Gateway/
+ * RDS-Licensing/RDS-Connection-Broker/SMTP-Server/SNMP-Service
+ * 等；AD-Domain-Services 缺 DFSR（SYSVOL 复制，停用即断复制）。
+ * ADLDS 服务名含实例名（ADAM_<instance>），无法静态映射，不入表
+ * （role_services 对其不做正向验证，属已知残余）。 */
 static const struct role_svc_map ROLE_SVC_MAP[] = {
-    { "DNS",                { "DNS",  NULL, NULL, NULL }, 1 },
-    { "DHCP",               { "DHCPServer", NULL, NULL, NULL }, 1 },
-    { "Web-Server",         { "W3SVC", "WAS", NULL, NULL }, 2 },
-    { "FS-FileServer",      { "LanmanServer", NULL, NULL, NULL }, 1 },
-    { "AD-Domain-Services", { "NTDS", "KDC", "Netlogon", "DNS" }, 4 },
+    { "DNS",                { "DNS",  NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "DHCP",               { "DHCPServer", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "Web-Server",         { "W3SVC", "WAS", NULL, NULL, NULL, NULL }, 2 },
+    { "FS-FileServer",      { "LanmanServer", NULL, NULL, NULL, NULL, NULL }, 1 },
+    /* deep10 D-42：AD 不假设 DNS 必装（DNS 是独立角色） */
+    { "AD-Domain-Services", { "NTDS", "KDC", "Netlogon", "DFSR", NULL, NULL }, 4 },
+    { "Web-Ftp-Server",     { "FTPSVC", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "Remote-Desktop-Services", { "TermService", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "RDS-RD-Server",      { "TermService", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "RDS-Gateway",        { "TSGateway", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "RDS-Licensing",      { "TermServLicensing", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "RDS-Connection-Broker", { "Tssdis", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "RDS-Web-Access",     { "W3SVC", "WAS", NULL, NULL, NULL, NULL }, 2 },
+    { "Print-Services",     { "Spooler", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "Print-Server",       { "Spooler", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "ADCS-Cert-Authority", { "CertSvc", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "ADFS-Federation",    { "adfssrv", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "NPAS",               { "IAS", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "Routing",            { "RemoteAccess", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "RemoteAccess",       { "RemoteAccess", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "Hyper-V",            { "vmms", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "FS-DFS-Replication", { "DFSR", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "FS-DFS-Namespace",   { "DFSN", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "FS-Resource-Manager", { "SrmSvc", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "FS-iSCSITarget-Server", { "WinTarget", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "Failover-Clustering", { "ClusSvc", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "WDS",                { "WDSServer", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "UpdateServices",     { "WsusService", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "SMTP-Server",        { "SMTPSVC", NULL, NULL, NULL, NULL, NULL }, 1 },
+    { "SNMP-Service",       { "SNMP", NULL, NULL, NULL, NULL, NULL }, 1 },
 };
 
 const char *const *win_server_role_services(const char *role, int *n_out)
@@ -198,6 +237,30 @@ const char *const *win_server_role_services(const char *role, int *n_out)
 int win_server_role_installed(const char *roles_csv, const char *role)
 {
     return csv_has(roles_csv, role);
+}
+
+int win_server_service_protected_by_role(const char *svc,
+                                         const char *roles_csv,
+                                         const char *feats_csv)
+{
+    if (!svc || !*svc) return 0;
+    const char *lists[2] = { roles_csv, feats_csv };
+    for (int li = 0; li < 2; li++) {
+        if (!lists[li] || !*lists[li]) continue;
+        struct strvec tv = {0};
+        csv_tokens(lists[li], &tv);
+        int hit = 0;
+        for (size_t i = 0; i < tv.n && !hit; i++) {
+            int ns = 0;
+            const char *const *svcs = win_server_role_services(tv.v[i], &ns);
+            if (!svcs) continue;
+            for (int j = 0; j < ns; j++)
+                if (strcasecmp(svcs[j], svc) == 0) hit = 1;
+        }
+        sv_free(&tv);
+        if (hit) return 1;
+    }
+    return 0;
 }
 
 /* ---------- 场景角色清单与已安装角色清单 ---------- */
@@ -249,6 +312,21 @@ static char *installed_roles_csv(void)
     }
     sv_free(&sv);
     return sb.buf ? sb.buf : xstrdup("");
+}
+
+int win_server_rds_installed(void)
+{
+    char *roles = installed_roles_csv();
+    if (!roles) return 0;
+    static const char *const RDS_ROLES[] = {
+        "Remote-Desktop-Services", "RDS-RD-Server", "RDS-Gateway",
+        "RDS-Connection-Broker", "RDS-Web-Access", NULL
+    };
+    int hit = 0;
+    for (int i = 0; RDS_ROLES[i]; i++)
+        if (csv_has(roles, RDS_ROLES[i])) hit = 1;
+    free(roles);
+    return hit;
 }
 
 /* ---------- 正向保护豁免判定 ---------- */
@@ -310,21 +388,12 @@ int win_server_parse_sc_qc_path(const char *text, char *path_out, size_t sz)
         const char *p = colon + 1;
         while (*p == ' ' || *p == '\t') p++;
         if (!*p) continue;
+        /* deep10 D-18 同款：未加引号含空格路径按可执行后缀边界取，
+         * 不再在首个空格处截断 */
         char buf[1024];
-        size_t len = 0;
-        if (*p == '"') {
-            p++;
-            while (*p && *p != '"' && len < sizeof(buf) - 1) buf[len++] = *p++;
-        } else {
-            while (*p && *p != ' ' && *p != '\t' && len < sizeof(buf) - 1)
-                buf[len++] = *p++;
-        }
-        buf[len] = '\0';
+        if (win_b_parse_service_path(p, NULL, buf, sizeof(buf)) != 0)
+            continue;
         if (!buf[0]) continue;
-        /* 去行尾空白与引号残留 */
-        while (len > 0 && (buf[len - 1] == ' ' || buf[len - 1] == '\t' ||
-                           buf[len - 1] == '"'))
-            buf[--len] = '\0';
         if (path_out && sz) snprintf(path_out, sz, "%s", buf);
         rc = 0;
     }
@@ -340,7 +409,13 @@ int win_server_path_is_system(const char *path, const char *sysroot)
     for (; path[i] && i < sizeof(lower) - 1; i++)
         lower[i] = (char)tolower((unsigned char)path[i]);
     lower[i] = '\0';
-    if (starts_with(lower, "%systemroot%")) return 1;
+    /* deep10 D-17 同类：%SystemRoot% 后须跟 \System32\ 或 \SysWOW64\，
+     * %SystemRoot%\evil.exe 不算系统路径 */
+    if (starts_with(lower, "%systemroot%\\system32\\") ||
+        starts_with(lower, "%systemroot%\\syswow64\\") ||
+        starts_with(lower, "%windir%\\system32\\") ||
+        starts_with(lower, "%windir%\\syswow64\\"))
+        return 1;
     char root[256];
     if (sysroot && *sysroot) {
         size_t j = 0;
@@ -358,8 +433,16 @@ int win_server_path_is_system(const char *path, const char *sysroot)
     if (starts_with(lower, pfx)) return 1;
     snprintf(pfx, sizeof(pfx), "%s\\syswow64\\", root);
     if (starts_with(lower, pfx)) return 1;
-    if (starts_with(lower, "c:\\program files\\")) return 1;
-    if (starts_with(lower, "c:\\program files (x86)\\")) return 1;
+    /* Program Files 盘符按 sysroot 盘符派生（系统装 D 盘时 C:\\Program
+     * Files 不是系统程序目录）；sysroot 缺失时回落 C: 保旧口径 */
+    {
+        char drive = (root[0] && root[1] == ':') ? root[0] : 'c';
+        char pf[64];
+        snprintf(pf, sizeof(pf), "%c:\\program files\\", drive);
+        if (starts_with(lower, pf)) return 1;
+        snprintf(pf, sizeof(pf), "%c:\\program files (x86)\\", drive);
+        if (starts_with(lower, pf)) return 1;
+    }
     return 0;
 }
 
@@ -382,7 +465,9 @@ int win_server_parse_iis_names(const char *text, const char *kind,
         size_t len = bar ? (size_t)(bar - v) : strlen(v);
         while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
         if (len == 0) continue;
-        sv_push(&sv, xstrndup(v, len));
+        char *nmv = xstrndup(v, len);
+        win_pipe_unescape(nmv);
+        sv_push(&sv, nmv);
     }
     free_lines(lines, n);
     int count = (int)sv.n;
@@ -408,25 +493,33 @@ static int content_suspicious_server(const char *s)
     return 0;
 }
 
-int win_server_parse_wmi(const char *text, int *n_bindings, int *n_suspicious,
-                         char *bad_out, size_t bad_sz)
+int win_server_parse_wmi2(const char *text, int *n_bindings,
+                          int *n_suspicious, int *n_orphan_suspicious,
+                          char *bad_out, size_t bad_sz)
 {
     if (n_bindings) *n_bindings = 0;
     if (n_suspicious) *n_suspicious = 0;
+    if (n_orphan_suspicious) *n_orphan_suspicious = 0;
     if (bad_out && bad_sz) bad_out[0] = '\0';
     if (!text) return -1;
     int n = 0;
     char **lines = split_lines(text, &n);
-    int nb = 0, ns = 0;
+    int nb = 0, ns = 0, no = 0;
     char bad[512] = "";
+    /* 先收集绑定行文本，用于判断 consumer 是否已被绑定 */
+    struct sbuf binds;
+    sb_init(&binds);
     for (int i = 0; i < n; i++) {
         char *t = trim(lines[i]);
         if (strncasecmp(t, "BIND=", 5) == 0) {
             nb++;
-            continue;
+            sb_add(&binds, t);
+            sb_add(&binds, "\n");
         }
+    }
+    for (int i = 0; i < n; i++) {
+        char *t = trim(lines[i]);
         if (strncasecmp(t, "CONSUMER=", 9) != 0) continue;
-        const char *cmd = find_ci(t, "|CMD=");
         const char *cls = t + 9;
         const char *bar = strchr(cls, '|');
         char cname[128] = "";
@@ -434,20 +527,63 @@ int win_server_parse_wmi(const char *text, int *n_bindings, int *n_suspicious,
         if (cl >= sizeof(cname)) cl = sizeof(cname) - 1;
         memcpy(cname, cls, cl);
         cname[cl] = '\0';
-        if (cmd && content_suspicious_server(cmd + 5)) {
-            ns++;
-            if (!bad[0]) {
-                /* 摘要截断，避免 finding 文案过长 */
-                snprintf(bad, sizeof(bad), "%s: %.120s",
-                         cname[0] ? cname : "?", cmd + 5);
-            }
+        /* consumer 名（新格式 NAME=；旧格式无名则按已绑定处理保旧语义） */
+        char name[128] = "";
+        const char *nm = find_ci(t, "|NAME=");
+        if (nm) {
+            const char *v = nm + 6;
+            const char *e = strchr(v, '|');
+            size_t ll = e ? (size_t)(e - v) : strlen(v);
+            if (ll >= sizeof(name)) ll = sizeof(name) - 1;
+            memcpy(name, v, ll);
+            name[ll] = '\0';
         }
+        /* 三个执行面全查（D-43）：CommandLineTemplate/ScriptText/ExecutablePath */
+        static const char *const FIELDS[] = { "|CMD=", "|SCRIPT=", "|EXE=",
+                                              "|FILE=", "|SMTP=", NULL };
+        const char *hit_val = NULL;
+        for (int k = 0; FIELDS[k]; k++) {
+            const char *v = find_ci(t, FIELDS[k]);
+            if (!v) continue;
+            v += strlen(FIELDS[k]);
+            char val[512];
+            const char *e = strchr(v, '|');
+            size_t ll = e ? (size_t)(e - v) : strlen(v);
+            if (ll >= sizeof(val)) ll = sizeof(val) - 1;
+            memcpy(val, v, ll);
+            val[ll] = '\0';
+            win_pipe_unescape(val);
+            if (content_suspicious_server(val)) { hit_val = v; break; }
+        }
+        if (!hit_val) continue;
+        int bound = 1;
+        if (name[0] && binds.buf) {
+            /* 绑定引用形如 __EventConsumer.Name="<名>" */
+            bound = find_ci(binds.buf, name) != NULL;
+        } else if (name[0] && nb == 0) {
+            bound = 0;
+        }
+        if (bound) ns++;
+        else no++;
+        if (!bad[0])
+            snprintf(bad, sizeof(bad), "%s%s: %.120s",
+                     cname[0] ? cname : "?", bound ? "" : "（未绑定）",
+                     hit_val);
     }
+    sb_free(&binds);
     free_lines(lines, n);
     if (n_bindings) *n_bindings = nb;
     if (n_suspicious) *n_suspicious = ns;
+    if (n_orphan_suspicious) *n_orphan_suspicious = no;
     if (bad_out && bad_sz && bad[0]) snprintf(bad_out, bad_sz, "%s", bad);
     return 0;
+}
+
+int win_server_parse_wmi(const char *text, int *n_bindings, int *n_suspicious,
+                         char *bad_out, size_t bad_sz)
+{
+    return win_server_parse_wmi2(text, n_bindings, n_suspicious, NULL,
+                                 bad_out, bad_sz);
 }
 
 int win_server_log_listed(const char *text, const char *log)
@@ -481,6 +617,8 @@ int win_server_parse_icacls_wide(const char *text, char *grant_out,
             const char *p = find_ci(lines[i], WIDE_PRINCIPALS[k]);
             if (!p) continue;
             const char *grant = p + strlen(WIDE_PRINCIPALS[k]);
+            /* deep10 D-43：(DENY) 行是拒绝项，不算过宽授权 */
+            if (find_ci(grant, "(DENY)")) continue;
             /* 只有 (F)/(M) 算过宽；(RX)/(R)/(W) 等读/写不算 */
             if (find_ci(grant, "(F)") || find_ci(grant, "(M)")) {
                 hit = 1;
@@ -715,8 +853,10 @@ static void harden_iis_face(struct findings *out)
     const char *pools_allow = (ev_pools && *ev_pools) ? ev_pools : "DefaultAppPool";
 
     EngResult r = run_ps_static(
-        "Get-Website | ForEach-Object { 'SITE=' + $_.Name + '|STATE=' + $_.State }");
-    if (r.rc != 0 || !r.out) {
+        "if(Get-Command Get-Website -ErrorAction SilentlyContinue){'IIS_OK=1'};"
+        "Get-Website | ForEach-Object { 'SITE=' + (ccsE $_.Name) + '|STATE=' + (ccsE $_.State) }");
+    if (r.rc != 0 || !r.out || !find_ci(r.out, "IIS_OK=1")) {
+        /* deep10 D-43：cmdlet 不可用时空输出不假 PASS */
         findings_add(out, F_WARN,
                      "无法枚举 IIS 站点（PowerShell 查询失败），需人工确认站点清单");
     } else {
@@ -741,8 +881,9 @@ static void harden_iis_face(struct findings *out)
     eng_result_free(&r);
 
     r = run_ps_static(
-        "Get-IISAppPool | ForEach-Object { 'POOL=' + $_.Name + '|STATE=' + $_.State }");
-    if (r.rc != 0 || !r.out) {
+        "if(Get-Command Get-IISAppPool -ErrorAction SilentlyContinue){'IIS_OK=1'};"
+        "Get-IISAppPool | ForEach-Object { 'POOL=' + (ccsE $_.Name) + '|STATE=' + (ccsE $_.State) }");
+    if (r.rc != 0 || !r.out || !find_ci(r.out, "IIS_OK=1")) {
         findings_add(out, F_WARN,
                      "无法枚举 IIS 应用池（PowerShell 查询失败，Server Core 或 "
                      "WebAdministration 模块缺失时常见），需人工确认");
@@ -833,21 +974,29 @@ static void harden_wmi_face(struct findings *out)
         "-Class __FilterToConsumerBinding | ForEach-Object "
         "{ 'BIND=' + $_.Filter + '=>' + $_.Consumer }; "
         "Get-WmiObject -Namespace root\\subscription -Class __EventConsumer | "
-        "ForEach-Object { 'CONSUMER=' + $_.__CLASS + '|CMD=' + $_.CommandLineTemplate }");
+        "ForEach-Object { 'CONSUMER=' + (ccsE $_.__CLASS) + '|NAME=' + (ccsE $_.Name) + "
+        "'|CMD=' + (ccsE $_.CommandLineTemplate) + '|SCRIPT=' + (ccsE $_.ScriptText) + "
+        "'|EXE=' + (ccsE $_.ExecutablePath) + '|FILE=' + (ccsE $_.Filename) + "
+        "'|SMTP=' + (ccsE $_.ToLine) }");
     if (r.rc != 0 || !r.out) {
         findings_add(out, F_WARN,
                      "无法查询 WMI 事件订阅（PowerShell 查询失败），需人工确认");
         eng_result_free(&r);
         return;
     }
-    int nb = 0, ns = 0;
+    int nb = 0, ns = 0, no = 0;
     char bad[512];
-    if (win_server_parse_wmi(r.out, &nb, &ns, bad, sizeof(bad)) != 0) {
+    if (win_server_parse_wmi2(r.out, &nb, &ns, &no, bad, sizeof(bad)) != 0) {
         findings_add(out, F_WARN, "WMI 事件订阅输出无法解析，需人工确认");
     } else if (ns > 0) {
         findings_add(out, F_FAIL,
                      "发现 %d 个可疑 WMI 事件消费者（%s）——WMI 订阅是常见持久化"
                      "手段，需人工研判（误报面：企业监控代理）", ns, bad);
+    } else if (no > 0) {
+        /* 未绑定可疑 consumer 与 win_f 孤儿语义对齐：只 WARN 不 FAIL */
+        findings_add(out, F_WARN,
+                     "发现 %d 个未绑定的可疑 WMI 事件消费者（%s），"
+                     "未构成订阅，仅报告", no, bad);
     } else if (nb > 0) {
         findings_add(out, F_WARN,
                      "发现 %d 个 WMI 事件订阅绑定，均无可疑命令行"
