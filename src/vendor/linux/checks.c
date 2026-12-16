@@ -18,6 +18,7 @@
 
 #include <ctype.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3998,37 +3999,37 @@ static void sudoers_eval_text(struct sudoers_ctx *ctx, const char *text)
  * (nested includes in drop-ins, includedir expanded
  * per file), depth-limited with cycle guard. Missing/
  * unreadable files hash as distinct state. */
-static unsigned long fp_mix(unsigned long h, unsigned long v)
+static uint64_t fp_mix(uint64_t h, uint64_t v)
 { return h * 33 + v; }
-static unsigned long fp_mix_str(unsigned long h, const char *s)
+static uint64_t fp_mix_str(uint64_t h, const char *s)
 {
     for (; s && *s; s++) h = h * 33 + (unsigned char)*s;
-    return h * 33 + 0xffUL;
+    return h * 33 + 0xffULL;
 }
-static unsigned long sudoers_fp_file(const char *abs, int depth,
+static uint64_t sudoers_fp_file(const char *abs, int depth,
                                      char **visited, int *nvis,
                                      int maxvis)
 {
-    unsigned long h = fp_mix_str(5381, abs);
+    uint64_t h = fp_mix_str(5381, abs);
     for (int i = 0; i < *nvis; i++)
         if (strcmp(visited[i], abs) == 0)
-            return fp_mix(h, 0xc7c1eUL); /* cycle */
+            return fp_mix(h, 0xc7c1eULL); /* cycle */
     if (*nvis < maxvis) visited[(*nvis)++] = xstrdup(abs);
     struct stat st;
-    if (stat(RP(abs), &st) != 0) return fp_mix(h, 0x9e37UL);
-    h = fp_mix(h, (unsigned long)st.st_ino);
-    h = fp_mix(h, (unsigned long)st.st_mtime);
-    h = fp_mix(h, (unsigned long)st.st_ctime);
-    h = fp_mix(h, (unsigned long)st.st_size);
-    h = fp_mix(h, (unsigned long)st.st_mode);
+    if (stat(RP(abs), &st) != 0) return fp_mix(h, 0x9e37ULL);
+    h = fp_mix(h, (uint64_t)st.st_ino);
+    h = fp_mix(h, (uint64_t)st.st_mtime);
+    h = fp_mix(h, (uint64_t)st.st_ctime);
+    h = fp_mix(h, (uint64_t)st.st_size);
+    h = fp_mix(h, (uint64_t)st.st_mode);
 #ifndef _WIN32
-    h = fp_mix(h, (unsigned long)st.st_mtim.tv_nsec);
-    h = fp_mix(h, (unsigned long)st.st_ctim.tv_nsec);
+    h = fp_mix(h, (uint64_t)st.st_mtim.tv_nsec);
+    h = fp_mix(h, (uint64_t)st.st_ctim.tv_nsec);
 #endif
     char *c = NULL;
     if (eng_read(RP(abs), &c, NULL) != 0 || !c) {
         free(c);
-        return fp_mix(h, 0x51abUL);
+        return fp_mix(h, 0x51abULL);
     }
     h = fp_mix_str(h, c);
     if (depth < 8) {
@@ -4079,7 +4080,7 @@ static unsigned long sudoers_fp_file(const char *abs, int depth,
                             maxvis);
                     }
                     eng_listdir_free(names, nn);
-                } else h = fp_mix(h, 0xd12UL);
+                } else h = fp_mix(h, 0xd12ULL);
             }
         }
         free_lines(lines, nl);
@@ -4087,9 +4088,9 @@ static unsigned long sudoers_fp_file(const char *abs, int depth,
     free(c);
     return h;
 }
-static unsigned long sudoers_fingerprint(void)
+static uint64_t sudoers_fingerprint(void)
 {
-    unsigned long h = 5381;
+    uint64_t h = 5381;
     const char *root = ccs_audit_root();
     if (root) h = fp_mix_str(h, root);
     char *visited[256];
@@ -4119,8 +4120,8 @@ static unsigned long sudoers_fingerprint(void)
 static int sudoers_visudo_state(void)
 {
     static int cached = -2;
-    static unsigned long cached_fp = 0;
-    unsigned long fp = sudoers_fingerprint();
+    static uint64_t cached_fp = 0;
+    uint64_t fp = sudoers_fingerprint();
     if (cached != -2 && fp == cached_fp) return cached;
     cached_fp = fp;
     cached = 0;
@@ -14226,8 +14227,10 @@ static void suid_walk(const char *real_base, const char *orig_base, int depth, s
                          file_caps_dangerous(real)))) {
                 /* usrmerge 系统 /bin 是 /usr/bin 的链接：按 (dev,ino) 去重，
                  * 避免同一文件以 /bin 与 /usr/bin 两条路径重复上报/误判 */
-                unsigned long long key = ((unsigned long long)(unsigned)st.st_dev << 32) |
-                                         (unsigned long long)(unsigned)st.st_ino;
+                /* LLP64/大 inode：完整 64 位混合，勿先截断 32 位再拼键 */
+                unsigned long long key =
+                    ((unsigned long long)st.st_dev * 1099511628211ULL) ^
+                    ((unsigned long long)st.st_ino * 1469598103934665603ULL);
                 int seen = 0;
                 for (int i = 0; i < hits->n; i++) if (hits->v[i].key == key) seen = 1;
                 if (!seen) {

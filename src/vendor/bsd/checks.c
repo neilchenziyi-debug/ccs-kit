@@ -613,8 +613,8 @@ static long passwordtime_days(const char *v)
     long x = -1;
     if (strict_long(num, &x) != 0 || x < 0) return -1;
     if (x == 0) return 0;
-    long d = (x * mult_num) / mult_den;
-    return d > 0 ? d : 1;
+    long long d = ((long long)x * mult_num) / mult_den;
+    return d > 0 ? (d > 1000000LL ? 1000000L : (long)d) : 1;
 }
 
 static int hash_is_weak(const char *v)

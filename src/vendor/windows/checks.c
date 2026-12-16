@@ -390,7 +390,7 @@ static char *ps_sq_escape(const char *s)
 /* 排队 reg.exe add 写 DWORD（键/值名/数据均为独立 argv 元素） */
 static void q_reg_dword(struct txn *t, const char *key, const char *name, long data)
 {
-    char *dstr = str_fmt("%ld", data);
+    char *dstr = str_fmt("%lu", (unsigned long)data); /* DWORD 无符号写回 */
     const char *av[11];
     av[0] = "reg.exe"; av[1] = "add"; av[2] = key; av[3] = "/v"; av[4] = name;
     av[5] = "/t"; av[6] = "REG_DWORD"; av[7] = "/d"; av[8] = dstr;
