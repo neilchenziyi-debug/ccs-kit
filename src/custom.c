@@ -815,7 +815,7 @@ int custom_load_file(const char *path)
     int lineno = 0, rc = 0;
     while ((len = getline(&line, &cap, f)) >= 0) {
         lineno++;
-        if ((unsigned long)len > CCS_CONFIG_MAX_LINE_LEN) {
+        if ((size_t)len > CCS_CONFIG_MAX_LINE_LEN) {
             fprintf(stderr, "custom: %s:%d: 行过长（上限 %u 字节）\n",
                     path, lineno, CCS_CONFIG_MAX_LINE_LEN);
             rc = -1; break;

@@ -67,7 +67,12 @@ char *xstrdup(const char *s);
 void ccs_dry_run_set(int on);
 int ccs_dry_run_active(void);
 char *xstrndup(const char *s, size_t n);
-char *str_fmt(const char *fmt, ...); /* malloc'd, caller free */
+#if defined(__GNUC__)
+#define CCS_FMT_ATTR(a, b) __attribute__((format(printf, a, b)))
+#else
+#define CCS_FMT_ATTR(a, b)
+#endif
+char *str_fmt(const char *fmt, ...) CCS_FMT_ATTR(1, 2); /* malloc'd, caller free */
 
 /* 动态字符串缓冲 */
 struct sbuf { char *buf; size_t len, cap; };
@@ -81,7 +86,7 @@ struct sbuf { char *buf; size_t len, cap; };
 void sb_init(struct sbuf *sb);
 int sb_addn(struct sbuf *sb, const char *s, size_t n);
 int sb_add(struct sbuf *sb, const char *s);
-int sb_addf(struct sbuf *sb, const char *fmt, ...);
+int sb_addf(struct sbuf *sb, const char *fmt, ...) CCS_FMT_ATTR(2, 3);
 void sb_free(struct sbuf *sb);
 
 /* 字符串向量（push 接管所有权） */
@@ -213,10 +218,10 @@ char *mask_url_query(const char *text);
  * 净化——行内 '\n' 转义为字面 "\\n"，一行输出永不断行；用于
  * finding/detail 行等单行语义输出。 */
 int vfprintf_term(FILE *out, const char *fmt, va_list ap);
-int fprintf_term(FILE *out, const char *fmt, ...);
+int fprintf_term(FILE *out, const char *fmt, ...) CCS_FMT_ATTR(2, 3);
 int fputs_term(FILE *out, const char *s);
 int vfprintf_term_line(FILE *out, const char *fmt, va_list ap);
-int fprintf_term_line(FILE *out, const char *fmt, ...);
+int fprintf_term_line(FILE *out, const char *fmt, ...) CCS_FMT_ATTR(2, 3);
 int fputs_term_line(FILE *out, const char *s);
 
 /* D4-P2-16：只写文件打开（nofollow；report_write_text 与 fix 日志共用）。

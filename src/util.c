@@ -983,12 +983,17 @@ int vfprintf_term(FILE *out, const char *fmt, va_list ap)
         else if (conv == 'c') { int v = va_arg(aq, int); RENDER(v); }
         else if (conv == 'p') { void *v = va_arg(aq, void *); RENDER(v); }
         else if (strchr("di", conv)) {
+            /* LLP64：%z/%t 实参是 64 位 size_t/ptrdiff_t 家族，
+             * 不能按 32 位 long 取参（CI LLP64 全扫 B-P1）。 */
             if (len == LEN_LL || len == LEN_J) { long long v = va_arg(aq, long long); RENDER(v); }
-            else if (len == LEN_L || len == LEN_Z || len == LEN_T) { long v = va_arg(aq, long); RENDER(v); }
+            else if (len == LEN_L) { long v = va_arg(aq, long); RENDER(v); }
+            else if (len == LEN_Z) { ssize_t v = va_arg(aq, ssize_t); RENDER(v); }
+            else if (len == LEN_T) { ptrdiff_t v = va_arg(aq, ptrdiff_t); RENDER(v); }
             else { int v = va_arg(aq, int); RENDER(v); }
         } else if (strchr("ouxX", conv)) {
             if (len == LEN_LL || len == LEN_J) { unsigned long long v = va_arg(aq, unsigned long long); RENDER(v); }
-            else if (len == LEN_L || len == LEN_Z || len == LEN_T) { unsigned long v = va_arg(aq, unsigned long); RENDER(v); }
+            else if (len == LEN_L) { unsigned long v = va_arg(aq, unsigned long); RENDER(v); }
+            else if (len == LEN_Z || len == LEN_T) { size_t v = va_arg(aq, size_t); RENDER(v); }
             else { unsigned int v = va_arg(aq, unsigned int); RENDER(v); }
         } else { /* 浮点 */
             if (len == LEN_CAPL) { long double v = va_arg(aq, long double); RENDER(v); }

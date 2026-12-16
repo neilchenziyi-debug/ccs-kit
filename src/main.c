@@ -2761,17 +2761,17 @@ static char *pack_find_defaults_file(const char *conf_dir)
  * 通过时记录，embed 拷贝后回读 staged 副本比对，校验-拷贝之间
  * 文件被替换（或符号链接指向变化）即拒绝。 */
 static int pack_file_fingerprint(const char *path, unsigned long long *hash_out,
-                                 long *size_out)
+                                 long long *size_out)
 {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     unsigned long long h = 1469598103934665603ULL;
-    long size = 0;
+    long long size = 0;
     unsigned char buf[8192];
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
         for (size_t i = 0; i < n; i++) { h ^= buf[i]; h *= 1099511628211ULL; }
-        size += (long)n;
+        size += (long long)n;
     }
     int bad = ferror(f);
     fclose(f);
@@ -2801,13 +2801,13 @@ struct pack_embed_set {
     int fallback_missing; /* generic 未由 baked/链提供且磁盘上无 generic.conf */
     /* deep11 A-P2-9 内容指纹（resolve 成功时填，embed 时回读比对）。 */
     unsigned long long conf_fnv;
-    long conf_size;
+    long long conf_size;
     unsigned long long defaults_fnv;
-    long defaults_size;
+    long long defaults_size;
     unsigned long long fallback_fnv;
-    long fallback_size;
+    long long fallback_size;
     unsigned long long *chain_fnv;
-    long *chain_size;
+    long long *chain_size;
 };
 
 static void pack_free_embed_set(struct pack_embed_set *set);
@@ -3152,7 +3152,7 @@ out:
                                            &set->fallback_fnv, &set->fallback_size) != 0;
         if (!fp_bad && set->n_chain > 0) {
             set->chain_fnv = xmalloc((size_t)set->n_chain * sizeof(unsigned long long));
-            set->chain_size = xmalloc((size_t)set->n_chain * sizeof(long));
+            set->chain_size = xmalloc((size_t)set->n_chain * sizeof(long long));
             for (int i = 0; i < set->n_chain && !fp_bad; i++)
                 fp_bad = pack_file_fingerprint(set->chain_files[i],
                                                &set->chain_fnv[i], &set->chain_size[i]) != 0;
@@ -3852,10 +3852,10 @@ static int pack_embed_extra(const char *outp, const struct pack_embed_set *set)
     for (int i = 0; i < n_prof; i++) {
         char *dst = str_fmt("%s/%s", profdir, pack_basename(prof_files[i]));
         unsigned long long h = 0;
-        long sz = 0;
+        long long sz = 0;
         unsigned long long want_h = i < set->n_chain ? set->chain_fnv[i]
                                                      : set->fallback_fnv;
-        long want_sz = i < set->n_chain ? set->chain_size[i] : set->fallback_size;
+        long long want_sz = i < set->n_chain ? set->chain_size[i] : set->fallback_size;
         int bad = pack_file_fingerprint(dst, &h, &sz) != 0 ||
                   h != want_h || sz != want_sz;
         free(dst);
@@ -3868,7 +3868,7 @@ static int pack_embed_extra(const char *outp, const struct pack_embed_set *set)
     if (set->defaults_path) {
         char *dst = str_fmt("%s/fix_tier_defaults.conf", stage);
         unsigned long long h = 0;
-        long sz = 0;
+        long long sz = 0;
         int bad = pack_file_fingerprint(dst, &h, &sz) != 0 ||
                   h != set->defaults_fnv || sz != set->defaults_size;
         free(dst);
@@ -4145,7 +4145,7 @@ static int cmd_pack(const struct options *opt)
     {
         /* deep11 A-P2-9：tmpconf 回读指纹与校验时一致才 zip。 */
         unsigned long long h = 0;
-        long sz = 0;
+        long long sz = 0;
         if (pack_file_fingerprint(tmpconf, &h, &sz) != 0 ||
             h != embed.conf_fnv || sz != embed.conf_size) {
             fprintf(stderr, "pack：配置内容在校验后发生变化，拒绝 bake\n");

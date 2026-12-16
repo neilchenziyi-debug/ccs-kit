@@ -180,9 +180,9 @@ typedef struct {
 /* C-P2-2（deep10）：字符串哈希集（开放寻址），快照/隔离/manifest
  * 去重共用，替代逐条线性 strcmp 扫描。键形如 "S\t<path>"/"Q\t<path>"。 */
 struct txn_strset { char **keys; size_t cap, n; };
-static unsigned long txn_strset_hash(const char *s)
+static uint64_t txn_strset_hash(const char *s)
 {
-    unsigned long h = 5381;
+    uint64_t h = 5381;
     for (const unsigned char *q = (const unsigned char *)s; *q; q++)
         h = h * 33 + *q;
     return h;
@@ -6587,24 +6587,30 @@ static int broad_principal(const char *v)
     return 0;
 }
 /* TimeSpan [d.]hh:mm:ss or plain days -> seconds. */
-static long ps_value_timespan_sec(const char *v, int *ok)
+static long long ps_value_timespan_sec(const char *v, int *ok)
 {
     *ok = 0;
     if (!v || !*v) return 0;
     if (!strchr(v, ':')) {
         char *e = NULL;
-        long n = strtol(v, &e, 10);
+        long long n = strtoll(v, &e, 10);
         if (e == v) return 0;
         *ok = 1;
-        return n * 86400L;
+        /* LLP64：天数乘 86400 在 32 位 long 下溢出回绕可绕过
+         * MaxPasswordAge 弱化拦截；全程 long long 并钳制。 */
+        if (n > 1000000LL) n = 1000000LL;
+        if (n < -1000000LL) n = -1000000LL;
+        return n * 86400LL;
     }
-    long parts[4] = {0, 0, 0, 0};
+    long long parts[4] = {0, 0, 0, 0};
     int np = 0;
     const char *p = v;
     while (np < 4) {
         char *e = NULL;
-        long n = strtol(p, &e, 10);
+        long long n = strtoll(p, &e, 10);
         if (e == p) return 0;
+        if (n > 1000000LL) n = 1000000LL;
+        if (n < -1000000LL) n = -1000000LL;
         parts[np++] = n;
         p = e;
         if (*p == '.' || *p == ':') { p++; continue; }
@@ -6612,11 +6618,11 @@ static long ps_value_timespan_sec(const char *v, int *ok)
     }
     *ok = 1;
     if (np == 4) /* d.hh:mm:ss */
-        return parts[0] * 86400L + parts[1] * 3600L +
-               parts[2] * 60L + parts[3];
+        return parts[0] * 86400LL + parts[1] * 3600LL +
+               parts[2] * 60LL + parts[3];
     if (np == 3)
-        return parts[0] * 3600L + parts[1] * 60L + parts[2];
-    if (np == 2) return parts[0] * 60L + parts[1];
+        return parts[0] * 3600LL + parts[1] * 60LL + parts[2];
+    if (np == 2) return parts[0] * 60LL + parts[1];
     return parts[0];
 }
 static long long ps_value_bytes(const char *v, int *ok)
@@ -12487,7 +12493,7 @@ static int win_native_toks_forbidden(const char *base, char **toks,
                 int ok = 0;
                 long n = ps_value_long(v, &ok);
                 int tok2 = 0;
-                long sec = ps_value_timespan_sec(v, &tok2);
+                long long sec = ps_value_timespan_sec(v, &tok2);
                 if (ps_param_any(toks[j], "minpasswordlength", 6) &&
                     (!ok || n < 8))
                     return 1;
@@ -12498,14 +12504,14 @@ static int win_native_toks_forbidden(const char *base, char **toks,
                     (!ok || n == 0 || n > 10))
                     return 1;
                 if (ps_param_any(toks[j], "maxpasswordage", 6) &&
-                    (!tok2 || sec == 0 || sec > 365L * 86400L))
+                    (!tok2 || sec == 0 || sec > 365LL * 86400LL))
                     return 1;
                 if (ps_param_any(toks[j], "minpasswordage", 6) &&
-                    (!tok2 || sec < 86400L))
+                    (!tok2 || sec < 86400LL))
                     return 1;
                 if (ps_param_any(toks[j],
                                  "lockoutobservationwindow", 9) &&
-                    (!tok2 || sec < 900L))
+                    (!tok2 || sec < 900LL))
                     return 1;
                 if (ps_param_any(toks[j], "complexityenabled", 7) &&
                     ps_value_bool(v) != 1)
@@ -12516,7 +12522,7 @@ static int win_native_toks_forbidden(const char *base, char **toks,
                     ps_value_bool(v) != 0)
                     return 1;
                 if (ps_param_any(toks[j], "lockoutduration", 7) &&
-                    (!tok2 || sec < 900L))
+                    (!tok2 || sec < 900LL))
                     return 1;
             }
             return 0; /* hardening values pass */

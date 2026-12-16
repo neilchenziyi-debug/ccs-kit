@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2485,31 +2486,31 @@ const char *eng_apt_update_last_error(void)
 
 /* deep47 B-P2-3: one file's order-independent hash
  * (path+stat incl nsec+content capped 1MiB) */
-static unsigned long apt_file_hash(const char *path)
+static uint64_t apt_file_hash(const char *path)
 {
-    unsigned long h = 1469598103934665603UL;
+    uint64_t h = 1469598103934665603ULL;
     for (const char *q = path; *q; q++)
-        h = (h ^ (unsigned char)*q) * 1099511628211UL;
+        h = (h ^ (unsigned char)*q) * 1099511628211ULL;
     struct stat st;
     if (lstat(path, &st) == 0) {
-        h = (h ^ (unsigned long)st.st_mode) * 1099511628211UL;
-        h = (h ^ (unsigned long)st.st_size) * 1099511628211UL;
-        h = (h ^ (unsigned long)st.st_mtime) * 1099511628211UL;
+        h = (h ^ (uint64_t)st.st_mode) * 1099511628211ULL;
+        h = (h ^ (uint64_t)st.st_size) * 1099511628211ULL;
+        h = (h ^ (uint64_t)st.st_mtime) * 1099511628211ULL;
 #if defined(__linux__) || defined(__COSMOPOLITAN__)
-        h = (h ^ (unsigned long)st.st_mtim.tv_nsec) *
-            1099511628211UL;
+        h = (h ^ (uint64_t)st.st_mtim.tv_nsec) *
+            1099511628211ULL;
 #endif
     } else {
-        h = (h ^ 0x51abUL) * 1099511628211UL;
+        h = (h ^ 0x51abULL) * 1099511628211ULL;
     }
     FILE *f = fopen(path, "rb");
-    if (!f) return (h ^ 0x9e37UL) * 1099511628211UL;
+    if (!f) return (h ^ 0x9e37ULL) * 1099511628211ULL;
     unsigned char buf[8192];
     size_t total = 0, rd;
     while (total < 1048576 &&
            (rd = fread(buf, 1, sizeof(buf), f)) > 0) {
         for (size_t i = 0; i < rd; i++)
-            h = (h ^ buf[i]) * 1099511628211UL;
+            h = (h ^ buf[i]) * 1099511628211ULL;
         total += rd;
     }
     fclose(f);
@@ -2519,7 +2520,7 @@ static int apt_path_cmp(const void *a, const void *b)
 {
     return strcmp((const char *)a, (const char *)b);
 }
-static unsigned long apt_config_fingerprint(void)
+static uint64_t apt_config_fingerprint(void)
 {
     static const char *const files[] = {
         "/etc/apt/sources.list", "/etc/apt/preferences",
@@ -2529,7 +2530,7 @@ static unsigned long apt_config_fingerprint(void)
         "/etc/apt/sources.list.d", "/etc/apt/preferences.d",
         "/etc/apt/apt.conf.d", NULL
     };
-    unsigned long h = 1469598103934665603UL;
+    uint64_t h = 1469598103934665603ULL;
     /* deep46 B-P2-4: collect ALL candidate paths first,
      * sort, then cap - which 128 enter the content hash
      * and the overflow name hash must not depend on
@@ -2572,21 +2573,21 @@ static unsigned long apt_config_fingerprint(void)
         }
         closedir(d);
     }
-    h = (h ^ (unsigned long)total_entries) * 1099511628211UL;
+    h = (h ^ (uint64_t)total_entries) * 1099511628211ULL;
     /* deep47 B-P2-3: qsort, hash every collected file
      * (no 128 cap where content changes went unseen) */
     qsort(all_paths, (size_t)nall, PATH_MAX, apt_path_cmp);
     for (int i = 0; i < nall; i++)
         h = (h ^ apt_file_hash(all_paths[i])) *
-            1099511628211UL;
+            1099511628211ULL;
     return h;
 }
 int eng_apt_update_once(void)
 {
     static int apt_update_state = 0; /* 0 untried 1 ok -1 failed */
-    static unsigned long apt_update_fp = 0;
+    static uint64_t apt_update_fp = 0;
     static long apt_update_ok_at = 0;
-    unsigned long fp = apt_config_fingerprint();
+    uint64_t fp = apt_config_fingerprint();
     if (apt_update_state != 0 && fp != apt_update_fp) {
         apt_update_state = 0; /* source fixed/changed: retry */
         g_apt_update_err[0] = '\0';

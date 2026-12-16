@@ -6,6 +6,7 @@
 #include "core/registry.h"
 #include "engine/engine.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,15 +35,15 @@ static int sev_rank(const char *s)
     if (strcmp(s, "PASS") == 0) return 0;
     return -1;
 }
-static unsigned long idl_hash(const char *s)
+static uint64_t idl_hash(const char *s)
 {
-    unsigned long h = 1469598103934665603ul;
+    uint64_t h = 1469598103934665603ull;
     for (const unsigned char *q = (const unsigned char *)s; *q; q++) {
         h ^= *q;
-        h *= 1099511628211ul;
+        h *= 1099511628211ull;
     }
     h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdUL;
+    h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;
     return h;
 }

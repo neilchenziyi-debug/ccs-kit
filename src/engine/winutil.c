@@ -555,7 +555,10 @@ static int wu_sc_field_num(const char *text, const char *field)
         while (q < e && wu_is_ws(*q)) q++;
         if (q >= e || *q < '0' || *q > '9') return -1;
         long v = 0;
-        while (q < e && *q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0');
+        while (q < e && *q >= '0' && *q <= '9') {
+            if (v > 100000000L) return -1; /* LLP64：防累加溢出 UB */
+            v = v * 10 + (*q++ - '0');
+        }
         return (int)v;
     }
     return -1;
@@ -598,7 +601,10 @@ int win_secedit_value(const char *text, const char *key)
         while (q < e && wu_is_ws(*q)) q++;
         if (q >= e || *q < '0' || *q > '9') return -1;
         long v = 0;
-        while (q < e && *q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0');
+        while (q < e && *q >= '0' && *q <= '9') {
+            if (v > 100000000L) return -1; /* LLP64：防累加溢出 UB */
+            v = v * 10 + (*q++ - '0');
+        }
         return (int)v;
     }
     return -1;
