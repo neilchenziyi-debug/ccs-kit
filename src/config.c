@@ -456,7 +456,7 @@ static int cfg_parse_stream(FILE *f, const char *path, int source,
     while ((llen = getline(&line, &lcap, f)) >= 0) {
         lineno++;
         /* D4-P2-03：单行长度上限；超长行拒绝加载（getline 本身无界）。 */
-        if ((unsigned long)llen > CCS_CONFIG_MAX_LINE_LEN) {
+        if ((size_t)llen > CCS_CONFIG_MAX_LINE_LEN) {
             fprintf(stderr, "config: %s:%d: 行过长（上限 %u 字节）\n",
                     path, lineno, CCS_CONFIG_MAX_LINE_LEN);
             rc = -1; break;

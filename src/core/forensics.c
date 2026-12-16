@@ -54,6 +54,10 @@
 #endif
 
 #ifdef _WIN32
+/* LLP64：大日志尾部读取需 64 位 seek（MinGW stdio 在严格模式下
+ * 可能不声明，显式声明与 CRT 签名一致）。 */
+int _fseeki64(FILE *stream, long long offset, int origin);
+long long _ftelli64(FILE *stream);
 /* F1 deep7：MinGW 缺失件的本文件内最小补齐（Linux 行为一点不变；
  * 模式照 custom.c/ops.c 的 getline 与 txn.c 的 uid_t）。
  *  - getline：compat 的 ccs_getline 等价实现（声明经 util.h→compat.h）。
@@ -333,7 +337,7 @@ time_t forensics_install_time(void)
         if (fr_read_text(p, &buf, NULL, NULL) == 0 && buf) {
             char *t = trim(buf);
             char *end = NULL;
-            long v = strtol(t, &end, 10);
+            long long v = strtoll(t, &end, 10);
             /* end 指向 buf 内部：须在 free(buf) 之前判定，否则悬空
              *（glibc free 会覆写该处字节，*end 读到堆元数据而误判）。 */
             int ok = (end && *end == '\0' && v > 0);
@@ -354,7 +358,7 @@ time_t forensics_install_time(void)
                 const char *hx = strstr(r.out, "0x");
                 if (hx) {
                     char *end = NULL;
-                    long v = strtol(hx + 2, &end, 16);
+                    long long v = strtoll(hx + 2, &end, 16);
                     if (v > 0) out = (time_t)v;
                 }
             }
@@ -659,7 +663,7 @@ static int fr_parse_budget_env(const char *s, long *ms_out)
     if (sec <= 0.0) { *ms_out = -1; return 1; } /* 0 或负数 = 不限 */
     /* B-P2-10（deep11）：inf/极大值不再钳成近无限——无效，走默认
      * （与 CLI --time-budget 拒绝 inf 同口径）。 */
-    if (sec > 1e9) return 0;
+    if (sec > 2147483.0) return 0; /* LLP64：sec*1000 不溢出 32 位 long */
     *ms_out = (long)(sec * 1000.0 + 0.5);
     return 1;
 }
@@ -1918,14 +1922,14 @@ int forensics_fileless_classify(const char *cmd, char *kind_out, size_t kind_n)
     return hit;
 }
 
-int forensics_record_gaps(const long *recs, int n,
+int forensics_record_gaps(const long long *recs, int n,
                           struct forensics_record_gap *out, int cap)
 {
     if (!recs || n <= 0 || !out || cap <= 0) return 0;
     int ng = 0;
-    long prev = -1;
+    long long prev = -1;
     for (int i = 0; i < n; i++) {
-        long rec = recs[i];
+        long long rec = recs[i];
         if (rec < 0) continue;
         if (prev >= 0 && rec > prev + 1) {
             if (ng < cap) {
@@ -2870,14 +2874,14 @@ static time_t fr_parse_iso_time(const char *line, int *consumed)
     if (has_tz) {
         /* timegm 等价：用 mktime 后按本地偏移修正不可靠，改
          * days-from-civil 直接算 UTC epoch。 */
-        long yy = y - (mo <= 2);
-        long era = (yy >= 0 ? yy : yy - 399) / 400;
-        long yoe = yy - era * 400;
-        long mp = (mo + 9) % 12;
-        long doy = (153 * mp + 2) / 5 + d - 1;
-        long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        long days = era * 146097 + doe - 719468;
-        t = (time_t)(days * 86400L + hh * 3600L + mm * 60L + ss - tz_off);
+        long long yy = y - (mo <= 2);
+        long long era = (yy >= 0 ? yy : yy - 399) / 400;
+        long long yoe = yy - era * 400;
+        long long mp = (mo + 9) % 12;
+        long long doy = (153 * mp + 2) / 5 + d - 1;
+        long long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        long long days = era * 146097 + doe - 719468;
+        t = (time_t)(days * 86400LL + hh * 3600LL + mm * 60LL + ss - tz_off);
     } else {
         t = mktime(&tmv);
         if (t == (time_t)-1) return (time_t)-1;
@@ -3232,14 +3236,14 @@ struct log_summary {
     int n_s_failed, n_s_sudo;
     /* M5 deep：audit 序列号缺口与三联输入（audit.log 行
      * "msg=audit(<epoch>:<seq>)"；auth.log 无序列号时保持 -1）。 */
-    long first_seq;    /* 首条序列号，-1=无序列号来源 */
-    long prev_seq;     /* 上一条序列号，-1=无 */
+    long long first_seq;    /* 首条序列号，-1=无序列号来源 */
+    long long prev_seq;     /* 上一条序列号，-1=无 */
     int seq_gaps;      /* 序列缺口数 */
-    long seq_missing;  /* 序列缺失条数估计合计 */
+    long long seq_missing;  /* 序列缺失条数估计合计 */
     struct forensics_record_gap seq_gap_list[4];
     int n_seq_gap_list;
-    long gap_end_seq;  /* 最近一次缺口的末条缺失记录号（-1=无缺口） */
-    long clear_seq;    /* 首条清除标记行的序列号（-1=清除行无序列号） */
+    long long gap_end_seq;  /* 最近一次缺口的末条缺失记录号（-1=无缺口） */
+    long long clear_seq;    /* 首条清除标记行的序列号（-1=清除行无序列号） */
     long clear_minutes; /* 首条清除标记行的 syslog 分钟数（-1=无） */
     long time_gap_minutes; /* 最近一次时间跳变行的 syslog 分钟数（-1=无） */
     int rotated_lines; /* 轮转文件（auth.log.1）读到的行数 */
@@ -3379,13 +3383,13 @@ static void log_summary_line(struct log_summary *s, const char *line)
     }
     /* M5 deep：audit 序列号（"msg=audit(<epoch>:<seq>)" 或 "seq=<n>"）。
      * 仅前进跳变计缺口（倒序/重复不计）；首条序列号 >1 即残留索引。 */
-    long seq = -1;
+    long long seq = -1;
     const char *ap = strstr(line, "audit(");
     if (ap) {
         const char *colon = strchr(ap, ':');
         if (colon) {
             char *end = NULL;
-            long v = strtol(colon + 1, &end, 10);
+            long long v = strtoll(colon + 1, &end, 10);
             if (end && end != colon + 1 && v > 0) seq = v;
         }
     }
@@ -3393,7 +3397,7 @@ static void log_summary_line(struct log_summary *s, const char *line)
         const char *sp = strstr(line, "seq=");
         if (sp) {
             char *end = NULL;
-            long v = strtol(sp + 4, &end, 10);
+            long long v = strtoll(sp + 4, &end, 10);
             if (end && end != sp + 4 && v > 0) seq = v;
         }
     }
@@ -3486,11 +3490,20 @@ static char *fr_read_text_tail(const char *path, size_t tail_bytes)
 {
     FILE *f = fr_fopen_regular(path, 0);
     if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
-    long size = ftell(f);
+#ifdef _WIN32
+    if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long long size = _ftelli64(f);
+#else
+    if (fseeko(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long long size = (long long)ftello(f);
+#endif
     if (size < 0) { fclose(f); return NULL; }
-    long start = size > (long)tail_bytes ? size - (long)tail_bytes : 0;
-    if (fseek(f, start, SEEK_SET) != 0) { fclose(f); return NULL; }
+    long long start = size > (long long)tail_bytes ? size - (long long)tail_bytes : 0;
+#ifdef _WIN32
+    if (_fseeki64(f, start, SEEK_SET) != 0) { fclose(f); return NULL; }
+#else
+    if (fseeko(f, (off_t)start, SEEK_SET) != 0) { fclose(f); return NULL; }
+#endif
     size_t want = (size_t)(size - start);
     char *buf = xmalloc(want + 1);
     size_t got = fread(buf, 1, want, f);
@@ -3603,11 +3616,11 @@ static void fr_print_antiforensics(FILE *out, const struct log_summary *s)
                      "前跳 >30 天或后退 >1 天）\n", s->time_gaps);
     if (s->seq_gaps > 0) {
         fprintf_term(out, "  ANTI-FORENSICS：检测到 %d 处审计序列缺口（seq 不连续，"
-                     "共缺失约 %ld 条；首条 seq=%ld）\n",
+                     "共缺失约 %lld 条；首条 seq=%lld）\n",
                 s->seq_gaps, s->seq_missing,
-                s->first_seq > 0 ? s->first_seq : -1L);
+                s->first_seq > 0 ? s->first_seq : -1LL);
         for (int i = 0; i < s->n_seq_gap_list; i++)
-            fprintf_term(out, "  SEQ-GAP: start=%ld end=%ld missing=%ld\n",
+            fprintf_term(out, "  SEQ-GAP: start=%lld end=%lld missing=%lld\n",
                     s->seq_gap_list[i].start_record,
                     s->seq_gap_list[i].end_record,
                     s->seq_gap_list[i].missing);
@@ -3642,7 +3655,7 @@ static int fr_win_is_builtin_user_dir(const char *name)
  * "" 读成 0（误报 UID0 或漏报）、"1000junk" 读成 1000、溢出
  * 静默钳制。要求全数字（可带前导零）、0..2^32-2（-1 为
  * nobody 保留值不接受为 passwd uid）。 */
-static int fr_parse_id_strict(const char *s, long *out)
+static int fr_parse_id_strict(const char *s, long long *out)
 {
     if (!s || !*s) return -1;
     long long v = 0;
@@ -3651,7 +3664,7 @@ static int fr_parse_id_strict(const char *s, long *out)
         v = v * 10 + (*c - '0');
         if (v > 4294967294LL) return -1;
     }
-    *out = (long)v;
+    *out = v; /* LLP64：uid 可达 4294967294，32 位 long 会变负 */
     return 0;
 }
 
@@ -3822,7 +3835,7 @@ static int forensics_run_users_win(const struct forensics_opts *o, FILE *out)
 
 /* D11-P2-14：passwd 条目先收集再判定——重复名/重复 uid 检测与
  * 特权组主组（primary gid）成员并入都需要全表。 */
-struct fr_account { char *name; long uid; long gid; char *home; char *shell; };
+struct fr_account { char *name; long long uid; long long gid; char *home; char *shell; };
 static struct fr_account *g_fr_accounts = NULL;
 static int g_fr_naccounts = 0;
 
@@ -3865,7 +3878,7 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
                 continue;
             }
             const char *name = fields[0];
-            long uid = -1, gid = -1;
+            long long uid = -1, gid = -1;
             if (fr_parse_id_strict(fields[2], &uid) != 0 ||
                 fr_parse_id_strict(fields[3], &gid) != 0) {
                 fprintf_term(out, "  [malformed] %s uid=%s gid=%s"
@@ -3919,7 +3932,7 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
                 strncat(flagbuf,
                         " <-- CANDIDATE: 不在 scenario 授权用户单内（待人工核对）",
                         sizeof(flagbuf) - strlen(flagbuf) - 1);
-            fprintf_term(out, "  %-16s uid=%-6ld gid=%-6ld home=%-24s shell=%s%s\n",
+            fprintf_term(out, "  %-16s uid=%-6lld gid=%-6lld home=%-24s shell=%s%s\n",
                     name, uid, gid, home && *home ? home : "unknown",
                     shell && *shell ? shell : "unknown", flag);
             if (flag[0] || uid >= 1000) {
@@ -3928,7 +3941,7 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
                  * 时新账户不再完全不进候选。 */
                 struct sbuf dsb;
                 sb_init(&dsb);
-                sb_addf(&dsb, "uid=%ld gid=%ld shell=%s%s%s", uid, gid,
+                sb_addf(&dsb, "uid=%lld gid=%lld shell=%s%s%s", uid, gid,
                         shell ? shell : "unknown", flag,
                         flag[0] ? "" : " normal-account");
                 fr_add("users", "unknown", name, home && *home ? home : "unknown", dsb.buf, -1);
@@ -3966,7 +3979,7 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
                 continue;
             /* D11-P2-14：主组为该 gid 的用户也是特权成员（group
              * 成员字段为空时旧实现报"无成员"漏掉 alice 主组 sudo）。 */
-            long ggid = -1;
+            long long ggid = -1;
             fr_parse_id_strict(fields[2], &ggid);
             struct sbuf msb;
             sb_init(&msb);
@@ -3977,7 +3990,7 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
                 sb_addf(&msb, "%s(primary)", g_fr_accounts[ai].name);
                 char det[256];
                 snprintf(det, sizeof(det),
-                         "uid=%ld primary-group=%s ANOMALY: 主组特权",
+                         "uid=%lld primary-group=%s ANOMALY: 主组特权",
                          g_fr_accounts[ai].uid, fields[0]);
                 fr_add("users", "unknown", g_fr_accounts[ai].name,
                        g_fr_accounts[ai].home[0] ? g_fr_accounts[ai].home
@@ -7075,7 +7088,7 @@ static int proc_rec_cmp(const void *a, const void *b)
     long px = strtol(x->pid, NULL, 10), py = strtol(y->pid, NULL, 10);
     return px < py ? -1 : px > py ? 1 : 0;
 }
-struct listen_ent { unsigned long inode; char desc[48]; };
+struct listen_ent { unsigned long long inode; char desc[48]; };
 static size_t procs_listen_map(struct listen_ent *ents, size_t cap)
 {
     static const char *files[] = { "/proc/net/tcp", "/proc/net/tcp6",
@@ -7089,7 +7102,7 @@ static size_t procs_listen_map(struct listen_ent *ents, size_t cap)
         while (fgets(line, sizeof(line), f) && n < cap) {
             /* 字段: sl local rem st tx:rx tr:tm retr uid timeout inode */
             char local[96], rem[96], st[8];
-            unsigned long inode = 0;
+            unsigned long long inode = 0;
             char *save = NULL;
             char *tok = strtok_r(line, " \t", &save); /* sl */
             if (!tok) continue;
@@ -7107,7 +7120,7 @@ static size_t procs_listen_map(struct listen_ent *ents, size_t cap)
             if (!is_tcp && strcmp(st, "07") != 0) continue; /* unconnected */
             for (int k = 0; k < 5; k++) tok = strtok_r(NULL, " \t", &save);
             if (!tok) continue;
-            inode = strtoul(tok, NULL, 10);
+            inode = strtoull(tok, NULL, 10);
             if (!inode) continue;
             const char *colon = strrchr(local, ':');
             long port = colon ? strtol(colon + 1, NULL, 16) : 0;
@@ -7253,8 +7266,8 @@ int forensics_run_procs(const struct forensics_opts *o, FILE *out)
                     ssize_t tl = readlink(lp, tgt, sizeof(tgt) - 1);
                     if (tl <= 0) continue;
                     tgt[tl] = '\0';
-                    unsigned long ino;
-                    if (sscanf(tgt, "socket:[%lu]", &ino) != 1) continue;
+                    unsigned long long ino;
+                    if (sscanf(tgt, "socket:[%llu]", &ino) != 1) continue;
                     for (size_t li = 0; li < nlmap; li++) {
                         if (lmap[li].inode == ino) {
                             if (lb.len) sb_add(&lb, ",");
@@ -7672,8 +7685,9 @@ static int browser_sqlite_query(FILE *out, const char *dbpath, const char *sql,
                              field_trunc ? " [字段截断]" : "",
                              future ? " [FUTURE-TIMESTAMP?]" : "");
         char *m = fr_mask_print(disp);
-        fprintf_term_line(out, "  [%s] user=%s profile=%s %s\n", browser, user, profile,
-                          m ? m : disp);
+        fprintf_term_line(out, "  [%s] user=%s profile=%s %s\n",
+                          browser ? browser : "?", user ? user : "?",
+                          profile ? profile : "?", m ? m : (disp ? disp : ""));
         free(m);
         char det[2800];
         snprintf(det, sizeof(det), "source=%s %s", source, disp ? disp : "");
@@ -8075,18 +8089,18 @@ int forensics_run_browser(const struct forensics_opts *o, FILE *out)
 struct win_evt_summary {
     int failed_login, accepted_login, user_create, user_delete;
     int group_change, svc_install, svc_state, log_cleared, other;
-    long prev_record; /* -1=无 */
+    long long prev_record; /* -1=无 */
     int record_gaps;
     char *samples_failed[3];
     char *samples_clear[2];
     int n_s_failed, n_s_clear;
     /* M5 deep：缺口量化与三联输入。 */
-    long first_record; /* 首条 RecordID，-1=无 */
+    long long first_record; /* 首条 RecordID，-1=无 */
     struct forensics_record_gap gap_list[FORENSICS_RECORD_GAPS_MAX];
     int n_gap_list;
-    long clear_record; /* 首条清除事件的 RecordID，-1=无 */
+    long long clear_record; /* 首条清除事件的 RecordID，-1=无 */
     time_t clear_time; /* 首条清除事件的时间，-1=无 */
-    long gap_end_record; /* 最近一次缺口的末条缺失记录号，-1=无缺口 */
+    long long gap_end_record; /* 最近一次缺口的末条缺失记录号，-1=无缺口 */
     time_t gap_end_time; /* 缺口后首条记录的时间，-1=无 */
     int rotated_exists; /* 轮转/归档事件日志文件存在（残留索引） */
 };
@@ -8106,12 +8120,12 @@ static int win_evt_id(const char *line)
     return -1;
 }
 
-static long win_evt_record(const char *line)
+static long long win_evt_record(const char *line)
 {
     const char *p = strstr(line, "RecordID=");
-    if (p) return strtol(p + 9, NULL, 10);
+    if (p) return strtoll(p + 9, NULL, 10);
     p = strstr(line, "Record ID:");
-    if (p) return strtol(p + 10, NULL, 10);
+    if (p) return strtoll(p + 10, NULL, 10);
     return -1;
 }
 
@@ -8125,7 +8139,7 @@ static void win_evt_line(struct win_evt_summary *s, const char *line)
         stamp[19] = '\0';
         et = fr_parse_time(stamp);
     }
-    long rec = win_evt_record(line);
+    long long rec = win_evt_record(line);
     if (rec >= 0) {
         if (s->first_record < 0) s->first_record = rec;
         if (s->prev_record >= 0 && rec > s->prev_record + 1) {
@@ -8200,7 +8214,7 @@ static void win_evt_print(FILE *out, const struct win_evt_summary *s,
         fprintf_term(out, "  ANTI-FORENSICS：检测到 %d 处事件记录号缺口（RecordID 不连续，"
                      "事件缺口疑似）\n", s->record_gaps);
         for (int i = 0; i < s->n_gap_list; i++)
-            fprintf_term(out, "  RECORD-GAP: start=%ld end=%ld missing=%ld\n",
+            fprintf_term(out, "  RECORD-GAP: start=%lld end=%lld missing=%lld\n",
                     s->gap_list[i].start_record, s->gap_list[i].end_record,
                     s->gap_list[i].missing);
     }
@@ -8299,7 +8313,7 @@ static int fr_win_evt_summarize(FILE *out, int *total_out)
     char det[256];
     snprintf(det, sizeof(det),
              "failed=%d accepted=%d user_create=%d user_delete=%d "
-             "log_cleared=%d record_gaps=%d first_record=%ld triple=%d",
+             "log_cleared=%d record_gaps=%d first_record=%lld triple=%d",
              s.failed_login, s.accepted_login, s.user_create, s.user_delete,
              s.log_cleared, s.record_gaps, s.first_record,
              forensics_logclear_triple(
@@ -9377,7 +9391,7 @@ static int fr_parse_opts(int argc, char **argv, struct forensics_opts *o,
             errno = 0;
             double sec = strtod(value, &end);
             if (end == value || *end != '\0' || sec != sec ||
-                sec < 0.0 || sec > 1e9) {
+                sec < 0.0 || sec > 2147483.0 /* LLP64: ms 不溢出 long */) {
                 fprintf_term(stderr, "forensics：--time-budget 须为有限非负数秒（0=不限，inf/溢出拒绝）\n");
                 *seen_out = seen;
                 return -1;

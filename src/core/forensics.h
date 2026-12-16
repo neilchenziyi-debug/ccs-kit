@@ -227,10 +227,10 @@ int forensics_wmi_triple_complete(const char *filter, const char *consumer,
  * 不是缺口）。返回缺口数（<=cap），out 按出现顺序填充。 */
 #define FORENSICS_RECORD_GAPS_MAX 8
 struct forensics_record_gap {
-    long start_record, end_record; /* 缺失区间（含） */
-    long missing;                  /* 缺失条数估计 */
+    long long start_record, end_record; /* 缺失区间（含）；RecordID 是 64 位域 */
+    long long missing;                  /* 缺失条数估计 */
 };
-int forensics_record_gaps(const long *recs, int n,
+int forensics_record_gaps(const long long *recs, int n,
                           struct forensics_record_gap *out, int cap);
 
 /* log-clear 三联判定（纯函数）：清除事件 + 缺口 + 残留索引三者齐备

@@ -1,4 +1,8 @@
-# 当前权威状态（2026-12-16 deep52 + CI windows 编译修复口径）
+# 当前权威状态（2026-12-16 deep52 + CI windows LLP64 修复口径）
+
+## CI windows job LLP64 修复（2026-12-16bf，未真机）
+- CI run #13 windows job 死在 guesser.c:151 64 位常量赋 32 位 unsigned long 溢出。双审查同类全扫：哈希/指纹 uint64_t、util %z/%t va_arg、DWORD 高位误 PASS 守卫+无符号写回、预算/timespan/ISO/winutil/bsd 溢出、GlobalFlag、RecordID/seq/uid/gid long long、大日志 64 位 seek、PS 转义格式串 UB、format 属性。细节 docs/fix-report-2026-12-16bf.md。
+- 门禁：gcc CI 同款 -Werror 0 警告；串行 selftest PASS 行 59325 / FAIL 0 / SKIP 20。真实 MinGW 以推送后 CI 为准。
 
 ## CI windows job 编译修复（2026-12-16be，未真机）
 - CI run #12 windows job 在 txn.c:4801 `strcasestr` 隐式声明被 -Werror 拦下（GNU 扩展，MinGW 未声明）。compat 层新增 ccs_strcasestr + util.h _WIN32 映射（桩头检查同走映射）；同类全扫补 checks.c gethostname 本地映射（此前漏映射、会拖 ws2_32）。其余 GNU/POSIX 扩展或已有 compat 覆盖、或 MinGW CRT 提供、或未使用，清单见 docs/fix-report-2026-12-16be.md。

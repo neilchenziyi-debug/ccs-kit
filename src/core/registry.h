@@ -4,6 +4,7 @@
 #define CCS_REGISTRY_H
 
 #include <stdarg.h>
+#include "../util.h"
 
 enum risk_level { RISK_LOW = 0, RISK_MED = 1, RISK_HIGH = 2 };
 
@@ -17,7 +18,7 @@ enum finding_status { F_PASS = 0, F_FAIL = 1, F_WARN = 2, F_UNSUPPORTED = 3, F_D
 struct finding { int status; char *detail; };
 struct findings { struct finding *v; int n, cap; };
 
-void findings_add(struct findings *f, int status, const char *fmt, ...);
+void findings_add(struct findings *f, int status, const char *fmt, ...) CCS_FMT_ATTR(3, 4);
 void findings_free(struct findings *f);
 /* 项总体状态：FAIL > UNSUPPORTED > MANUAL > WARN > DISABLED > PASS。
  * 空 findings 视为 PASS。MANUAL 单独存在不计失败（deep16 B-P1-2）。 */

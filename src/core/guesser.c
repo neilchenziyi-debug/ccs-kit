@@ -141,24 +141,24 @@ static void gr_list_free(struct gr_list *l)
 /* 建议10：候选哈希抗洪水——进程级随机种子 + FNV-1a +
  * splitmix64 finalizer，预构造 djb2 碰撞串不再能把开放寻址
  * 退化成线性探测。 */
-static unsigned long gr_hash_str(const char *s)
+static uint64_t gr_hash_str(const char *s)
 {
-    static unsigned long seed = 0;
+    static uint64_t seed = 0;
     if (!seed) {
-        seed = (unsigned long)time(NULL) * 2654435761ul ^
-               (unsigned long)getpid() * 40503ul ^
-               (unsigned long)(uintptr_t)&seed;
-        if (!seed) seed = 0x9e3779b97f4a7c15ul;
+        seed = (uint64_t)time(NULL) * 2654435761ull ^
+               (uint64_t)getpid() * 40503ull ^
+               (uint64_t)(uintptr_t)&seed;
+        if (!seed) seed = 0x9e3779b97f4a7c15ull;
     }
-    unsigned long h = 1469598103934665603ul ^ seed;
+    uint64_t h = 1469598103934665603ull ^ seed;
     for (const unsigned char *q = (const unsigned char *)s; *q; q++) {
         h ^= *q;
-        h *= 1099511628211ul;
+        h *= 1099511628211ull;
     }
     h ^= h >> 30;
-    h *= 0xbf58476d1ce4e5b9ul;
+    h *= 0xbf58476d1ce4e5b9ull;
     h ^= h >> 27;
-    h *= 0x94d049bb133111ebul;
+    h *= 0x94d049bb133111ebull;
     h ^= h >> 31;
     return h;
 }
@@ -1569,7 +1569,7 @@ int guesser_cmd(int argc, char **argv, FILE *out)
             errno = 0;
             double sec = strtod(value, &end);
             if (end == value || *end != '\0' || !isfinite(sec) ||
-                sec < 0.0 || sec > 1e9) {
+                sec < 0.0 || sec > 2147483.0 /* LLP64: ms 不溢出 long */) {
                 fprintf_term(stderr, "guesser：--time-budget 须为有限非负数秒（0=不限，inf/溢出拒绝）\n");
                 return 2;
             }
