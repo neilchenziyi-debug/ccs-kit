@@ -9,6 +9,28 @@
 
 typedef int ccs_compat_tu_anchor;
 
+/* ================= strcasestr ================= */
+#if defined(_WIN32) || defined(CCS_COMPAT_STRCASESTR)
+/* GNU strcasestr 等价：ASCII 大小写不敏感（全文件 C locale 锁定，
+ * tolower 只折 A-Z，与 glibc 在 C locale 下一致）。空 needle 返回
+ * haystack（glibc 口径）；任一 NULL 返回 NULL（glibc 会崩溃，
+ * 调用点均传非空，此处防御性返回不改变既有判定）。 */
+char *ccs_strcasestr(const char *haystack, const char *needle)
+{
+    if (!haystack || !needle) return NULL;
+    if (!*needle) return (char *)haystack;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == nlen) return (char *)p;
+    }
+    return NULL;
+}
+#endif
+
 /* ================= fnmatch ================= */
 #ifdef CCS_COMPAT_FNMATCH
 

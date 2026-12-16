@@ -1,4 +1,8 @@
-# 当前权威状态（2026-12-16 deep52 交付口径）
+# 当前权威状态（2026-12-16 deep52 + CI windows 编译修复口径）
+
+## CI windows job 编译修复（2026-12-16be，未真机）
+- CI run #12 windows job 在 txn.c:4801 `strcasestr` 隐式声明被 -Werror 拦下（GNU 扩展，MinGW 未声明）。compat 层新增 ccs_strcasestr + util.h _WIN32 映射（桩头检查同走映射）；同类全扫补 checks.c gethostname 本地映射（此前漏映射、会拖 ws2_32）。其余 GNU/POSIX 扩展或已有 compat 覆盖、或 MinGW CRT 提供、或未使用，清单见 docs/fix-report-2026-12-16be.md。
+- 门禁：gcc 全树 -Werror 0 警告；串行 selftest PASS 59292 / FAIL 0 / SKIP 20（compat 208/208，含 strcasestr 新 11 条）；win32 桩头定向五文件 PASS。真实 MinGW 以推送后 CI windows job 为准。
 
 本页是状态口径的单一权威页；旧报告为时间切片，与本页冲突以本页为准。各轮处置细节见 docs/fix-report-*.md 与当轮交付汇报；本页只写已验证事实，未验证项单列，不写未验证数值。
 

@@ -27,6 +27,13 @@
  *    ccs_path_is_reparse_point（GetFileAttributes 重解析点检查）；
  *    本处的 lstat→stat 替身本身不动（follow=1 分支跟随链接是既定语义）。 */
 #include "compat.h"
+/* strcasestr 是 GNU 扩展，MinGW string.h 未声明（CI run #12 windows
+ * job txn.c:4801 隐式声明 -Werror）；映射到 compat 等价实现。放在
+ * CCS_WIN32STUB 守卫之外：桩头检查同样走此映射，声明经 compat.h，
+ * 不再靠 glibc 的 strcasestr 蒙混过关。调用点（txn/checks_mint/
+ * checks_server）均先 include 本头再 include <string.h>，宏展开后
+ * glibc 的同名声明变为 ccs_strcasestr 的同签名声明，无冲突。 */
+#define strcasestr ccs_strcasestr
 /* B1（deep8）：桩头构建（tests/win32-syntax-check.sh 定义
  * CCS_WIN32STUB）下关闭这组重命名：桩头用 Linux 系统头冒充 MinGW
  * 环境，glibc 已声明 getuid/chown（返回 uid_t）并定义 S_ISLNK，

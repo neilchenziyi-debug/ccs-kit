@@ -96,6 +96,18 @@ static int ere_match(const char *pat, const char *text, int icase)
 #ifndef __uid_t_defined
 typedef int uid_t;
 #endif
+/* gethostname：与 checks_v1.c/report.c 同口径走 GetComputerNameA，
+ * 不依赖 MinGW unistd.h 的声明与 ws2_32 链接（本文件此前漏映射，
+ * CI windows job 编到本文件前先在 txn.c 停住，未暴露）。 */
+#include <windows.h>
+static int ccs_gethostname(char *name, size_t len)
+{
+    DWORD n = (DWORD)len;
+    if (len == 0 || !GetComputerNameA(name, &n)) return -1;
+    name[len - 1] = '\0';
+    return 0;
+}
+#define gethostname ccs_gethostname
 #endif
 
 /* ---------- 通用辅助 ---------- */

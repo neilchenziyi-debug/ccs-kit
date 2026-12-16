@@ -446,10 +446,10 @@ src/compat.o: src/compat.c
 # MinGW 下宏由 compat.h 按 __has_include 自动启用，-D 为同值重定义，无害。
 # CCS_COMPAT_TEST_HOOK 启用 frag OOM 故障注入用例（低-13）。
 tests/selftest_compat.o: tests/selftest_compat.c
-	$(CC) $(CFLAGS) -DCCS_COMPAT_REGEX -DCCS_COMPAT_FNMATCH -DCCS_COMPAT_TEST_HOOK -c -o $@ $<
+	$(CC) $(CFLAGS) -DCCS_COMPAT_REGEX -DCCS_COMPAT_FNMATCH -DCCS_COMPAT_STRCASESTR -DCCS_COMPAT_TEST_HOOK -c -o $@ $<
 
 tests/compat_engine.o: src/compat.c
-	$(CC) $(CFLAGS) -DCCS_COMPAT_REGEX -DCCS_COMPAT_FNMATCH -DCCS_COMPAT_TEST_HOOK -c -o $@ $<
+	$(CC) $(CFLAGS) -DCCS_COMPAT_REGEX -DCCS_COMPAT_FNMATCH -DCCS_COMPAT_STRCASESTR -DCCS_COMPAT_TEST_HOOK -c -o $@ $<
 
 # cosmocc 版本核验（M6-A）：锁定安装必须存在且 VERSION 记录一致；
 # PATH 上的 cosmocc 只有与锁定路径为同一文件时才接受（cosmocc
@@ -1089,7 +1089,7 @@ $(FUZZ_OBJDIR)/%.o: %.c
 
 $(FUZZ_OBJDIR)/compat_engine.o: src/compat.c
 	@mkdir -p $(@D)
-	$(CC) $(FUZZ_CFLAGS) -DCCS_COMPAT_REGEX -DCCS_COMPAT_FNMATCH -DCCS_COMPAT_TEST_HOOK -c -o $@ $<
+	$(CC) $(FUZZ_CFLAGS) -DCCS_COMPAT_REGEX -DCCS_COMPAT_FNMATCH -DCCS_COMPAT_STRCASESTR -DCCS_COMPAT_TEST_HOOK -c -o $@ $<
 
 fuzz: $(FUZZ_BIN)
 

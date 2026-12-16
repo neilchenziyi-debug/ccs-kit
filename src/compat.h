@@ -26,6 +26,9 @@
  *   差异）；regexec 仅
  *   回填 pmatch[0]（整体匹配区间，左most-longest），子表达式区间不
  *   回填（现有调用点均以 nmatch=0 使用）。
+ * - ccs_strcasestr：GNU strcasestr 等价（MinGW string.h 未声明，
+ *   CI run #12 windows job 在 txn.c:4801 隐式声明被 -Werror 拦下；
+ *   ASCII 大小写不敏感子串查找，空 needle 返回 haystack）。
  * - ccs_getline：POSIX getline 等价（MinGW stdio.h 未声明）。
  * - ccs_setenv/unsetenv/mkdtemp：真实实现（_putenv_s / _mktemp_s+_mkdir）。
  * - ccs_getuid/ccs_geteuid：Windows 口径——uid 取用户 SID 的 RID，
@@ -56,6 +59,10 @@
 
 #ifdef CCS_COMPAT_FNMATCH
 int ccs_fnmatch(const char *pattern, const char *string, int flags);
+#endif
+
+#if defined(_WIN32) || defined(CCS_COMPAT_STRCASESTR)
+char *ccs_strcasestr(const char *haystack, const char *needle);
 #endif
 
 #ifdef CCS_COMPAT_REGEX

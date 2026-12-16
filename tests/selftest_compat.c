@@ -434,6 +434,37 @@ int run_compat_selftests(void)
                    k_fn_cases[i].match ? "match" : "nomatch", r ? "nomatch" : "match");
         }
     }
+#if defined(_WIN32) || defined(CCS_COMPAT_STRCASESTR)
+    /* ccs_strcasestr（CI run #12：MinGW 无 GNU strcasestr 声明）：
+     * 大小写不敏感、空 needle、未命中、needle 长于 haystack、NULL。 */
+    {
+        static const struct { const char *h, *n; long off; } k_sc[] = {
+            { "CN=Domain Admins", "cn=domain", 0 },
+            { "xxCN=ENTERPRISEyy", "cn=enterprise", 2 },
+            { "Administrators", "admins", -1 },
+            { "Domain Admins", "ADMINS", 7 },
+            { "abc", "", 0 },
+            { "", "", 0 },
+            { "", "a", -1 },
+            { "ab", "abc", -1 },
+            { "aAbB", "Ab", 1 },
+            { "signed-by=/x Signed-By=/y", "signed-by", 0 },
+        };
+        for (size_t i = 0; i < sizeof(k_sc) / sizeof(k_sc[0]); i++) {
+            char *r = ccs_strcasestr(k_sc[i].h, k_sc[i].n);
+            long off = r ? (long)(r - k_sc[i].h) : -1;
+            if (off == k_sc[i].off) g_pass++;
+            else {
+                g_fail++;
+                printf("FAIL compat-strcasestr h=%s n=%s want=%ld got=%ld\n",
+                       k_sc[i].h, k_sc[i].n, k_sc[i].off, off);
+            }
+        }
+        if (ccs_strcasestr(NULL, "a") == NULL && ccs_strcasestr("a", NULL) == NULL)
+            g_pass++;
+        else { g_fail++; printf("FAIL compat-strcasestr NULL\n"); }
+    }
+#endif
     printf("compat selftest: %d/%d PASS", g_pass, g_pass + g_fail);
     if (g_fail) printf("，%d FAIL", g_fail);
     printf("\n");
