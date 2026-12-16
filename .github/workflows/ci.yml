@@ -221,6 +221,31 @@ jobs:
       - name: Windows 检查项清单断言（关键 id 集合 + 注册表唯一性，P0-1）
         shell: msys2 {0}
         run: bash tests/ci-list-checks.sh ./ccs-audit
+      - name: production 构建（Windows exe）
+        shell: msys2 {0}
+        run: |
+          make production LDFLAGS="-static"
+          ls -la ccs-audit-prod*
+      - name: exe 独立运行冒烟（PowerShell，无 MSYS2 PATH）
+        shell: powershell
+        run: |
+          $exe = Get-ChildItem ccs-audit-prod*.exe | Select-Object -First 1
+          if (-not $exe) { throw "ccs-audit-prod exe not found" }
+          & $exe.FullName --version
+          if ($LASTEXITCODE -ne 0) { throw "exe --version exit $LASTEXITCODE" }
+          New-Item -ItemType Directory -Force dist-win | Out-Null
+          Copy-Item $exe.FullName dist-win\ccs-audit.exe
+          Copy-Item configs dist-win\configs -Recurse
+          Get-FileHash dist-win\ccs-audit.exe -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash)  ccs-audit.exe" } |
+            Set-Content dist-win\SHA256SUMS.txt
+      - name: 上传 Windows exe artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ccs-audit-windows-${{ github.sha }}
+          path: dist-win/
+          if-no-files-found: error
+          retention-days: 30
 
   # D4-P2-41：Windows sanitizer job（此前 sanitizers 只覆盖 Linux 原生
   # selftest，无 Windows sanitizer）。MinGW ASan：libasan DLL 由 MSYS2
