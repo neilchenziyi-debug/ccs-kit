@@ -325,6 +325,7 @@ int ops_who(void)
         const char *av[] = {"who", NULL};
         EngResult r = eng_shell_argv(av);
         if (r.rc == 0 && r.out && *r.out) fputs_term(stdout, r.out);
+        if (r.truncated) fprintf_term(stdout, "注意：who 输出已截断，结果可能不完整\n");
         else fprintf_term(stdout, "（无登录会话记录）\n");
         int rc = r.rc < 0 ? 1 : 0;
         eng_result_free(&r);
@@ -413,10 +414,13 @@ int ops_pkgs(const char *pattern)
         eng_result_free(&r);
         return 1;
     }
+    if (r.truncated)
+        fprintf_term(stderr, "pkgs：警告：包列表输出被截断，结果不完整\n");
     if (!pattern) {
         if (r.out) fputs_term(stdout, r.out);
+        int tr = r.truncated;
         eng_result_free(&r);
-        return 0;
+        return tr ? 1 : 0;
     }
     long matched = 0;
     if (r.out) {
@@ -431,7 +435,9 @@ int ops_pkgs(const char *pattern)
         }
         free(copy);
     }
+    int tr = r.truncated;
     eng_result_free(&r);
+    if (tr) return 1; /* deep16 B-P1-8：截断时“无匹配”不可信 */
     if (matched == 0) {
         fprintf_term_line(stderr, "pkgs：无包名含子串 %s\n", pattern);
         return 1;

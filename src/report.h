@@ -15,6 +15,8 @@ int report_write_text(struct report *r, const char *path);
 /* JSON 输出到 out（通常 stdout）。含 schema 版本字段，供 M4 diff-scan 跨版本比对。 */
 void report_print_json(struct report *r, FILE *out);
 void report_counts(struct report *r, int *pass, int *fail, int *warn, int *unsup, int *disabled);
+/* deep16 B-P1-2：MANUAL 单列计数（不并入 fail/pass）。 */
+int report_count_manual(struct report *r);
 void report_free(struct report *r);
 /* 只读访问器（diff 内存比对 / auto 汇总用） */
 int report_count(struct report *r);

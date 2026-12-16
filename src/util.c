@@ -363,14 +363,30 @@ int ccs_instance_lock(void)
 
 /* ---- selftest 根前缀闸门（审查修复） ---- */
 static int g_test_root_hooks_enabled = 0;
-void ccs_enable_test_root_hooks(void) { g_test_root_hooks_enabled = 1; }
-void ccs_set_test_root_hooks(int on) { g_test_root_hooks_enabled = on ? 1 : 0; }
+void ccs_enable_test_root_hooks(void)
+{
+#ifndef CCS_NO_SELFTEST
+    g_test_root_hooks_enabled = 1;
+#endif
+}
+void ccs_set_test_root_hooks(int on)
+{
+#ifndef CCS_NO_SELFTEST
+    g_test_root_hooks_enabled = on ? 1 : 0;
+#else
+    (void)on;
+#endif
+}
 int ccs_test_root_hooks_enabled(void) { return g_test_root_hooks_enabled; }
 const char *ccs_audit_root(void)
 {
+#ifdef CCS_NO_SELFTEST
+    return NULL;
+#else
     if (!g_test_root_hooks_enabled) return NULL;
     const char *root = getenv("CCS_AUDIT_ROOT");
     return (root && *root) ? root : NULL;
+#endif
 }
 int ccs_audit_root_active(void) { return ccs_audit_root() != NULL; }
 
@@ -570,8 +586,9 @@ char *mask_url_query(const char *text)
     return sb.buf;
 }
 
-int rm_rf(const char *path)
+static int rm_rf_depth(const char *path, int depth)
 {
+    if (depth > 64) return -1; /* 外部审查 P2: 防深目录栈耗尽 */
     struct stat st;
     if (lstat(path, &st) != 0) return -1;
     if (S_ISDIR(st.st_mode)) {
@@ -587,7 +604,7 @@ int rm_rf(const char *path)
         int rc = 0;
         for (size_t i = 0; i < names.n; i++) {
             char *child = str_fmt("%s/%s", path, names.v[i]);
-            if (rm_rf(child) != 0) rc = -1;
+            if (rm_rf_depth(child, depth + 1) != 0) rc = -1;
             free(child);
         }
         sv_free(&names);
@@ -596,6 +613,7 @@ int rm_rf(const char *path)
     }
     return unlink(path);
 }
+int rm_rf(const char *path) { return rm_rf_depth(path, 0); }
 
 /* ================= MD5（RFC 1321 参考算法，公有领域风格实现） ================= */
 struct md5_ctx {
@@ -1279,8 +1297,33 @@ int ccs_ssh_key_authorized(const char *line, char **wl, int nwl)
     return ok;
 }
 
-/* P2-17：fix 跳过原因通道（见 util.h）。 */
+/* P2-17：fix 跳过/partial 原因通道（见 util.h）。
+ * deep17 P2-9：多原因累积（旧单槽覆盖只剩最后一个 partial 原因，
+ * 汇总误导）；完全相同的原因去重；缓冲 4096，溢出明示截断。 */
+static char g_fix_skip_buf[8192]; /* deep40 B-P2 hold list cross-step */
 static const char *g_fix_skip_reason = NULL;
-void ccs_fix_skip_reason_clear(void) { g_fix_skip_reason = NULL; }
-void ccs_fix_skip_reason_set(const char *reason) { g_fix_skip_reason = reason; }
+void ccs_fix_skip_reason_clear(void)
+{
+    g_fix_skip_buf[0] = '\0';
+    g_fix_skip_reason = NULL;
+}
+void ccs_fix_skip_reason_set(const char *reason)
+{
+    if (!reason || !*reason) return;
+    if (g_fix_skip_reason && strstr(g_fix_skip_buf, reason)) return;
+    size_t cur = strlen(g_fix_skip_buf);
+    const char *sep = cur ? "；" : "";
+    size_t need = cur + strlen(sep) + strlen(reason) + 1;
+    if (need > sizeof(g_fix_skip_buf)) {
+        static const char mark[] = "；…（更多 partial 原因已截断，见 scan 明细）";
+        if (!strstr(g_fix_skip_buf, mark) &&
+            cur + strlen(mark) + 1 <= sizeof(g_fix_skip_buf))
+            strcat(g_fix_skip_buf, mark);
+        g_fix_skip_reason = g_fix_skip_buf;
+        return;
+    }
+    strcat(g_fix_skip_buf, sep);
+    strcat(g_fix_skip_buf, reason);
+    g_fix_skip_reason = g_fix_skip_buf;
+}
 const char *ccs_fix_skip_reason(void) { return g_fix_skip_reason; }

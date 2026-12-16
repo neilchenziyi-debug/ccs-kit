@@ -311,7 +311,9 @@ static void wu_trim_span(const char **ls, const char **le)
     while (*le > *ls && wu_is_ws((*le)[-1])) (*le)--;
 }
 
-int win_auditpol_subcat_setting(const char *text, const char *subcat)
+/* auditpol 子类别 Setting 枚举：-1 未找到，0 No Auditing，
+ * 1 Success，2 Failure，3 Success and Failure。逐行精确匹配。 */
+static int auditpol_subcat_enum(const char *text, const char *subcat)
 {
     if (!text || !subcat || !*subcat) return -1;
     size_t slen = strlen(subcat);
@@ -325,13 +327,82 @@ int win_auditpol_subcat_setting(const char *text, const char *subcat)
         const char *v = s + slen;
         while (v < e && wu_is_ws(*v)) v++;
         size_t vlen = (size_t)(e - v);
-        if (wu_eq_ci_n(v, vlen, "Success") ||
-            wu_eq_ci_n(v, vlen, "Success and Failure")) return 1;
-        if (wu_eq_ci_n(v, vlen, "No Auditing") ||
-            wu_eq_ci_n(v, vlen, "Failure")) return 0;
+        if (wu_eq_ci_n(v, vlen, "Success and Failure")) return 3;
+        if (wu_eq_ci_n(v, vlen, "Success")) return 1;
+        if (wu_eq_ci_n(v, vlen, "Failure")) return 2;
+        if (wu_eq_ci_n(v, vlen, "No Auditing")) return 0;
         /* 名命中但 Setting 不是已知取值：不猜，继续找（防同名类别行） */
     }
     return -1;
+}
+
+int win_auditpol_subcat_setting(const char *text, const char *subcat)
+{
+    int v = auditpol_subcat_enum(text, subcat);
+    if (v < 0) return -1;
+    return (v == 1 || v == 3) ? 1 : 0;
+}
+
+int win_auditpol_subcat_both(const char *text, const char *subcat)
+{
+    int v = auditpol_subcat_enum(text, subcat);
+    if (v < 0) return -1;
+    return v == 3 ? 1 : 0;
+}
+/* deep14 G：子类别 Setting 原始枚举（0 无/1 Success/2 Failure/
+ * 3 双开，-1 未找到），CIS 17.x 逐项 mask 判定用。 */
+int win_auditpol_subcat_mask(const char *text, const char *subcat)
+{
+    return auditpol_subcat_enum(text, subcat);
+}
+
+/* deep14 G：netsh advfirewall show <profile> 输出解析——
+ * "Firewall Policy <Inbound>,<Outbound>" 与
+ * "InboundUserNotification Enable|Disable" 两行（行首锚定，
+ * 本地化输出找不到返回 -1 保守）。inbound_block: 1=BlockInbound，
+ * 0=AllowInbound；notif_disabled: 1=Disable，0=Enable；
+ * 任一未找到对应出参 -1。返回 0=至少找到一行，-1=全无。 */
+int win_netsh_fw_policy(const char *text, int *inbound_block,
+                        int *notif_disabled)
+{
+    if (inbound_block) *inbound_block = -1;
+    if (notif_disabled) *notif_disabled = -1;
+    if (!text) return -1;
+    int found = 0;
+    const char *p = text, *ls, *le;
+    while (wu_next_line(&p, &ls, &le)) {
+        const char *s = ls, *e = le;
+        wu_trim_span(&s, &e);
+        size_t len = (size_t)(e - s);
+        if (len > 15 && wu_eq_ci_n(s, 15, "Firewall Policy")) {
+            /* 值区含 BlockInbound/AllowInbound 整 token */
+            char buf[256];
+            size_t bl = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
+            memcpy(buf, s, bl);
+            buf[bl] = '\0';
+            if (strstr(buf, "BlockInbound")) {
+                if (inbound_block) *inbound_block = 1;
+                found = 1;
+            } else if (strstr(buf, "AllowInbound")) {
+                if (inbound_block) *inbound_block = 0;
+                found = 1;
+            }
+        } else if (len > 23 &&
+                   wu_eq_ci_n(s, 23, "InboundUserNotification")) {
+            char buf[256];
+            size_t bl = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
+            memcpy(buf, s, bl);
+            buf[bl] = '\0';
+            if (strstr(buf, "Disable")) {
+                if (notif_disabled) *notif_disabled = 1;
+                found = 1;
+            } else if (strstr(buf, "Enable")) {
+                if (notif_disabled) *notif_disabled = 0;
+                found = 1;
+            }
+        }
+    }
+    return found ? 0 : -1;
 }
 
 int win_reg_output_key_is_child(const char *line, const char *parent)
@@ -375,6 +446,23 @@ int win_reg_output_key_is_child(const char *line, const char *parent)
     return s[flen] == '\\' && s[flen + 1] != '\0';
 }
 
+int win_parse_dword_data(const char *data, long *out)
+{
+    if (!data || !out) return -1;
+    while (*data == ' ' || *data == '\t') data++;
+    if (!*data) return -1;
+    char *end = NULL;
+    /* reg 输出 0x 十六进制；负号不是合法 DWORD 形态 */
+    if (data[0] == '-' || data[0] == '+') return -1;
+    unsigned long long v = strtoull(data, &end, 0);
+    if (end == data) return -1;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
+        end++;
+    if (*end != '\0') return -1; /* 尾随垃圾 */
+    if (v > 0xFFFFFFFFull) return -1; /* 超 DWORD 范围 */
+    *out = (long)v;
+    return 0;
+}
 int win_parse_reg_value_line(const char *line,
                              char *name, size_t nsz,
                              char *type, size_t tsz,
@@ -383,8 +471,11 @@ int win_parse_reg_value_line(const char *line,
     if (!line) return -1;
     const char *s = line, *e = line + strlen(line);
     while (s < e && wu_is_ws(*s)) s++;
-    /* 找列分隔：2+ 空白 + "REG_" + 类型名 + 空白（或行尾）。
-     * 值名可含单个空格（如 "My App"），故不能按首 token 切。 */
+    /* 找列分隔：2+ 空白 + 已知 REG_ 类型名 + 空白（或行尾）。
+     * 值名可含空格乃至连续双空格/"  REG_" 子串（deep33
+     * B-P2-3）：类型须为已知类型，值名内的伪 REG_ 子串
+     * （非已知类型）不切；数据含已知类型子串时首命中
+     * 仍为真分隔。 */
     for (const char *p = s; p < e; p++) {
         if (!wu_is_ws(*p)) continue;
         const char *q = p;
@@ -402,24 +493,46 @@ int win_parse_reg_value_line(const char *line,
                   (ch >= '0' && ch <= '9') || ch == '_')) tok_ok = 0;
         }
         if (!tok_ok) continue;
+        {
+            static const char *const known_types[] = {
+                "REG_SZ", "REG_EXPAND_SZ", "REG_BINARY", "REG_DWORD",
+                "REG_DWORD_LITTLE_ENDIAN", "REG_DWORD_BIG_ENDIAN",
+                "REG_LINK", "REG_MULTI_SZ", "REG_RESOURCE_LIST",
+                "REG_FULL_RESOURCE_DESCRIPTOR",
+                "REG_RESOURCE_REQUIREMENTS_LIST", "REG_QWORD",
+                "REG_QWORD_LITTLE_ENDIAN", "REG_NONE", NULL
+            };
+            int known = 0;
+            for (int k = 0; known_types[k]; k++)
+                if (wu_eq_ci_n(q, (size_t)(t - q), known_types[k]) &&
+                    strlen(known_types[k]) == (size_t)(t - q))
+                    known = 1;
+            if (!known) continue;
+        }
         const char *d = t;
         while (d < e && wu_is_ws(*d)) d++;
+        /* deep29 B-P2-6：任一字段超缓冲返回 -2 截断（不静默
+         * 截断参与判定），调用方降 WARN/UNSUPPORTED */
+        int trunc = 0;
         if (name && nsz) {
             size_t len = (size_t)(p - s);
-            if (len >= nsz) len = nsz - 1;
+            if (len >= nsz) { len = nsz - 1; trunc = 1; }
             memcpy(name, s, len); name[len] = '\0';
         }
         if (type && tsz) {
             size_t len = (size_t)(t - q);
-            if (len >= tsz) len = tsz - 1;
+            if (len >= tsz) { len = tsz - 1; trunc = 1; }
             memcpy(type, q, len); type[len] = '\0';
         }
         if (data && dsz) {
-            size_t len = (size_t)(e - d);
-            if (len >= dsz) len = dsz - 1;
+            const char *de = e;
+            while (de > d && (de[-1] == '\r' || de[-1] == '\n')) de--;
+            size_t len = (size_t)(de - d);
+            if (len >= dsz) { len = dsz - 1; trunc = 1; }
             memcpy(data, d, len); data[len] = '\0';
         }
-        return (p > s) ? 0 : -1; /* 值名不能为空 */
+        if (p <= s) return -1; /* 值名不能为空 */
+        return trunc ? -2 : 0;
     }
     return -1;
 }
@@ -466,17 +579,19 @@ int win_sc_error_is(const char *text, int code)
     return 0;
 }
 
-int win_secedit_password_complexity(const char *text)
+/* deep14 G：secedit INF 通用数值解析（PasswordComplexity/
+ * ClearTextPassword 等 System Access 项同形态）。 */
+int win_secedit_value(const char *text, const char *key)
 {
-    if (!text) return -1;
-    static const char KEY[] = "PasswordComplexity";
+    if (!text || !key || !*key) return -1;
+    size_t klen = strlen(key);
     const char *p = text, *ls, *le;
     while (wu_next_line(&p, &ls, &le)) {
         const char *s = ls, *e = le;
         wu_trim_span(&s, &e);
-        if ((size_t)(e - s) <= sizeof(KEY) - 1) continue;
-        if (!wu_eq_ci_n(s, sizeof(KEY) - 1, KEY)) continue;
-        const char *q = s + sizeof(KEY) - 1;
+        if ((size_t)(e - s) <= klen) continue;
+        if (!wu_eq_ci_n(s, klen, key)) continue;
+        const char *q = s + klen;
         while (q < e && wu_is_ws(*q)) q++;
         if (q >= e || *q != '=') continue;
         q++;
@@ -487,6 +602,11 @@ int win_secedit_password_complexity(const char *text)
         return (int)v;
     }
     return -1;
+}
+
+int win_secedit_password_complexity(const char *text)
+{
+    return win_secedit_value(text, "PasswordComplexity");
 }
 
 int win_sid_is_builtin_account(const char *sid)
@@ -566,6 +686,7 @@ const char *win_system_exe_relpath(const char *name)
         { "secedit.exe", "System32\\secedit.exe" },
         { "net.exe", "System32\\net.exe" },
         { "where.exe", "System32\\where.exe" },
+        { "whoami.exe", "System32\\whoami.exe" }, /* deep31 B-P1-1 */
         { "UsoClient.exe", "System32\\UsoClient.exe" },
         { "auditpol.exe", "System32\\auditpol.exe" },
         { "schtasks.exe", "System32\\schtasks.exe" },
@@ -614,11 +735,71 @@ int win_winget_path_is_trusted(const char *path)
     for (const char *p = path; *p; p++)
         if (*p == '\\' || *p == '/') base = p + 1;
     if (!wu_eq_ci(base, "winget.exe")) return 0;
-    /* 只认 App Installer 的 WindowsApps（别名目录/包目录）与
-     * System32；where.exe 若先命中 CWD/用户目录的同名文件，
-     * 其路径不含这两段，直接拒绝而非退而求其次执行它。 */
-    if (wu_find_ci(path, "\\WindowsApps\\")) return 1;
-    if (wu_find_ci(path, "\\System32\\")) return 1;
+    /* deep29 B-P1-3：锚定可信根，不再任意位置含段名即过
+     * （C:\\evil\\WindowsApps\\winget.exe 旧口径可过）：
+     *  - <盘>:\\Program Files\\WindowsApps\\...\\winget.exe
+     *  - <盘>:\\Users\\<user>\\AppData\\Local\\Microsoft\\WindowsApps\\winget.exe
+     *  - <盘>:\\Windows\\System32\\winget.exe */
+    {
+        char norm[1025];
+        snprintf(norm, sizeof(norm), "%s", path);
+        for (char *q = norm; *q; q++) if (*q == '/') *q = '\\';
+        /* deep30 B-P1-7：锚定系统盘与当前用户 profile。
+         * SystemRoot/SystemDrive 环境可得时盘符必须一致
+         * （D:\\Program Files\\WindowsApps 在 C 盘系统上
+         * 不再过）；USERPROFILE 可得时 Users 形态必须恰为
+         * 当前 profile 下的别名 stub，任意用户/Public 可写
+         * 目录不算信任锚。环境不可得（自检/Linux）只做形态
+         * 判定，执行层另有 win_verified_system_root 交叉。 */
+        const char *sysroot = getenv("SystemRoot");
+        const char *sysdrive = getenv("SystemDrive");
+        char want_drive = 0;
+        if (sysroot && sysroot[1] == ':') want_drive = sysroot[0];
+        else if (sysdrive && sysdrive[1] == ':') want_drive = sysdrive[0];
+        if (want_drive) {
+            char a = norm[0], b = want_drive;
+            if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
+            if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+            if (a != b) return 0;
+        }
+        const char *rest = norm + 2; /* \... */
+        if (wu_starts_ci(rest, "\\Program Files\\WindowsApps\\")) {
+            /* 恰一层 Microsoft.DesktopAppInstaller_* 包目录，
+             * 任意深度子路径（junction 指向）不放行 */
+            const char *pkg = rest + 27;
+            const char *slash = strchr(pkg, '\\');
+            if (slash && wu_starts_ci(pkg, "Microsoft.DesktopAppInstaller") &&
+                wu_eq_ci(slash + 1, "winget.exe"))
+                return 1;
+            return 0;
+        }
+        if (wu_starts_ci(rest, "\\Windows\\System32\\winget.exe") &&
+            rest[28] == '\0')
+            return 1;
+        if (wu_starts_ci(rest, "\\Users\\")) {
+            const char *profile = getenv("USERPROFILE");
+            if (profile && *profile) {
+                char want[1025];
+                snprintf(want, sizeof(want),
+                         "%s\\AppData\\Local\\Microsoft\\WindowsApps\\winget.exe",
+                         profile);
+                for (char *q = want; *q; q++) if (*q == '/') *q = '\\';
+                return wu_eq_ci(norm, want);
+            }
+            const char *u = rest + 7;
+            const char *slash = strchr(u, '\\');
+            if (slash && slash > u &&
+                !wu_eq_ci_n(u, (size_t)(slash - u), "Public") &&
+                !wu_eq_ci_n(u, (size_t)(slash - u), "Default") &&
+                !wu_eq_ci_n(u, (size_t)(slash - u), "Default User") &&
+                !wu_eq_ci_n(u, (size_t)(slash - u), "All Users") &&
+                wu_starts_ci(slash,
+                    "\\AppData\\Local\\Microsoft\\WindowsApps\\winget.exe") &&
+                slash[47] == '\0')
+                return 1;
+        }
+    }
+    (void)wu_find_ci;
     return 0;
 }
 
@@ -699,11 +880,15 @@ int win_pipe_field_value(const char *seg, const char *key,
         p = bar + 1;
     }
     if (!found) return -1;
+    /* deep29 B-P2-7：字段超缓冲返回 -2，不以截断值参与判定 */
+    if (out && sz && found_len >= sz) {
+        memcpy(out, found, sz - 1);
+        out[sz - 1] = '\0';
+        return -2;
+    }
     if (out && sz) {
-        size_t len = found_len;
-        if (len >= sz) len = sz - 1;
-        memcpy(out, found, len);
-        out[len] = '\0';
+        memcpy(out, found, found_len);
+        out[found_len] = '\0';
         win_pipe_unescape(out);
     }
     return 0;

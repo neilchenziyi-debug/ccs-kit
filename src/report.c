@@ -1,6 +1,7 @@
 #include "report.h"
 #include "config.h"
 #include "core/check_difficulty.h"
+#include "core/fix_tier.h"
 #include "core/cp_categories.h"
 #include "core/profile.h"
 #include "util.h"
@@ -85,6 +86,15 @@ void report_counts(struct report *r, int *pass, int *fail, int *warn, int *unsup
     if (disabled) *disabled = d;
 }
 
+int report_count_manual(struct report *r)
+{
+    int m = 0;
+    if (!r) return 0;
+    for (int i = 0; i < r->n; i++)
+        if (r->v[i].status == F_MANUAL) m++;
+    return m;
+}
+
 int report_write_text(struct report *r, const char *path)
 {
     /* D4-P2-16：裸 fopen("w") 会跟随符号链接/截断硬链接目标；改走
@@ -106,13 +116,15 @@ int report_write_text(struct report *r, const char *path)
             (int)p->os, p->distro, p->version, (int)p->pkg, (int)p->fw, (int)p->svc);
     int np, nf, nw, nu, nd;
     report_counts(r, &np, &nf, &nw, &nu, &nd);
-    fprintf_term(out, "汇总：共 %d 项，PASS %d，FAIL %d，WARN %d，UNSUPPORTED %d，DISABLED %d\n\n",
-            r->n, np, nf, nw, nu, nd);
+    fprintf_term(out, "汇总：共 %d 项，PASS %d，FAIL %d，WARN %d，UNSUPPORTED %d，DISABLED %d，MANUAL %d\n\n",
+            r->n, np, nf, nw, nu, nd, report_count_manual(r));
     for (int i = 0; i < r->n; i++) {
         struct report_entry *e = &r->v[i];
-        fprintf_term(out, "[%s] %s（%s） [%s组 / 风险 %s]\n",
+        char ann[512]; /* deep31 B-P2-1 多门标注 */
+        fprintf_term(out, "[%s] %s（%s） [%s组 / 风险 %s] %s\n",
                 status_name(e->status), e->it->name, e->it->id, e->it->group,
-                risk_name(e->it->risk));
+                risk_name(e->it->risk),
+                fix_tier_annotation(e->it->id, ann, sizeof(ann)));
         for (int j = 0; j < e->f.n; j++)
             /* D4-P1-3：detail 行是单行语义（文件名等攻击者可控文本），
              * 行内 '\n' 须转义，防伪造后续行。 */
@@ -331,6 +343,9 @@ int cp_display_status(const char *check_id, int findings_status)
      * findings 状态重分为 manual（见 report_print_checklist），
      * 因此它在 checklist 中既不计 fail 也不计 pass。 */
     if (findings_status == F_DISABLED) return CP_DISABLED;
+    /* deep16 B-P1-2：MANUAL 不是 auto-pass；checklist 聚合按 fs 重分
+     * manual，此处映射 auto-fail 仅防误计通过（同 UNSUPPORTED 口径）。 */
+    if (findings_status == F_MANUAL) return CP_AUTO_FAIL;
     if (findings_status == F_FAIL) return CP_AUTO_FAIL;
     if (findings_status == F_UNSUPPORTED) return CP_AUTO_FAIL;
     return CP_AUTO_PASS;
@@ -393,14 +408,15 @@ void report_print_checklist(FILE *out, struct report *r)
             if (strcmp(cats[c], cat) == 0) { ci = c; break; }
         if (s == CP_DISABLED) { agg[ci].disabled++; total_disabled++; }
         else if (s == CP_OVERRIDDEN || s == CP_DISMISSED || s == CP_EXCLUDED
-                 || fs == F_UNSUPPORTED || fs == F_WARN) agg[ci].manual++;
+                 || fs == F_UNSUPPORTED || fs == F_WARN
+                 || fs == F_MANUAL) agg[ci].manual++;
         else if (s == CP_AUTO_FAIL) agg[ci].fail++;
         else agg[ci].pass++;
         if (s != CP_DISABLED) {
             int d = check_difficulty(id);
             if (d < 0 || d > 2) d = DIFF_BASE;
             diff_total[d]++;
-            if (s == CP_AUTO_PASS) diff_pass[d]++;
+            if (s == CP_AUTO_PASS && fs == F_PASS) diff_pass[d]++; /* deep27 B-P2-4 WARN 不计通过 */
         }
     }
 

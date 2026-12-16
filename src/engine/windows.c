@@ -59,6 +59,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* PowerShell 命令统一前置（输出编码 UTF-8，设计 §5） */
 #define PS_UTF8_PREFIX "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
@@ -71,6 +72,7 @@ void eng_result_free(EngResult *r)
     r->out = r->err = NULL;
     /* 注意：本函数会把 rc 清零——调用方须在调用 free 之前先保存退出码 */
     r->rc = 0;
+    r->truncated = 0;
 }
 
 static EngResult result_error(const char *msg)
@@ -79,6 +81,7 @@ static EngResult result_error(const char *msg)
     r.rc = -1;
     r.out = xstrdup("");
     r.err = xstrdup(msg ? msg : "engine error");
+    r.truncated = 0;
     return r;
 }
 
@@ -291,9 +294,10 @@ static int win_path_has_batch_ext(const char *path)
  *   校验失败则整块构建失败，不回落 C:\Windows）；
  * - PATH（固定值）：%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\Wbem；
  * - PATHEXT/COMSPEC（固定值）；
- * - TEMP/TMP：GetTempPathA 的每用户临时目录（子进程自身临时文件仍需它；
- *   工具自身的备份文件已不再用 %TEMP%，见 D4-P1-7；GetTempPathA 失败
- *   时省略，子进程需临时目录会显式失败，不继承可能被污染的 TEMP）；
+ * - TEMP/TMP：由校验过的 USERPROFILE 派生
+ *   %USERPROFILE%\AppData\Local\Temp（deep49 A-P1-6：
+ *   C 侧备份路径同口径派生 + 96 位随机名 + 存在即
+ *   throw；USERPROFILE 不合格时省略，不继承父 TEMP）；
  * - USERPROFILE/COMPUTERNAME：父进程原值透传（身份类变量，非代码执行
  *   向量；vendor PS 脚本用 $env:USERPROFILE/$env:COMPUTERNAME 定位用户
  *   目录与本机名，缺失会坏现有检查）。
@@ -301,8 +305,12 @@ static int win_path_has_batch_ext(const char *path)
  *   CommonProgramFiles/APPDATA/LOCALAPPDATA（deep12 B-P1-1）：
  *   vendor 脚本定位公共目录/程序目录所必需，父值形态校验后透传
  *   或由 sysroot 盘符派生（见 win_build_sanitized_env）。
- * 明确不传：PSModulePath（PowerShell 回落内置默认模块路径，不继承可能
- * 被污染的模块搜索路径）及其余全部变量。
+ * deep46 A-P2-3: PSModulePath explicitly pinned to system
+ * module dirs only (default fallback starts with the
+ * user-writable Documents modules dir; -NoProfile does
+ * not stop module autoload shadowing). RSAT/AD modules
+ * live under Program Files\WindowsPowerShell\Modules.
+ * Child CWD pinned to verified sysroot\System32.
  * 未在真机验证。 */
 static int win_env_put(struct sbuf *b, const char *name, const char *value)
 {
@@ -311,6 +319,55 @@ static int win_env_put(struct sbuf *b, const char *name, const char *value)
     if (sb_addn(b, "=", 1) != 0) return -1;
     if (sb_addn(b, value, strlen(value)) != 0) return -1;
     if (sb_addn(b, "\0", 1) != 0) return -1;
+    return 0;
+}
+
+/* deep44 A-15: directory vars from registry (actual
+ * ProfilesDirectory/ProgramData/ProgramFiles locations,
+ * ps1 same calibre), not just system-drive derivation.
+ * Expands %SystemDrive%/%SystemRoot%; ASCII/shape checked,
+ * caller falls back to derivation on failure. */
+static int win_reg_sz(const char *key, const char *name,
+                      const char *sysroot, char *out, size_t n)
+{
+    HKEY hk;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0,
+                      KEY_QUERY_VALUE, &hk) != ERROR_SUCCESS)
+        return -1;
+    char buf[MAX_PATH];
+    DWORD type = 0, sz = sizeof(buf);
+    LONG rc = RegQueryValueExA(hk, name, NULL, &type,
+                               (LPBYTE)buf, &sz);
+    RegCloseKey(hk);
+    if (rc != ERROR_SUCCESS ||
+        (type != REG_SZ && type != REG_EXPAND_SZ) || !buf[0])
+        return -1;
+    buf[sizeof(buf) - 1] = '\0';
+    char drive[3] = { sysroot[0], ':', '\0' };
+    const char *vars[2][2] = {
+        {"%SystemDrive%", drive}, {"%SystemRoot%", sysroot}
+    };
+    char exp[MAX_PATH];
+    snprintf(exp, sizeof(exp), "%s", buf);
+    for (int i = 0; i < 2; i++) {
+        char *hit;
+        while ((hit = strstr(exp, vars[i][0])) != NULL) {
+            char tmp[MAX_PATH];
+            size_t pre = (size_t)(hit - exp);
+            if (snprintf(tmp, sizeof(tmp), "%.*s%s%s",
+                         (int)pre, exp, vars[i][1],
+                         hit + strlen(vars[i][0])) >=
+                (int)sizeof(tmp))
+                return -1;
+            snprintf(exp, sizeof(exp), "%s", tmp);
+        }
+    }
+    if (!isalpha((unsigned char)exp[0]) || exp[1] != ':' ||
+        exp[2] != '\\' || strpbrk(exp, ";\"\r\n\t"))
+        return -1;
+    for (size_t i = 0; exp[i]; i++)
+        if ((unsigned char)exp[i] >= 0x80) return -1;
+    snprintf(out, n, "%s", exp);
     return 0;
 }
 
@@ -330,18 +387,78 @@ static char *win_build_sanitized_env(void)
     if (win_env_put(&b, "PATH", pathv) != 0) { free(pathv); goto fail; }
     free(pathv);
     if (win_env_put(&b, "PATHEXT", ".COM;.EXE;.CMD") /* deep9 P1-3：去掉 .BAT/.VBS/.JS 等脚本扩展，缩小 CWD 同名劫持面 */ != 0) goto fail;
+    pathv = str_fmt("%s\\System32\\WindowsPowerShell\\v1.0\\Modules;"
+                    "%c:\\Program Files\\WindowsPowerShell\\Modules",
+                    sysroot, sysroot[0]);
+    if (!pathv) goto fail;
+    if (win_env_put(&b, "PSModulePath", pathv) != 0) { free(pathv); goto fail; }
+    free(pathv);
     pathv = str_fmt("%s\\System32\\cmd.exe", sysroot);
     if (!pathv) goto fail;
     if (win_env_put(&b, "COMSPEC", pathv) != 0) { free(pathv); goto fail; }
     free(pathv);
-    if (GetTempPathA((DWORD)sizeof(tmpdir), tmpdir) != 0) {
-        if (win_env_put(&b, "TEMP", tmpdir) != 0) goto fail;
-        if (win_env_put(&b, "TMP", tmpdir) != 0) goto fail;
-    }
+    (void)tmpdir;
     char userprofile[MAX_PATH] = "";
-    if (GetEnvironmentVariableA("USERPROFILE", buf, (DWORD)sizeof(buf)) != 0) {
-        if (win_env_put(&b, "USERPROFILE", buf) != 0) goto fail;
-        snprintf(userprofile, sizeof(userprofile), "%s", buf);
+    /* deep30 B-P2：USERPROFILE 形态校验后透传（盘符绝对路径、
+     * 无 ;/引号/控制字符），与目录变量同口径；不合格省略
+     * （APPDATA 派生同省略），不透传污染值。 */
+    if (GetEnvironmentVariableA("USERPROFILE", buf, (DWORD)sizeof(buf)) != 0 &&
+        isalpha((unsigned char)buf[0]) && buf[1] == ':' &&
+        buf[2] == '\\' && !strpbrk(buf, ";\"\r\n\t")) {
+        /* deep48 A-P2: non-ASCII profile path - ANSI
+         * bytes mangle APPDATA/TEMP derivation. Try
+         * the 8.3 short path; if still non-ASCII,
+         * omit and mark the degradation explicitly
+         * (stderr + env marker), never silent. */
+        int nonascii = 0;
+        for (size_t i = 0; buf[i]; i++)
+            if ((unsigned char)buf[i] >= 0x80) nonascii = 1;
+        if (nonascii) {
+            char sp[MAX_PATH];
+            DWORD sn = GetShortPathNameA(buf, sp, sizeof(sp));
+            int sp_ok = sn > 0 && sn < sizeof(sp);
+            if (sp_ok)
+                for (size_t i = 0; sp[i]; i++)
+                    if ((unsigned char)sp[i] >= 0x80) sp_ok = 0;
+            if (sp_ok) snprintf(buf, sizeof(buf), "%s", sp);
+            else {
+                fprintf(stderr, "ccs-audit: USERPROFILE "
+                        "contains non-ASCII and no ASCII "
+                        "short path; USERPROFILE/APPDATA/"
+                        "TEMP omitted for child processes "
+                        "(degraded)\n");
+                if (win_env_put(&b, "CCS_USERPROFILE_DEGRADED",
+                                "1") != 0) goto fail;
+                buf[0] = '\0';
+            }
+        }
+        if (buf[0]) {
+            if (win_env_put(&b, "USERPROFILE", buf) != 0) goto fail;
+            snprintf(userprofile, sizeof(userprofile), "%s", buf);
+        }
+    }
+    /* deep48 A-P2: fixed system variables child
+     * scripts rely on, from system APIs/constants,
+     * never parent-env passthrough */
+    if (win_env_put(&b, "OS", "Windows_NT") != 0) goto fail;
+    {
+        SYSTEM_INFO si;
+        GetNativeSystemInfo(&si);
+        const char *arch =
+            si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64
+                ? "AMD64"
+            : si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64
+                ? "ARM64"
+            : si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL
+                ? "x86" : NULL;
+        if (arch &&
+            win_env_put(&b, "PROCESSOR_ARCHITECTURE", arch) != 0)
+            goto fail;
+        char nbuf[32];
+        snprintf(nbuf, sizeof(nbuf), "%lu",
+                 (unsigned long)si.dwNumberOfProcessors);
+        if (win_env_put(&b, "NUMBER_OF_PROCESSORS", nbuf) != 0)
+            goto fail;
     }
     /* deep12 B-P1-1：vendor 脚本依赖的目录变量必须显式传——旧净化
      * 环境不传 PUBLIC/ProgramData/SystemDrive 等，$env:PUBLIC 为
@@ -360,21 +477,69 @@ static char *win_build_sanitized_env(void)
             { "CommonProgramFiles", "\\Program Files\\Common Files" },
             { NULL, NULL }
         };
-        for (int i = 0; DIRS[i].name; i++) {
-            char val[MAX_PATH];
-            int ok = 0;
-            if (GetEnvironmentVariableA(DIRS[i].name, val,
-                                        (DWORD)sizeof(val)) != 0 &&
-                isalpha((unsigned char)val[0]) && val[1] == ':' &&
-                val[2] == '\\' && !strpbrk(val, ";\"\r\n")) {
-                ok = 1;
-            } else {
-                snprintf(val, sizeof(val), "%s%s", drive, DIRS[i].suffix);
-                ok = 1;
+        /* deep33 B-P2-4 + deep44 A-15: registry actual
+         * locations first (ProfilesDirectory may be off
+         * system drive), derivation fallback; never
+         * parent env. */
+        {
+            char profdir[MAX_PATH] = "", progdata[MAX_PATH] = "",
+                 progfiles[MAX_PATH] = "", progfiles86[MAX_PATH] = "",
+                 common[MAX_PATH] = "";
+            const char *PL =
+                "SOFTWARE\\Microsoft\\Windows NT\\"
+                "CurrentVersion\\ProfileList";
+            const char *CV =
+                "SOFTWARE\\Microsoft\\Windows\\"
+                "CurrentVersion";
+            win_reg_sz(PL, "ProfilesDirectory", sysroot,
+                       profdir, sizeof(profdir));
+            win_reg_sz(PL, "ProgramData", sysroot,
+                       progdata, sizeof(progdata));
+            win_reg_sz(CV, "ProgramFilesDir", sysroot,
+                       progfiles, sizeof(progfiles));
+            win_reg_sz(CV, "ProgramFilesDir (x86)", sysroot,
+                       progfiles86, sizeof(progfiles86));
+            win_reg_sz(CV, "CommonFilesDir", sysroot,
+                       common, sizeof(common));
+            for (int i = 0; DIRS[i].name; i++) {
+                char val[MAX_PATH];
+                const char *reg = NULL;
+                if (strcmp(DIRS[i].name, "ProgramData") == 0 &&
+                    progdata[0]) reg = progdata;
+                else if (strcmp(DIRS[i].name, "ProgramFiles") == 0 &&
+                         progfiles[0]) reg = progfiles;
+                else if (strcmp(DIRS[i].name,
+                                "ProgramFiles(x86)") == 0 &&
+                         progfiles86[0]) reg = progfiles86;
+                else if (strcmp(DIRS[i].name,
+                                "CommonProgramFiles") == 0 &&
+                         common[0]) reg = common;
+                if (strcmp(DIRS[i].name, "PUBLIC") == 0 &&
+                    profdir[0])
+                    snprintf(val, sizeof(val), "%s\\Public",
+                             profdir);
+                else if (reg)
+                    snprintf(val, sizeof(val), "%s", reg);
+                else
+                    snprintf(val, sizeof(val), "%s%s", drive,
+                             DIRS[i].suffix);
+                if (win_env_put(&b, DIRS[i].name, val) != 0)
+                    goto fail;
             }
-            if (ok && win_env_put(&b, DIRS[i].name, val) != 0) goto fail;
+            if (profdir[0] &&
+                win_env_put(&b, "ProfilesDirectory", profdir) != 0)
+                goto fail;
         }
         if (userprofile[0]) {
+            /* deep33 B-P2-4：TEMP/TMP 由 USERPROFILE 派生，
+             * 不取受父 env 影响的 GetTempPathA。 */
+            char *tempd = str_fmt("%s\\AppData\\Local\\Temp",
+                                  userprofile);
+            if (!tempd) goto fail;
+            int tbad = win_env_put(&b, "TEMP", tempd) != 0 ||
+                       win_env_put(&b, "TMP", tempd) != 0;
+            free(tempd);
+            if (tbad) goto fail;
             char *appdata = str_fmt("%s\\AppData\\Roaming", userprofile);
             char *local = str_fmt("%s\\AppData\\Local", userprofile);
             if (!appdata || !local) { free(appdata); free(local); goto fail; }
@@ -385,8 +550,39 @@ static char *win_build_sanitized_env(void)
             if (bad) goto fail;
         }
     }
-    if (GetEnvironmentVariableA("COMPUTERNAME", buf, (DWORD)sizeof(buf)) != 0)
-        if (win_env_put(&b, "COMPUTERNAME", buf) != 0) goto fail;
+    /* deep33 B-P2-4：COMPUTERNAME 取系统 API，不透传父 env */
+    {
+        DWORD csz = (DWORD)sizeof(buf);
+        if (GetComputerNameA(buf, &csz) && buf[0] &&
+            !strpbrk(buf, ";=\" \r\n\t\\/"))
+            if (win_env_put(&b, "COMPUTERNAME", buf) != 0) goto fail;
+    }
+    /* deep29 B-P2-1 + deep30 B-P2：USERNAME/USERDOMAIN 经形态
+     * 校验后透传（Server PS 脚本 CURRENT= 依赖；缺失时域保护
+     * 失效）。旧口径只许 ASCII 标识符字符，域账户含空格/UPN
+     * (@)/非 ASCII 时 CURRENT 面静默缺失；现只拒注入字符
+     * (; = " 控制字符与反斜杠)，空格/@/非 ASCII 字节放行。 */
+    {
+        /* deep33 B-P2-4：USERNAME 取系统 API（令牌用户），
+         * USERDOMAIN 无等价轻量 API 仍形态校验透传。 */
+        DWORD usz = (DWORD)sizeof(buf);
+        if (GetUserNameA(buf, &usz) && buf[0] &&
+            !strpbrk(buf, ";=\"\r\n\\"))
+            if (win_env_put(&b, "USERNAME", buf) != 0) goto fail;
+        static const char *const idvars[] = {"USERDOMAIN", NULL};
+        for (int i = 0; idvars[i]; i++) {
+            if (GetEnvironmentVariableA(idvars[i], buf,
+                                        (DWORD)sizeof(buf)) == 0)
+                continue;
+            int ok = buf[0] != '\0';
+            for (const char *q = buf; *q && ok; q++) {
+                unsigned char c = (unsigned char)*q;
+                ok = c >= 0x20 && c != 0x7f && c != ';' && c != '=' &&
+                     c != '"' && c != '\\';
+            }
+            if (ok && win_env_put(&b, idvars[i], buf) != 0) goto fail;
+        }
+    }
     if (sb_addn(&b, "\0", 1) != 0) goto fail; /* 双 NUL 终止 */
     return b.buf ? b.buf : xstrdup("");
 fail:
@@ -408,9 +604,31 @@ static DWORD WINAPI stdin_writer(LPVOID arg)
     return 0;
 }
 
-static EngResult run_process_timeout(const char *const *argv,
-                                     const char *stdin_data, long timeout_ms)
+
+/* deep35 B-P2-10：中央防线 guard hook（txn 注册），与 posix.c
+ * 对称。run_process_timeout_ex 为唯一子进程漏斗，执行前同查。 */
+static eng_central_guard_fn g_central_guard = NULL;
+static int g_central_guard_bypass = 0;
+void eng_set_central_guard(eng_central_guard_fn fn)
+{ g_central_guard = fn; }
+void eng_central_guard_bypass_begin(void) { g_central_guard_bypass++; }
+void eng_central_guard_bypass_end(void)
+{ if (g_central_guard_bypass > 0) g_central_guard_bypass--; }
+static int central_guard_forbidden(const char *const *argv,
+                                   const char *stdin_data)
 {
+    if (!g_central_guard || g_central_guard_bypass > 0) return 0;
+    if (!argv || !argv[0]) return 0;
+    return g_central_guard(argv, stdin_data);
+}
+
+static EngResult run_process_timeout_ex(const char *const *argv,
+                                        const char *stdin_data, long timeout_ms,
+                                        int allow_raise)
+{
+    if (central_guard_forbidden(argv, stdin_data))
+        return result_error("central-guard: 拒绝执行重启/关机/切 DM/"
+                            "关键服务类命令（MANUAL）");
     /* D4-P2-36：argv[0] 裸系统 exe 名解析为全路径（run_process 是唯一
      * 子进程入口，engine/vendor/forensics/facts 的全部 argv 调用都经此
      * 收敛；解析失败保持原名，不编造）。 */
@@ -421,6 +639,16 @@ static EngResult run_process_timeout(const char *const *argv,
     char *cmdline;
     char *envblock;
     while (argv[argc]) argc++;
+    /* deep44 A-15: CreateProcessA mangles non-ASCII argv
+     * by codepage; reject explicitly (EncodedCommand is
+     * ASCII base64 and unaffected). */
+    for (size_t i = 0; i < argc; i++)
+        for (const unsigned char *q =
+                 (const unsigned char *)argv[i]; *q; q++)
+            if (*q >= 0x80)
+                return result_error(
+                    "refusing non-ASCII argv for ANSI "
+                    "CreateProcessA (use EncodedCommand)");
     /* deep9 P1-3 fail-closed：裸名必须命中系统白名单并解析为全
      * 路径；相对路径 argv[0] 同样拒绝（CWD 相对执行即劫持面）。
      * 绝对路径由调用方负责校验来源（如 winget 的
@@ -429,10 +657,60 @@ static EngResult run_process_timeout(const char *const *argv,
     if (!resolved0 && !win_argv0_is_absolute(argv[0]))
         return result_error("refusing bare/relative command name not in "
                             "system exe whitelist (deep9 P1-3)");
+    /* deep33 B-P2-4：绝对路径 argv[0] 引擎层收紧——拒 UNC、
+     * 拒用户可写目录（Users/AppData/Temp/ProgramData）、
+     * 拒非系统盘（生产绝对路径仅 winget 可信根）。 */
+    if (!resolved0) {
+        const char *a0 = argv[0];
+        char sysroot[MAX_PATH];
+        int bad_abs = 0;
+        if (a0[0] == '\\' && a0[1] == '\\') bad_abs = 1; /* UNC */
+        if (win_verified_system_root(sysroot, sizeof(sysroot)) == 0 &&
+            tolower((unsigned char)a0[0]) !=
+                tolower((unsigned char)sysroot[0]))
+            bad_abs = 1;
+        static const char *const user_dirs[] = {
+            "\\Users\\", "\\AppData\\", "\\Temp\\",
+            "\\ProgramData\\", NULL
+        };
+        for (int i = 0; user_dirs[i]; i++) {
+            /* 大小写不敏感子串 */
+            size_t nl = strlen(user_dirs[i]);
+            for (const char *q = a0; *q; q++) {
+                size_t k = 0;
+                while (k < nl && q[k] &&
+                       tolower((unsigned char)q[k]) ==
+                           tolower((unsigned char)user_dirs[i][k]))
+                    k++;
+                if (k == nl) bad_abs = 1;
+            }
+        }
+        if (bad_abs)
+            return result_error("refusing absolute command path in "
+                                "UNC/user-writable/non-system location");
+    }
     if (win_path_has_batch_ext(resolved0 ? resolved0 : argv[0])) {
         /* .cmd/.bat 须经系统 cmd.exe /c 启动（winrm.cmd）：argv 变为
          * [cmd.exe 全路径, /c, 目标全路径, 原参数...]，各元素仍经
          * win_build_cmdline 逐个引号转义，不拼 shell 字符串。 */
+        /* deep29 B-P2-5：cmd.exe /c 不理解 CRT 转义，参数含
+         * cmd 元字符一律拒绝（winrm 地址已有字符集校验，
+         * 此为引擎层纵深） */
+        for (size_t i = 1; i < argc; i++) {
+            /* deep30 B-P2：补 () ; , = 与延迟展开 !VAR!、反引号 */
+            if (strpbrk(argv[i], "\"&|^%<>\r\n();,=!`")) {
+                free(resolved0);
+                return result_error("refusing batch argument with cmd metacharacters");
+            }
+        }
+        /* deep33 B-P2-4：cmd /c 引号剥除规则在目标路径含
+         * 空格（sysroot 含空格）时可致启动失败/错位，
+         * 明确拒绝不误启动。 */
+        if (strchr(resolved0 ? resolved0 : argv[0], ' ')) {
+            free(resolved0);
+            return result_error("refusing batch target path with spaces "
+                                "(cmd /c quoting)");
+        }
         cmd_exe = win_resolve_system_exe("cmd.exe");
         if (!cmd_exe) {
             free(resolved0);
@@ -481,7 +759,17 @@ static EngResult run_process_timeout(const char *const *argv,
     if (!CreatePipe(&out_r, &out_w, &sa, 0) ||
         !CreatePipe(&err_r, &err_w, &sa, 0) ||
         !CreatePipe(&in_r, &in_w, &sa, 0)) {
+        /* deep29 B-P2-4：失败路径释放全部资源与已建句柄 */
+        if (out_r) CloseHandle(out_r);
+        if (out_w) CloseHandle(out_w);
+        if (err_r) CloseHandle(err_r);
+        if (err_w) CloseHandle(err_w);
+        if (in_r) CloseHandle(in_r);
+        if (in_w) CloseHandle(in_w);
         free(cmdline);
+        free(resolved0);
+        free(cmd_exe);
+        free(envblock);
         return result_error("CreatePipe failed");
     }
     /* 父进程持有端不可被子进程继承 */
@@ -516,8 +804,21 @@ static EngResult run_process_timeout(const char *const *argv,
         }
     }
     DWORD cflags = CREATE_NO_WINDOW | (hjob ? CREATE_SUSPENDED : 0);
+    /* deep46 A-P2-3: pin child CWD to verified System32
+     * (inherited user-writable CWD is a DLL planting dir) */
+    char child_cwd[MAX_PATH] = "";
+    {
+        char sr[MAX_PATH];
+        if (win_verified_system_root(sr, sizeof(sr)) == 0 &&
+            strlen(sr) + 9 < sizeof(child_cwd)) {
+            strcpy(child_cwd, sr);
+            strcat(child_cwd, "\\System32");
+        }
+    }
     BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE,
-                             cflags, envblock, NULL, &si, &pi);
+                             cflags, envblock,
+                             child_cwd[0] ? child_cwd : NULL,
+                             &si, &pi);
     free(cmdline);
     free(resolved0);
     free(cmd_exe);
@@ -532,11 +833,28 @@ static EngResult run_process_timeout(const char *const *argv,
         CloseHandle(in_w);
         return result_error("CreateProcess failed");
     }
+    int job_degraded = 0;
     if (hjob && !AssignProcessToJobObject(hjob, pi.hProcess)) {
         CloseHandle(hjob);
         hjob = NULL; /* 降级为无 job 运行（见上注释） */
+        job_degraded = 1; /* deep44 A-16: explicit note */
     }
-    if (cflags & CREATE_SUSPENDED) ResumeThread(pi.hThread);
+    if (!hjob) job_degraded = 1;
+    if (cflags & CREATE_SUSPENDED) {
+        /* deep29 B-P2-3：ResumeThread 失败子进程保持挂起，
+         * 立即终止并报明确 engine error，不等超时 */
+        if (ResumeThread(pi.hThread) == (DWORD)-1) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            if (hjob) CloseHandle(hjob);
+            CloseHandle(out_r);
+            CloseHandle(err_r);
+            CloseHandle(in_w);
+            return result_error("ResumeThread failed");
+        }
+    }
     /* pi.dwProcessId 等 PID 语义封死在本层（§5），不外泄 */
 
     /* stdin 由独立线程并发写入：若子进程一边大量输出、一边等 stdin 读完，
@@ -550,8 +868,24 @@ static EngResult run_process_timeout(const char *const *argv,
         job->p = stdin_data;
         job->left = strlen(stdin_data);
         stdin_thread = CreateThread(NULL, 0, stdin_writer, job, 0, NULL);
-        if (!stdin_thread) {          /* 线程创建失败：退回同步写（小载荷可接受） */
-            stdin_writer(job);        /* 内部会 CloseHandle(in_w) */
+        if (!stdin_thread) {
+            /* deep33 B-P2-4：大 stdin 同步写与子进程大量输出
+             * 可死锁至超时——线程创建失败且载荷大时终止
+             * 子进程明确报错；小载荷退回同步写。 */
+            if (job->left > 8192) {
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 5000);
+                CloseHandle(in_w);
+                CloseHandle(out_r);
+                CloseHandle(err_r);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                if (hjob) CloseHandle(hjob);
+                free(job);
+                return result_error("stdin writer thread creation "
+                                    "failed for large stdin");
+            }
+            stdin_writer(job);
             free(job);
             job = NULL;
         }
@@ -574,7 +908,16 @@ static EngResult run_process_timeout(const char *const *argv,
     ULONGLONG eff_timeout_ms = (ULONGLONG)g_cmd_timeout_secs * 1000ULL;
     if (timeout_ms > 0 && (ULONGLONG)timeout_ms < eff_timeout_ms)
         eff_timeout_ms = (ULONGLONG)timeout_ms;
+    else if (allow_raise && timeout_ms > 0 &&
+             (ULONGLONG)timeout_ms > eff_timeout_ms) {
+        /* deep13 B：与 posix.c 对称，长耗时显式预算硬顶 3600 秒。 */
+        ULONGLONG cap_ms = 3600ULL * 1000ULL;
+        eff_timeout_ms = (ULONGLONG)timeout_ms < cap_ms
+                             ? (ULONGLONG)timeout_ms : cap_ms;
+    }
     int timed_out = 0;
+    int drain_timed_out = 0;
+    ULONGLONG t_exited = 0;
     int interrupted = 0; /* D4-P2-31：Ctrl-C/Ctrl-Break 置 eng_interrupted */
     while (out_open || err_open || !exited) {
         int progressed = 0;
@@ -605,8 +948,20 @@ static EngResult run_process_timeout(const char *const *argv,
             }
         }
         if (!exited &&
-            WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0)
+            WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
             exited = 1;
+            t_exited = GetTickCount64();
+        }
+        /* deep44 A-16: grandchild holding pipes and
+         * outputting forever must not hang the drain;
+         * total drain deadline after child exit. */
+        if (exited && !timed_out && (out_open || err_open) &&
+            t_exited &&
+            GetTickCount64() - t_exited > 30000ULL) {
+            if (hjob) { CloseHandle(hjob); hjob = NULL; }
+            drain_timed_out = 1;
+            break;
+        }
         if (!exited && !timed_out &&
             GetTickCount64() - t_start >= eff_timeout_ms) {
             TerminateProcess(pi.hProcess, 1);
@@ -660,6 +1015,7 @@ static EngResult run_process_timeout(const char *const *argv,
         r.rc = -1;
         r.out = outb.buf ? outb.buf : xstrdup("");
         r.err = errb.buf ? errb.buf : xstrdup("");
+        r.truncated = trunc[0] || trunc[1];
         return r;
     }
     if (timed_out) {
@@ -674,19 +1030,39 @@ static EngResult run_process_timeout(const char *const *argv,
         r.rc = -1;
         r.out = outb.buf ? outb.buf : xstrdup("");
         r.err = errb.buf ? errb.buf : xstrdup("");
+        r.truncated = trunc[0] || trunc[1];
         return r;
     }
     /* P1-6：正常退出也须带截断标记（否则超限输出被静默截断、无从察觉）。 */
     win_append_trunc_note(&errb, trunc[0], trunc[1]);
-    r.rc = (code == STILL_ACTIVE) ? -1 : (int)code;
+    if (job_degraded) {
+        if (errb.len) sb_add(&errb, "\n");
+        sb_add(&errb, "ccs-audit: job object unavailable; "
+                      "timeout kills direct child only");
+    }
+    if (drain_timed_out) {
+        if (errb.len) sb_add(&errb, "\n");
+        sb_add(&errb, "ccs-audit: pipe drain deadline exceeded "
+                      "after child exit; grandchildren killed");
+        r.rc = -1;
+        r.out = outb.buf ? outb.buf : xstrdup("");
+        r.err = errb.buf ? errb.buf : xstrdup("");
+        r.truncated = 1;
+        return r;
+    }
+    /* deep44 A-16: exit code 259 is a real code
+     * (ERROR_NO_MORE_ITEMS), not STILL_ACTIVE, once the
+     * wait has completed. */
+    r.rc = exited ? (int)code : -1;
     r.out = outb.buf ? outb.buf : xstrdup("");
     r.err = errb.buf ? errb.buf : xstrdup("");
+    r.truncated = trunc[0] || trunc[1];
     return r;
 }
 
 static EngResult run_process(const char *const *argv, const char *stdin_data)
 {
-    return run_process_timeout(argv, stdin_data, 0);
+    return run_process_timeout_ex(argv, stdin_data, 0, 0);
 }
 
 EngResult eng_shell_argv_stdin(const char *argv[], const char *stdin_data)
@@ -698,7 +1074,15 @@ EngResult eng_shell_argv_stdin(const char *argv[], const char *stdin_data)
 EngResult eng_shell_argv_timeout_ms(const char *argv[], long timeout_ms)
 {
     if (!argv || !argv[0]) return result_error("eng_shell_argv: empty argv");
-    return run_process_timeout((const char *const *)argv, NULL, timeout_ms);
+    return run_process_timeout_ex((const char *const *)argv, NULL, timeout_ms, 0);
+}
+
+EngResult eng_shell_argv_long(const char *argv[], const char *stdin_data,
+                              long timeout_secs)
+{
+    if (!argv || !argv[0]) return result_error("eng_shell_argv: empty argv");
+    long ms = timeout_secs > 0 ? timeout_secs * 1000L : 0;
+    return run_process_timeout_ex((const char *const *)argv, stdin_data, ms, 1);
 }
 
 EngResult eng_shell_argv(const char *argv[])
@@ -1008,6 +1392,7 @@ static void fill_diag(EngResult *diag, EngResult *r)
     diag->rc = r->rc;
     diag->out = r->out;
     diag->err = r->err;
+    diag->truncated = r->truncated; /* deep29 B-P2-2 */
     r->out = r->err = NULL;
 }
 
@@ -1056,8 +1441,20 @@ static EngResult svc_sc(const char *verb, const char *unit)
  * （1060）视为已停止终态。返回 0=达终态，-1=超时/查询失败。 */
 static int svc_wait_state(const char *unit, int target)
 {
-    for (int i = 0; i < 120; i++) {
-        EngResult r = svc_sc("query", unit);
+    /* deep33 B-P2-4：总期限 30 秒（旧口径 120 次×单次
+     * 最长 60 秒超时理论远超注释）；单次 query 超时取
+     * min(5 秒, 剩余)。 */
+    ULONGLONG deadline = GetTickCount64() + 30000ULL;
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) return -1;
+        long qto = (long)(deadline - now);
+        if (qto > 5000) qto = 5000;
+        const char *qargv[4];
+        qargv[0] = "sc.exe"; qargv[1] = "query"; qargv[2] = unit;
+        qargv[3] = NULL;
+        EngResult r = eng_shell_argv_timeout_ms(qargv, qto);
+        if (r.truncated) { eng_result_free(&r); return -1; }
         if (r.rc == 0 && r.out && win_sc_state(r.out) == target) {
             eng_result_free(&r);
             return 0;
@@ -1074,9 +1471,20 @@ static int svc_wait_state(const char *unit, int target)
 
 int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
 {
-    if (diag) { diag->rc = 0; diag->out = NULL; diag->err = NULL; }
+    if (diag) { diag->rc = 0; diag->out = NULL; diag->err = NULL; diag->truncated = 0; }
     if (!unit || !*unit) {
         EngResult e = result_error("eng_service: empty unit");
+        fill_diag(diag, &e);
+        return -1;
+    }
+    /* deep34 A-P1-2：关键服务停/禁/屏蔽/杀/重载在引擎层
+     * 同锁（绕过 txn 排队的直调亦拒）；保活方向与查询放行。 */
+    if ((op == ENGSVC_STOP || op == ENGSVC_DISABLE ||
+         op == ENGSVC_MASK || op == ENGSVC_KILL ||
+         op == ENGSVC_RELOAD) &&
+        eng_win_critical_service(unit)) {
+        EngResult e = result_error(
+            "eng_service: Windows critical service change refused");
         fill_diag(diag, &e);
         return -1;
     }
@@ -1085,7 +1493,7 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
         return 1; /* Windows 无 mask 语义：恒未 masked（B-P2-4） */
     case ENGSVC_IS_ACTIVE: {
         EngResult r = svc_sc("query", unit);
-        if (r.rc < 0) { fill_diag(diag, &r); return -1; }
+        if (r.rc < 0 || r.truncated) { fill_diag(diag, &r); return -1; }
         if (r.rc == 0 && r.out && win_sc_state(r.out) == 4) { /* STATE 4=RUNNING */
             eng_result_free(&r);
             return 0;
@@ -1112,7 +1520,7 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
     }
     case ENGSVC_IS_ENABLED: {
         EngResult r = svc_sc("qc", unit);
-        if (r.rc < 0) { fill_diag(diag, &r); return -1; }
+        if (r.rc < 0 || r.truncated) { fill_diag(diag, &r); return -1; }
         if (r.rc != 0) {
             int missing = sc_output_has_code(&r, 1060);
             eng_result_free(&r);
@@ -1287,6 +1695,27 @@ int eng_pkg_install(const char *const *pkgs, int npkgs)
     (void)pkgs;
     (void)npkgs;
     return -1;
+}
+const char *eng_pkg_install_last_error(void) { return ""; }
+int eng_apt_update_once(void) { return 0; } /* Windows 无 apt */
+const char *eng_apt_update_last_error(void) { return ""; }
+int eng_apt_lists_fresh(void) { return 1; }
+int eng_dpkg_interrupted(const char *out, const char *err,
+                         int rc)
+{
+    (void)out; (void)err;
+    return rc < 0;
+}
+/* deep39 B-P1-7：deadline 状态 stub（Windows 无装包路径，
+ * 状态仍记录供判定一致性；未真机验证） */
+static long g_eng_deadline_end = 0;
+void eng_set_round_deadline_end(long epoch_secs)
+{ g_eng_deadline_end = epoch_secs; }
+int eng_round_deadline_is_set(void) { return g_eng_deadline_end > 0; }
+long eng_round_deadline_remaining(void)
+{
+    if (g_eng_deadline_end <= 0) return -1;
+    return g_eng_deadline_end - (long)time(NULL);
 }
 
 #else /* !_WIN32 */

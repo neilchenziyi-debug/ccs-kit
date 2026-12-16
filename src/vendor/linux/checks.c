@@ -21,18 +21,45 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef _WIN32
+#include <sys/syscall.h>
+#endif
+#if defined(__has_include) && __has_include(<regex.h>)
+#include <regex.h>
+#else
+#include "../../compat.h"
+#define regcomp ccs_regcomp
+#define regexec ccs_regexec
+#define regfree ccs_regfree
+#define regex_t ccs_regex_t
+#define regmatch_t ccs_regmatch_t
+#endif
 #if defined(__has_include) && __has_include(<fnmatch.h>)
 #include <fnmatch.h>
 #else
 #include "../../compat.h" /* 平台缺 fnmatch.h（如 MinGW）：用 compat 实现 */
 #define fnmatch ccs_fnmatch
 #endif
+
+/* deep17：本 TU 本地 ERE 匹配（同 checks_v1 口径）。 */
+static int ere_match(const char *pat, const char *text, int icase)
+{
+    if (!pat || !*pat || !text) return 0;
+    regex_t re;
+    int flags = REG_EXTENDED | REG_NOSUB;
+    if (icase) flags |= REG_ICASE;
+    if (regcomp(&re, pat, flags) != 0) return 0;
+    int m = regexec(&re, text, 0, NULL, 0) == 0;
+    regfree(&re);
+    return m;
+}
 
 /* crypt()：known_passwords 比对用。glibc/cosmopolitan 均有 <crypt.h>；
  * 无此头文件的平台（部分 BSD）走降级路径：比对不执行、scan 给
@@ -127,10 +154,14 @@ static int line_token(const char *line, int k, char *buf, size_t bufsz)
         while (*p && *p != ' ' && *p != '\t') p++;
         if (i == k) {
             size_t len = (size_t)(p - s);
-            if (len >= bufsz) len = bufsz - 1;
+            /* deep16 B-P2-6：截断返回 1（buf 仍安全填充），
+             * 调用方 ==0 判定自动把截断当不可用，绝不拿截断值
+             * 比较/写回。 */
+            int trunc = len >= bufsz;
+            if (trunc) len = bufsz - 1;
             memcpy(buf, s, len);
             buf[len] = '\0';
-            return 0;
+            return trunc ? 1 : 0;
         }
     }
     return -1;
@@ -181,7 +212,11 @@ static char *kv_find(const char *content, const char *key)
         const char *v = p + kl;
         if (*v != ' ' && *v != '\t' && *v != '=') continue;
         while (*v == ' ' || *v == '\t' || *v == '=') v++;
-        result = xstrdup(trim((char *)v));
+        /* deep17 P2-4：值取首 token，尾注释不参与比较
+         *（"PermitRootLogin no # comment" 应 PASS）。 */
+        const char *ve = v;
+        while (*ve && *ve != ' ' && *ve != '\t' && *ve != '#') ve++;
+        result = xstrndup(v, (size_t)(ve - v));
     }
     free_lines(lines, n);
     return result;
@@ -251,14 +286,22 @@ static char *login_defs_value(const char *content, const char *key,
 }
 
 /* 全串严格十进制整数（可带符号）：成功填 *out 返回 1，否则返回 0。 */
+static int gid_field_is_zero(const char *s);
 static int parse_long_strict(const char *s, long *out)
 {
     if (!s || !*s) return 0;
     char *end = NULL;
+    errno = 0;
     long v = strtol(s, &end, 10);
-    if (end == s || *end != '\0') return 0;
+    if (errno == ERANGE || end == s || *end != '\0')
+        return 0; /* deep51 B-P2-8: overflow is invalid */
     *out = v;
     return 1;
+}
+static int gid_field_is_zero(const char *s)
+{
+    long g;
+    return parse_long_strict(s, &g) && g == 0;
 }
 
 
@@ -318,6 +361,7 @@ int ccs_pam_parse_line(const char *line, struct ccs_pam_line *out)
     if (!*p || *p == '#') return 0;
     const char *st = p;
     while (*p && *p != ' ' && *p != '\t') p++;
+    if ((size_t)(p - st) >= sizeof(out->type)) out->truncated = 1;
     snprintf(out->type, sizeof(out->type), "%.*s", (int)(p - st), st);
     if (out->type[0] == '-') memmove(out->type, out->type + 1, strlen(out->type));
     pam_lower(out->type);
@@ -326,11 +370,15 @@ int ccs_pam_parse_line(const char *line, struct ccs_pam_line *out)
     if (*p == '[') {
         const char *e = strchr(p, ']');
         if (!e) return 0;
+        if ((size_t)(e - p + 1) >= sizeof(out->control))
+            out->truncated = 1;
         snprintf(out->control, sizeof(out->control), "%.*s", (int)(e - p + 1), p);
         p = e + 1;
     } else {
         st = p;
         while (*p && *p != ' ' && *p != '\t') p++;
+        if ((size_t)(p - st) >= sizeof(out->control))
+            out->truncated = 1;
         snprintf(out->control, sizeof(out->control), "%.*s", (int)(p - st), st);
     }
     pam_lower(out->control);
@@ -338,6 +386,7 @@ int ccs_pam_parse_line(const char *line, struct ccs_pam_line *out)
     if (!*p || *p == '#') return 0;
     st = p;
     while (*p && *p != ' ' && *p != '\t') p++;
+    if ((size_t)(p - st) >= sizeof(out->module)) out->truncated = 1;
     snprintf(out->module, sizeof(out->module), "%.*s", (int)(p - st), st);
     struct sbuf sb; sb_init(&sb);
     while (*p) {
@@ -348,6 +397,8 @@ int ccs_pam_parse_line(const char *line, struct ccs_pam_line *out)
         if (sb.buf) sb_add(&sb, " ");
         sb_addn(&sb, st, (size_t)(p - st));
     }
+    if (sb.buf && strlen(sb.buf) >= sizeof(out->args))
+        out->truncated = 1;
     snprintf(out->args, sizeof(out->args), "%s", sb.buf ? sb.buf : "");
     sb_free(&sb);
     return 1;
@@ -356,8 +407,44 @@ static int pam_parse_line(const char *line, struct pam_line *out)
 {
     return ccs_pam_parse_line(line, out);
 }
+/* deep38 B-P2-7：非标准路径模块不套 basename 语义——
+ * /tmp/evil/pam_permit.so 不是 pam_permit，降未知模块
+ * 保守判定。标准形态：裸名、security/ 相对子路径、
+ * 已知 security 目录（含 triplet）下。 */
+static int pam_module_path_standard(const char *module)
+{
+    const char *slash = strrchr(module, '/');
+    if (!slash) return 1;
+    if (strncmp(module, "security/", 9) == 0 &&
+        strchr(module + 9, '/') == NULL)
+        return 1;
+    static const char *const dirs[] = {
+        "/lib/security", "/usr/lib/security",
+        "/lib64/security", "/usr/lib64/security",
+        "/usr/lib64/pam", NULL
+    };
+    size_t dl = (size_t)(slash - module);
+    for (int i = 0; dirs[i]; i++)
+        if (strlen(dirs[i]) == dl &&
+            strncmp(module, dirs[i], dl) == 0)
+            return 1;
+    /* /lib/<triplet>/security 与 /usr/lib/<triplet>/security */
+    static const char *const prefixes[] = {"/lib/", "/usr/lib/", NULL};
+    for (int i = 0; prefixes[i]; i++) {
+        size_t pl = strlen(prefixes[i]);
+        if (strncmp(module, prefixes[i], pl) != 0) continue;
+        const char *mid = module + pl;
+        const char *mid_slash = strchr(mid, '/');
+        if (mid_slash && mid_slash > mid &&
+            (size_t)(slash - mid_slash) == 9 &&
+            strncmp(mid_slash, "/security", 9) == 0)
+            return 1;
+    }
+    return 0;
+}
 int ccs_pam_module_is(const struct ccs_pam_line *pl, const char *mod)
 {
+    if (!pam_module_path_standard(pl->module)) return 0;
     const char *base = strrchr(pl->module, '/');
     base = base ? base + 1 : pl->module;
     return strcmp(base, mod) == 0;
@@ -563,6 +650,7 @@ static int pam_file_token_rewrite(struct txn *t, const char *path,
  * scan 把 profile 残留判 FAIL（不再只 WARN）。
  * profile 格式：RFC822 式字段；Auth:/Password: 等段后缩进行为
  * "控制字段 模块 参数"（无类型字段）。 */
+static int cfg_list_has(char **list, int n, const char *s);
 int ccs_pam_configs_present(void)
 {
     return eng_is_directory(RP("/usr/share/pam-configs"));
@@ -602,7 +690,134 @@ struct pam_profile_file {
     char *name;
     char *path;    /* RP 后路径 */
     char *content;
+    int enabled;   /* deep18 A P1-9：实际启用态（见 pam_profile_enabled） */
 };
+static int pam_module_so_present_fwd(const char *mod);
+/* deep18 A P1-9：profile 实际启用态。旧口径只看文件存在，禁用
+ * profile（Default: no）里的 minlen/remember/faillock 被当已维护、
+ * nullok 残留被当会再生。启用态证据序：
+ * 1. debconf libpam-runtime/profiles 实际清单（pam-auth-update
+ *    的启用状态存于此）在场时以它为准；
+ * 2. Default 非 yes 且无 debconf 证据 = 未启用（不会自动启用）；
+ * 3. Default: yes 且不在 /var/lib/pam/seen = 下次 pam-auth-update
+ *    自动启用，计已维护；
+ * 4. Default: yes 且已 seen：管理员可能已手动禁用——profile 的
+ *    任一模块仍出现在 common-* 中才算启用（禁用并再生后模块行
+ *    消失）；common-* 全缺失时保守计启用（不因未知误判未维护）。 */
+static int pam_profile_default_yes(const char *content)
+{
+    int n = 0, yes = 0;
+    char **lines = split_lines(content, &n);
+    for (int i = 0; i < n; i++) {
+        char *q = lines[i];
+        while (*q == ' ' || *q == '\t') q++;
+        if (strncmp(q, "Default:", 8) != 0) continue;
+        q += 8;
+        while (*q == ' ' || *q == '\t') q++;
+        yes = (strncasecmp(q, "yes", 3) == 0 &&
+               (q[3] == '\0' || q[3] == ' ' || q[3] == '\t' || q[3] == '\r'));
+    }
+    free_lines(lines, n);
+    return yes;
+}
+static int pam_seen_has(const char *name)
+{
+    char *c = NULL;
+    if (eng_read(RP("/var/lib/pam/seen"), &c, NULL) != 0 || !c) {
+        free(c);
+        return 0;
+    }
+    int n = 0, hit = 0;
+    char **lines = split_lines(c, &n);
+    for (int i = 0; i < n; i++)
+        if (strcmp(trim(lines[i]), name) == 0) hit = 1;
+    free_lines(lines, n);
+    free(c);
+    return hit;
+}
+/* debconf 启用清单：返回 1 且 *enabled_out 为该 profile 是否在
+ * libpam-runtime/profiles 值中；无此记录返回 0。 */
+static int pam_debconf_enabled(const char *name, int *enabled_out)
+{
+    char *c = NULL;
+    if (eng_read(RP("/var/cache/debconf/config.dat"), &c, NULL) != 0 || !c) {
+        free(c);
+        return 0;
+    }
+    int found = 0;
+    *enabled_out = 0;
+    const char *p = c;
+    while ((p = strstr(p, "Name: libpam-runtime/profiles")) != NULL) {
+        const char *v = strstr(p, "\nValue:");
+        const char *next = strstr(p + 5, "\nName:");
+        if (v && (!next || v < next)) {
+            v += 7;
+            const char *e = strchr(v, '\n');
+            size_t len = e ? (size_t)(e - v) : strlen(v);
+            char *val = xstrndup(v, len);
+            found = 1;
+            for (char *save = NULL, *tk = strtok_r(val, ", \t", &save); tk;
+                 tk = strtok_r(NULL, ", \t", &save))
+                if (strcmp(tk, name) == 0) *enabled_out = 1;
+            free(val);
+        }
+        p += 5;
+    }
+    free(c);
+    return found;
+}
+static int pam_profile_module_in_common(const char *content)
+{
+    static const char *const commons[] = {
+        "/etc/pam.d/common-auth", "/etc/pam.d/common-password",
+        "/etc/pam.d/common-account", "/etc/pam.d/common-session", NULL
+    };
+    /* 收集 profile 模块 basename 集 */
+    struct strvec mods = {0};
+    int ln = 0;
+    char **lines = ccs_pam_logical_lines(content, &ln);
+    char sec[64] = "";
+    for (int i = 0; i < ln; i++) {
+        char newsec[64];
+        struct pam_line pl;
+        int kind = pam_profile_line(lines[i], newsec, sizeof(newsec), &pl);
+        if (kind == 1) { snprintf(sec, sizeof(sec), "%s", newsec); continue; }
+        if (kind != 2 || !pam_profile_section_is_module(sec)) continue;
+        const char *base = strrchr(pl.module, '/');
+        base = base ? base + 1 : pl.module;
+        if (!cfg_list_has(mods.v, (int)mods.n, base))
+            sv_push_dup(&mods, base);
+    }
+    ccs_pam_free_lines(lines, ln);
+    if (mods.n == 0) { sv_free(&mods); return 1; }
+    int any_common = 0, hit = 0;
+    for (int f = 0; commons[f] && !hit; f++) {
+        char *c = NULL;
+        if (eng_read(RP(commons[f]), &c, NULL) != 0 || !c) { free(c); continue; }
+        any_common = 1;
+        int n = 0;
+        char **ls = ccs_pam_logical_lines(c, &n);
+        for (int i = 0; i < n && !hit; i++) {
+            struct pam_line pl;
+            if (!pam_parse_line(ls[i], &pl)) continue;
+            const char *base = strrchr(pl.module, '/');
+            base = base ? base + 1 : pl.module;
+            if (cfg_list_has(mods.v, (int)mods.n, base)) hit = 1;
+        }
+        ccs_pam_free_lines(ls, n);
+        free(c);
+    }
+    sv_free(&mods);
+    return hit || !any_common;
+}
+static int pam_profile_enabled(const char *name, const char *content)
+{
+    int deb = 0;
+    if (pam_debconf_enabled(name, &deb)) return deb;
+    if (!pam_profile_default_yes(content)) return 0;
+    if (!pam_seen_has(name)) return 1;
+    return pam_profile_module_in_common(content);
+}
 static int pam_profile_list(struct pam_profile_file **out)
 {
     *out = NULL;
@@ -620,6 +835,7 @@ static int pam_profile_list(struct pam_profile_file **out)
         v[cnt].name = xstrdup(names[i]);
         v[cnt].path = path;
         v[cnt].content = content;
+        v[cnt].enabled = pam_profile_enabled(names[i], content);
         cnt++;
     }
     eng_listdir_free(names, nn);
@@ -645,6 +861,7 @@ static int pam_profile_rewrite(struct txn *t, pam_profile_cb cb, void *ctx)
     int n = pam_profile_list(&v);
     int queued = 0;
     for (int f = 0; f < n; f++) {
+        if (!v[f].enabled) continue; /* P1-9：禁用 profile 不维护 */
         int ln = 0;
         char **lines = ccs_pam_logical_lines(v[f].content, &ln);
         char sec[64] = "";
@@ -706,11 +923,114 @@ static char *pam_profile_token_cb(const char *section,
     free(args);
     return nl;
 }
+/* 从 seen 移除指定 profile 名（新建自有 profile 时使下次
+ * pam-auth-update 按 Default: yes 自动启用）。返回是否排队。 */
+static int pam_seen_remove_many(struct txn *t, const char *const *names, int nnames)
+{
+    char *seen = NULL;
+    if (eng_read(RP("/var/lib/pam/seen"), &seen, NULL) != 0 || !seen) {
+        free(seen);
+        return 0;
+    }
+    int ln = 0, changed = 0;
+    char **lines = split_lines(seen, &ln);
+    struct sbuf sb;
+    sb_init(&sb);
+    for (int i = 0; i < ln; i++) {
+        int drop = 0;
+        for (int k = 0; k < nnames; k++)
+            if (strcmp(trim(lines[i]), names[k]) == 0) drop = 1;
+        if (drop) { changed = 1; continue; }
+        sb_add(&sb, lines[i]);
+        sb_add(&sb, "\n");
+    }
+    if (changed)
+        txn_queue_fs_write(t, RP("/var/lib/pam/seen"), sb.buf ? sb.buf : "");
+    sb_free(&sb);
+    free_lines(lines, ln);
+    free(seen);
+    return changed;
+}
+/* 启用 profile 中是否有 module 的 Password 段行。 */
+static int pam_enabled_profile_has_module(const char *module)
+{
+    struct pam_profile_file *v = NULL;
+    int n = pam_profile_list(&v);
+    int hit = 0;
+    for (int f = 0; f < n && !hit; f++) {
+        if (!v[f].enabled) continue;
+        int ln = 0;
+        char **lines = ccs_pam_logical_lines(v[f].content, &ln);
+        char sec[64] = "";
+        for (int i = 0; i < ln && !hit; i++) {
+            char newsec[64];
+            struct pam_line pl;
+            int kind = pam_profile_line(lines[i], newsec, sizeof(newsec), &pl);
+            if (kind == 1) { snprintf(sec, sizeof(sec), "%s", newsec); continue; }
+            if (kind == 2 && strncmp(sec, "Password", 8) == 0 &&
+                pam_module_is(&pl, module))
+                hit = 1;
+        }
+        ccs_pam_free_lines(lines, ln);
+    }
+    pam_profile_list_free(v, n);
+    return hit;
+}
 int ccs_pam_profile_password_token(struct txn *t, const char *module,
                                    const char *prefix, const char *token)
 {
     struct pam_profile_token_ctx ctx = {module, prefix, NULL, token, 1};
-    return pam_profile_rewrite(t, pam_profile_token_cb, &ctx);
+    int queued = pam_profile_rewrite(t, pam_profile_token_cb, &ctx);
+    /* deep18 A P1-9：无启用 profile 承载该模块时（发行版 profile
+     * 被禁用/缺失），只改禁用 profile 再生后仍丢失。pwquality/
+     * pwhistory 可安全建自有 profile（Default: yes + 移出 seen）；
+     * pam_unix 自有 profile 会与 unix 栈重复，改 MANUAL 明示，
+     * common-password 直写仍保留。模块 .so 缺失时不建（启用后
+     * 密码栈加载失败），同样 MANUAL。 */
+    if (!token || strcmp(token, "use_authtok") == 0 ||
+        !ccs_pam_configs_present() ||
+        pam_enabled_profile_has_module(module))
+        return queued;
+    const char *own = NULL;
+    const char *ctrl = NULL;
+    long prio = 0;
+    if (strcmp(module, "pam_pwquality.so") == 0) {
+        own = "ccs-pwquality-password"; ctrl = "requisite"; prio = 1024;
+    } else if (strcmp(module, "pam_pwhistory.so") == 0) {
+        own = "ccs-pwhistory-password"; ctrl = "requisite"; prio = 900;
+    }
+    if (!own) return queued; /* pam_unix：见上，scan 明示未同步 */
+    if (!pam_module_so_present_fwd(module)) {
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "pam-configs 无启用 profile 承载 %s（发行版 profile 已禁用或模块缺失），"
+                 "profile 同步未维护：MANUAL 启用对应 profile 或安装模块后重跑"
+                 "（common-password 直写已保留，再生可能抹掉）", module);
+        ccs_fix_skip_reason_set(msg);
+        return queued;
+    }
+    char *content = str_fmt(
+        "Name: Enable %s password policy (ccs-audit)\n"
+        "Default: yes\n"
+        "Priority: %ld\n"
+        "Password-Type: Primary\n"
+        "Password:\n"
+        "\trequisite\t%s %s\n",
+        module, prio, module, token);
+    /* ctrl 变量保留语义说明（requisite 已写死于模板） */
+    (void)ctrl;
+    char *path = str_fmt("%s/%s", RP("/usr/share/pam-configs"), own);
+    char *cur = NULL;
+    if (eng_read(path, &cur, NULL) != 0 || !cur ||
+        strcmp(cur, content) != 0) {
+        txn_queue_fs_write(t, path, content);
+        queued++;
+    }
+    free(cur);
+    free(path);
+    free(content);
+    { const char *one[1] = {own}; pam_seen_remove_many(t, one, 1); }
+    return queued;
 }
 int ccs_pam_profile_strip_token(struct txn *t, const char *module,
                                 const char *tok)
@@ -726,6 +1046,7 @@ int ccs_pam_profile_password_token_ok(const char *module, const char *prefix,
     int n = pam_profile_list(&v);
     int ok = 0;
     for (int f = 0; f < n && !ok; f++) {
+        if (!v[f].enabled) continue;
         int ln = 0;
         char **lines = ccs_pam_logical_lines(v[f].content, &ln);
         char sec[64] = "";
@@ -761,6 +1082,7 @@ int ccs_pam_profile_nullok_present(void)
     int n = pam_profile_list(&v);
     int hit = 0;
     for (int f = 0; f < n && !hit; f++) {
+        if (!v[f].enabled) continue;
         int ln = 0;
         char **lines = ccs_pam_logical_lines(v[f].content, &ln);
         char sec[64] = "";
@@ -772,7 +1094,9 @@ int ccs_pam_profile_nullok_present(void)
             if (kind != 2) continue;
             if (strncmp(sec, "Auth", 4) != 0 && strncmp(sec, "Password", 8) != 0)
                 continue;
-            if (pam_module_is(&pl, "pam_unix.so") && pam_arg_token(&pl, "nullok"))
+            if (pam_module_is(&pl, "pam_unix.so") &&
+                (pam_arg_token(&pl, "nullok") ||
+                 pam_arg_token(&pl, "nullok_secure")))
                 hit = 1;
         }
         ccs_pam_free_lines(lines, ln);
@@ -790,6 +1114,7 @@ static int pam_faillock_profile_ok(void)
     int distro_actions = 0; /* 位掩码 preauth/authfail/authsucc/account */
     int ccs_actions = 0;
     for (int f = 0; f < n; f++) {
+        if (!v[f].enabled) continue; /* P1-9：禁用 faillock profile 不算维护 */
         int is_ccs = strncmp(v[f].name, "ccs-faillock-", 13) == 0;
         int ln = 0;
         char **lines = ccs_pam_logical_lines(v[f].content, &ln);
@@ -868,33 +1193,17 @@ static int pam_faillock_profile_ensure(struct txn *t, long deny, long unlock)
         free(path);
         free(profs[i].content);
     }
-    /* 新建 profile 若已在 seen 中（曾被禁用），Default: yes 不会
-     * 自动启用；仅新建时从 seen 移除本工具三名，使下次
-     * pam-auth-update 启用。既有 profile 不动 seen（尊重管理员
-     * 显式禁用决定，此时 scan 仍 FAIL 明示）。 */
-    if (any_new) {
-        char *seen = NULL;
-        if (eng_read(RP("/var/lib/pam/seen"), &seen, NULL) == 0) {
-            int ln = 0;
-            char **lines = split_lines(seen, &ln);
-            struct sbuf sb;
-            sb_init(&sb);
-            int changed = 0;
-            for (int i = 0; i < ln; i++) {
-                if (strncmp(lines[i], "ccs-faillock-", 13) == 0) {
-                    changed = 1;
-                    continue;
-                }
-                sb_add(&sb, lines[i]);
-                sb_add(&sb, "\n");
-            }
-            if (changed)
-                txn_queue_fs_write(t, RP("/var/lib/pam/seen"),
-                                   sb.buf ? sb.buf : "");
-            sb_free(&sb);
-            free_lines(lines, ln);
-            free(seen);
-        }
+    /* deep18 A P1-9：自有 ccs profile 在 seen 中且未启用（曾被
+     * 禁用/再生抹掉）时移出 seen，使 Default: yes 重新自动启用；
+     * 发行版 profile 不动 seen（尊重管理员禁用，靠 ccs 三段式
+     * 替代）。any_new 仅作日志语义保留。 */
+    (void)any_new;
+    {
+        static const char *const ccs_names[3] = {
+            "ccs-faillock-preauth", "ccs-faillock-authfail",
+            "ccs-faillock-authsucc"
+        };
+        pam_seen_remove_many(t, ccs_names, 3);
     }
     return queued;
 }
@@ -1059,6 +1368,71 @@ static int ev_is(const char *check, const char *key, const char *want)
     const char *ev = profile_expected_value(check, key);
     return ev && *ev && strcmp(ev, want) == 0;
 }
+static int ev_bool(const char *check, const char *key)
+{
+    const char *ev = profile_expected_value(check, key);
+    int b;
+    return ev && ccs_parse_bool(ev, &b) && b;
+}
+/* deep14 B P0-1：统一 cp EV 门。cp 画像声明 cp_destructive=true
+ * （或旧 cp_backdoor）即放行隔离/明确后门类 fix；非 cp 画像仍须
+ * [core] destructive。隔离仍受 quarantine_enabled 约束。 */
+int ccs_cp_destructive(void)
+{
+    return ev_bool("persistence_systemd", "cp_destructive") ||
+           ev_bool("persistence_cron", "cp_backdoor");
+}
+int ccs_destructive_or_cp(void)
+{
+    return cfg_get_bool("core", "destructive", 0) || ccs_cp_destructive();
+}
+/* deep15 P1-8 per-class gate: [core] destructive is the explicit
+ * master; cp EV must name the class (cp_accounts/cp_services/
+ * cp_permissions/cp_files/cp_network/cp_software/cp_persistence).
+ * Legacy cp_destructive/cp_backdoor only cover persistence and
+ * quarantine classes, never accounts/permissions/services. */
+int ccs_destructive_gate_class(const char *cls)
+{
+    if (!cls || !*cls) return 0;
+    if (cfg_get_bool("core", "destructive", 0)) return 1;
+    char key[64];
+    snprintf(key, sizeof(key), "confirm_%s_fix", cls);
+    if (cfg_get_bool("linux.confirm", key, 0)) return 1;
+    snprintf(key, sizeof(key), "cp_%s", cls);
+    if (ev_bool("persistence_systemd", key)) return 1;
+    if ((strcmp(cls, "persistence") == 0 ||
+         strcmp(cls, "quarantine") == 0) && ccs_cp_destructive())
+        return 1;
+    return 0;
+}
+int ccs_quarantine_or_cp(void)
+{
+    return cfg_get_bool("core", "quarantine_enabled", 1) &&
+           ccs_destructive_gate_class("quarantine");
+}
+int ccs_path_is_cp_client(const char *path)
+{
+    return path && (strcmp(path, "/opt/CyberPatriot") == 0 ||
+                    strncmp(path, "/opt/CyberPatriot/", 18) == 0);
+}
+/* deep14 B P0-4：单一身份 oracle。ID 为主：linuxmint=1、debian=2、
+ * 其他已知 ID=0（info/debian_version 残留不得翻案）；ID 缺失/未知
+ * 时才以 /etc/linuxmint/info 普通文件兜底 Mint。 */
+int ccs_distro_kind(void)
+{
+    struct fact_set *fs = facts_collect();
+    const char *id = fs ? fact_get(fs, "os_release.id") : NULL;
+    int kind = -1;
+    if (id && *id) {
+        if (strcasecmp(id, "linuxmint") == 0) kind = 1;
+        else if (strcasecmp(id, "debian") == 0) kind = 2;
+        else kind = 0;
+    }
+    facts_free(fs);
+    if (kind < 0)
+        kind = eng_is_regular_file(RP("/etc/linuxmint/info")) ? 1 : 0;
+    return kind;
+}
 
 /* CP19 Q7 期望值：profile 期望值优先（checks.passwd_policy.
  * expected_values.PASS_MIN_DAYS，缺省 "7"），其次 [linux.password]
@@ -1109,11 +1483,11 @@ static long passwd_minlen_expected(void)
  * token 精确 minlen=N（行尾注释/xminlen=/其他模块不计）。
  * 未配置返回 -1。deep12 A-P2-7：控制字段/顺序/跳行可达性建模，optional/sufficient 不计入。passwd_policy 与 pwquality_config 共用。 */
 /* pwquality.conf 某键末行整数值；未设/不可解析返回 def。 */
-static long pwquality_conf_long(const char *key, long def)
+static long pwquality_one_file(const char *path, const char *key, long def)
 {
     char *pqc = NULL;
     long out = def;
-    if (eng_read(RP("/etc/security/pwquality.conf"), &pqc, NULL) == 0) {
+    if (eng_read(path, &pqc, NULL) == 0) {
         char *mv = kv_find_last(pqc, key);
         if (mv) {
             long v;
@@ -1124,6 +1498,30 @@ static long pwquality_conf_long(const char *key, long def)
             free(mv);
         }
         free(pqc);
+    }
+    return out;
+}
+static long pwquality_conf_long(const char *key, long def)
+{
+    /* deep15 P1-10: pwquality.conf.d drop-in 按名序后读覆盖主文件 */
+    long out = pwquality_one_file(RP("/etc/security/pwquality.conf"),
+                                  key, def);
+    char **names = NULL; size_t nn = 0;
+    if (eng_listdir(RP("/etc/security/pwquality.conf.d"), &names, &nn) == 0) {
+        for (size_t i = 0; i < nn; i++)
+            for (size_t j = i + 1; j < nn; j++)
+                if (strcmp(names[i], names[j]) > 0) {
+                    char *tmp = names[i]; names[i] = names[j]; names[j] = tmp;
+                }
+        for (size_t i = 0; i < nn; i++) {
+            if (!ends_with(names[i], ".conf")) continue;
+            char *path = str_fmt("%s/%s",
+                                 RP("/etc/security/pwquality.conf.d"),
+                                 names[i]);
+            out = pwquality_one_file(path, key, out);
+            free(path);
+        }
+        eng_listdir_free(names, nn);
     }
     return out;
 }
@@ -1418,14 +1816,432 @@ static int gen_weak_password(char *buf, size_t n)
 }
 
 /* 自检钩子（生产路径不调用）：生成一个口令供强度断言。 */
+#ifndef CCS_NO_SELFTEST
 int ccs_test_gen_weak_password(char *buf, size_t n)
 {
     return gen_weak_password(buf, n);
 }
+#endif
 
 static int cfg_list_has(char **list, int n, const char *s)
 {
     for (int i = 0; i < n; i++) if (strcmp(list[i], s) == 0) return 1;
+    return 0;
+}
+
+/* ---- deep13 A：账户 scenario 统一入口（声明见 checks.h） ---- */
+static int scenario_ident_ok(const char *s)
+{
+    if (!s || !*s || s[0] == '-' || s[0] == '.') return 0;
+    if (strstr(s, "..")) return 0;
+    for (const char *p = s; *p; p++)
+        if (!isalnum((unsigned char)*p) && *p != '.' && *p != '_' && *p != '-')
+            return 0;
+    return 1;
+}
+
+static void scenario_union_add(struct strvec *sv, const char *section,
+                               const char *key)
+{
+    int n = 0;
+    char **list = cfg_get_list(section, key, &n);
+    for (int i = 0; i < n; i++)
+        if (!cfg_list_has(sv->v, (int)sv->n, list[i]))
+            sv_push_dup(sv, list[i]);
+    cfg_free_list(list, n);
+}
+
+/* deep27 B-P1-1/B-P1-3：scenario 名单 getter 必须查来源——
+ * baked/模板来源的 [scenario] 视同未声明（旧口径名单被当当轮
+ * 声明、正向义务/保护豁免全生效，而删除门因来源不可信不开，
+ * 形成只加不删的半生效基线）。空声明=显式空基线不回落；
+ * scenario 已注入但该键未声明时同样不回落 config 预声明
+ * （正向义务只认当轮）；仅完全无 scenario 时保留旧回落。 */
+static void scenario_union_add_trusted(struct strvec *sv, const char *key)
+{
+    if (!ccs_scenario_key_present_trusted(key)) return;
+    scenario_union_add(sv, "scenario", key);
+}
+static int scenario_fallback_allowed(const char *key)
+{
+    return !ccs_scenario_key_present_trusted(key) &&
+           !ccs_scenario_any_declared();
+}
+
+char **ccs_scenario_authorized_users(int *n_out)
+{
+    struct strvec sv = {0};
+    scenario_union_add_trusted(&sv, "authorized_users");
+    scenario_union_add_trusted(&sv, "admins");
+    if (sv.n == 0 &&
+        scenario_fallback_allowed("authorized_users") &&
+        scenario_fallback_allowed("admins"))
+        scenario_union_add(&sv, "linux.accounts", "expected_users");
+    *n_out = (int)sv.n;
+    return sv.v;
+}
+
+char **ccs_scenario_admins(int *n_out)
+{
+    struct strvec sv = {0};
+    scenario_union_add_trusted(&sv, "admins");
+    if (sv.n == 0 && scenario_fallback_allowed("admins"))
+        scenario_union_add(&sv, "linux.accounts", "expected_admins");
+    *n_out = (int)sv.n;
+    return sv.v;
+}
+
+char **ccs_scenario_group_members(int *n_out)
+{
+    struct strvec sv = {0};
+    scenario_union_add_trusted(&sv, "required_group_members");
+    if (sv.n == 0 && scenario_fallback_allowed("required_group_members"))
+        scenario_union_add(&sv, "linux.accounts", "required_group_members");
+    *n_out = (int)sv.n;
+    return sv.v;
+}
+
+char **ccs_scenario_required_groups(int *n_out)
+{
+    struct strvec sv = {0};
+    scenario_union_add_trusted(&sv, "required_groups");
+    if (sv.n == 0 && scenario_fallback_allowed("required_groups"))
+        scenario_union_add(&sv, "linux.accounts", "required_groups");
+    *n_out = (int)sv.n;
+    return sv.v;
+}
+
+char **ccs_scenario_weak_password_users(int *n_out)
+{
+    struct strvec sv = {0};
+    scenario_union_add_trusted(&sv, "weak_password_users");
+    if (sv.n == 0 && scenario_fallback_allowed("weak_password_users"))
+        scenario_union_add(&sv, "linux.accounts", "force_password_reset_users");
+    *n_out = (int)sv.n;
+    return sv.v;
+}
+
+int ccs_scenario_declared_trusted(const char *key)
+{
+    int n = 0;
+    char **list = cfg_get_list("scenario", key, &n);
+    int declared = list && n > 0;
+    /* deep22 P1-3：账户类声明含非法标识符/占位（-、../root、
+     * $(id)、none 类）整单不算已声明——删除/摘组门不开，root
+     * 直跑（无 SUDO_USER/operator 兜底）同样。schema 侧整单
+     * 拒绝为主门，此处兜底 schema_validation=warn 模式。
+     * root_authorized_keys 只认枚举值（deep22 P2-4）。 */
+    if (declared && key &&
+        (strcmp(key, "authorized_users") == 0 ||
+         strcmp(key, "admins") == 0 ||
+         strcmp(key, "operator_user") == 0)) {
+        for (int i = 0; i < n; i++) {
+            const char *t = list[i];
+            /* deep43 A-P2-4: operator_user UPN/DOMAIN\\user
+             * judged by local part */
+            char local[160];
+            if (strcmp(key, "operator_user") == 0) {
+                const char *bs = strrchr(t, '\\');
+                const char *lp = bs ? bs + 1 : t;
+                const char *at = strchr(lp, '@');
+                size_t ll = at ? (size_t)(at - lp) : strlen(lp);
+                if (ll >= sizeof(local)) ll = sizeof(local) - 1;
+                memcpy(local, lp, ll);
+                local[ll] = '\0';
+                t = local;
+            }
+            if (!scenario_ident_ok(t) ||
+                strcasecmp(t, "none") == 0 || strcasecmp(t, "null") == 0 ||
+                strcasecmp(t, "unknown") == 0 || strcasecmp(t, "tbd") == 0)
+                declared = 0;
+        }
+        /* deep43 A-P2-4: multi-value operator_user void */
+        if (strcmp(key, "operator_user") == 0 && n > 1)
+            declared = 0;
+    }
+    if (declared && key && strcmp(key, "root_authorized_keys") == 0) {
+        for (int i = 0; i < n; i++) {
+            const char *t = list[i];
+            if (strcasecmp(t, "exempt") != 0 && strcasecmp(t, "allow") != 0 &&
+                strcasecmp(t, "true") != 0 && strcasecmp(t, "deny") != 0 &&
+                strcasecmp(t, "false") != 0)
+                declared = 0;
+        }
+    }
+    cfg_free_list(list, n);
+    if (!declared) return 0;
+    int src = cfg_source_of("scenario", key);
+    /* deep25 A-P2-10：baked 不计可信 scenario 来源 */
+    return src == CFG_SRC_CONFIG || src == CFG_SRC_EXPLICIT ||
+           src == CFG_SRC_CLI;
+}
+int ccs_scenario_key_present_trusted(const char *key)
+{
+    if (!key || !cfg_get("scenario", key)) return 0;
+    int src = cfg_source_of("scenario", key);
+    return src == CFG_SRC_CONFIG || src == CFG_SRC_EXPLICIT ||
+           src == CFG_SRC_CLI;
+}
+int ccs_scenario_prohibited_has(const char *name)
+{
+    if (!name || !*name) return 0;
+    static const char *const keys[] = {
+        "prohibited_items", "prohibited_services", NULL
+    };
+    for (int k = 0; keys[k]; k++) {
+        if (!ccs_scenario_key_present_trusted(keys[k])) continue;
+        int n = 0;
+        char **list = cfg_get_list("scenario", keys[k], &n);
+        int hit = 0;
+        for (int i = 0; i < n; i++)
+            if (strcmp(list[i], name) == 0 ||
+                ccs_svc_name_eq(list[i], name)) hit = 1;
+        cfg_free_list(list, n);
+        if (hit) return 1;
+    }
+    return 0;
+}
+
+int ccs_scenario_required_has(const char *name)
+{
+    if (!name || !*name) return 0;
+    static const char *const keys[] = {
+        "required_services", "required_software", NULL
+    };
+    for (int k = 0; keys[k]; k++) {
+        if (!ccs_scenario_key_present_trusted(keys[k])) continue;
+        int n = 0;
+        char **list = cfg_get_list("scenario", keys[k], &n);
+        int hit = 0;
+        for (int i = 0; i < n; i++)
+            if (strcmp(list[i], name) == 0 ||
+                ccs_svc_name_eq(list[i], name)) hit = 1;
+        cfg_free_list(list, n);
+        if (hit) return 1;
+    }
+    return 0;
+}
+int ccs_scenario_any_declared(void)
+{
+    int n = 0;
+    char **keys = cfg_list_keys("scenario", &n);
+    int any = 0;
+    for (int i = 0; i < n && !any; i++) {
+        /* deep25 A-P2-1：可信来源的空声明也算 scenario 已注入
+         * （显式空基线覆盖 baked）；baked 不计（A-P2-10）。 */
+        if (!cfg_get("scenario", keys[i])) continue;
+        int src = cfg_source_of("scenario", keys[i]);
+        if (src == CFG_SRC_CONFIG || src == CFG_SRC_EXPLICIT ||
+            src == CFG_SRC_CLI)
+            any = 1;
+    }
+    cfg_free_list(keys, n);
+    return any;
+}
+/* deep27 A-P1-6：DM validate 不再认「任一 DM active」——声明
+ * DM 本体未 active、链接指向别的 DM、或本体 active 但
+ * disabled/masked 时计 partial/MANUAL 并明示实际状态；绝不
+ * 自动 enable/切换 DM（铁律）。 */
+int ccs_dm_validate_decide(const char *svc, int declared_active,
+                           int en_state, const char *link_target,
+                           char *reason, size_t reason_sz)
+{
+    char want[128];
+    snprintf(want, sizeof(want), "%s", svc ? svc : "");
+    size_t wl = strlen(want);
+    if (wl > 8 && strcmp(want + wl - 8, ".service") == 0)
+        want[wl - 8] = '\0';
+    if (link_target && *link_target) {
+        char got[128];
+        snprintf(got, sizeof(got), "%s", link_target);
+        size_t gl = strlen(got);
+        if (gl > 8 && strcmp(got + gl - 8, ".service") == 0)
+            got[gl - 8] = '\0';
+        if (strcmp(got, want) != 0) {
+            if (reason && reason_sz)
+                snprintf(reason, reason_sz,
+                         "DM MANUAL：scenario 要求 %s，但 "
+                         "display-manager.service 实际指向 %s"
+                         "（装错/切错 DM），未自动切换，请人工确认",
+                         want, got);
+            return -1;
+        }
+    }
+    if (!declared_active) {
+        if (reason && reason_sz)
+            snprintf(reason, reason_sz,
+                     "DM partial：声明的 DM %s 本体未 active"
+                     "（只读 validate，未自动 enable/start/切换）",
+                     want);
+        return -1;
+    }
+    if (en_state == 0 || en_state == 3 || en_state == 4 ||
+        en_state == 5) {
+        if (reason && reason_sz)
+            snprintf(reason, reason_sz,
+                     "DM MANUAL：%s 已 active 但%s，DM enable "
+                     "只查不改（绝不自动 enable/切换 DM），"
+                     "请人工确认开机登录界面",
+                     want, en_state == 3 ? "被 masked" :
+                     en_state == 4 ? "被 masked-runtime" :
+                     en_state == 5 ? "仅 enabled-runtime（非持久启用）" :
+                     "未 enabled");
+        return -1;
+    }
+    return 0;
+}
+int ccs_dm_link_target(char *buf, size_t buf_sz)
+{
+    if (!buf || buf_sz == 0) return 0;
+    buf[0] = '\0';
+    char target[512];
+    ssize_t n = readlink(RP("/etc/systemd/system/display-manager.service"),
+                         target, sizeof(target) - 1);
+    if (n <= 0) return 0;
+    target[n] = '\0';
+    /* deep39 B-P1-1：masked（->/dev/null）不是名为 null
+     * 的 DM，无链接目标 */
+    if (strcmp(target, "/dev/null") == 0) return 0;
+    const char *base = strrchr(target, '/');
+    base = base ? base + 1 : target;
+    if (!*base || strcmp(base, "display-manager.service") == 0)
+        return 0;
+    snprintf(buf, buf_sz, "%s", base);
+    return 1;
+}
+static const char *declared_operator_user(void)
+{
+    /* deep16 A-P1-6：operator_user 声明须可信来源且标识合法、非 root；
+     * 返回指向静态缓冲（调用方不释放、单线程口径同 getenv）。 */
+    if (ccs_scenario_declared_trusted("operator_user") ||
+        cfg_source_of("scenario", "operator_user") == CFG_SRC_EXPLICIT ||
+        cfg_source_of("scenario", "operator_user") == CFG_SRC_CONFIG ||
+        cfg_source_of("scenario", "operator_user") == CFG_SRC_CLI) {
+        static char buf[128];
+        const char *v = cfg_get("scenario", "operator_user");
+        if (v) {
+            /* deep43 A-P2-4: UPN alice@corp / DOMAIN\\alice
+             * -> local part alice; multi-value rejected by
+             * schema, here a second token voids the value */
+            size_t n = strcspn(v, " \t,");
+            const char *rest = v + n;
+            while (*rest == ' ' || *rest == '\t' || *rest == ',')
+                rest++;
+            if (*rest) return NULL;
+            char tmp[256];
+            if (n > 0 && n < sizeof(tmp)) {
+                memcpy(tmp, v, n);
+                tmp[n] = '\0';
+                char *at = strchr(tmp, '@');
+                if (at) *at = '\0';
+                const char *lp = strrchr(tmp, '\\');
+                lp = lp ? lp + 1 : tmp;
+                if (strlen(lp) < sizeof(buf)) {
+                    snprintf(buf, sizeof(buf), "%s", lp);
+                    /* deep48 A-P2: case-insensitive root /
+                     * Administrator never an operator */
+                    if (strcasecmp(buf, "root") != 0 &&
+                        strcasecmp(buf, "administrator") != 0 &&
+                        scenario_ident_ok(buf))
+                        return buf;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+static const char *sudo_env_user(void)
+{
+    const char *u = getenv("SUDO_USER");
+    if (u && strcasecmp(u, "root") != 0 &&
+        strcasecmp(u, "administrator") != 0 &&
+        scenario_ident_ok(u)) return u;
+    return NULL;
+}
+const char *ccs_scenario_operator_user(void)
+{
+    const char *d = declared_operator_user();
+    if (d) return d;
+    return sudo_env_user();
+}
+/* deep18 A P1-2：破坏性账户动作保护 声明 operator ∪ 合法 SUDO_USER
+ * 并集。旧口径声明优先、SUDO_USER 被忽略：声明写 A 而实际以 B
+ * sudo 会话运行时，B 可被删/摘/锁当场锁死。两者都保护（宁多保）。 */
+char **ccs_operator_users(int *n_out)
+{
+    struct strvec sv = {0};
+    const char *d = declared_operator_user();
+    const char *u = sudo_env_user();
+    if (d) sv_push_dup(&sv, d);
+    if (u && !(d && strcmp(d, u) == 0)) sv_push_dup(&sv, u);
+    *n_out = (int)sv.n;
+    return sv.v;
+}
+int ccs_operator_protected(const char *user)
+{
+    if (!user) return 0;
+    const char *d = declared_operator_user();
+    if (d && strcmp(d, user) == 0) return 1;
+    const char *u = sudo_env_user();
+    return u && strcmp(u, user) == 0;
+}
+/* deep18 A P1-1/P1-8：required_group_members 条目 user:group 豁免
+ * 查询。pair 精确匹配该组；user 任意组（删用户/锁账户面）。 */
+int ccs_required_group_member_pair(const char *user, const char *group)
+{
+    if (!user || !group) return 0;
+    int n = 0, hit = 0;
+    char **list = ccs_scenario_group_members(&n);
+    for (int i = 0; i < n && !hit; i++) {
+        const char *colon = strchr(list[i], ':');
+        if (!colon || colon == list[i]) continue;
+        if ((size_t)(colon - list[i]) == strlen(user) &&
+            strncmp(list[i], user, strlen(user)) == 0 &&
+            strcmp(colon + 1, group) == 0)
+            hit = 1;
+    }
+    cfg_free_list(list, n);
+    return hit;
+}
+int ccs_required_group_member_user(const char *user)
+{
+    if (!user) return 0;
+    int n = 0, hit = 0;
+    char **list = ccs_scenario_group_members(&n);
+    for (int i = 0; i < n && !hit; i++) {
+        const char *colon = strchr(list[i], ':');
+        if (!colon || colon == list[i]) continue;
+        if ((size_t)(colon - list[i]) == strlen(user) &&
+            strncmp(list[i], user, strlen(user)) == 0)
+            hit = 1;
+    }
+    cfg_free_list(list, n);
+    return hit;
+}
+
+/* deep16 A-P1-1：拼错刹车——缺失期望名与现存 passwd 用户编辑距离
+ * 为 1（单字符增/删/改）时极可能是 authorized 拼错（如 jonas 写成
+ * jona），此时 useradd 会建错账户且真用户仍在基线外被删。 */
+static int name_edit_distance_1(const char *a, const char *b)
+{
+    size_t la = strlen(a), lb = strlen(b);
+    if (la == lb) {
+        int diff = 0;
+        for (size_t i = 0; i < la; i++) if (a[i] != b[i]) diff++;
+        return diff == 1;
+    }
+    if (la + 1 == lb || lb + 1 == la) {
+        const char *s = la < lb ? a : b;
+        const char *l = la < lb ? b : a;
+        size_t i = 0, j = 0;
+        int skipped = 0;
+        while (s[i] && l[j]) {
+            if (s[i] == l[j]) { i++; j++; }
+            else if (!skipped) { skipped = 1; j++; }
+            else return 0;
+        }
+        return 1;
+    }
     return 0;
 }
 
@@ -1447,57 +2263,135 @@ static char **load_list_or(const char *sec, const char *key,
 
 /* P0-2/P1-11：deny 清单按平台拆分。共享默认只含 telnet/rsh 族；
  * Debian 另禁 apache2+vsftpd（Key Q15/Q16）；Mint 另禁
- * nginx/squid/dovecot（Q18/Q19/Q26）且绝不禁 vsftpd（关键服务，
- * 停用惩罚 -5 + Q25）。旧共享清单含 vsftpd 会在 Mint 上反向扣分。 */
+ * nginx/squid/dovecot（Q18/Q19/Q26）。deep14 B 画像不串台：
+ * cp-debian=Postfix/GDM、cp-mint=Apache/LightDM；vsftpd 不硬编码
+ * 进任一画像（scenario 声明才装/保，未声明不盲删也不盲保——
+ * Mint 侧不在 deny 清单内故不主动停，Debian 侧 AK 明示禁用）；
+ * Apache 在 Mint 绝不关停（scan/fix 明示豁免，见下）。 */
 static const char *const DEFAULT_DENY_SERVICES[] = {
-    "telnet.socket", "telnet", "rsh.socket", "rlogin", "rexec", NULL
+    "telnet.socket", "telnet", "rsh.socket", "rlogin", "rexec",
+    /* deep14 F CIS 对照补齐（Debian 2.1.x / Mint 2.1.x 服务面）：
+     * autofs/dhcp/dns/ldap/邮件访问/nfs/nis/rpcbind/samba/snmp/
+     * tftp/xinetd/dnsmasq/代理/journal-remote。required/business
+     * 白名单声明豁免（scan/fix 既有门），关键服务绝不停；未声明
+     * 才停用+mask。web/ftp 按平台拆分不进共享清单（Mint Apache
+     * 必需、vsftpd 场景声明才保，见下）。 */
+    "autofs", "isc-dhcp-server", "bind9", "named", "slapd", "dovecot",
+    "nfs-server", "nfs-kernel-server", "ypserv", "rpcbind",
+    "smbd", "nmbd", "snmpd", "tftpd-hpa", "xinetd", "dnsmasq",
+    "squid", "systemd-journal-remote", "systemd-journal-upload",
+    NULL
 };
-static const char *const DEBIAN_DENY_EXTRA[] = { "apache2", "vsftpd", NULL };
-static const char *const MINT_DENY_EXTRA[] = { "nginx", "squid", "dovecot", NULL };
+static const char *const DEBIAN_DENY_EXTRA[] = { NULL }; /* deep15: apache2/vsftpd 由 cp-debian EV deny_services_extra 声明，通用 Debian 不固定禁（scenario 决定） */
+static const char *const MINT_DENY_EXTRA[] = { "nginx", NULL };
+/* deep14 B：cp 画像 EV cp_purge_services 时追加 purge+mask 清单——
+ * avahi/cups disable 后 socket 仍监听 5353/631（真机残留），
+ * bluetooth/ModemManager/openvpn 同类。required 声明豁免。 */
+static const char *const CP_PURGE_SERVICES[] = {
+    "avahi-daemon", "cups", "cups-browsed", "bluetooth",
+    "ModemManager", "openvpn", "squid", "rsync", NULL
+};
+static const struct { const char *svc; const char *pkg; } CP_PURGE_PKGS[] = {
+    {"avahi-daemon", "avahi-daemon"}, {"cups", "cups"},
+    {"cups-browsed", "cups-browsed"}, {"bluetooth", "bluez"},
+    {"ModemManager", "modemmanager"}, {"openvpn", "openvpn"},
+    {"squid", "squid"}, {"rsync", "rsync"}, {NULL, NULL}
+};
 
+static int cp_pkg_installed(const char *pkg)
+{
+    return ccs_pkg_installed(pkg); /* deep16 速度：统一 dpkg 缓存 */
+}
+static const char *cp_purge_pkg_for(const char *svc)
+{
+    if (!ev_bool("services_deny", "cp_purge_services")) return NULL;
+    for (int i = 0; CP_PURGE_PKGS[i].svc; i++)
+        if (strcmp(CP_PURGE_PKGS[i].svc, svc) == 0) return CP_PURGE_PKGS[i].pkg;
+    return NULL;
+}
 /* 发行版识别（os-release ID 事实 + Mint info 文件）：1=Mint 2=Debian 0=其他。
  * Ubuntu 家族 ID_LIKE 含 debian 不算 Debian（P1-5 同款）。 */
-static int distro_kind(void)
-{
-    struct fact_set *fs = facts_collect();
-    const char *id = fact_get(fs, "os_release.id");
-    int kind = 0;
-    if (id && strcasecmp(id, "linuxmint") == 0) kind = 1;
-    else if (id && strcasecmp(id, "debian") == 0) kind = 2;
-    facts_free(fs);
-    /* U4 同类（集成审计）：info 是数据文件，目录不得冒充 Mint 身份。 */
-    if (kind == 0 && eng_is_regular_file(RP("/etc/linuxmint/info"))) kind = 1;
-    return kind;
-}
+static int distro_kind(void) { return ccs_distro_kind(); }
 static int is_mint_distro(void) { return distro_kind() == 1; }
 
 /* 有效 deny 清单：配置清单优先；未配置时共享默认 + 平台附加。
  * 返回数组用 cfg_free_list 释放。 */
+/* deep25 A-P2-10：deny 清单去重（squid 同在 DEFAULT 与
+ * CP_PURGE 两表，旧口径重复 FAIL/重复排队）；canonical
+ * 比较，telnet 与 telnet.socket 是不同单元不合并。 */
+static int deny_unit_suffix(const char *n)
+{
+    static const char *const sfx[] = {".socket", ".timer", ".path", NULL};
+    size_t nl = strlen(n);
+    for (int i = 0; sfx[i]; i++) {
+        size_t sl = strlen(sfx[i]);
+        if (nl > sl && strcasecmp(n + nl - sl, sfx[i]) == 0) return 1;
+    }
+    return 0;
+}
+static void deny_push_unique(struct strvec *sv, const char *name)
+{
+    /* deep30 A-P1-2：.socket/.timer/.path 条目与本体是不同
+     * 单元，字面去重不 canonical 合并——旧口径 telnet.socket
+     * 先入、telnet 本体被合并丢弃，独立 telnet.service
+     * enabled+active 时 scan 假 PASS、fix 永不处理。真别名
+     * (bind9/named、nfs-server/nfs-kernel-server) 仍 canonical。 */
+    for (size_t i = 0; i < sv->n; i++) {
+        if (deny_unit_suffix(sv->v[i]) || deny_unit_suffix(name)) {
+            if (strcasecmp(sv->v[i], name) == 0) return;
+        } else if (ccs_svc_name_eq(sv->v[i], name)) return;
+    }
+    sv_push_dup(sv, name);
+}
 static char **deny_services_list(int *n_out)
 {
     int nd = 0;
     char **deny = cfg_get_list("linux.services", "deny_services", &nd);
-    if (deny && nd > 0) { *n_out = nd; return deny; }
-    cfg_free_list(deny, nd);
     struct strvec sv = {0};
-    for (int i = 0; DEFAULT_DENY_SERVICES[i]; i++) sv_push_dup(&sv, DEFAULT_DENY_SERVICES[i]);
-    const char *const *extra = distro_kind() == 1 ? MINT_DENY_EXTRA :
-                               distro_kind() == 2 ? DEBIAN_DENY_EXTRA : NULL;
-    if (extra)
-        for (int i = 0; extra[i]; i++) sv_push_dup(&sv, extra[i]);
+    int explicit_list = deny && nd > 0;
+    if (explicit_list) {
+        for (int i = 0; i < nd; i++) deny_push_unique(&sv, deny[i]);
+    } else {
+        for (int i = 0; DEFAULT_DENY_SERVICES[i]; i++)
+            deny_push_unique(&sv, DEFAULT_DENY_SERVICES[i]);
+        const char *const *extra = distro_kind() == 1 ? MINT_DENY_EXTRA :
+                                   distro_kind() == 2 ? DEBIAN_DENY_EXTRA : NULL;
+        if (extra)
+            for (int i = 0; extra[i]; i++) deny_push_unique(&sv, extra[i]);
+    }
+    cfg_free_list(deny, nd);
+    /* deep38 B-P2-3：deny_services_extra 是画像附加面，
+     * 显式 deny_services 不抑制它（旧口径显式清单时
+     * extra 整段丢失，apache2/vsftpd 等漏禁）。 */
+    {
+        const char *evx = profile_expected_value("services_deny",
+                                                 "deny_services_extra");
+        if (evx && *evx) {
+            char *copy = xstrdup(evx);
+            for (char *tok = strtok(copy, " \t,"); tok;
+                 tok = strtok(NULL, " \t,"))
+                deny_push_unique(&sv, tok);
+            free(copy);
+        }
+    }
+    /* deep14 B：cp_purge_services EV 追加（配置清单优先时不追加，
+     * 操作员显式清单即意图；cp 画像无显式 deny_services 清单）。 */
+    if (!explicit_list) {
+        const char *ev = profile_expected_value("services_deny",
+                                                "cp_purge_services");
+        int b;
+        if (ev && ccs_parse_bool(ev, &b) && b)
+            for (int i = 0; CP_PURGE_SERVICES[i]; i++)
+                deny_push_unique(&sv, CP_PURGE_SERVICES[i]);
+    }
     *n_out = (int)sv.n;
     return sv.v;
 }
-/* 服务名归一比较（去 .service 后缀）。 */
+/* 服务名归一比较：唯一实现 ccs_svc_canonical（checks_m2.c，
+ * deep17 P1-6 两套口径合并）。 */
 static int svc_name_eq(const char *a, const char *b)
 {
-    char ba[256], bb[256];
-    snprintf(ba, sizeof(ba), "%s", a);
-    snprintf(bb, sizeof(bb), "%s", b);
-    char *d;
-    if ((d = strstr(ba, ".service")) && d[8] == '\0') *d = '\0';
-    if ((d = strstr(bb, ".service")) && d[8] == '\0') *d = '\0';
-    return strcmp(ba, bb) == 0;
+    return ccs_svc_name_eq(a, b);
 }
 static int svc_list_has(char **list, int n, const char *name)
 {
@@ -1505,19 +2399,43 @@ static int svc_list_has(char **list, int n, const char *name)
         if (svc_name_eq(list[i], name)) return 1;
     return 0;
 }
+/* deep18 B P2：保护清单（required/business）家族口径——
+ * required smbd 豁免 nmbd、required nfs-server 豁免 rpcbind、
+ * required telnet 豁免 telnet.socket。 */
+static int svc_list_has_family(char **list, int n, const char *name)
+{
+    for (int i = 0; i < n; i++)
+        if (ccs_svc_family_eq(list[i], name)) return 1;
+    return 0;
+}
+/* deep19 A P2-5：配置 allowlist 非空整表替换默认时，
+ * init-config 模板的 9 项会使 strict 误停 accounts-daemon/
+ * polkit/udisks2 等。判定取配置 ∪ 默认并集（模板亦已同步）。 */
+static int in_default_allowlist(const char *name);
 static const char *const DEFAULT_ALLOWLIST_SERVICES[] = {
     "ssh", "sshd", "cron", "rsyslog", "systemd-journald", "systemd-logind",
     "dbus", "NetworkManager", "network-manager", "systemd-udevd",
-    /* B-P2-1：关键服务/桌面/网络栈，strict 模式永不误停 */
-    "vsftpd", "lightdm", "gdm", "gdm3", "sddm", "accounts-daemon",
+    "systemd-udevd-control", "systemd-udevd-kernel",
+    /* B-P2-1：关键服务/桌面/网络栈，strict 模式永不误停。
+     * deep14 B：vsftpd/cups/avahi/bluetooth/ModemManager 移出——
+     * vsftpd 场景声明才保（required 豁免），其余 cp 下 purge+mask。 */
+    "lightdm", "gdm", "gdm3", "sddm", "accounts-daemon",
     "polkit", "udisks2", "upower", "wpa_supplicant", "systemd-resolved",
-    "systemd-networkd", "systemd-timesyncd", "ModemManager", "bluetooth",
-    "cups", "avahi-daemon", "thermald", "power-profiles-daemon", NULL
+    "systemd-networkd", "systemd-timesyncd",
+    "thermald", "power-profiles-daemon", NULL
 };
+static int in_default_allowlist(const char *name)
+{
+    for (int i = 0; DEFAULT_ALLOWLIST_SERVICES[i]; i++)
+        if (ccs_svc_family_eq(DEFAULT_ALLOWLIST_SERVICES[i], name))
+            return 1;
+    return 0;
+}
 
 /* ---- passwd / shadow / group 解析 ---- */
 struct pw_ent { char *name, *passwd, *home, *shell; long uid, gid; };
-struct pw_list { struct pw_ent *v; int n; };
+struct pw_list { struct pw_ent *v; int n;
+                 int skipped; int compat; }; /* deep52 B-P2-11 */
 
 static void pw_free(struct pw_list *l)
 {
@@ -1539,18 +2457,29 @@ static int pw_load(struct pw_list *l)
     for (int i = 0; i < n; i++) {
         char *line = lines[i];
         if (!line_is_data(line)) continue;
+        /* deep52 B-P2-11: NIS compat lines (+user/-user/
+         * +@netgroup) counted separately - they pull
+         * accounts from nsswitch, invisible to baseline */
+        if (line[0] == '+' || line[0] == '-') {
+            l->compat++;
+            continue;
+        }
         /* name:passwd:uid:gid:gecos:home:shell；空字段保留（如空 gecos），
          * 恰好 7 段且末段不含 ':'（多余字段视为畸形行）；uid/gid 严格数字。 */
         char *fields[7];
         int nf = ccs_split_colon(line, fields, 7);
-        if (nf != 7) continue;
-        if (strchr(fields[6], ':') != NULL) continue;
-        if (!fields[0][0]) continue;
-        char *end = NULL;
-        long uid = strtol(fields[2], &end, 10);
-        if (end == fields[2] || *end != '\0' || !isdigit((unsigned char)fields[2][0]) || uid < 0) continue;
-        long gid = strtol(fields[3], &end, 10);
-        if (end == fields[3] || *end != '\0' || !isdigit((unsigned char)fields[3][0]) || gid < 0) continue;
+        if (nf != 7) { l->skipped++; continue; }
+        if (strchr(fields[6], ':') != NULL) {
+            l->skipped++; continue;
+        }
+        if (!fields[0][0]) { l->skipped++; continue; }
+        long uid, gid;
+        if (!parse_long_strict(fields[2], &uid) || uid < 0) {
+            l->skipped++; continue;
+        }
+        if (!parse_long_strict(fields[3], &gid) || gid < 0) {
+            l->skipped++; continue;
+        }
         l->v = xrealloc(l->v, (size_t)(l->n + 1) * sizeof(struct pw_ent));
         struct pw_ent *e = &l->v[l->n++];
         e->name = xstrdup(fields[0]);
@@ -1564,7 +2493,7 @@ static int pw_load(struct pw_list *l)
     return 0;
 }
 
-struct sh_ent { char *name, *pw; };
+struct sh_ent { char *name, *pw; long lastchg, maxage, inactive, expire; };
 struct sh_list { struct sh_ent *v; int n; };
 
 static void sh_free(struct sh_list *l)
@@ -1588,11 +2517,4815 @@ static int sh_load(struct sh_list *l)
         char *colon2 = strchr(colon + 1, ':');
         l->v = xrealloc(l->v, (size_t)(l->n + 1) * sizeof(struct sh_ent));
         struct sh_ent *e = &l->v[l->n++];
+        memset(e, 0, sizeof(*e));
+        e->lastchg = e->maxage = e->inactive = e->expire = -1;
         e->name = xstrndup(lines[i], (size_t)(colon - lines[i]));
         e->pw = colon2 ? xstrndup(colon + 1, (size_t)(colon2 - colon - 1)) : xstrdup(colon + 1);
+        if (colon2) {
+            char *copy = xstrdup(lines[i]);
+            char *f[9];
+            int nf = ccs_split_colon(copy, f, 9);
+            long v;
+            if (nf > 2 && parse_long_strict(f[2], &v)) e->lastchg = v;
+            if (nf > 4 && parse_long_strict(f[4], &v)) e->maxage = v;
+            if (nf > 6 && parse_long_strict(f[6], &v)) e->inactive = v;
+            if (nf > 7 && parse_long_strict(f[7], &v)) e->expire = v;
+            free(copy);
+        }
     }
     free_lines(lines, n);
     return 0;
+}
+
+/* deep14 P0 + deep18 A P0-2：全局"可用管理员路径"不变量。
+ * 单项局部守卫挡不住 root_lock+nopasswd 剥离+关 autologin+
+ * 空密码锁定同轮叠加。deep18 收紧高估面：
+ * - sudoers 只认命令列表段的 ALL（host/runas ALL、受限命令
+ *   /usr/bin/id 不算完整管理员），runas 须 root/ALL，host 须
+ *   ALL/本机，末条 !ALL 否决；drop-in 只在 includedir 实际
+ *   位置展开一次（无 includedir 时 sudoers.d 不生效）；
+ * - Defaults rootpw/targetpw/runaspw 要求 root 口令可用；
+ * - User_Alias/Cmnd_Alias 递归环路保护；
+ * - shell 须非 nologin 类、/etc/shells 在场时须列入、真实根
+ *   下须存在可执行；
+ * - pam_access 首条胜 + 组主体 (group)/@group + EXCEPT 建模；
+ * - faillock tally 读实际 dir/deny/unlock_time 配置判定；
+ * - root 直登分支验 UID=0（名为 root 而 UID≠0 不算）。
+ * exclude 模拟账户被锁/删/摘；exclude_file 模拟整文件隔离后
+ * 局面（P0-1）。未知（shadow/passwd/group 不可读）= 不可证明
+ * = 0，fail-closed。 */
+/* deep38 B-P2-7：可执行位按候选 uid/gid 判——owner/
+ * group/other 三档只认候选命中的那档（旧口径任一
+ * 0111，root-only 0100 的 shell/sudo 也误计候选可
+ * 执行，锁死方向）。uid 0 任一执行位即可；补充组
+ * 命中亦算（gids 数组可空）。 */
+static ssize_t ccs_getxattr(const char *path, const char *name,
+                            void *buf, size_t sz);
+/* deep47 B-P2-1: supplementary gids for a user
+ * (defined after user_group_face) */
+static long *user_all_gids(const char *user, long primary_gid,
+                           int *n_out);
+/* POSIX ACL execute decision: 1 grant, 0 deny,
+ * -1 no ACL / unparseable (mode bits decide) */
+static int acl_exec_for(const char *path,
+                        const struct stat *st, long uid,
+                        const long *gids, int n_gids)
+{
+    unsigned char buf[4096];
+    ssize_t len = ccs_getxattr(path,
+                               "system.posix_acl_access",
+                               buf, sizeof(buf));
+    if (len < 4) return -1;
+    unsigned version = buf[0] | (buf[1] << 8) |
+                       (buf[2] << 16) | ((unsigned)buf[3] << 24);
+    if (version != 2) return -1;
+    int mask = 7, have_mask = 0;
+    for (ssize_t off = 4; off + 8 <= len; off += 8) {
+        unsigned tag = buf[off] | (buf[off + 1] << 8);
+        unsigned perm = buf[off + 2] | (buf[off + 3] << 8);
+        if (tag == 16) { mask = (int)perm; have_mask = 1; }
+    }
+    (void)have_mask;
+    int group_match = 0, group_grant = 0;
+    for (ssize_t off = 4; off + 8 <= len; off += 8) {
+        unsigned tag = buf[off] | (buf[off + 1] << 8);
+        unsigned perm = (buf[off + 2] | (buf[off + 3] << 8)) &
+                        (unsigned)mask;
+        unsigned id = buf[off + 4] | (buf[off + 5] << 8) |
+                      (buf[off + 6] << 16) |
+                      ((unsigned)buf[off + 7] << 24);
+        if (tag == 2 && (long)id == uid)
+            return (perm & 1) != 0;
+        if (tag == 8 || tag == 4) {
+            long gid = tag == 4 ? (long)st->st_gid : (long)id;
+            for (int i = 0; i < n_gids; i++)
+                if (gids[i] == gid) {
+                    group_match = 1;
+                    if (perm & 1) group_grant = 1;
+                }
+        }
+    }
+    if (group_match) return group_grant;
+    return -1;
+}
+static int mode_exec_for(const struct stat *st, long uid,
+                         const long *gids, int n_gids)
+{
+    if (uid == 0) return (st->st_mode & 0111) != 0;
+    if ((long)st->st_uid == uid)
+        return (st->st_mode & S_IXUSR) != 0;
+    for (int i = 0; i < n_gids; i++)
+        if ((long)st->st_gid == gids[i])
+            return (st->st_mode & S_IXGRP) != 0;
+    return (st->st_mode & S_IXOTH) != 0;
+}
+/* 祖先目录搜索位：路径任一祖先对候选无 x 则不可达。
+ * 祖先缺失（沙箱夹具不完整）不判。 */
+static int path_searchable_for(const char *path, long uid,
+                               const long *gids, int n_gids)
+{
+    char buf[PATH_MAX];
+    snprintf(buf, sizeof(buf), "%s", path);
+    for (char *p = buf + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        struct stat st;
+        if (stat(RP(buf), &st) == 0 && S_ISDIR(st.st_mode) &&
+            !mode_exec_for(&st, uid, gids, n_gids) &&
+            acl_exec_for(RP(buf), &st, uid, gids, n_gids) != 1)
+            return 0;
+        *p = '/';
+    }
+    return 1;
+}
+static int shell_login_ok(const char *shell, const char *user,
+                          long uid, long gid)
+{
+    if (!shell || !*shell) shell = "/bin/sh"; /* passwd(5) 空 shell 默认 */
+    if (shell[0] != '/') return 0;
+    const char *base = strrchr(shell, '/');
+    base = base ? base + 1 : shell;
+    if (strcmp(base, "nologin") == 0 || strcmp(base, "false") == 0 ||
+        strcmp(base, "halt") == 0 || strcmp(base, "shutdown") == 0 ||
+        strcmp(base, "sync") == 0 || strcmp(base, "true") == 0)
+        return 0;
+    /* deep46 B-P2-3: resolve symlink chain (sandbox root
+     * via RP); a normal-named link to nologin/false is
+     * not a login shell */
+    {
+        char cur[PATH_MAX];
+        snprintf(cur, sizeof(cur), "%s", shell);
+        for (int depth = 0; depth < 8; depth++) {
+            struct stat lst;
+            char *rp = rp_alloc(cur);
+            int islnk = lstat(rp, &lst) == 0 && S_ISLNK(lst.st_mode);
+            char tgt[PATH_MAX];
+            ssize_t rd = islnk ? readlink(rp, tgt, sizeof(tgt) - 1) : -1;
+            free(rp);
+            if (!islnk) break;
+            if (rd < 0) return 0;
+            tgt[rd] = '\0';
+            const char *tb = strrchr(tgt, '/');
+            tb = tb ? tb + 1 : tgt;
+            if (strcmp(tb, "nologin") == 0 ||
+                strcmp(tb, "false") == 0 ||
+                strcmp(tb, "halt") == 0 ||
+                strcmp(tb, "shutdown") == 0 ||
+                strcmp(tb, "sync") == 0 ||
+                strcmp(tb, "true") == 0)
+                return 0;
+            if (tgt[0] == '/') {
+                snprintf(cur, sizeof(cur), "%s", tgt);
+            } else {
+                char dir[PATH_MAX];
+                snprintf(dir, sizeof(dir), "%s", cur);
+                char *sl = strrchr(dir, '/');
+                if (sl) *sl = '\0'; else snprintf(dir, sizeof(dir), ".");
+                char nxt[PATH_MAX];
+                if (strlen(dir) + 1 + strlen(tgt) >= sizeof(nxt))
+                    return 0;
+                strcpy(nxt, dir);
+                strcat(nxt, "/");
+                strcat(nxt, tgt);
+                snprintf(cur, sizeof(cur), "%s", nxt);
+            }
+        }
+    }
+    /* /etc/shells 在场时须列入（pam_shells 语义，保守不计未列） */
+    char *shells = NULL;
+    if (eng_read(RP("/etc/shells"), &shells, NULL) == 0 && shells) {
+        int listed = 0, n = 0;
+        char **lines = split_lines(shells, &n);
+        for (int i = 0; i < n; i++)
+            if (strcmp(trim(lines[i]), shell) == 0) listed = 1;
+        free_lines(lines, n);
+        free(shells);
+        if (!listed) return 0;
+    }
+    /* 存在性/可执行：真实根下缺失或不可执行不计；沙箱假根缺失
+     * 属夹具不完整（/etc/shells 列入或无 shells 时不因此误判），
+     * 但假根里存在却不可执行是明确证据，照样不计。 */
+    struct stat st;
+    if (stat(RP(shell), &st) == 0) {
+        int ng = 0;
+        long *gids = user_all_gids(user, gid, &ng);
+        int ok = S_ISREG(st.st_mode) &&
+            (mode_exec_for(&st, uid, gids, ng) ||
+             acl_exec_for(RP(shell), &st, uid, gids, ng) == 1) &&
+            path_searchable_for(shell, uid, gids, ng);
+        free(gids);
+        return ok;
+    }
+    return ccs_audit_root() != NULL;
+}
+
+struct sudoers_ctx {
+    const char *user;
+    long uid;
+    char **groups;      /* 用户所属组名（主组+附加组） */
+    int n_groups;
+    long *gids;
+    int n_gids;
+    int in_admin_group; /* sudo/wheel/admin 任一（无 sudoers 回落） */
+    int grant;          /* 末条匹配 !ALL 可否决 */
+    int grant_nopasswd; /* deep28 B-P1-7：末条 ALL 授权带 NOPASSWD */
+    int rootpw;         /* Defaults rootpw/targetpw/runaspw 生效 */
+    int root_pw_usable;
+    char **exclude_files; /* 模拟隔离的 drop-in 绝对路径集 */
+    int n_exclude_files;
+    struct strvec alias_names;
+    struct strvec alias_members;
+    struct strvec cmnd_names;
+    struct strvec cmnd_members;
+    struct strvec runas_names;   /* deep34 B-P2-4 */
+    struct strvec runas_members;
+    struct strvec host_names;
+    struct strvec host_members;
+    int noauth;                  /* Defaults !authenticate */
+    int runas_default_nonroot;   /* deep45 B-P1-1 */
+    int grant_explicit_root;     /* deep45 B-P1-1 */
+    int depth;
+    char cur_dir[PATH_MAX]; /* deep35 B-P2-3：相对 include 基准目录 */
+    int syntax_bad;     /* deep27 B-P1-6：任一 sudoers 文件语法坏/权限坏时 sudo 全拒 */
+    int dropin_suspicious; /* deep38 B-P2-8：drop-in 含解析模型外语法面 */
+    /* deep47 B-P1-2: independent last-value switches */
+    int rootpw_f, targetpw_f, runaspw_f;
+    int auth_off, verifypw_never, exempt_hit;
+    int pam_session_off; /* deep47 B-P1-4 */
+    int parser_truncated; /* deep47 B-P1-1 fail-closed */
+};
+/* deep38 B-P1-4：转义感知切分——\, \/ \space \: \= 是
+ * token 内字面字符不是分隔符（alice ALL=(ALL)
+ * /bin/echo foo\, ALL 的 ALL 是 echo 参数，不得伪造
+ * ALL 授权）。token 保留原始转义串，alice\,bob != alice、
+ * ALL\, != ALL，恒安全方向。 */
+static int sudoers_escaped(const char *base, const char *p)
+{
+    int n = 0;
+    while (p > base && p[-1] == '\\') { n++; p--; }
+    return n & 1;
+}
+static char *sudoers_strchr_unescaped(char *s, char c)
+{
+    for (char *p = s; *p; p++)
+        if (*p == c && !sudoers_escaped(s, p)) return p;
+    return NULL;
+}
+/* deep39 B-P1-3：行尾注释截断。未转义 # 前为空白且不在
+ * 引号内时起注释；#uid（# 后数字）与 %#gid 是主体形态
+ * 不是注释；\# 转义保留。Defaults 引号值内 # 不截。 */
+static void sudoers_strip_comment(char *line)
+{
+    /* deep49 B-P2-2: sudoers has no single-quote
+     * quoting; an apostrophe in a path is ordinary */
+    int in_d = 0;
+    for (char *p = line; *p; p++) {
+        if (sudoers_escaped(line, p)) continue;
+        if (*p == '"') in_d = !in_d;
+        else if (*p == '#' && !in_d &&
+                 p > line && (p[-1] == ' ' || p[-1] == '\t') &&
+                 !isdigit((unsigned char)p[1])) {
+            *p = '\0';
+            return;
+        }
+    }
+}
+static char *sudoers_tok_r(char *str, const char *delims, char **save)
+{
+    char *p = str ? str : *save;
+    if (!p) return NULL;
+    while (*p && strchr(delims, *p) &&
+           !sudoers_escaped(p, p)) /* 首字符无前文，不转义 */
+        p++;
+    /* 跳过分隔符时转义判定需看前一字符：分隔符前是
+     * 反斜杠说明它属上一 token，但上一轮扫描已把
+     * 转义分隔符留在 token 内，故此处遇到的分隔符
+     * 恒未转义。 */
+    if (!*p) { *save = p; return NULL; }
+    char *start = p;
+    /* deep48 B-P1-3: quote-aware - delimiters inside
+     * quoted values (logfile="/var/log/a,!rootpw")
+     * never split into forged switches */
+    int in_d = 0;
+    while (*p) {
+        if (*p == '"' && !sudoers_escaped(start, p))
+            in_d = !in_d;
+        else if (!in_d && strchr(delims, *p) &&
+                 !sudoers_escaped(start, p)) {
+            *p = '\0';
+            *save = p + 1;
+            return start;
+        }
+        p++;
+    }
+    *save = p;
+    return start;
+}
+/* deep48 B-P2: shared Defaults options offset -
+ * scope token with comma continuation
+ * (Defaults:alice, bob !authenticate: bob is scope,
+ * not an option). p points just after "Defaults";
+ * returns pointer at the options string. */
+static const char *defaults_opts_offset(const char *p)
+{
+    if (*p != ':' && *p != '@' && *p != '!' && *p != '>')
+        return p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    for (;;) {
+        /* continuation: previous token ended with comma
+         * (checked by caller-visible char before ws) */
+        const char *q = p;
+        while (*q == ' ' || *q == '\t') q++;
+        int cont = (*(p - 1) == ',') || (*q == ',');
+        if (!cont) return p;
+        p = q;
+        if (*p == ',') {
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+        }
+        if (!*p) return p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+    }
+}
+/* deep48 B-P2: shared include target parse - first
+ * token or quoted path, trailing comment ignored */
+static int sudoers_include_target(const char *arg, char *out,
+                                  size_t outsz)
+{
+    while (*arg == ' ' || *arg == '\t') arg++;
+    if (!*arg || *arg == '#') return 0;
+    if (*arg == '"' || *arg == '\'') {
+        char quote = *arg++;
+        const char *end = strchr(arg, quote);
+        if (!end || end == arg) return 0;
+        snprintf(out, outsz, "%.*s", (int)(end - arg), arg);
+        return 1;
+    }
+    size_t n = strcspn(arg, " \t\r\n");
+    if (!n) return 0;
+    snprintf(out, outsz, "%.*s", (int)n, arg);
+    return 1;
+}
+static int sudoers_in_group(struct sudoers_ctx *ctx, const char *grp)
+{
+    for (int i = 0; i < ctx->n_groups; i++)
+        if (strcmp(ctx->groups[i], grp) == 0) return 1;
+    return 0;
+}
+static int sudoers_subject_ok_rec(struct sudoers_ctx *ctx, const char *subj,
+                                  char **stack, int n_stack)
+{
+    if (strcmp(subj, "ALL") == 0) return 1; /* deep34 B-P2-4 */
+    if (strcmp(subj, ctx->user) == 0) return 1;
+    if (subj[0] == '%' && subj[1] == '#') {
+        long g;
+        if (!parse_long_strict(subj + 2, &g)) return 0;
+        for (int i = 0; i < ctx->n_gids; i++)
+            if (ctx->gids[i] == g) return 1;
+        return 0;
+    }
+    if (subj[0] == '%') return sudoers_in_group(ctx, subj + 1);
+    if (subj[0] == '#') {
+        long u;
+        return parse_long_strict(subj + 1, &u) && u == ctx->uid;
+    }
+    if (subj[0] == '+' || subj[0] == '!') return 0; /* netgroup/否定不计 */
+    /* User_Alias：末定义胜 + 环路保护 */
+    for (int i = 0; i < n_stack; i++)
+        if (strcmp(stack[i], subj) == 0) return 0;
+    for (size_t i = ctx->alias_names.n; i-- > 0;) {
+        if (strcmp(subj, ctx->alias_names.v[i]) != 0) continue;
+        char *copy = xstrdup(ctx->alias_members.v[i]);
+        int ok = 0;
+        char *nstack[32];
+        if (n_stack >= 31) { free(copy); return 0; }
+        for (int k = 0; k < n_stack; k++) nstack[k] = stack[k];
+        nstack[n_stack] = (char *)subj;
+        for (char *save = NULL, *m = sudoers_tok_r(copy, ", \t", &save); m;
+             m = sudoers_tok_r(NULL, ", \t", &save)) {
+            int neg = m[0] == '!';
+            if (sudoers_subject_ok_rec(ctx, neg ? m + 1 : m,
+                                       nstack, n_stack + 1))
+                ok = !neg;
+        }
+        free(copy);
+        return ok;
+    }
+    return 0;
+}
+static int sudoers_subject_ok(struct sudoers_ctx *ctx, const char *subj)
+{
+    return sudoers_subject_ok_rec(ctx, subj, NULL, 0);
+}
+static int sudoers_runas_list_root(struct sudoers_ctx *ctx, char *inner);
+static int sudoers_host_ok(struct sudoers_ctx *ctx, const char *hostlist);
+static int sudoers_cmnd_alias_all_rec(struct sudoers_ctx *ctx,
+                                      const char *name,
+                                      char **stack, int n_stack,
+                                      int *np_out);
+/* Cmnd_Alias 是否含 ALL（递归、环路保护）；!ALL 否决。
+ * deep33 B-P1-5：别名成员按段求值（与 sudoers_eval_cmnds
+ * 同口径）——段内 runas (other) ALL 不计 root 授权，段内
+ * NOPASSWD:/PASSWD: 标签经 *np_out 传出（-1=别名未定，
+ * 沿用外层标签；0/1=别名内标签定）。旧口径按 token 切分
+ * 忽略 runas/TAG，高估可用管理员（锁死方向）。 */
+static int sudoers_cmnd_alias_all_rec(struct sudoers_ctx *ctx,
+                                      const char *name,
+                                      char **stack, int n_stack,
+                                      int *np_out)
+{
+    if (np_out) *np_out = -1;
+    for (int i = 0; i < n_stack; i++)
+        if (strcmp(stack[i], name) == 0) return 0;
+    for (size_t i = ctx->cmnd_names.n; i-- > 0;) {
+        if (strcmp(name, ctx->cmnd_names.v[i]) != 0) continue;
+        const char *rhs = ctx->cmnd_members.v[i];
+        int all = 0;
+        int runas_root = 1;
+        int nopasswd = -1; /* -1 未定 */
+        char *nstack[32];
+        if (n_stack >= 31) return 0;
+        for (int k = 0; k < n_stack; k++) nstack[k] = stack[k];
+        nstack[n_stack] = (char *)name;
+        const char *p = rhs;
+        while (*p) {
+            const char *seg_end = p;
+            int depth = 0;
+            while (*seg_end) {
+                if (!sudoers_escaped(p, seg_end)) {
+                    if (*seg_end == '(') depth++;
+                    else if (*seg_end == ')' && depth > 0) depth--;
+                    else if (*seg_end == ',' && depth == 0) break;
+                }
+                seg_end++;
+            }
+            char *seg = xstrndup(p, (size_t)(seg_end - p));
+            char *q = seg;
+            for (;;) {
+                while (*q == ' ' || *q == '\t') q++;
+                if (*q == '(') {
+                    char *close = sudoers_strchr_unescaped(q, ')');
+                    if (!close) break;
+                    char *inner = xstrndup(q + 1, (size_t)(close - q - 1));
+                    runas_root = sudoers_runas_list_root(ctx, inner);
+                    free(inner);
+                    q = close + 1;
+                    continue;
+                }
+                /* deep34 B-P2-4：带值 TAG（CWD=/tmp:）剥离 */
+                {
+                    char *eq = sudoers_strchr_unescaped(q, '=');
+                    char *tc = eq ? sudoers_strchr_unescaped(eq, ':') : NULL;
+                    if (eq && tc && eq > q) {
+                        int name_ok = 1;
+                        for (char *c = q; c < eq; c++)
+                            if (!isupper((unsigned char)*c) && *c != '_')
+                                name_ok = 0;
+                        if (name_ok) { q = tc + 1; continue; }
+                    }
+                }
+                char *colon = sudoers_strchr_unescaped(q, ':');
+                char *sp = q;
+                while (*sp && !((*sp == ' ' || *sp == '\t') &&
+                                !sudoers_escaped(q, sp))) sp++;
+                char *slash = sudoers_strchr_unescaped(q, '/');
+                if (colon && colon < sp && (!slash || slash > colon)) {
+                    int tag_ok = colon > q;
+                    for (char *c = q; c < colon; c++)
+                        if (!isupper((unsigned char)*c) && *c != '_')
+                            tag_ok = 0;
+                    if (tag_ok) {
+                        size_t tl = (size_t)(colon - q);
+                        if (tl == 8 && strncmp(q, "NOPASSWD", 8) == 0)
+                            nopasswd = 1;
+                        else if (tl == 6 && strncmp(q, "PASSWD", 6) == 0)
+                            nopasswd = 0;
+                        q = colon + 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            while (*q == ' ' || *q == '\t') q++;
+            char cmd[256];
+            size_t cl = 0;
+            while (q[cl] && cl < sizeof(cmd) - 1 &&
+                   !((q[cl] == ' ' || q[cl] == '\t') &&
+                     !sudoers_escaped(q, q + cl))) {
+                cmd[cl] = q[cl];
+                cl++;
+            }
+            cmd[cl] = '\0';
+            if (strcmp(cmd, "ALL") == 0) {
+                if (runas_root) {
+                    all = 1;
+                    if (np_out) *np_out = nopasswd;
+                }
+            } else if (strcmp(cmd, "!ALL") == 0) {
+                /* deep37 B-P2：别名内 !ALL 同查 runas */
+                if (runas_root) {
+                    all = 0;
+                    if (np_out) *np_out = -1;
+                }
+            } else if (cmd[0] == '!' && cmd[1] && cmd[1] != '/') {
+                /* deep37 B-P2：别名内 !SUBALIAS 含 ALL
+                 * 且 runas root 否决本别名 ALL */
+                int sub_np = -1;
+                if (runas_root &&
+                    sudoers_cmnd_alias_all_rec(ctx, cmd + 1,
+                                               nstack,
+                                               n_stack + 1,
+                                               &sub_np)) {
+                    all = 0;
+                    if (np_out) *np_out = -1;
+                }
+            } else if (cmd[0] && cmd[0] != '/' && cmd[0] != '!') {
+                int sub_np = -1;
+                if (sudoers_cmnd_alias_all_rec(ctx, cmd, nstack,
+                                               n_stack + 1, &sub_np) &&
+                    runas_root) {
+                    all = 1;
+                    if (np_out)
+                        *np_out = sub_np >= 0 ? sub_np : nopasswd;
+                }
+            }
+            free(seg);
+            p = *seg_end == ',' ? seg_end + 1 : seg_end;
+        }
+        return all;
+    }
+    return 0;
+}
+/* deep34 B-P2-4：Runas_Alias 展开（递归+环路保护），
+ * 成员含 root/ALL/#0 且未被 ! 否决即 root 授权面。 */
+static int sudoers_runas_root_rec(struct sudoers_ctx *ctx,
+                                  const char *name,
+                                  char **stack, int n_stack)
+{
+    if (strcmp(name, "ALL") == 0 || strcmp(name, "root") == 0 ||
+        strcmp(name, "#0") == 0)
+        return 1;
+    for (int i = 0; i < n_stack; i++)
+        if (strcmp(stack[i], name) == 0) return 0;
+    for (size_t i = ctx->runas_names.n; i-- > 0;) {
+        if (strcmp(name, ctx->runas_names.v[i]) != 0) continue;
+        char *copy = xstrdup(ctx->runas_members.v[i]);
+        int ok = 0;
+        char *nstack[32];
+        if (n_stack >= 31) { free(copy); return 0; }
+        for (int k = 0; k < n_stack; k++) nstack[k] = stack[k];
+        nstack[n_stack] = (char *)name;
+        for (char *save = NULL, *m = sudoers_tok_r(copy, ", \t", &save); m;
+             m = sudoers_tok_r(NULL, ", \t", &save)) {
+            int neg = m[0] == '!';
+            const char *mm = neg ? m + 1 : m;
+            char *colon = sudoers_strchr_unescaped((char *)mm, ':');
+            if (colon) *colon = '\0';
+            if (sudoers_runas_root_rec(ctx, mm, nstack, n_stack + 1))
+                ok = !neg;
+        }
+        free(copy);
+        return ok;
+    }
+    return 0;
+}
+static int sudoers_runas_list_root(struct sudoers_ctx *ctx, char *inner)
+{
+    char *colon = sudoers_strchr_unescaped(inner, ':');
+    if (colon) *colon = '\0';
+    int ok = 0;
+    for (char *save = NULL, *r = sudoers_tok_r(inner, ", \t", &save); r;
+         r = sudoers_tok_r(NULL, ", \t", &save)) {
+        int neg = r[0] == '!';
+        if (sudoers_runas_root_rec(ctx, neg ? r + 1 : r, NULL, 0))
+            ok = !neg;
+    }
+    return ok;
+}
+/* deep37 B-P2：host 通配/网段 token 是否可能命中本机
+ * ——否定段保守视为命中而否决（!*.example.com/
+ * !10.0.0.0/8 可能含本机，不得高估授权）；正面段只认
+ * *.suffix 后缀确证，CIDR 正面不猜本机 IP 不计授权
+ * （fail-closed 不对称有意）。 */
+static int sudoers_host_wildcard_maybe(const char *m)
+{
+    return strchr(m, '*') || strchr(m, '?') || strchr(m, '/');
+}
+static int sudoers_host_match(const char *m, const char *hn)
+{
+    if (strcmp(m, "ALL") == 0 || strcmp(m, "localhost") == 0) return 1;
+    /* deep36 B-P2：IPv6 回环形态认本机；其余 IPv6 字面量
+     * 不猜本机地址（fail-closed 不计授权，否定段同理不
+     * 误否决——未知地址不证明是本机） */
+    if (strcmp(m, "::1") == 0 ||
+        strcmp(m, "0:0:0:0:0:0:0:1") == 0 ||
+        strcmp(m, "[::1]") == 0) return 1;
+    if (hn[0] && strcmp(m, hn) == 0) return 1;
+    if (hn[0]) {
+        size_t ml = strlen(m);
+        if (strncmp(hn, m, ml) == 0 && hn[ml] == '.') return 1;
+        /* hn 短名、token 为 FQDN */
+        size_t hl = strlen(hn);
+        if (strncmp(m, hn, hl) == 0 && m[hl] == '.') return 1;
+        /* deep37 B-P2：正面 *.suffix 后缀确证命中 */
+        if (m[0] == '*' && m[1] == '.') {
+            size_t sl = strlen(m + 1); /* ".suffix" */
+            if (hl > sl && strcmp(hn + hl - sl, m + 1) == 0)
+                return 1;
+        }
+    }
+    return 0;
+}
+static int sudoers_host_ok_rec(struct sudoers_ctx *ctx,
+                               const char *hostlist, const char *hn,
+                               char **stack, int n_stack)
+{
+    char *copy = xstrdup(hostlist);
+    int ok = 0;
+    for (char *save = NULL, *m = sudoers_tok_r(copy, ", \t", &save); m;
+         m = sudoers_tok_r(NULL, ", \t", &save)) {
+        int neg = m[0] == '!';
+        const char *mm = neg ? m + 1 : m;
+        if (sudoers_host_match(mm, hn)) { ok = !neg; continue; }
+        /* deep37 B-P2：否定通配/网段保守否决 */
+        if (neg && sudoers_host_wildcard_maybe(mm)) {
+            ok = 0;
+            continue;
+        }
+        /* Host_Alias 展开 */
+        int cycle = 0;
+        for (int i = 0; i < n_stack; i++)
+            if (strcmp(stack[i], mm) == 0) cycle = 1;
+        if (cycle || n_stack >= 31) continue;
+        for (size_t i = ctx->host_names.n; i-- > 0;) {
+            if (strcmp(mm, ctx->host_names.v[i]) != 0) continue;
+            char *nstack[32];
+            for (int k = 0; k < n_stack; k++) nstack[k] = stack[k];
+            nstack[n_stack] = (char *)mm;
+            if (sudoers_host_ok_rec(ctx, ctx->host_members.v[i], hn,
+                                    nstack, n_stack + 1))
+                ok = !neg;
+            else if (neg) {
+                /* deep37 B-P2：被否定 Host_Alias 成员含
+                 * 通配/网段 token 保守否决 */
+                char *mc = xstrdup(ctx->host_members.v[i]);
+                for (char *sv2 = NULL,
+                     *t2 = sudoers_tok_r(mc, ", \t", &sv2); t2;
+                     t2 = sudoers_tok_r(NULL, ", \t", &sv2)) {
+                    const char *tt = t2[0] == '!' ? t2 + 1 : t2;
+                    if (t2[0] != '!' &&
+                        sudoers_host_wildcard_maybe(tt))
+                        ok = 0;
+                }
+                free(mc);
+            }
+            break;
+        }
+    }
+    free(copy);
+    return ok;
+}
+static int sudoers_host_ok(struct sudoers_ctx *ctx, const char *hostlist)
+{
+    char hn[256] = "";
+    gethostname(hn, sizeof(hn) - 1);
+    /* deep27 B-P1-6：否定项按序求值、末匹配胜 */
+    return sudoers_host_ok_rec(ctx, hostlist, hn, NULL, 0);
+}
+/* 命令列表段求值：rhs 为最后 '=' 之后文本。runas 括号定目标，
+ * TAG: 前缀跳过，命令 token 序求值 ALL/!ALL/Cmnd_Alias；
+ * 受限路径不改变 grant（既有 ALL 授权不因受限行消失）。 */
+static void sudoers_eval_cmnds(struct sudoers_ctx *ctx, const char *rhs)
+{
+    /* 按顶层逗号分命令段（括号内逗号属 runas 列表）；每段剥
+     * runas 括号与 TAG: 前缀后首 token 即命令，参数中的 ALL
+     * 不误计。 */
+    /* deep45 B-P1-1: implicit runas = runas_default */
+    int runas_root = !ctx->runas_default_nonroot;
+    int runas_explicit = 0;
+    int nopasswd = 0;   /* deep28 B-P1-7：TAG 序求值，末匹配胜 */
+    const char *p = rhs;
+    while (*p) {
+        const char *seg_end = p;
+        int depth = 0;
+        while (*seg_end) {
+            if (!sudoers_escaped(p, seg_end)) {
+                if (*seg_end == '(') depth++;
+                else if (*seg_end == ')' && depth > 0) depth--;
+                else if (*seg_end == ',' && depth == 0) break;
+            }
+            seg_end++;
+        }
+        char *seg = xstrndup(p, (size_t)(seg_end - p));
+        char *q = seg;
+        for (;;) {
+            while (*q == ' ' || *q == '\t') q++;
+            if (*q == '(') {
+                char *close = sudoers_strchr_unescaped(q, ')');
+                if (!close) break;
+                char *inner = xstrndup(q + 1, (size_t)(close - q - 1));
+                runas_root = sudoers_runas_list_root(ctx, inner);
+                runas_explicit = 1;
+                free(inner);
+                q = close + 1;
+                continue;
+            }
+            /* deep34 B-P2-4：带值 TAG（CWD=/tmp:）剥离 */
+            {
+                char *eq = sudoers_strchr_unescaped(q, '=');
+                char *tc = eq ? sudoers_strchr_unescaped(eq, ':') : NULL;
+                if (eq && tc && eq > q) {
+                    int name_ok = 1;
+                    for (char *c = q; c < eq; c++)
+                        if (!isupper((unsigned char)*c) && *c != '_')
+                            name_ok = 0;
+                    if (name_ok) { q = tc + 1; continue; }
+                }
+            }
+            /* TAG: 前缀（大写词+冒号，无斜杠） */
+            char *colon = sudoers_strchr_unescaped(q, ':');
+            char *sp = q;
+            while (*sp && !((*sp == ' ' || *sp == '\t') &&
+                            !sudoers_escaped(q, sp))) sp++;
+            char *slash = sudoers_strchr_unescaped(q, '/');
+            if (colon && colon < sp &&
+                (!slash || slash > colon)) {
+                int tag_ok = colon > q;
+                for (char *c = q; c < colon; c++)
+                    if (!isupper((unsigned char)*c) && *c != '_')
+                        tag_ok = 0;
+                if (tag_ok) {
+                    size_t tl = (size_t)(colon - q);
+                    if (tl == 8 && strncmp(q, "NOPASSWD", 8) == 0)
+                        nopasswd = 1;
+                    else if (tl == 6 && strncmp(q, "PASSWD", 6) == 0)
+                        nopasswd = 0;
+                    q = colon + 1; continue;
+                }
+            }
+            break;
+        }
+        while (*q == ' ' || *q == '\t') q++;
+        char cmd[256];
+        size_t cl = 0;
+        while (q[cl] && cl < sizeof(cmd) - 1 &&
+               !((q[cl] == ' ' || q[cl] == '\t') &&
+                 !sudoers_escaped(q, q + cl))) {
+            cmd[cl] = q[cl];
+            cl++;
+        }
+        cmd[cl] = '\0';
+        if (strcmp(cmd, "ALL") == 0) {
+            if (runas_root) {
+                ctx->grant = 1;
+                ctx->grant_nopasswd = nopasswd;
+                if (runas_explicit) ctx->grant_explicit_root = 1;
+            }
+        } else if (strcmp(cmd, "!ALL") == 0) {
+            /* deep37 B-P2：!ALL 只否决 runas root 授权；
+             * (other) !ALL 不撤销既有 root ALL（旧口径
+             * 无条件否决低估可用） */
+            if (runas_root) {
+                ctx->grant = 0;
+                ctx->grant_nopasswd = 0;
+            }
+        } else if (cmd[0] == '!' && cmd[1] && cmd[1] != '/') {
+            /* deep37 B-P2：!Cmnd_Alias 含 ALL 且 runas
+             * root 时否决（旧口径忽略否定别名，高估
+             * 可用管理员锁死方向） */
+            int alias_np = -1;
+            if (runas_root &&
+                sudoers_cmnd_alias_all_rec(ctx, cmd + 1, NULL,
+                                           0, &alias_np)) {
+                ctx->grant = 0;
+                ctx->grant_nopasswd = 0;
+            }
+        } else if (cmd[0] && cmd[0] != '/' && cmd[0] != '!') {
+            int alias_np = -1;
+            if (sudoers_cmnd_alias_all_rec(ctx, cmd, NULL, 0,
+                                           &alias_np) &&
+                runas_root) {
+                ctx->grant = 1;
+                if (runas_explicit) ctx->grant_explicit_root = 1;
+                /* deep33 B-P1-5：别名内 PASSWD 标签压过外层
+                 * NOPASSWD（高估方向），别名未定才沿用外层。 */
+                ctx->grant_nopasswd =
+                    alias_np >= 0 ? alias_np : nopasswd;
+            }
+        }
+        free(seg);
+        p = *seg_end == ',' ? seg_end + 1 : seg_end;
+    }
+}
+static void sudoers_eval_text(struct sudoers_ctx *ctx, const char *text);
+/* deep38 B-P2-8：drop-in/include 语法坏全局 syntax_bad
+ * （sudo 对任一 included 文件 parse error 全拒，
+ * deep37 的回滚跳文件高估可用）；权限坏仍只跳该
+ * 文件（sudo 跳过权限坏 drop-in 继续）。 */
+/* deep38 B-P2-8：drop-in 语法可疑判定——解析模型外
+ * 构造（引号/反引号/$/;、括号不平衡）visudo 缺失时
+ * fail-closed。Defaults 行值可含引号跳过；注释/
+ * include 行跳过。普通授权行不触发。 */
+static int sudoers_text_suspicious(const char *text)
+{
+    int n = 0;
+    char **lines = split_lines(text, &n);
+    int suspicious = 0;
+    for (int i = 0; i < n && !suspicious; i++) {
+        char *q = lines[i];
+        while (*q == ' ' || *q == '\t') q++;
+        if (!*q || *q == '#') continue;
+        if (strncmp(q, "Defaults", 8) == 0) continue;
+        if (strncmp(q, "@include", 8) == 0) continue;
+        int paren = 0, bracket = 0;
+        for (char *p = q; *p; p++) {
+            if (sudoers_escaped(q, p)) continue;
+            if (*p == '(') paren++;
+            else if (*p == ')') paren--;
+            else if (*p == '[') bracket++;
+            else if (*p == ']') bracket--;
+            else if (*p == '"' || *p == '\'' || *p == '`' ||
+                     *p == '$' || *p == ';')
+                suspicious = 1;
+            if (paren < 0 || bracket < 0) suspicious = 1;
+        }
+        if (paren != 0 || bracket != 0) suspicious = 1;
+    }
+    free_lines(lines, n);
+    return suspicious;
+}
+static void sudoers_eval_file2(struct sudoers_ctx *ctx,
+                               const char *orig_path, int is_include)
+{
+    if (ctx->depth > 8) { ctx->syntax_bad = 1; return; }
+    for (int i = 0; i < ctx->n_exclude_files; i++)
+        if (strcmp(ctx->exclude_files[i], orig_path) == 0)
+            return; /* P0-1 终态模拟：该文件全部授权不存在 */
+    int is_main = strcmp(orig_path, "/etc/sudoers") == 0;
+    /* deep27 B-P1-6：属主非 root（真实根）或组/他人可写时
+     * sudo 拒绝加载该文件，授权不计；沙箱夹具属主为测试
+     * 用户只判 mode 位。deep37：非主文件权限坏只跳
+     * 该文件不毒化全局。 */
+    {
+        struct stat fst;
+        if (stat(RP(orig_path), &fst) == 0) {
+            const char *root = ccs_audit_root();
+            int sandbox = root && *root;
+            if ((fst.st_mode & 0022) ||
+                (!sandbox && fst.st_uid != 0)) {
+                if (is_main) ctx->syntax_bad = 1;
+                return;
+            }
+        }
+    }
+    char *c = NULL;
+    if (eng_read(RP(orig_path), &c, NULL) != 0 || !c) {
+        free(c);
+        /* deep39 B-P1-3：@include 目标缺失/不可读
+         * fail-closed（sudo parse error 全拒口径）；
+         * 主文件缺失由调用方 have 判定 */
+        if (is_include) ctx->syntax_bad = 1;
+        return;
+    }
+    /* deep35 B-P2-3：相对 @include/@includedir 按包含文件
+     * 所在目录解析（sudo 语义），不按进程 CWD */
+    char saved_dir[PATH_MAX];
+    snprintf(saved_dir, sizeof(saved_dir), "%s", ctx->cur_dir);
+    {
+        const char *slash = strrchr(orig_path, '/');
+        if (slash && slash != orig_path)
+            snprintf(ctx->cur_dir, sizeof(ctx->cur_dir), "%.*s",
+                     (int)(slash - orig_path), orig_path);
+        else if (slash)
+            snprintf(ctx->cur_dir, sizeof(ctx->cur_dir), "/");
+    }
+    if (!is_main && sudoers_text_suspicious(c))
+        ctx->dropin_suspicious = 1;
+    ctx->depth++;
+    sudoers_eval_text(ctx, c);
+    ctx->depth--;
+    snprintf(ctx->cur_dir, sizeof(ctx->cur_dir), "%s", saved_dir);
+    free(c);
+    /* deep38 B-P2-8：语法坏不回滚不清——全局 syntax_bad
+     * 使授权全拒，与 sudo 真实行为一致。 */
+}
+static void sudoers_eval_file(struct sudoers_ctx *ctx,
+                              const char *orig_path)
+{
+    sudoers_eval_file2(ctx, orig_path, 0);
+}
+static void sudoers_eval_dir(struct sudoers_ctx *ctx, const char *dir_orig)
+{
+    char **names = NULL; size_t nn = 0;
+    if (eng_listdir(RP(dir_orig), &names, &nn) != 0) return;
+    for (size_t i = 0; i < nn; i++) {
+        if (names[i][0] == '.' || strchr(names[i], '.') ||
+            names[i][strlen(names[i]) - 1] == '~') continue;
+        char *path = str_fmt("%s/%s", dir_orig, names[i]);
+        sudoers_eval_file(ctx, path);
+        free(path);
+    }
+    eng_listdir_free(names, nn);
+}
+/* Defaults 行：rootpw/targetpw/runaspw（及 ! 前缀取消）作用域
+ * 判定。无作用域或 :user/%group 命中本用户才生效；@host/!cmd/
+ * >runas 作用域保守跳过（不因他机/单命令 Defaults 否决）。 */
+static void sudoers_eval_defaults(struct sudoers_ctx *ctx, const char *q)
+{
+    const char *p = q + 8; /* "Defaults" */
+    int applies = 1;
+    if (*p == ':' || *p == '@' || *p == '!' || *p == '>') {
+        /* deep47 B-P1-1: dynamic scope - a long user
+         * list must not truncate away the candidate or
+         * the parameters (visudo syntax-ok cannot
+         * excuse a parser that did not model the line) */
+        char *scope = xmalloc(strlen(q) + 2);
+        size_t scope_cap = strlen(q) + 2;
+        size_t sl = 0;
+        while (p[sl] &&
+               !((p[sl] == ' ' || p[sl] == '\t') &&
+                 !sudoers_escaped(p, p + sl))) {
+            scope[sl] = p[sl];
+            sl++;
+        }
+        scope[sl] = '\0';
+        p += sl;
+        /* deep35 B-P2-3：作用域列表逗号后空格续接
+         * （Defaults:alice, bob rootpw 的 bob 仍是作用域，
+         * 不是参数）。scope 以逗号结尾或下一非空字符为
+         * 逗号时继续吞下一 token 拼入 scope。 */
+        for (;;) {
+            const char *nx = p;
+            while (*nx == ' ' || *nx == '\t') nx++;
+            int cont = sl > 0 && scope[sl - 1] == ',' &&
+                       !sudoers_escaped(scope, scope + sl - 1);
+            if (!cont && *nx == ',') {
+                if (sl + 1 < scope_cap) {
+                    scope[sl++] = ',';
+                    scope[sl] = '\0';
+                } else ctx->parser_truncated = 1;
+                nx++;
+                while (*nx == ' ' || *nx == '\t') nx++;
+                cont = 1;
+            }
+            if (!cont || !*nx) break;
+            const char *ts = nx;
+            while (*nx && !((*nx == ' ' || *nx == '\t') &&
+                            !sudoers_escaped(q, nx))) nx++;
+            size_t tl = (size_t)(nx - ts);
+            if (sl + tl >= scope_cap) {
+                ctx->parser_truncated = 1;
+                break;
+            }
+            memcpy(scope + sl, ts, tl);
+            sl += tl;
+            scope[sl] = '\0';
+            p = nx;
+        }
+        if (scope[0] == ':') {
+            applies = 0;
+            char *copy = xstrdup(scope + 1);
+            for (char *save = NULL, *m = sudoers_tok_r(copy, ",", &save); m;
+                 m = sudoers_tok_r(NULL, ",", &save))
+                if (sudoers_subject_ok(ctx, m)) applies = 1;
+            free(copy);
+        } else if (scope[0] == '@') {
+            /* deep34 B-P2-4：@host 作用域按本机判定 */
+            applies = sudoers_host_ok(ctx, scope + 1);
+        } else if (scope[0] == '>') {
+            char *copy = xstrdup(scope + 1);
+            applies = sudoers_runas_list_root(ctx, copy);
+            free(copy);
+        } else if (scope[0] == '!') {
+            /* !cmd 作用域：ALL/Cmnd_Alias 含 ALL 时影响完整授权 */
+            int np = -1;
+            applies = strcmp(scope + 1, "ALL") == 0 ||
+                sudoers_cmnd_alias_all_rec(ctx, scope + 1,
+                                           NULL, 0, &np);
+        } else {
+            applies = 0;
+        }
+        free(scope);
+    }
+    if (!applies) return;
+    char *copy = xstrdup(p);
+    for (char *save = NULL, *tok = sudoers_tok_r(copy, ", \t", &save); tok;
+         tok = sudoers_tok_r(NULL, ", \t", &save)) {
+        int neg = tok[0] == '!';
+        const char *name = neg ? tok + 1 : tok;
+        char *eq = sudoers_strchr_unescaped((char *)name, '=');
+        char key[64];
+        snprintf(key, sizeof(key), "%.*s",
+                 eq ? (int)(eq - name) : (int)strlen(name), name);
+        if (strcmp(key, "rootpw") == 0 || strcmp(key, "targetpw") == 0 ||
+            strcmp(key, "runaspw") == 0) {
+            /* deep47 B-P1-2: each switch last-value;
+             * !targetpw must not clear a live rootpw */
+            int val = !neg;
+            if (eq) {
+                int b;
+                if (ccs_parse_bool(eq + 1, &b)) val = b;
+            }
+            if (strcmp(key, "rootpw") == 0) ctx->rootpw_f = val;
+            else if (strcmp(key, "targetpw") == 0)
+                ctx->targetpw_f = val;
+            else ctx->runaspw_f = val;
+            ctx->rootpw = ctx->rootpw_f || ctx->targetpw_f ||
+                          ctx->runaspw_f;
+        } else if (strcmp(key, "pam_session") == 0) {
+            int val = !neg;
+            if (eq) {
+                int b;
+                if (ccs_parse_bool(eq + 1, &b)) val = b;
+            }
+            ctx->pam_session_off = !val;
+        } else if (strcmp(key, "authenticate") == 0) {
+            int val = !neg;
+            if (eq) {
+                int b;
+                if (ccs_parse_bool(eq + 1, &b)) val = b;
+            }
+            ctx->auth_off = !val;
+            ctx->noauth = ctx->auth_off ||
+                          ctx->verifypw_never ||
+                          ctx->exempt_hit;
+        } else if (strcmp(key, "runas_default") == 0 && eq) {
+            /* deep45 B-P1-1: non-root default revokes
+             * implicit-runas grants */
+            char *v = xstrdup(eq + 1);
+            size_t vl = strlen(v);
+            if (vl >= 2 && v[0] == '"' && v[vl - 1] == '"') {
+                memmove(v, v + 1, vl - 2);
+                v[vl - 2] = '\0';
+            }
+            ctx->runas_default_nonroot =
+                !sudoers_runas_list_root(ctx, v);
+            free(v);
+        } else if (strcmp(key, "verifypw") == 0 && eq) {
+            if (strcmp(eq + 1, "never") == 0)
+                ctx->verifypw_never = 1;
+            else if (strcmp(eq + 1, "all") == 0 ||
+                     strcmp(eq + 1, "any") == 0)
+                ctx->verifypw_never = 0;
+            ctx->noauth = ctx->auth_off ||
+                          ctx->verifypw_never ||
+                          ctx->exempt_hit;
+        } else if (strcmp(key, "exempt_group") == 0 && eq) {
+            /* last exempt_group wins; a non-hit clears */
+            ctx->exempt_hit = 0;
+            char *copy2 = xstrdup(eq + 1);
+            for (char *sv2 = NULL,
+                 *m = sudoers_tok_r(copy2, ":", &sv2); m;
+                 m = sudoers_tok_r(NULL, ":", &sv2))
+                if (sudoers_in_group(ctx, m))
+                    ctx->exempt_hit = 1;
+            free(copy2);
+            ctx->noauth = ctx->auth_off ||
+                          ctx->verifypw_never ||
+                          ctx->exempt_hit;
+        }
+    }
+    free(copy);
+}
+static void sudoers_eval_text(struct sudoers_ctx *ctx, const char *text)
+{
+    int n = 0;
+    char **lines = split_lines(text, &n);
+    /* deep27 B-P1-6：续行合并后做基本语法检查——数据行无
+     * '=' 且非 Defaults/别名/include 时 sudo 整文件 parse
+     * error 全拒，授权不得计。 */
+    for (int i = 0; i < n; i++) {
+        size_t ll = strlen(lines[i]);
+        /* deep38 B-P1-4：行尾奇数反斜杠才续行（\\ 是
+         * 转义反斜杠字面，不是续行） */
+        while (ll > 0 && i + 1 < n &&
+               sudoers_escaped(lines[i], lines[i] + ll)) {
+            char *joined = str_fmt("%s%s", lines[i], lines[i + 1]);
+            joined[ll - 1] = ' ';
+            free(lines[i]);
+            lines[i] = joined;
+            free(lines[i + 1]);
+            lines[i + 1] = xstrdup("");
+            ll = strlen(lines[i]);
+        }
+    }
+    /* deep39 B-P1-3：Defaults/授权/别名行注释 token
+     * 不得求值（注释内 rootpw/ALL/!ALL 不生效）；
+     * include 指令行在 include 解析处截注释 */
+    for (int i = 0; i < n; i++) {
+        char *q = lines[i];
+        while (*q == ' ' || *q == '\t') q++;
+        if (strncmp(q, "@include", 8) == 0 ||
+            strncmp(q, "#include", 8) == 0)
+            continue;
+        sudoers_strip_comment(lines[i]);
+    }
+    for (int i = 0; i < n && !ctx->syntax_bad; i++) {
+        char *q = lines[i];
+        while (*q == ' ' || *q == '\t') q++;
+        if (!*q || *q == '#') continue;
+        /* deep28 B-P2-10：形态判定收紧——DefaultsXYZ 前缀、
+         * 别名行无 =、含 = 的垃圾行（左侧无 subject/host
+         * 分隔或右侧为空）都判语法坏，授权不计。 */
+        if (strncmp(q, "Defaults", 8) == 0) {
+            if (q[8] && q[8] != ' ' && q[8] != '\t' && q[8] != ':' &&
+                q[8] != '@' && q[8] != '!' && q[8] != '>')
+                ctx->syntax_bad = 1;
+            continue;
+        }
+        if (strncmp(q, "@include", 8) == 0 ||
+            strncmp(q, "#include", 8) == 0)
+            continue;
+        if (strncmp(q, "User_Alias", 10) == 0 ||
+            strncmp(q, "Runas_Alias", 11) == 0 ||
+            strncmp(q, "Host_Alias", 10) == 0 ||
+            strncmp(q, "Cmnd_Alias", 10) == 0) {
+            if (!sudoers_strchr_unescaped(q, '=')) ctx->syntax_bad = 1;
+            continue;
+        }
+        {
+            char *eq = sudoers_strchr_unescaped(q, '=');
+            if (!eq || !eq[1]) { ctx->syntax_bad = 1; continue; }
+            int lhs_space = 0;
+            for (char *p2 = q; p2 < eq; p2++)
+                if ((*p2 == ' ' || *p2 == '\t') &&
+                    !sudoers_escaped(q, p2)) lhs_space = 1;
+            if (!lhs_space) ctx->syntax_bad = 1;
+        }
+    }
+    if (ctx->syntax_bad) { free_lines(lines, n); return; }
+    for (int i = 0; i < n; i++) {
+        char *q = lines[i];
+        while (*q == ' ' || *q == '\t') q++;
+        if (!*q) continue;
+        if (strncmp(q, "Defaults", 8) == 0 &&
+            (q[8] == ' ' || q[8] == '\t' || q[8] == ':' || q[8] == '@' ||
+             q[8] == '!' || q[8] == '>')) {
+            sudoers_eval_defaults(ctx, q);
+            continue;
+        }
+        const char *inc = NULL;
+        int inc_dir = 0;
+        if (strncmp(q, "@includedir", 11) == 0 || strncmp(q, "#includedir", 11) == 0) {
+            inc = q + 11; inc_dir = 1;
+        } else if (strncmp(q, "@include", 8) == 0 || strncmp(q, "#include", 8) == 0) {
+            inc = q + 8;
+        }
+        if (inc) {
+            /* deep39 B-P1-3：include 路径单 token 解析——
+             * 行尾注释截断、引号路径去引号；空路径/未闭
+             * 引号/多余 token/通配符解析失败 fail-closed */
+            while (*inc == ' ' || *inc == '\t') inc++;
+            char path[PATH_MAX];
+            const char *rest = NULL;
+            if (*inc == '"' || *inc == '\'') {
+                char quote = *inc++;
+                const char *end = strchr(inc, quote);
+                if (!end || end == inc) {
+                    ctx->syntax_bad = 1;
+                    continue;
+                }
+                snprintf(path, sizeof(path), "%.*s",
+                         (int)(end - inc), inc);
+                rest = end + 1;
+            } else {
+                const char *end = inc;
+                while (*end && *end != ' ' && *end != '\t') end++;
+                if (end == inc) {
+                    ctx->syntax_bad = 1;
+                    continue;
+                }
+                snprintf(path, sizeof(path), "%.*s",
+                         (int)(end - inc), inc);
+                rest = end;
+            }
+            while (*rest == ' ' || *rest == '\t') rest++;
+            if (*rest && *rest != '#') {
+                ctx->syntax_bad = 1;
+                continue;
+            }
+            if (strchr(path, '*') || strchr(path, '?') ||
+                strchr(path, '[')) {
+                ctx->syntax_bad = 1; /* 通配 include 不支持 */
+                continue;
+            }
+            {
+                char joined[PATH_MAX];
+                const char *use = path;
+                if (path[0] != '/' && ctx->cur_dir[0]) {
+                    if (snprintf(joined, sizeof(joined), "%s/%s",
+                                 ctx->cur_dir, path) >=
+                        (int)sizeof(joined)) {
+                        ctx->syntax_bad = 1;
+                        continue;
+                    }
+                    use = joined;
+                }
+                if (inc_dir) sudoers_eval_dir(ctx, use);
+                else sudoers_eval_file2(ctx, use, 1);
+            }
+            continue;
+        }
+        if (*q == '#') continue;
+        int alias_kind = 0; /* 1 user 2 cmnd 3 runas 4 host */
+        int alias_kw = 0;
+        if (strncmp(q, "User_Alias", 10) == 0 &&
+            (q[10] == ' ' || q[10] == '\t')) { alias_kind = 1; alias_kw = 10; }
+        else if (strncmp(q, "Cmnd_Alias", 10) == 0 &&
+                 (q[10] == ' ' || q[10] == '\t')) { alias_kind = 2; alias_kw = 10; }
+        else if (strncmp(q, "Runas_Alias", 11) == 0 &&
+                 (q[11] == ' ' || q[11] == '\t')) { alias_kind = 3; alias_kw = 11; }
+        else if (strncmp(q, "Host_Alias", 10) == 0 &&
+                 (q[10] == ' ' || q[10] == '\t')) { alias_kind = 4; alias_kw = 10; }
+        if (alias_kind) {
+            /* deep34 B-P2-4：同行多定义以顶层 ':' 分隔，
+             * 逐定义登记（末定义胜由查找序保证） */
+            char *rest = xstrdup(q + alias_kw);
+            char *seg_start = rest;
+            for (char *p2 = rest;; p2++) {
+                int at_end = *p2 == '\0';
+                int at_sep = 0;
+                if (*p2 == ':' && p2 > seg_start &&
+                    !sudoers_escaped(rest, p2) &&
+                    sudoers_strchr_unescaped(seg_start, '=') != NULL &&
+                    sudoers_strchr_unescaped(seg_start, '=') < p2) {
+                    /* 分隔冒号后须是 NAME = 形态（防 TAG: 误切） */
+                    const char *nx = p2 + 1;
+                    while (*nx == ' ' || *nx == '\t') nx++;
+                    /* 跨类段首别名关键字跳过 */
+                    {
+                        static const char *const akws[] = {
+                            "User_Alias", "Cmnd_Alias",
+                            "Runas_Alias", "Host_Alias", NULL
+                        };
+                        for (int ki = 0; akws[ki]; ki++) {
+                            size_t kl = strlen(akws[ki]);
+                            if (strncmp(nx, akws[ki], kl) == 0 &&
+                                (nx[kl] == ' ' || nx[kl] == '\t')) {
+                                nx += kl;
+                                while (*nx == ' ' || *nx == '\t')
+                                    nx++;
+                                break;
+                            }
+                        }
+                    }
+                    const char *ns = nx;
+                    while (isupper((unsigned char)*nx) ||
+                           isdigit((unsigned char)*nx) || *nx == '_')
+                        nx++;
+                    while (*nx == ' ' || *nx == '\t') nx++;
+                    at_sep = nx > ns && *nx == '=' &&
+                             !sudoers_escaped(rest, nx);
+                }
+                if (at_end || at_sep) {
+                    char save_c = *p2;
+                    *p2 = '\0';
+                    /* 跨类多定义：段首可再带别名关键字 */
+                    {
+                        char *ss = trim(seg_start);
+                        struct { const char *kw; int kind; } kws[] = {
+                            {"User_Alias", 1}, {"Cmnd_Alias", 2},
+                            {"Runas_Alias", 3}, {"Host_Alias", 4},
+                        };
+                        for (int ki = 0; ki < 4; ki++) {
+                            size_t kl = strlen(kws[ki].kw);
+                            if (strncmp(ss, kws[ki].kw, kl) == 0 &&
+                                (ss[kl] == ' ' || ss[kl] == '\t')) {
+                                alias_kind = kws[ki].kind;
+                                seg_start = ss + kl;
+                                break;
+                            }
+                        }
+                    }
+                    char *eq = sudoers_strchr_unescaped(seg_start, '=');
+                    if (eq) {
+                        *eq = '\0';
+                        char *tn = trim(seg_start);
+                        char *comma = sudoers_strchr_unescaped(tn, ',');
+                        if (comma) *comma = '\0';
+                        tn = trim(tn);
+                        struct strvec *names =
+                            alias_kind == 1 ? &ctx->alias_names :
+                            alias_kind == 2 ? &ctx->cmnd_names :
+                            alias_kind == 3 ? &ctx->runas_names :
+                                              &ctx->host_names;
+                        struct strvec *members =
+                            alias_kind == 1 ? &ctx->alias_members :
+                            alias_kind == 2 ? &ctx->cmnd_members :
+                            alias_kind == 3 ? &ctx->runas_members :
+                                              &ctx->host_members;
+                        if (*tn) {
+                            sv_push_dup(names, tn);
+                            sv_push_dup(members, trim(eq + 1));
+                        }
+                    }
+                    if (at_end) break;
+                    *p2 = save_c;
+                    seg_start = p2 + 1;
+                }
+            }
+            free(rest);
+            continue;
+        }
+        /* deep35 B-P1-3：同行多 Host_Spec 段逐段求值
+         * （alice h1 = ALL : h2 = NOPASSWD: ALL）。顶层
+         * 冒号分隔：冒号后到首个 '=' 之间须形如 hostlist
+         * （无括号/冒号、host 字符集），排除 TAG 冒号
+         * （NOPASSWD: ALL 后是冒号非 '='）与 runas 括号
+         * 内冒号。首段 subjects+host，后续段只换 host，
+         * host 与 subject 均命中才求值该段命令，末匹配胜。 */
+        {
+            char *line = xstrdup(q);
+            /* 找段界。deep36 B-P2：段上限 256，超限整行
+             * fail-closed（旧 16 段截断后段 !ALL 被吞，
+             * 高估可用管理员） */
+            int seg_bounds[256];
+            int nseg = 1;
+            seg_bounds[0] = 0;
+            int depth = 0, seen_eq = 0;
+            for (int k = 0; line[k]; k++) {
+                char ch = line[k];
+                if (sudoers_escaped(line, line + k)) continue;
+                if (ch == '(') depth++;
+                else if (ch == ')' && depth > 0) depth--;
+                else if (ch == '=' && depth == 0) seen_eq = 1;
+                else if (ch == ':' && depth == 0 && seen_eq &&
+                         !(k > 0 && line[k - 1] == ':')) {
+                    /* second colon of :: is address, not bound */
+                    /* 候选：冒号后 hostlist = 形态 */
+                    const char *nx = line + k + 1;
+                    const char *eq2 = sudoers_strchr_unescaped((char *)nx, '=');
+                    if (!eq2) continue;
+                    int ok = eq2 > nx;
+                    int any_host = 0;
+                    /* deep36 B-P2：IPv6 hostlist 含冒号——
+                     * hostlist 含 "::" 或多冒号时冒号作
+                     * 地址字符，不作段界/TAG 误判 */
+                    int ipv6 = strstr(nx, "::") != NULL &&
+                               strstr(nx, "::") < eq2;
+                    /* TAG/segment colon is followed by space;
+                     * IPv6 colon never is (NOPASSWD: ALL : ::1
+                     * must not read as one IPv6 hostlist) */
+                    if (ipv6) {
+                        for (const char *p3 = nx; p3 < eq2; p3++)
+                            if (p3[0] == ':' &&
+                                (p3[1] == ' ' || p3[1] == '\t'))
+                                ipv6 = 0;
+                    }
+                    for (const char *p2 = nx; p2 < eq2 && ok; p2++) {
+                        unsigned char c2 = (unsigned char)*p2;
+                        if ((c2 == ':' && !ipv6) || c2 == '(' ||
+                            c2 == ')')
+                            ok = 0;
+                        else if (isalnum(c2) || c2 == '_' ||
+                                 c2 == '.' || c2 == '-' ||
+                                 c2 == ',' || c2 == '!' ||
+                                 c2 == '%' || c2 == '+' ||
+                                 c2 == '@' || c2 == '#' ||
+                                 c2 == '*' || c2 == '/')
+                            any_host = 1;
+                        else if (c2 == ':' && ipv6)
+                            ; /* IPv6 address colon */
+                        else if (c2 != ' ' && c2 != '\t')
+                            ok = 0;
+                    }
+                    if (ok && any_host) {
+                        if (nseg >= 256) {
+                            ctx->syntax_bad = 1;
+                            break;
+                        }
+                        seg_bounds[nseg++] = k + 1;
+                        line[k] = '\0';
+                        seen_eq = 0;
+                    }
+                }
+            }
+            int subj_ok = -1; /* 首段定 */
+            for (int si = 0; si < nseg; si++) {
+                char *seg = line + seg_bounds[si];
+                char *eq = sudoers_strchr_unescaped(seg, '=');
+                if (!eq) continue;
+                char *lhs = xstrndup(seg, (size_t)(eq - seg));
+                char *lhs_trim = trim(lhs);
+                const char *hostlist;
+                if (si == 0) {
+                    /* deep36 B-P1：spaced hostlist——旧末空格
+                     * 切分把 "alice host1, ALL" 的 ALL 吞进
+                     * subject 误判全员授权。sudoers 列表以
+                     * 逗号续接：边界是首个「前一 token 不以
+                     * 逗号结尾」的 token（subject 列表与
+                     * host 列表各自逗号续接，空格后逗号
+                     * 独立 token 同理合并判定）。 */
+                    char *bound = NULL;
+                    {
+                        char *p = lhs_trim;
+                        int first = 1, prev_comma = 0;
+                        while (*p) {
+                            while (*p == ' ' || *p == '\t') p++;
+                            if (!*p) break;
+                            char *ts = p;
+                            while (*p && !((*p == ' ' || *p == '\t') &&
+                                           !sudoers_escaped(lhs_trim, p)))
+                                p++;
+                            size_t tl = (size_t)(p - ts);
+                            if (!first && !prev_comma &&
+                                !(tl == 1 && ts[0] == ',')) {
+                                bound = ts;
+                                break;
+                            }
+                            prev_comma = tl > 0 &&
+                                ts[tl - 1] == ',' &&
+                                !sudoers_escaped(lhs_trim, ts + tl - 1);
+                            first = 0;
+                        }
+                    }
+                    if (!bound) { free(lhs); subj_ok = 0; continue; }
+                    /* bound 前空白截断 subject 段 */
+                    {
+                        char *e = bound;
+                        while (e > lhs_trim &&
+                               (e[-1] == ' ' || e[-1] == '\t')) e--;
+                        *e = '\0';
+                    }
+                    hostlist = bound;
+                    subj_ok = 0;
+                    char *subjects = xstrdup(lhs_trim);
+                    for (char *save = NULL,
+                         *m = sudoers_tok_r(subjects, ", \t", &save); m;
+                         m = sudoers_tok_r(NULL, ", \t", &save)) {
+                        int neg = m[0] == '!';
+                        if (sudoers_subject_ok(ctx, neg ? m + 1 : m))
+                            subj_ok = !neg;
+                    }
+                    free(subjects);
+                } else {
+                    hostlist = lhs_trim;
+                }
+                if (subj_ok == 1 && sudoers_host_ok(ctx, hostlist))
+                    sudoers_eval_cmnds(ctx, eq + 1);
+                free(lhs);
+            }
+            free(line);
+        }
+    }
+    free_lines(lines, n);
+}
+/* deep28 B-P2-10：visudo -c 真实校验（只读，真实根且
+ * visudo 在场时；沙箱夹具不查宿主 sudoers）。结果缓存，
+ * grants_full 多次调用不重复跑。返回 1=语法坏。 */
+/* 返回 1=visudo 确认语法好，-1=确认坏，0=缺失/沙箱
+ * 未确认。deep38 B-P2-8：用已确认绝对路径执行，
+ * 不走 PATH 查找（PATH 劫持面）。 */
+/* deep39 B-P2：visudo 缓存指纹失效——sudoers/drop-in
+ * 任一文件 inode/mtime/size 变化或 visudo 在场变化即
+ * 重查（旧口径进程内永久缓存，fix 中途改 sudoers 后
+ * 仍用旧结论）。 */
+/* deep41 B-P2: fingerprint = content hash + stat
+ * (ino/mtime-nsec/ctime-nsec/size/mode) of sudoers and
+ * every @include/@includedir target, recursively
+ * (nested includes in drop-ins, includedir expanded
+ * per file), depth-limited with cycle guard. Missing/
+ * unreadable files hash as distinct state. */
+static unsigned long fp_mix(unsigned long h, unsigned long v)
+{ return h * 33 + v; }
+static unsigned long fp_mix_str(unsigned long h, const char *s)
+{
+    for (; s && *s; s++) h = h * 33 + (unsigned char)*s;
+    return h * 33 + 0xffUL;
+}
+static unsigned long sudoers_fp_file(const char *abs, int depth,
+                                     char **visited, int *nvis,
+                                     int maxvis)
+{
+    unsigned long h = fp_mix_str(5381, abs);
+    for (int i = 0; i < *nvis; i++)
+        if (strcmp(visited[i], abs) == 0)
+            return fp_mix(h, 0xc7c1eUL); /* cycle */
+    if (*nvis < maxvis) visited[(*nvis)++] = xstrdup(abs);
+    struct stat st;
+    if (stat(RP(abs), &st) != 0) return fp_mix(h, 0x9e37UL);
+    h = fp_mix(h, (unsigned long)st.st_ino);
+    h = fp_mix(h, (unsigned long)st.st_mtime);
+    h = fp_mix(h, (unsigned long)st.st_ctime);
+    h = fp_mix(h, (unsigned long)st.st_size);
+    h = fp_mix(h, (unsigned long)st.st_mode);
+#ifndef _WIN32
+    h = fp_mix(h, (unsigned long)st.st_mtim.tv_nsec);
+    h = fp_mix(h, (unsigned long)st.st_ctim.tv_nsec);
+#endif
+    char *c = NULL;
+    if (eng_read(RP(abs), &c, NULL) != 0 || !c) {
+        free(c);
+        return fp_mix(h, 0x51abUL);
+    }
+    h = fp_mix_str(h, c);
+    if (depth < 8) {
+        int nl = 0;
+        char **lines = split_lines(c, &nl);
+        for (int i = 0; i < nl; i++) {
+            char *q = trim(lines[i]);
+            const char *inc = NULL;
+            int is_dir = 0;
+            if (strncmp(q, "@includedir ", 12) == 0) {
+                inc = q + 12; is_dir = 1;
+            } else if (strncmp(q, "#includedir ", 12) == 0) {
+                inc = q + 12; is_dir = 1;
+            } else if (strncmp(q, "@include ", 9) == 0) {
+                inc = q + 9;
+            } else if (strncmp(q, "#include ", 9) == 0) {
+                inc = q + 9;
+            }
+            if (!inc) continue;
+            char incbuf[PATH_MAX];
+            if (!sudoers_include_target(inc, incbuf,
+                                        sizeof(incbuf)))
+                continue;
+            char ipath[PATH_MAX];
+            if (incbuf[0] == '/')
+                snprintf(ipath, sizeof(ipath), "%s", incbuf);
+            else {
+                char dir[PATH_MAX];
+                snprintf(dir, sizeof(dir), "%s", abs);
+                char *slash = strrchr(dir, '/');
+                if (slash) *slash = '\0';
+                snprintf(ipath, sizeof(ipath), "%.500s/%.500s",
+                         dir, incbuf);
+            }
+            if (!is_dir) {
+                h ^= sudoers_fp_file(ipath, depth + 1,
+                                     visited, nvis, maxvis);
+            } else {
+                char **names = NULL;
+                size_t nn = 0;
+                if (eng_listdir(RP(ipath), &names, &nn) == 0) {
+                    for (size_t k = 0; k < nn; k++) {
+                        char child[PATH_MAX];
+                        snprintf(child, sizeof(child),
+                                 "%.3800s/%.200s", ipath, names[k]);
+                        h ^= sudoers_fp_file(
+                            child, depth + 1, visited, nvis,
+                            maxvis);
+                    }
+                    eng_listdir_free(names, nn);
+                } else h = fp_mix(h, 0xd12UL);
+            }
+        }
+        free_lines(lines, nl);
+    }
+    free(c);
+    return h;
+}
+static unsigned long sudoers_fingerprint(void)
+{
+    unsigned long h = 5381;
+    const char *root = ccs_audit_root();
+    if (root) h = fp_mix_str(h, root);
+    char *visited[256];
+    int nvis = 0;
+    h ^= sudoers_fp_file("/etc/sudoers", 0, visited, &nvis,
+                         256);
+    /* sudoers.d even when no includedir line names it
+     * (visudo -c still parses via include in practice;
+     * fingerprint conservatively covers it) */
+    {
+        char **names = NULL;
+        size_t nn = 0;
+        if (eng_listdir(RP("/etc/sudoers.d"), &names, &nn) == 0) {
+            for (size_t i = 0; i < nn; i++) {
+                char path[PATH_MAX];
+                snprintf(path, sizeof(path),
+                         "/etc/sudoers.d/%s", names[i]);
+                h ^= sudoers_fp_file(path, 1, visited, &nvis,
+                                     256);
+            }
+            eng_listdir_free(names, nn);
+        }
+    }
+    for (int i = 0; i < nvis; i++) free(visited[i]);
+    return h;
+}
+static int sudoers_visudo_state(void)
+{
+    static int cached = -2;
+    static unsigned long cached_fp = 0;
+    unsigned long fp = sudoers_fingerprint();
+    if (cached != -2 && fp == cached_fp) return cached;
+    cached_fp = fp;
+    cached = 0;
+    const char *root = ccs_audit_root();
+    if (root && *root) return cached;
+    const char *visudo = NULL;
+    if (eng_is_executable_file("/usr/sbin/visudo"))
+        visudo = "/usr/sbin/visudo";
+    else if (eng_is_executable_file("/usr/bin/visudo"))
+        visudo = "/usr/bin/visudo";
+    if (!visudo) return cached;
+    const char *av[] = { visudo, "-c", "-f", "/etc/sudoers", NULL };
+    EngResult r = eng_shell_argv(av);
+    cached = r.rc != 0 ? -1 : 1;
+    eng_result_free(&r);
+    /* visudo 执行期间文件再变则下次指纹不同重查 */
+    cached_fp = sudoers_fingerprint();
+    return cached;
+}
+static int sudoers_visudo_bad(void)
+{
+    return sudoers_visudo_state() < 0;
+}
+static int sudoers_grants_full_np(const char *user, long uid,
+                               char **groups, int n_groups,
+                               long *gids, int n_gids,
+                               int in_admin_group, int root_pw_usable,
+                               char **exclude_files, int n_exclude_files,
+                               int *nopasswd_out)
+{
+    if (nopasswd_out) *nopasswd_out = 0;
+    struct sudoers_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.user = user;
+    ctx.uid = uid;
+    ctx.groups = groups;
+    ctx.n_groups = n_groups;
+    ctx.gids = gids;
+    ctx.n_gids = n_gids;
+    ctx.in_admin_group = in_admin_group;
+    ctx.root_pw_usable = root_pw_usable;
+    ctx.exclude_files = exclude_files;
+    ctx.n_exclude_files = n_exclude_files;
+    int have = eng_is_regular_file(RP("/etc/sudoers"));
+    /* P0-2：drop-in 只在 includedir 实际位置展开，不无条件重读
+     * sudoers.d（无 includedir 时 sudo 根本不读 drop-in）。 */
+    if (have) sudoers_eval_file(&ctx, "/etc/sudoers");
+    int grant = ctx.grant;
+    int grant_np = ctx.grant_nopasswd || ctx.noauth;
+    int rootpw = ctx.rootpw;
+    int dropin_suspicious = ctx.dropin_suspicious;
+    sv_free(&ctx.alias_names);
+    sv_free(&ctx.alias_members);
+    sv_free(&ctx.cmnd_names);
+    sv_free(&ctx.cmnd_members);
+    sv_free(&ctx.runas_names);
+    sv_free(&ctx.runas_members);
+    sv_free(&ctx.host_names);
+    sv_free(&ctx.host_members);
+    if (!have) {
+        /* 无 sudoers：sudo 二进制在场则无授权；两者皆缺的最小
+         * 夹具/无 sudo 系统回落管理员组判定。 */
+        if (eng_is_regular_file(RP("/usr/bin/sudo")) ||
+            eng_is_regular_file(RP("/bin/sudo")))
+            return 0;
+        return in_admin_group;
+    }
+    if (ctx.syntax_bad) return 0; /* deep27 B-P1-6 */
+    if (sudoers_visudo_bad()) return 0; /* deep28 B-P2-10 */
+    /* deep38 B-P2-8：drop-in 语法可疑且 visudo 未确认
+     * 好（缺失/沙箱）fail-closed */
+    if (dropin_suspicious && sudoers_visudo_state() != 1)
+        return 0;
+    if (ctx.parser_truncated) return 0; /* deep47 B-P1-1 */
+    /* deep37 B-P1-2：sudoers 在场也查 sudo 二进制——
+     * 真实根下候选路径须存在常规文件、root 属主、
+     * setuid、可执行，任一通过即可；二进制缺失/非
+     * setuid 时授权不可执行，不得计可用管理员（锁死
+     * 方向）。沙箱夹具（audit root 非空）跳过，夹具
+     * 无真 sudo。UID0 直登路径不查（不经 sudo）。 */
+    {
+        const char *root = ccs_audit_root();
+        if (!root || !*root) {
+            static const char *const sudo_bins[] = {
+                "/usr/bin/sudo", "/bin/sudo",
+                "/usr/local/bin/sudo", NULL
+            };
+            int bin_ok = 0;
+            for (int i = 0; sudo_bins[i] && !bin_ok; i++) {
+                struct stat bst;
+                if (stat(sudo_bins[i], &bst) == 0 &&
+                    S_ISREG(bst.st_mode) && bst.st_uid == 0 &&
+                    (bst.st_mode & S_ISUID) &&
+                    mode_exec_for(&bst, uid, gids, n_gids) &&
+                    path_searchable_for(sudo_bins[i], uid,
+                                        gids, n_gids))
+                    bin_ok = 1;
+            }
+            if (!bin_ok) return 0;
+        }
+    }
+    /* deep45 B-P1-1: Defaults after grant line still
+     * changes implicit runas target */
+    if (grant && ctx.runas_default_nonroot &&
+        !ctx.grant_explicit_root)
+        grant = 0;
+    /* deep45 B-P2-1: NOPASSWD/noauth means no password
+     * prompt at all; rootpw only gates prompted auth */
+    if (grant && !grant_np && rootpw && !root_pw_usable)
+        return 0;
+    if (nopasswd_out) *nopasswd_out = grant && grant_np;
+    return grant;
+}
+
+/* faillock 生效配置（common-auth preauth 行 > faillock.conf >
+ * 默认 deny=3/unlock=600/dir=/var/run/faillock）。 */
+struct faillock_eff {
+    long deny, unlock, root_unlock, fail_interval;
+    int even_deny_root;
+    char dirs[8][256];  /* deep34 B-P2-3：全部 dir= 都查 */
+    int ndirs;
+    int dir_explicit;
+    char admin_groups[8][128]; /* deep35 B-P2-2：admin_group 豁免 */
+    int n_admin_groups;
+    int admin_exempt_broken; /* deep36 B-P1：跨栈不全局豁免 */
+    int table_overflow; /* deep46 B-P2-2: fixed-table
+                           overflow = unproven, fail-closed */
+};
+static void faillock_add_admin_group(struct faillock_eff *fe,
+                                     const char *grp)
+{
+    if (!grp || !*grp) return;
+    for (int i = 0; i < fe->n_admin_groups; i++)
+        if (strcmp(fe->admin_groups[i], grp) == 0) return;
+    if (strlen(grp) >= 128) fe->table_overflow = 1;
+    if (fe->n_admin_groups < 8)
+        snprintf(fe->admin_groups[fe->n_admin_groups++], 128,
+                 "%.127s", grp);
+    else fe->table_overflow = 1;
+}
+static void faillock_add_dir(struct faillock_eff *fe, const char *dir)
+{
+    if (!dir || !*dir) return;
+    for (int i = 0; i < fe->ndirs; i++)
+        if (strcmp(fe->dirs[i], dir) == 0) return;
+    if (strlen(dir) >= 256) fe->table_overflow = 1;
+    if (fe->ndirs < 8)
+        snprintf(fe->dirs[fe->ndirs++], 256, "%s", dir);
+    else fe->table_overflow = 1;
+    fe->dir_explicit = 1;
+}
+struct faillock_collect {
+    long line_deny, line_unlock, line_root_unlock, line_interval;
+    int line_deny_zero, line_even;
+    int lines_no_conf, lines_with_conf, line_admin;
+    char confs[8][256];
+    int nconfs;
+    int overflow; /* deep46 B-P2-2 */
+};
+static void faillock_scan_file(const char *path, struct faillock_eff *fe,
+                               struct faillock_collect *col, int depth,
+                               char **visited, int n_visited)
+{
+    /* deep48 B-P2: depth/visited overflow is unproven,
+     * fail-closed (never silently skip a stack) */
+    if (depth > 8) { fe->table_overflow = 1; return; }
+    if (n_visited >= 15) { fe->table_overflow = 1; return; }
+    for (int i = 0; i < n_visited; i++)
+        if (strcmp(visited[i], path) == 0) return;
+    char *auth = NULL;
+    if (eng_read(RP(path), &auth, NULL) != 0 || !auth) {
+        free(auth);
+        return;
+    }
+    char *nvisited[16];
+    for (int i = 0; i < n_visited && i < 15; i++)
+        nvisited[i] = visited[i];
+    nvisited[n_visited] = (char *)path;
+    int n = 0;
+    char **lines = ccs_pam_logical_lines(auth, &n);
+    for (int i = 0; i < n; i++) {
+        /* include/substack/@include 递归（DM 专属栈不漏） */
+        char *q = lines[i];
+        while (*q == ' ' || *q == '\t') q++;
+        const char *inc = NULL;
+        char incbuf[512] = "";
+        if (strncmp(q, "@include", 8) == 0 &&
+            (q[8] == ' ' || q[8] == '\t')) {
+            /* deep49 B-P1-1: over-long include token
+             * must not truncate into a wrong file */
+            const char *tp = q + 8;
+            while (*tp == ' ' || *tp == '\t') tp++;
+            size_t tl = strcspn(tp, " \t");
+            if (tl >= sizeof(incbuf))
+                fe->table_overflow = 1;
+            else if (sscanf(q + 8, "%511s", incbuf) == 1)
+                inc = incbuf;
+        }
+        struct pam_line pl;
+        int parsed = pam_parse_line(lines[i], &pl);
+        /* deep48 B-P2: truncated faillock/include line
+         * cannot be modelled - fail-closed */
+        if (parsed && pl.truncated &&
+            (strstr(lines[i], "faillock") ||
+             strstr(lines[i], "include") ||
+             strstr(lines[i], "substack")))
+            fe->table_overflow = 1;
+        if (!inc && parsed &&
+            (strcmp(pl.control, "include") == 0 ||
+             strcmp(pl.control, "substack") == 0)) {
+            snprintf(incbuf, sizeof(incbuf), "%s", pl.module);
+            inc = incbuf;
+        }
+        if (inc) {
+            char tpath[PATH_MAX];
+            if (inc[0] == '/')
+                snprintf(tpath, sizeof(tpath), "%s", inc);
+            else
+                snprintf(tpath, sizeof(tpath), "/etc/pam.d/%s", inc);
+            faillock_scan_file(tpath, fe, col, depth + 1,
+                               nvisited, n_visited + 1);
+            continue;
+        }
+        if (!parsed) continue;
+        if (strcmp(pl.type, "auth") != 0 &&
+            strcmp(pl.type, "account") != 0)
+            continue;
+        if (!pam_module_is(&pl, "pam_faillock.so")) continue;
+        long v;
+        /* deep34 B-P2-3：deny 取全部 faillock 行最小正数
+         * （authfail 行 deny 是锁定阈值，preauth 未写时
+         * 保守按 authfail 阈值判定，不高估可用性）。 */
+        int locking_line = 1;
+        if (locking_line && pam_arg_long(&pl, "deny", &v)) {
+            if (v > 0 && (col->line_deny < 0 || v < col->line_deny))
+                col->line_deny = v;
+            else if (v == 0)
+                col->line_deny_zero = 1;
+        }
+        /* deep44 B-P2-2: unlock takes max (0 = never,
+         * i.e. infinity) - min overestimates usability */
+        if (locking_line &&
+            pam_arg_long(&pl, "unlock_time", &v) && v >= 0) {
+            if (col->line_unlock < 0 || col->line_unlock == 0)
+                { if (col->line_unlock < 0) col->line_unlock = v; }
+            else if (v == 0 || v > col->line_unlock)
+                col->line_unlock = v;
+        }
+        if (locking_line &&
+            pam_arg_long(&pl, "root_unlock_time", &v) && v >= 0) {
+            if (col->line_root_unlock < 0)
+                col->line_root_unlock = v;
+            else if (col->line_root_unlock != 0 &&
+                     (v == 0 || v > col->line_root_unlock))
+                col->line_root_unlock = v;
+        }
+        if (locking_line &&
+            pam_arg_long(&pl, "fail_interval", &v) && v > 0 &&
+            v > col->line_interval)
+            col->line_interval = v;
+        {
+            /* deep46 B-P2-2: overlong dir=/conf= rejected
+             * (overflow flag), never truncated-used */
+            char big[1024] = "";
+            pam_arg_value(&pl, "dir", big, sizeof(big));
+            if (strlen(big) >= 256) fe->table_overflow = 1;
+            else faillock_add_dir(fe, big);
+        }
+        {
+            char cbuf[1024] = "";
+            pam_arg_value(&pl, "conf", cbuf, sizeof(cbuf));
+            if (strlen(cbuf) >= 240) col->overflow = 1;
+            if (cbuf[0]) col->lines_with_conf++;
+            else col->lines_no_conf++;
+            if (cbuf[0] && strlen(cbuf) < 240) {
+                char full[256];
+                if (cbuf[0] == '/')
+                    strcpy(full, cbuf);
+                else {
+                    strcpy(full, "/etc/security/");
+                    strcat(full, cbuf);
+                }
+                int dup = 0;
+                for (int k = 0; k < col->nconfs; k++)
+                    if (strcmp(col->confs[k], full) == 0) dup = 1;
+                if (!dup && col->nconfs < 8)
+                    snprintf(col->confs[col->nconfs++], 256, "%s", full);
+                else if (!dup) col->overflow = 1;
+            }
+        }
+        {
+            /* deep36 B-P1：行级 admin_group 只豁免该栈，
+             * 不得跨栈全局豁免（sudo 栈 admin_group 不
+             * 证明 login 栈也豁免）。只记录，不入全局
+             * 豁免集；全局豁免只认 faillock.conf。 */
+            char gbuf[128] = "";
+            pam_arg_value(&pl, "admin_group", gbuf, sizeof(gbuf));
+            if (gbuf[0]) col->line_admin = 1;
+        }
+        if (pam_arg_token(&pl, "even_deny_root")) col->line_even = 1;
+        {
+            char ebuf[32] = "";
+            if (pam_arg_value(&pl, "even_deny_root", ebuf,
+                              sizeof(ebuf)) &&
+                strcmp(ebuf, "0") != 0 &&
+                strcasecmp(ebuf, "false") != 0 &&
+                strcasecmp(ebuf, "no") != 0)
+                col->line_even = 1;
+        }
+    }
+    ccs_pam_free_lines(lines, n);
+    free(auth);
+}
+static void faillock_eff_config(struct faillock_eff *fe)
+{
+    memset(fe, 0, sizeof(*fe));
+    fe->deny = 3;
+    fe->unlock = 600;
+    fe->root_unlock = -1;
+    fe->fail_interval = 900;
+    struct faillock_collect col;
+    memset(&col, 0, sizeof(col));
+    col.line_deny = col.line_unlock = col.line_root_unlock = -1;
+    /* 实际登录/DM/sudo/su 路径文件 + include 递归 */
+    static const char *const auth_files[] = {
+        "/etc/pam.d/common-auth", "/etc/pam.d/common-account",
+        "/etc/pam.d/system-auth", "/etc/pam.d/login",
+        "/etc/pam.d/lightdm", "/etc/pam.d/gdm", "/etc/pam.d/gdm3",
+        "/etc/pam.d/sddm", "/etc/pam.d/sudo", "/etc/pam.d/su",
+        "/etc/pam.d/lightdm-autologin", "/etc/pam.d/gdm-autologin",
+        "/etc/pam.d/sddm-autologin", "/etc/pam.d/other",
+        /* deep45 B-P2-5 */
+        "/etc/pam.d/sshd", "/etc/pam.d/sudo-i", "/etc/pam.d/su-l",
+        "/etc/pam.d/runuser", "/etc/pam.d/polkit-1",
+        "/etc/pam.d/gdm-password", NULL
+    };
+    for (int f = 0; auth_files[f]; f++)
+        faillock_scan_file(auth_files[f], fe, &col, 0, NULL, 0);
+    if (col.overflow) fe->table_overflow = 1;
+    /* 默认 conf + 全部 conf= 自定义文件，严格合并 */
+    long conf_deny = -1, conf_unlock = -1, conf_root_unlock = -1;
+    int conf_deny_zero = 0;
+    char all_confs[9][256];
+    int nall = 0;
+    snprintf(all_confs[nall++], 256, "/etc/security/faillock.conf");
+    for (int i = 0; i < col.nconfs; i++)
+        snprintf(all_confs[nall++], 256, "%s", col.confs[i]);
+    for (int ci = 0; ci < nall; ci++) {
+        char *fc = NULL;
+        int conf_declared_admin = 0;
+        if (eng_read(RP(all_confs[ci]), &fc, NULL) != 0 || !fc) {
+            free(fc);
+            /* deep36 B-P1：默认 conf 缺失且有无 conf= 的
+             * faillock 行时，那些栈无 admin_group 豁免 */
+            if (ci == 0 && col.lines_no_conf > 0)
+                fe->admin_exempt_broken = 1;
+            if (ci > 0) fe->admin_exempt_broken = 1;
+            continue;
+        }
+        int n = 0;
+        char **lines = split_lines(fc, &n);
+        for (int i = 0; i < n; i++) {
+            char *q = trim(lines[i]);
+            if (!*q || *q == '#') continue;
+            char key[64], val[256];
+            const char *e = q;
+            while (*e && *e != ' ' && *e != '\t' && *e != '=') e++;
+            if (e == q || (size_t)(e - q) >= sizeof(key)) continue;
+            memcpy(key, q, (size_t)(e - q));
+            key[e - q] = '\0';
+            while (*e == ' ' || *e == '\t' || *e == '=') e++;
+            /* deep45 B-P2-5: trailing comment */
+            {
+                char *hash = strstr(e, " #");
+                if (hash) *hash = '\0';
+                hash = strstr(e, "\t#");
+                if (hash) *hash = '\0';
+            }
+            long v;
+            if (strcmp(key, "deny") == 0 && parse_long_strict(e, &v)) {
+                if (v > 0 && (conf_deny < 0 || v < conf_deny))
+                    conf_deny = v;
+                else if (v == 0)
+                    conf_deny_zero = 1;
+            } else if (strcmp(key, "unlock_time") == 0 &&
+                       parse_long_strict(e, &v) && v >= 0) {
+                if (conf_unlock < 0) conf_unlock = v;
+                else if (conf_unlock != 0 &&
+                         (v == 0 || v > conf_unlock))
+                    conf_unlock = v;
+            } else if (strcmp(key, "root_unlock_time") == 0 &&
+                       parse_long_strict(e, &v) && v >= 0) {
+                if (conf_root_unlock < 0) conf_root_unlock = v;
+                else if (conf_root_unlock != 0 &&
+                         (v == 0 || v > conf_root_unlock))
+                    conf_root_unlock = v;
+            }
+            else if (strcmp(key, "fail_interval") == 0 &&
+                     parse_long_strict(e, &v) && v > 0 &&
+                     v > fe->fail_interval)
+                fe->fail_interval = v;
+            else if (strcmp(key, "dir") == 0 &&
+                     sscanf(e, "%255s", val) == 1) {
+                /* deep45 B-P1-7: truncated dir fail-closed */
+                if (strlen(e) > strlen(val) &&
+                    e[strlen(val)] != ' ' &&
+                    e[strlen(val)] != '\t')
+                    fe->admin_exempt_broken = 1;
+                faillock_add_dir(fe, val);
+            } else if (strcmp(key, "admin_group") == 0 &&
+                     sscanf(e, "%255s", val) == 1) {
+                if (strlen(val) >= 128)
+                    fe->admin_exempt_broken = 1;
+                else {
+                    faillock_add_admin_group(fe, val);
+                    conf_declared_admin = 1;
+                }
+            }
+            else if (strcmp(key, "even_deny_root") == 0) {
+                /* 带值形态按值判定（=0/false/no 不启用） */
+                if (!*e || (strcmp(e, "0") != 0 &&
+                            strcasecmp(e, "false") != 0 &&
+                            strcasecmp(e, "no") != 0))
+                    fe->even_deny_root = 1;
+            }
+        }
+        free_lines(lines, n);
+        free(fc);
+        /* deep36 B-P1：任一实际被引用的 conf 未声明
+         * admin_group，该 conf 的栈不豁免，破全局豁免；
+         * 默认 conf 只在有无 conf= 行时才相关 */
+        if (!conf_declared_admin &&
+            (ci > 0 || col.lines_no_conf > 0))
+            fe->admin_exempt_broken = 1;
+    }
+    if (conf_unlock >= 0) fe->unlock = conf_unlock;
+    if (conf_root_unlock >= 0) fe->root_unlock = conf_root_unlock;
+    /* deep35 B-P1-4：deny=0 不跨栈/跨来源全局清零。保守
+     * 口径正数优先：行正数（最小）> conf 正数 > 任一 zero
+     * > 默认 3。某栈 deny=0 只在无任何正数来源时禁用，
+     * 不得掩盖其他栈的锁定阈值（高估可用性方向）。 */
+    if (col.line_deny > 0) fe->deny = col.line_deny;
+    else if (conf_deny > 0) fe->deny = conf_deny;
+    else if (col.line_deny_zero || conf_deny_zero) fe->deny = 0;
+    if (col.line_unlock >= 0) {
+        if (fe->unlock == 0 || col.line_unlock == 0)
+            fe->unlock = 0;
+        else if (col.line_unlock > fe->unlock)
+            fe->unlock = col.line_unlock;
+    }
+    if (col.line_root_unlock >= 0) {
+        if (fe->root_unlock < 0)
+            fe->root_unlock = col.line_root_unlock;
+        else if (fe->root_unlock != 0 &&
+                 (col.line_root_unlock == 0 ||
+                  col.line_root_unlock > fe->root_unlock))
+            fe->root_unlock = col.line_root_unlock;
+    }
+    if (col.line_interval > fe->fail_interval)
+        fe->fail_interval = col.line_interval;
+    if (col.line_even) fe->even_deny_root = 1;
+    /* deep44 B-P1-2: root_unlock_time implies
+     * even_deny_root (faillock.conf(5)) */
+    if (fe->root_unlock >= 0) fe->even_deny_root = 1;
+    /* deep37 B-P2：无 pam_faillock 行时 tally 文件 alone
+     * 不锁（faillock.conf 单独存在不生效，模块未挂载
+     * 不查 tally）——旧口径默认 deny=3 把残留 tally
+     * 误判锁定，低估可用管理员。 */
+    if (col.lines_no_conf + col.lines_with_conf == 0 &&
+        !fe->table_overflow)
+        fe->deny = 0;
+    if (fe->ndirs == 0) {
+        snprintf(fe->dirs[0], 256, "/var/run/faillock");
+        fe->ndirs = 1;
+    }
+}
+/* tally 判定：deny<=0 禁用不锁；root 未 even_deny_root
+ * 不锁；unlock=0 永不自动解；年龄 >= unlock 已解。记录数
+ * 按 tally 记录大小估算（72B），大小不合格式保守锁定。
+ * 残余：不逐条解析记录时间戳（格式无公开稳定布局保证），
+ * fail_interval 只作配置面收集，判定仍保守。 */
+static int faillock_locked(const char *user, int is_root_uid,
+                           char **groups, int n_groups)
+{
+    struct faillock_eff fe;
+    faillock_eff_config(&fe);
+    /* deep49 B-P1-1: overflow first - a truncated
+     * include chain may hide the pam_faillock line
+     * (deny counted 0) and even_deny_root is unknown,
+     * so root is unproven too */
+    if (fe.table_overflow) return 1;
+    if (fe.deny <= 0) return 0;
+    /* deep35 B-P2-2：admin_group 豁免——保守口径须同时属于
+     * 全部收集到的 admin_group 才不锁（任一栈的豁免组
+     * 不证明其他栈也豁免）。 */
+    int admin_member = 0;
+    if (fe.n_admin_groups > 0 && !fe.admin_exempt_broken &&
+        groups) {
+        int all = 1;
+        for (int i = 0; i < fe.n_admin_groups && all; i++) {
+            int member = 0;
+            for (int g = 0; g < n_groups; g++)
+                if (strcmp(groups[g], fe.admin_groups[i]) == 0)
+                    member = 1;
+            if (!member) all = 0;
+        }
+        admin_member = all;
+    }
+    /* deep44 B-P1-2: admin_group exemption does not apply
+     * under even_deny_root - members are treated as root
+     * (root_unlock_time applies, lockable). */
+    if (admin_member && !fe.even_deny_root) return 0;
+    if (is_root_uid && !fe.even_deny_root) return 0;
+    long unlock = fe.unlock;
+    if ((is_root_uid || (admin_member && fe.even_deny_root)) &&
+        fe.root_unlock >= 0)
+        unlock = fe.root_unlock;
+    for (int i = 0; i < fe.ndirs + 1; i++) {
+        const char *dir = i < fe.ndirs ? fe.dirs[i] :
+                          (!fe.dir_explicit ? "/run/faillock" : NULL);
+        if (!dir) break;
+        char *p = str_fmt("%s/%s", dir, user);
+        char *rp = rp_alloc(p);
+        struct stat st;
+        int locked = 0;
+        if (stat(rp, &st) == 0 && st.st_size > 0) {
+            long age = (long)time(NULL) - (long)st.st_mtime;
+            int fresh = unlock == 0 || (age >= 0 && age < unlock);
+            if (fresh) {
+                if (st.st_size % 72 == 0)
+                    locked = st.st_size / 72 >= fe.deny;
+                else
+                    locked = 1;
+            }
+        }
+        free(rp); free(p);
+        if (locked) return 1;
+    }
+    return 0;
+}
+/* deep44 B-P1-2: semantic even_deny_root presence -
+ * non-comment line naming even_deny_root or
+ * root_unlock_time (implies even). Comment mentions
+ * do not count. */
+static int faillock_text_even(const char *content)
+{
+    if (!content) return 0;
+    int n = 0, hit = 0;
+    char **lines = split_lines(content, &n);
+    for (int i = 0; i < n && !hit; i++) {
+        char *q = trim(lines[i]);
+        if (!*q || *q == '#') continue;
+        /* strip trailing comment */
+        char *hash = strchr(q, '#');
+        if (hash) *hash = '\0';
+        if (strstr(q, "even_deny_root") ||
+            strstr(q, "root_unlock_time"))
+            hit = 1;
+    }
+    free_lines(lines, n);
+    return hit;
+}
+/* pam_access 建模（P0-2）：首条匹配胜；主体 user/ALL/(group)/
+ * @group，EXCEPT 取反；origin 只认 ALL/LOCAL（本地登录面），
+ * 其他 origin 规则不匹配本地路径。无法解析的行保守跳过。 */
+static int pam_access_subject_match(const char *field, const char *user,
+                                    char **groups, int n_groups)
+{
+    /* field 形如 "ALL EXCEPT root" / "(wheel) EXCEPT alice" */
+    char *copy = xstrdup(field);
+    int result = 0, except_mode = 0, seen_except = 0;
+    for (char *save = NULL, *tok = strtok_r(copy, " \t,", &save); tok;
+         tok = strtok_r(NULL, " \t,", &save)) {
+        if (strcmp(tok, "EXCEPT") == 0) {
+            except_mode = 1;
+            seen_except = 1;
+            continue;
+        }
+        int m = 0;
+        size_t tl = strlen(tok);
+        if (strcmp(tok, "ALL") == 0) m = 1;
+        else if (strcmp(tok, user) == 0) m = 1;
+        else if (tl > 2 && tok[0] == '(' && tok[tl - 1] == ')') {
+            tok[tl - 1] = '\0';
+            for (int i = 0; i < n_groups; i++)
+                if (strcmp(groups[i], tok + 1) == 0) m = 1;
+        } else if (tok[0] == '@') {
+            for (int i = 0; i < n_groups; i++)
+                if (strcmp(groups[i], tok + 1) == 0) m = 1;
+        }
+        if (!except_mode) {
+            if (m) result = 1;
+        } else if (m) {
+            result = 0;
+        }
+    }
+    free(copy);
+    (void)seen_except;
+    return result;
+}
+/* deep34 B-P1-2：origin 按路径区分（tty/dm/sudo），file=
+ * 自定义规则文件按该文件求值；只在实际 PAM 栈含
+ * pam_access 时由 pam_module_success_result 调用，
+ * 不再无条件套用默认 access.conf。 */
+enum pam_origin { PAM_ORIGIN_TTY, PAM_ORIGIN_DM, PAM_ORIGIN_SUDO };
+static int pam_access_denied_file(const char *user, char **groups,
+                                  int n_groups, const char *file,
+                                  int origin)
+{
+    char *c = NULL;
+    if (eng_read(RP(file), &c, NULL) != 0 || !c) {
+        free(c);
+        return 0;
+    }
+    int denied = 0, decided = 0, n = 0;
+    char **lines = split_lines(c, &n);
+    for (int i = 0; i < n && !decided; i++) {
+        char *q = lines[i];
+        while (*q == ' ' || *q == '\t') q++;
+        if (!*q || *q == '#') continue;
+        char *copy = xstrdup(q);
+        char *f[3];
+        if (ccs_split_colon(copy, f, 3) == 3) {
+            char *perm = trim(f[0]);
+            char *users = trim(f[1]);
+            char *origins = trim(f[2]);
+            /* deep33 B-P2-7：origin EXCEPT 解析——
+             * "ALL EXCEPT LOCAL" 不匹配本地（旧口径 EXCEPT
+             * 前 ALL 即判本地拒绝，保守假锁死）。 */
+            int origin_local = 0, origin_except = 0;
+            char *ocopy = xstrdup(origins);
+            for (char *save = NULL, *tok = strtok_r(ocopy, " \t,", &save);
+                 tok; tok = strtok_r(NULL, " \t,", &save)) {
+                if (strcmp(tok, "EXCEPT") == 0) {
+                    origin_except = 1;
+                    continue;
+                }
+                int m = strcmp(tok, "ALL") == 0 ||
+                        strcmp(tok, "LOCAL") == 0 ||
+                        (origin != PAM_ORIGIN_DM &&
+                         strncmp(tok, "tty", 3) == 0) ||
+                        (origin == PAM_ORIGIN_DM &&
+                         (tok[0] == ':' ||
+                          strstr(tok, "display") != NULL));
+                if (m) {
+                    if (origin_except) origin_local = 0;
+                    else origin_local = 1;
+                }
+            }
+            free(ocopy);
+            if (origin_local &&
+                pam_access_subject_match(users, user, groups, n_groups)) {
+                decided = 1;
+                denied = perm[0] == '-';
+            }
+        }
+        free(copy);
+    }
+    free_lines(lines, n);
+    free(c);
+    return denied;
+}
+
+struct group_all {
+    char **names;
+    long *gids;
+    char ***members; /* 每组成员名数组（NULL 结尾） */
+    int n;
+};
+static void group_all_load(struct group_all *ga)
+{
+    memset(ga, 0, sizeof(*ga));
+    char *content = NULL;
+    if (eng_read(RP("/etc/group"), &content, NULL) != 0) return;
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    for (int i = 0; i < n; i++) {
+        char *copy = xstrdup(lines[i]);
+        char *f[4];
+        if (ccs_split_colon(copy, f, 4) != 4 || !f[0][0]) {
+            free(copy);
+            continue;
+        }
+        long gid;
+        if (!parse_long_strict(f[2], &gid)) { free(copy); continue; }
+        ga->names = xrealloc(ga->names, (size_t)(ga->n + 1) * sizeof(char *));
+        ga->gids = xrealloc(ga->gids, (size_t)(ga->n + 1) * sizeof(long));
+        ga->members = xrealloc(ga->members,
+                               (size_t)(ga->n + 1) * sizeof(char **));
+        ga->names[ga->n] = xstrdup(f[0]);
+        ga->gids[ga->n] = gid;
+        struct strvec mem = {0};
+        char *msave = NULL;
+        for (char *m = strtok_r(f[3], ",", &msave); m;
+             m = strtok_r(NULL, ",", &msave))
+            if (*m) sv_push_dup(&mem, m);
+        sv_push(&mem, NULL);
+        ga->members[ga->n] = mem.v;
+        ga->n++;
+        free(copy);
+    }
+    free_lines(lines, n);
+    free(content);
+}
+static void group_all_free(struct group_all *ga)
+{
+    for (int i = 0; i < ga->n; i++) {
+        free(ga->names[i]);
+        for (int j = 0; ga->members[i][j]; j++) free(ga->members[i][j]);
+        free(ga->members[i]);
+    }
+    free(ga->names);
+    free(ga->gids);
+    free(ga->members);
+    memset(ga, 0, sizeof(*ga));
+}
+/* 用户组面：主组 + 附加组（名与 gid 并行数组，调用方释放）。 */
+static void user_group_face(const struct group_all *ga, const char *user,
+                            long primary_gid,
+                            char ***names_out, long **gids_out, int *n_out)
+{
+    struct strvec names = {0};
+    long *gids = NULL;
+    int n = 0;
+    for (int i = 0; i < ga->n; i++) {
+        int member = ga->gids[i] == primary_gid;
+        if (!member)
+            for (int j = 0; ga->members[i][j]; j++)
+                if (strcmp(ga->members[i][j], user) == 0) member = 1;
+        if (!member) continue;
+        sv_push_dup(&names, ga->names[i]);
+        gids = xrealloc(gids, (size_t)(n + 1) * sizeof(long));
+        gids[n++] = ga->gids[i];
+    }
+    *names_out = names.v;
+    *gids_out = gids;
+    *n_out = n;
+}
+static long *user_all_gids(const char *user, long primary_gid,
+                           int *n_out)
+{
+    struct group_all ga;
+    group_all_load(&ga);
+    char **names = NULL;
+    long *gids = NULL;
+    int n = 0;
+    user_group_face(&ga, user ? user : "", primary_gid,
+                    &names, &gids, &n);
+    for (int i = 0; i < n; i++) free(names[i]);
+    free(names);
+    group_all_free(&ga);
+    if (n == 0) {
+        gids = xmalloc(sizeof(long));
+        gids[0] = primary_gid;
+        n = 1;
+    }
+    *n_out = n;
+    return gids;
+}
+/* deep26 A-P0-5：口令可用性纯判定。过期口令（lastchg+maxage<=today，
+ * 未到 inactive 也一样：DM/sudo 路径强制改密常走不通）与未来
+ * lastchg 均不计可用管理员，防终态模拟假阳性放行组合锁死。 */
+/* deep37 B-P1-3：口令字段须已知哈希形态才计可用——明文/
+ * x/NP/不完整或未知 $id$ 形态 pam_unix 无法验证，不得
+ * 高估可用管理员。已知 crypt id 前缀 + 后续 $ 分隔与非空
+ * 体，或传统 DES 恰 13 字符 [./0-9A-Za-z]。夹具短哈希
+ * $6$x/$6$salt$hash 仍通过（只查形态不查长度强度）。 */
+static int shadow_pw_hash_form_ok(const char *pw)
+{
+    static const char *const ids[] = {
+        "$1$", "$5$", "$6$", "$7$", "$y$", "$gy$",
+        "$2a$", "$2b$", "$2x$", "$2y$", NULL
+    };
+    if (pw[0] == '$') {
+        for (int i = 0; ids[i]; i++) {
+            size_t il = strlen(ids[i]);
+            if (strncmp(pw, ids[i], il) != 0) continue;
+            const char *rest = pw + il;
+            if (!*rest) return 0;
+            /* $6$salt$hash 形态须再有 $ 分隔且尾非空；
+             * $6$x 单段短体夹具形态放行（salt 即体） */
+            const char *d = strchr(rest, '$');
+            if (d && !d[1]) return 0;
+            return 1;
+        }
+        return 0; /* 未知 crypt id */
+    }
+    if (strlen(pw) == 13) {
+        for (int i = 0; i < 13; i++) {
+            char ch = pw[i];
+            if (!(ch == '.' || ch == '/' ||
+                  (ch >= '0' && ch <= '9') ||
+                  (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= 'a' && ch <= 'z')))
+                return 0;
+        }
+        return 1; /* DES */
+    }
+    return 0;
+}
+int ccs_shadow_pw_usable_days(const char *pw, long lastchg, long maxage,
+                              long inactive, long expire, long today)
+{
+    if (!pw || !pw[0] || pw[0] == '!' || pw[0] == '*') return 0;
+    if (!shadow_pw_hash_form_ok(pw)) return 0;
+    if (lastchg == 0) return 0; /* 强制改密不计可用 */
+    if (lastchg > today) return 0; /* 未来 lastchg：时钟/篡改面，不可证明 */
+    /* deep37 B-P1-3：expire=0 是 1970-01-01 已过期（-1/空
+     * 才是未设），旧 >0 口径把 expire=0 误计可用 */
+    if (expire >= 0 && expire <= today) return 0;
+    /* deep26 A-P0-5：单独过期（lastchg+maxage<=today）但
+     * inactive 未超限时，pam_unix account 返回
+     * NEW_AUTHTOK_REQD，tty/ssh/sudo/DM 均可登录强制改密，
+     * 仍计可用；inactive 超限（下方）才真锁定。与审查
+     * 「过期不计」有意偏差，理由见 fix-report-2026-12-14ad。 */
+    if (inactive >= 0 && maxage > 0 && lastchg > 0 &&
+        lastchg + maxage + inactive <= today)
+        return 0;
+    return 1;
+}
+static int shadow_pw_usable(const struct sh_ent *e, long today)
+{
+    return ccs_shadow_pw_usable_days(e->pw, e->lastchg, e->maxage,
+                                     e->inactive, e->expire, today);
+}
+/* deep26 A-P0-5：NSS 非 files 来源（sss/winbind/ldap/nis 等）时
+ * passwd/shadow/group 文件面与实际登录面不一致，可用管理员
+ * 不可证明 -> 保守返回不可用，批量动作改 MANUAL。files/systemd
+ * （动态用户）不影响本地账户判定。 */
+int ccs_nsswitch_nonfiles(void)
+{
+    char *c = NULL;
+    if (eng_read(RP("/etc/nsswitch.conf"), &c, NULL) != 0 || !c) {
+        free(c);
+        return 0;
+    }
+    int bad = 0, n = 0;
+    char **lines = split_lines(c, &n);
+    for (int i = 0; i < n && !bad; i++) {
+        char *q = trim(lines[i]);
+        if (!*q || *q == '#') continue;
+        char *colon = strchr(q, ':');
+        if (!colon) continue;
+        *colon = '\0';
+        char *db = trim(q);
+        if (strcmp(db, "passwd") != 0 && strcmp(db, "group") != 0 &&
+            strcmp(db, "shadow") != 0)
+            continue;
+        char *copy = xstrdup(colon + 1);
+        for (char *save = NULL, *tok = strtok_r(copy, " \t", &save); tok;
+             tok = strtok_r(NULL, " \t", &save)) {
+            if (tok[0] == '[') continue; /* 状态动作子句 */
+            if (strcmp(tok, "files") != 0 && strcmp(tok, "systemd") != 0)
+                bad = 1;
+        }
+        free(copy);
+    }
+    free_lines(lines, n);
+    free(c);
+    return bad;
+}
+/* deep26 A-P0-5：家目录面。空/相对路径不可用；真实根下家目录
+ * 缺失、非目录、属主非本人（root 除外）时 DM 会话起不来，不计
+ * 可用。沙箱夹具家目录常未建/属主为测试用户，只判形态不判
+ * 存在与属主，避免夹具面假阴性。 */
+/* deep43 B-P2-2: effective permission bits for pe on st,
+ * supplementary groups included (group face, not just
+ * primary gid). Sandbox: owner bits represent the mode. */
+static int home_eff_bits(const struct pw_ent *pe,
+                         const struct stat *st, int sandbox,
+                         const long *gids, int n_gids)
+{
+    if (sandbox) return (int)((st->st_mode >> 6) & 7);
+    if ((long)st->st_uid == pe->uid)
+        return (int)((st->st_mode >> 6) & 7);
+    for (int i = 0; i < n_gids; i++)
+        if ((long)st->st_gid == gids[i])
+            return (int)((st->st_mode >> 3) & 7);
+    if ((long)st->st_gid == pe->gid)
+        return (int)((st->st_mode >> 3) & 7);
+    return (int)(st->st_mode & 7);
+}
+/* deep43 B-P2-2: home on a noexec/nosuid mount cannot
+ * run session scripts / setuid helpers from home.
+ * Longest-prefix mountpoint in /proc/mounts wins. */
+static int home_mount_restricted(const char *home)
+{
+    char *c = NULL;
+    if (eng_read(RP("/proc/mounts"), &c, NULL) != 0 || !c) {
+        free(c);
+        return 0;
+    }
+    int restricted = 0;
+    size_t best = 0;
+    int n = 0;
+    char **lines = split_lines(c, &n);
+    for (int i = 0; i < n; i++) {
+        char *copy = xstrdup(lines[i]);
+        char *save = NULL;
+        char *dev = strtok_r(copy, " ", &save);
+        char *mnt = strtok_r(NULL, " ", &save);
+        char *fst = strtok_r(NULL, " ", &save);
+        char *opts = strtok_r(NULL, " ", &save);
+        (void)dev; (void)fst;
+        if (mnt && opts) {
+            /* unescape \040 space in mountpoint */
+            char mbuf[PATH_MAX];
+            size_t mi = 0;
+            for (size_t k = 0; mnt[k] && mi + 1 < sizeof(mbuf); k++) {
+                if (mnt[k] == '\\' && mnt[k + 1] == '0' &&
+                    mnt[k + 2] == '4' && mnt[k + 3] == '0') {
+                    mbuf[mi++] = ' ';
+                    k += 3;
+                } else mbuf[mi++] = mnt[k];
+            }
+            mbuf[mi] = '\0';
+            size_t ml = strlen(mbuf);
+            int prefix = ml == 1 && mbuf[0] == '/'
+                ? 1
+                : (strncmp(home, mbuf, ml) == 0 &&
+                   (home[ml] == '\0' || home[ml] == '/'));
+            if (prefix && ml >= best) {
+                best = ml;
+                restricted = 0;
+                char *ocopy = xstrdup(opts);
+                for (char *osave = NULL,
+                         *tok = strtok_r(ocopy, ",", &osave);
+                     tok; tok = strtok_r(NULL, ",", &osave))
+                    if (strcmp(tok, "noexec") == 0 ||
+                        strcmp(tok, "nosuid") == 0)
+                        restricted = 1;
+                free(ocopy);
+            }
+        }
+        free(copy);
+    }
+    free_lines(lines, n);
+    free(c);
+    return restricted;
+}
+static int home_usable(const struct pw_ent *pe)
+{
+    if (!pe->home || pe->home[0] != '/') return 0;
+    const char *root = ccs_audit_root();
+    int sandbox = root && *root;
+    /* supplementary groups for group-bit evaluation */
+    struct group_all ga = {0};
+    group_all_load(&ga);
+    char **gnames = NULL;
+    long *ggids = NULL;
+    int ng = 0;
+    user_group_face(&ga, pe->name, pe->gid, &gnames, &ggids, &ng);
+    char *rp = rp_alloc(pe->home);
+    struct stat st;
+    int ok = 1;
+    if (stat(rp, &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) ok = 0;
+        else if (!sandbox && pe->uid != 0 &&
+                 (long)st.st_uid != pe->uid && st.st_uid != 0)
+            ok = 0;
+        /* deep42 B-P2-8: home mode -- effective rwx required
+         * (000/500 home: DM session cannot start/write);
+         * deep43 B-P2-2 supplementary groups count */
+        if (ok && pe->uid != 0 &&
+            home_eff_bits(pe, &st, sandbox, ggids, ng) != 7)
+            ok = 0;
+    } else if (!sandbox) {
+        ok = 0;
+    }
+    /* deep43 B-P2-2: every ancestor needs effective x
+     * (a 700 /home/<parent> locks the session out even
+     * with a perfect home mode) */
+    if (ok && pe->uid != 0) {
+        char buf[PATH_MAX];
+        snprintf(buf, sizeof(buf), "%s", pe->home);
+        for (char *p = buf + 1; *p && ok; p++) {
+            if (*p != '/') continue;
+            *p = '\0';
+            struct stat ast;
+            char *arp = rp_alloc(buf);
+            if (stat(arp, &ast) == 0) {
+                if (!S_ISDIR(ast.st_mode) ||
+                    !(home_eff_bits(pe, &ast, sandbox,
+                                    ggids, ng) & 1))
+                    ok = 0;
+            } else if (!sandbox) {
+                ok = 0;
+            }
+            free(arp);
+            *p = '/';
+        }
+    }
+    /* deep44 B-P2-4: noexec/nosuid home is common CIS
+     * hardening; login/sudo do not exec from home, so it
+     * must not veto usability (was losing whole rounds).
+     * home_mount_restricted kept for diagnostics. */
+    (void)home_mount_restricted;
+    free(rp);
+    for (int i = 0; i < ng; i++) free(gnames[i]);
+    free(gnames);
+    free(ggids);
+    group_all_free(&ga);
+    return ok;
+}
+/* deep26 A-P0-5：pam_listfile / pam_succeed_if / pam_time 静态
+ * 拒绝建模（common-auth/system-auth/login/lightdm/sudo/sshd 的
+ * auth 栈）。只认能静态证明拒绝本用户的形态；无法解析不否决。 */
+/* deep32 P0-1：PAM 成功路径模拟。旧建模只认 pam_unix/permit
+ * sufficient 为成功终止行，工具自己 pam_lockout 写的 canonical
+ * faillock 布局（unix success=1 跳 authfail、sufficient
+ * faillock authsucc 终止、其后 pam_deny 不可达）被误判全员
+ * 拒绝，毒化整轮防锁死守卫。现按 libpam control 语义模拟
+ * "口令正确"路径：模块成功/失败/忽略三值，required/requisite/
+ * sufficient/optional 与 bracket done/ok/bad/die/ignore/reset/
+ * 跳行完整求值；跳过/终止之后的 listfile/succeed_if/time/deny
+ * 均不可达不否决；success=ok 不是终止（deep32 P1-1）。 */
+static int pam_listfile_result(const struct pam_line *pl, const char *user,
+                               char **groups, int n_groups)
+{
+    /* 返回 1 成功 / 0 失败 / -1 未知（忽略） */
+    char sense[32] = "", file[PATH_MAX] = "", item[32] = "";
+    /* deep45 B-P2-4: apply= restricts by account type;
+     * unmodeled values fail closed */
+    {
+        char apply[64] = "";
+        if (pam_arg_value(pl, "apply", apply, sizeof(apply)) &&
+            apply[0] && strcmp(apply, "user") != 0 &&
+            strcmp(apply, "group") != 0)
+            return -2;
+    }
+    pam_arg_value(pl, "sense", sense, sizeof(sense));
+    pam_arg_value(pl, "file", file, sizeof(file));
+    pam_arg_value(pl, "item", item, sizeof(item));
+    if (!file[0]) return -2; /* deep34 未建模形态保守 */
+    int deny_sense = strcmp(sense, "deny") == 0;
+    int allow_sense = strcmp(sense, "allow") == 0;
+    if (!deny_sense && !allow_sense) return -2;
+    char *c = NULL;
+    if (eng_read(RP(file), &c, NULL) != 0 || !c) {
+        free(c);
+        /* deep40 B-P1-4: onerr=fail and legacy err=fail */
+        char onerr[32] = "", errv[32] = "";
+        pam_arg_value(pl, "onerr", onerr, sizeof(onerr));
+        pam_arg_value(pl, "err", errv, sizeof(errv));
+        return (strcmp(onerr, "fail") == 0 ||
+                strcmp(errv, "fail") == 0) ? 0 : 1;
+    }
+    int found = 0, n = 0;
+    char **lines = split_lines(c, &n);
+    for (int i = 0; i < n; i++) {
+        char *t = trim(lines[i]);
+        if (!*t || *t == '#') continue;
+        /* deep40 B-P1-4: list entries are fnmatch
+         * patterns (pam_listfile matches with fnmatch) */
+        if (strcmp(item, "group") == 0) {
+            for (int g = 0; g < n_groups; g++)
+                if (fnmatch(t, groups[g], 0) == 0) found = 1;
+        } else if (item[0] == '\0' || strcmp(item, "user") == 0) {
+            if (fnmatch(t, user, 0) == 0) found = 1;
+        } else {
+            free_lines(lines, n);
+            free(c);
+            return -2; /* tty/host 等 item 不建模，保守 */
+        }
+    }
+    free_lines(lines, n);
+    free(c);
+    int ok = deny_sense ? !found : found;
+    return ok ? 1 : 0;
+}
+static int pam_succeed_if_result(const struct pam_line *pl,
+                                 const char *user, long uid,
+                                 char **groups, int n_groups)
+{
+    /* deep40 B-P2: colon separates OR condition sets
+     * (uid = 0:uid >= 1000); use_uid/quiet/debug/audit
+     * are options not conditions; shell/home modeled
+     * from passwd (link target resolved for shell). */
+    char *copy = xstrdup(pl->args);
+    for (char *q = copy; *q; q++)
+        if (*q == ':') *q = ' ';
+    /* re-mark OR boundaries: original colons lost above,
+     * so re-tokenize from args with colon as own token */
+    free(copy);
+    copy = xmalloc(strlen(pl->args) * 3 + 2);
+    {
+        char *w = copy;
+        for (const char *q = pl->args; *q; q++) {
+            if (*q == ':') { *w++ = ' '; *w++ = ':'; *w++ = ' '; }
+            else *w++ = *q;
+        }
+        *w = '\0';
+    }
+    /* deep45 B-P1-8: no silent token drop */
+    char *toks[512];
+    int nt = 0, tok_overflow = 0;
+    for (char *save = NULL, *tok = strtok_r(copy, " \t", &save);
+         tok; tok = strtok_r(NULL, " \t", &save)) {
+        if (nt < 512) toks[nt++] = tok;
+        else tok_overflow = 1;
+    }
+    if (tok_overflow) { free(copy); return -2; }
+    /* passwd face for shell/home */
+    char pw_shell[PATH_MAX] = "", pw_home[PATH_MAX] = "";
+    long pw_gid = -1;
+    {
+        struct pw_list pw = {0};
+        if (pw_load(&pw) == 0) {
+            for (int i = 0; i < pw.n; i++)
+                if (strcmp(pw.v[i].name, user) == 0) {
+                    snprintf(pw_shell, sizeof(pw_shell), "%s",
+                             pw.v[i].shell ? pw.v[i].shell : "");
+                    snprintf(pw_home, sizeof(pw_home), "%s",
+                             pw.v[i].home ? pw.v[i].home : "");
+                    pw_gid = pw.v[i].gid;
+                    break;
+                }
+        }
+        /* pw entries leak-free path: use pw_free if present */
+        for (int i = 0; i < pw.n; i++) {
+            free(pw.v[i].name); free(pw.v[i].passwd);
+            free(pw.v[i].home); free(pw.v[i].shell);
+        }
+        free(pw.v);
+    }
+    int any_set_ok = 0, any_set_seen = 0, any_unmodeled = 0;
+    int set_seen = 0, set_ok = 1, set_unmodeled = 0;
+    for (int i = 0; i <= nt; i++) {
+        if (i == nt || strcmp(toks[i], ":") == 0) {
+            if (set_seen) {
+                any_set_seen = 1;
+                if (set_ok && !set_unmodeled) any_set_ok = 1;
+                if (set_unmodeled) any_unmodeled = 1;
+            }
+            set_seen = 0; set_ok = 1; set_unmodeled = 0;
+            continue;
+        }
+        static const char *const opts[] = {
+            "use_uid", "quiet", "debug", "audit", NULL
+        };
+        int is_opt = 0;
+        for (int k = 0; opts[k]; k++)
+            if (strcmp(toks[i], opts[k]) == 0) is_opt = 1;
+        if (is_opt) continue;
+        static const char *const unmod[] = {
+            "service", "tty", "host", "ruser",
+            "rhost", NULL
+        };
+        int is_unmod = 0;
+        for (int k = 0; unmod[k]; k++)
+            if (strcmp(toks[i], unmod[k]) == 0)
+                is_unmod = 1;
+        if (is_unmod) {
+            set_unmodeled = 1;
+            /* deep41 B-P2: triple step 3 */
+            if (i + 2 < nt && strcmp(toks[i + 2], ":") != 0)
+                i += 2;
+            continue;
+        }
+        if (i + 2 >= nt) continue;
+        const char *f = toks[i], *op = toks[i + 1],
+                   *v = toks[i + 2];
+        if (strcmp(v, ":") == 0) continue;
+        if ((strcmp(op, "in") == 0 ||
+             strcmp(op, "notin") == 0) &&
+            (strcmp(f, "user") == 0 || strcmp(f, "uid") == 0 ||
+             strcmp(f, "gid") == 0 ||
+             strcmp(f, "shell") == 0 ||
+             strcmp(f, "home") == 0)) {
+            /* deep47 B-P1-3: colon list for every field */
+            char cand[PATH_MAX];
+            int cand_ok = 1;
+            if (strcmp(f, "user") == 0)
+                snprintf(cand, sizeof(cand), "%s", user);
+            else if (strcmp(f, "uid") == 0)
+                snprintf(cand, sizeof(cand), "%ld", uid);
+            else if (strcmp(f, "gid") == 0) {
+                if (pw_gid < 0) cand_ok = 0;
+                snprintf(cand, sizeof(cand), "%ld", pw_gid);
+            } else if (strcmp(f, "shell") == 0) {
+                if (!pw_shell[0]) cand_ok = 0;
+                snprintf(cand, sizeof(cand), "%s", pw_shell);
+            } else {
+                if (!pw_home[0]) cand_ok = 0;
+                snprintf(cand, sizeof(cand), "%s", pw_home);
+            }
+            set_seen = 1;
+            if (!cand_ok) set_unmodeled = 1;
+            int found = cand_ok && strcmp(v, cand) == 0;
+            int j = i + 3;
+            while (j + 1 < nt && strcmp(toks[j], ":") == 0 &&
+                   strcmp(toks[j + 1], ":") != 0 &&
+                   !(j + 2 < nt &&
+                     (strcmp(toks[j + 2], "=") == 0 ||
+                      strcmp(toks[j + 2], "!=") == 0 ||
+                      strcmp(toks[j + 2], "in") == 0 ||
+                      strcmp(toks[j + 2], "notin") == 0 ||
+                      strcmp(toks[j + 2], "ingroup") == 0 ||
+                      strcmp(toks[j + 2], "notingroup") == 0 ||
+                      strcmp(toks[j + 2], ">=") == 0 ||
+                      strcmp(toks[j + 2], "<=") == 0 ||
+                      strcmp(toks[j + 2], ">") == 0 ||
+                      strcmp(toks[j + 2], "<") == 0))) {
+                if (cand_ok && strcmp(toks[j + 1], cand) == 0)
+                    found = 1;
+                j += 2;
+            }
+            if (cand_ok && strcmp(op, "in") == 0 && !found)
+                set_ok = 0;
+            if (cand_ok && strcmp(op, "notin") == 0 && found)
+                set_ok = 0;
+            i = j - 3;
+        } else if (strcmp(f, "user") == 0 &&
+            strcmp(op, "=") == 0) {
+            set_seen = 1;
+            if (strcmp(v, user) != 0) set_ok = 0;
+        } else if (strcmp(f, "user") == 0 &&
+                   strcmp(op, "!=") == 0) {
+            set_seen = 1;
+            if (strcmp(v, user) == 0) set_ok = 0;
+        } else if (strcmp(f, "user") == 0 &&
+                   (strcmp(op, "in") == 0 ||
+                    strcmp(op, "notin") == 0)) {
+            /* deep45 B-P1-8: colon list continuation
+             * (bare names after ':' with no operator) */
+            set_seen = 1;
+            int found = strcmp(v, user) == 0;
+            int j = i + 3;
+            while (j + 1 < nt && strcmp(toks[j], ":") == 0 &&
+                   strcmp(toks[j + 1], ":") != 0 &&
+                   !(j + 2 < nt &&
+                     (strcmp(toks[j + 2], "=") == 0 ||
+                      strcmp(toks[j + 2], "!=") == 0 ||
+                      strcmp(toks[j + 2], "in") == 0 ||
+                      strcmp(toks[j + 2], "notin") == 0 ||
+                      strcmp(toks[j + 2], "ingroup") == 0 ||
+                      strcmp(toks[j + 2], "notingroup") == 0 ||
+                      strcmp(toks[j + 2], ">=") == 0 ||
+                      strcmp(toks[j + 2], "<=") == 0))) {
+                if (strcmp(toks[j + 1], user) == 0) found = 1;
+                j += 2;
+            }
+            if (strcmp(op, "in") == 0 && !found) set_ok = 0;
+            if (strcmp(op, "notin") == 0 && found) set_ok = 0;
+            i = j - 3; /* loop i+=2 lands past list */
+        } else if (strcmp(f, "user") == 0 &&
+                   (strcmp(op, "ingroup") == 0 ||
+                    strcmp(op, "notingroup") == 0)) {
+            set_seen = 1;
+            int in = 0;
+            for (int g = 0; g < n_groups; g++)
+                if (strcmp(groups[g], v) == 0) in = 1;
+            if (strcmp(op, "ingroup") == 0 && !in) set_ok = 0;
+            if (strcmp(op, "notingroup") == 0 && in) set_ok = 0;
+        } else if (strcmp(f, "gid") == 0) {
+            long vv;
+            if (pw_gid < 0) {
+                set_unmodeled = 1;
+            } else if (!parse_long_strict(v, &vv)) {
+                set_seen = 1;
+                set_unmodeled = 1;
+            } else if (parse_long_strict(v, &vv)) {
+                set_seen = 1;
+                if (strcmp(op, ">=") == 0 && pw_gid < vv) set_ok = 0;
+                if (strcmp(op, ">") == 0 && pw_gid <= vv) set_ok = 0;
+                if (strcmp(op, "<=") == 0 && pw_gid > vv) set_ok = 0;
+                if (strcmp(op, "<") == 0 && pw_gid >= vv) set_ok = 0;
+                if (strcmp(op, "=") == 0 && pw_gid != vv) set_ok = 0;
+                if (strcmp(op, "!=") == 0 && pw_gid == vv) set_ok = 0;
+            }
+        } else if (strcmp(f, "uid") == 0) {
+            long vv;
+            if (!parse_long_strict(v, &vv)) {
+                set_seen = 1;
+                set_unmodeled = 1;
+            } else if (parse_long_strict(v, &vv)) {
+                set_seen = 1;
+                if (strcmp(op, ">=") == 0 && uid < vv) set_ok = 0;
+                if (strcmp(op, ">") == 0 && uid <= vv) set_ok = 0;
+                if (strcmp(op, "<=") == 0 && uid > vv) set_ok = 0;
+                if (strcmp(op, "<") == 0 && uid >= vv) set_ok = 0;
+                if (strcmp(op, "=") == 0 && uid != vv) set_ok = 0;
+                if (strcmp(op, "!=") == 0 && uid == vv) set_ok = 0;
+            }
+        } else if (strcmp(f, "shell") == 0 ||
+                   strcmp(f, "home") == 0) {
+            const char *have = strcmp(f, "shell") == 0
+                                   ? pw_shell : pw_home;
+            if (!have[0]) {
+                set_unmodeled = 1;
+                i += 2;
+                continue;
+            }
+            set_seen = 1;
+            /* deep41 B-P2: pam_succeed_if compares the
+             * pw_shell string itself; symlink basename
+             * equivalence overestimates (sh -> dash does
+             * not make shell = /bin/dash true) */
+            int eq = strcmp(have, v) == 0;
+            if (strcmp(op, "=") == 0 && !eq) set_ok = 0;
+            else if (strcmp(op, "!=") == 0 && eq) set_ok = 0;
+            else if (strcmp(op, "=") != 0 &&
+                     strcmp(op, "!=") != 0)
+                set_unmodeled = 1; /* deep47 B-P1-3 */
+        }
+        /* deep47 B-P1-3: unknown field/operator inside a
+         * condition set is unmodeled, never ignored */
+        if (strcmp(f, "user") != 0 && strcmp(f, "uid") != 0 &&
+            strcmp(f, "gid") != 0 &&
+            strcmp(f, "shell") != 0 && strcmp(f, "home") != 0) {
+            set_seen = 1;
+            set_unmodeled = 1;
+            i += 2;
+        } else if ((strcmp(f, "user") == 0 &&
+                    strcmp(op, "=") != 0 &&
+                    strcmp(op, "!=") != 0 &&
+                    strcmp(op, "in") != 0 &&
+                    strcmp(op, "notin") != 0 &&
+                    strcmp(op, "ingroup") != 0 &&
+                    strcmp(op, "notingroup") != 0) ||
+                   ((strcmp(f, "uid") == 0 ||
+                     strcmp(f, "gid") == 0) &&
+                    strcmp(op, "=") != 0 &&
+                    strcmp(op, "!=") != 0 &&
+                    strcmp(op, ">=") != 0 &&
+                    strcmp(op, "<=") != 0 &&
+                    strcmp(op, ">") != 0 &&
+                    strcmp(op, "<") != 0 &&
+                    strcmp(op, "in") != 0 &&
+                    strcmp(op, "notin") != 0)) {
+            set_seen = 1;
+            set_unmodeled = 1;
+            i += 2;
+        } else {
+            i += 2;
+        }
+    }
+    free(copy);
+    if (any_set_ok) return 1;
+    if (any_set_seen && !any_unmodeled) return 0;
+    return -2;
+}
+/* deep48 B-P2: real overnight-window evaluation.
+ * Window a-b with b<=a wraps midnight: the part
+ * after midnight belongs to the window that started
+ * yesterday, so day matching uses yesterday there.
+ * b=2400 is end-of-day. */
+int ccs_pam_time_window_hit(int day_today, int day_yesterday,
+                            int a, int b, int now_hhmm)
+{
+    if (a < 0 || a > 2400 || b < 0 || b > 2400) return 0;
+    if (b > a)
+        return day_today && now_hhmm >= a && now_hhmm < b;
+    /* overnight (incl a==b = full day starting a) */
+    if (now_hhmm >= a) return day_today;
+    if (now_hhmm < b) return day_yesterday;
+    return 0;
+}
+static int pam_time_denied_file(const char *user, char **groups, 
+                                int n_groups, const char *path,
+                                int origin)
+{
+    char *c = NULL;
+    if (eng_read(RP(path), &c, NULL) != 0 || !c) {
+        free(c);
+        return 0;
+    }
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    int now_hhmm = tmv.tm_hour * 100 + tmv.tm_min;
+    /* tm_wday 0=Sun..6=Sat */
+    static const char *const day_codes[] = {
+        "Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"
+    };
+    int denied = 0, n = 0;
+    char **lines = split_lines(c, &n);
+    for (int i = 0; i < n && !denied; i++) {
+        char *q = trim(lines[i]);
+        if (!*q || *q == '#') continue;
+        char *copy = xstrdup(q);
+        char *f[4];
+        /* time.conf fields are semicolon-separated */
+        int nf = 0;
+        {
+            char *p = copy;
+            f[nf++] = p;
+            for (; *p && nf < 4; p++)
+                if (*p == ';') { *p = '\0'; f[nf++] = p + 1; }
+        }
+        if (nf == 4) {
+            char *services = trim(f[0]);
+            char *ttys = trim(f[1]);
+            char *users = trim(f[2]);
+            char *times = trim(f[3]);
+            /* deep33 B-P2-7：service/tty 字段建模——sshd 专属
+             * 规则不否决本地路径；tty 非 ALL 且不含 tty 时
+             * 不匹配本地终端。 */
+            /* deep40 B-P1-3: negated field elements
+             * (!alice, !sshd, !tty1, !@group): a field
+             * with only negations matches everything not
+             * negated; negation of ALL never matches. */
+            /* deep44 B-P2-5: service field matched against
+             * this path's services only (sudo rule must not
+             * veto login/DM and vice versa). */
+            int svc_local = 0, svc_pos = 0, svc_neg_hit = 0;
+            {
+                static const char *const tty_svc[] = {
+                    "login", "su", "systemd-user", "other", NULL
+                };
+                static const char *const dm_svc[] = {
+                    "lightdm", "gdm", "gdm3", "sddm",
+                    "lightdm-autologin", "gdm-autologin",
+                    "sddm-autologin", "systemd-user",
+                    "other", NULL
+                };
+                static const char *const sudo_svc[] = {
+                    "sudo", "other", NULL
+                };
+                const char *const *mine =
+                    origin == PAM_ORIGIN_SUDO ? sudo_svc
+                    : origin == PAM_ORIGIN_DM ? dm_svc
+                                              : tty_svc;
+                char *sc = xstrdup(services);
+                for (char *save = NULL, *tok = strtok_r(sc, " \t,", &save);
+                     tok; tok = strtok_r(NULL, " \t,", &save)) {
+                    int neg = tok[0] == '!';
+                    const char *nm = neg ? tok + 1 : tok;
+                    int hit = strcmp(nm, "ALL") == 0;
+                    for (int k = 0; mine[k]; k++)
+                        if (strcmp(nm, mine[k]) == 0) hit = 1;
+                    if (neg) { if (hit) svc_neg_hit = 1; }
+                    else {
+                        svc_pos = 1;
+                        if (hit) svc_local = 1;
+                    }
+                }
+                free(sc);
+                if (!svc_pos && !svc_neg_hit) svc_local = 1;
+                if (svc_neg_hit) svc_local = 0;
+            }
+            int tty_local = 0, tty_pos = 0, tty_neg_all = 0;
+            {
+                char *tc2 = xstrdup(ttys);
+                for (char *save = NULL, *tok = strtok_r(tc2, " \t,", &save);
+                     tok; tok = strtok_r(NULL, " \t,", &save)) {
+                    int neg = tok[0] == '!';
+                    const char *nm = neg ? tok + 1 : tok;
+                    if (neg && strcmp(nm, "ALL") == 0)
+                        tty_neg_all = 1;
+                    if (!neg) {
+                        tty_pos = 1;
+                        if (strcmp(nm, "ALL") == 0 ||
+                            strcmp(nm, "*") == 0 ||
+                            strstr(nm, "tty") || strstr(nm, "pts"))
+                            tty_local = 1;
+                    }
+                }
+                free(tc2);
+                if (!tty_pos && !tty_neg_all) tty_local = 1;
+                if (tty_neg_all) tty_local = 0;
+            }
+            int umatch = 0, u_pos = 0, u_neg_hit = 0;
+            char *uc = xstrdup(users);
+            for (char *save = NULL, *tok = strtok_r(uc, " \t,", &save);
+                 tok; tok = strtok_r(NULL, " \t,", &save)) {
+                int neg = tok[0] == '!';
+                const char *nm = neg ? tok + 1 : tok;
+                int hit = strcmp(nm, "ALL") == 0 ||
+                          strcmp(nm, user) == 0;
+                if (nm[0] == '@')
+                    for (int g = 0; g < n_groups; g++)
+                        if (strcmp(groups[g], nm + 1) == 0)
+                            hit = 1;
+                if (neg) { if (hit) u_neg_hit = 1; }
+                else { u_pos = 1; if (hit) umatch = 1; }
+            }
+            free(uc);
+            if (!u_pos && !u_neg_hit) umatch = 1;
+            if (u_neg_hit) umatch = 0;
+            if (svc_local && tty_local && umatch) {
+                /* 时段段（| 分隔）：[!]星期码HHMM-HHMM。
+                 * 星期码 Al/Wk/Wd/Mo..Su 可连写。命中否定段
+                 * 即拒绝；有正段且无一命中当前时刻即拒绝。 */
+                int has_pos = 0, pos_hit = 0;
+                char *tc = xstrdup(times);
+                for (char *save = NULL, *seg = strtok_r(tc, "|", &save);
+                     seg && !denied;
+                     seg = strtok_r(NULL, "|", &save)) {
+                    char *t = trim(seg);
+                    int neg = 0;
+                    if (*t == '!') { neg = 1; t++; }
+                    /* 星期码前缀（字母）与时段数字分界 */
+                    const char *d = t;
+                    while (*d && isalpha((unsigned char)*d)) d++;
+                    int day_hit = 0, day_hit_y = 0;
+                    int wday_y = (tmv.tm_wday + 6) % 7;
+                    if (d == t) { day_hit = 1; day_hit_y = 1; }
+                    else {
+                        for (const char *p = t; p + 1 < d; p += 2) {
+                            char code[3] = { p[0], p[1], '\0' };
+                            if (strcmp(code, "Al") == 0) {
+                                day_hit = 1; day_hit_y = 1;
+                            } else if (strcmp(code, "Wk") == 0) {
+                                if (tmv.tm_wday >= 1 &&
+                                    tmv.tm_wday <= 5) day_hit = 1;
+                                if (wday_y >= 1 && wday_y <= 5)
+                                    day_hit_y = 1;
+                            } else if (strcmp(code, "Wd") == 0) {
+                                if (tmv.tm_wday == 0 ||
+                                    tmv.tm_wday == 6) day_hit = 1;
+                                if (wday_y == 0 || wday_y == 6)
+                                    day_hit_y = 1;
+                            } else {
+                                if (strcmp(code,
+                                        day_codes[tmv.tm_wday]) == 0)
+                                    day_hit = 1;
+                                if (strcmp(code,
+                                        day_codes[wday_y]) == 0)
+                                    day_hit_y = 1;
+                            }
+                        }
+                    }
+                    const char *dash = strchr(d, '-');
+                    if (!dash || dash < d + 4) continue;
+                    int a = atoi(dash - 4), b = atoi(dash + 1);
+                    int in_window = ccs_pam_time_window_hit(
+                        day_hit, day_hit_y, a, b, now_hhmm);
+                    if (neg) {
+                        if (in_window) denied = 1;
+                    } else {
+                        has_pos = 1;
+                        if (in_window) pos_hit = 1;
+                    }
+                }
+                free(tc);
+                if (has_pos && !pos_hit) denied = 1;
+            }
+        }
+        free(copy);
+    }
+    free_lines(lines, n);
+    free(c);
+    return denied;
+}
+/* 模块在"口令正确、账户未锁"路径上的结果：1 成功 0 失败 -1 忽略/未知 */
+static int pam_module_success_result(const struct pam_line *pl,
+                                     const char *user, long uid,
+                                     char **groups, int n_groups,
+                                     int origin)
+{
+    if (pam_module_is(pl, "pam_deny.so")) return 0;
+    if (pam_module_is(pl, "pam_limits.so")) {
+        /* deep47 B-P1-5: limits.conf then limits.d conf files
+         * in C-locale order, concatenated semantics -
+         * last applying value per item wins. conf= path
+         * overrides the default and limits.d is NOT
+         * parsed (pam_limits(8)). */
+        long last_maxlogins = -1, last_maxsys = -1;
+        char confpath[PATH_MAX] = "";
+        int have_conf = pam_arg_value(pl, "conf", confpath,
+                                      sizeof(confpath)) &&
+                        confpath[0];
+        struct strvec lfiles = {0};
+        if (have_conf) {
+            sv_push_dup(&lfiles, confpath);
+        } else {
+            sv_push_dup(&lfiles, "/etc/security/limits.conf");
+            char **names = NULL;
+            size_t nn = 0;
+            if (eng_listdir(RP("/etc/security/limits.d"),
+                            &names, &nn) == 0) {
+                /* C-locale sort */
+                for (size_t a = 0; a < nn; a++)
+                    for (size_t b = a + 1; b < nn; b++)
+                        if (strcmp(names[a], names[b]) > 0) {
+                            char *tmp = names[a];
+                            names[a] = names[b];
+                            names[b] = tmp;
+                        }
+                for (size_t a = 0; a < nn; a++) {
+                    size_t nl2 = strlen(names[a]);
+                    if (nl2 > 5 &&
+                        strcmp(names[a] + nl2 - 5, ".conf") == 0) {
+                        char *path = str_fmt(
+                            "/etc/security/limits.d/%s",
+                            names[a]);
+                        sv_push_dup(&lfiles, path);
+                        free(path);
+                    }
+                }
+                eng_listdir_free(names, nn);
+            }
+        }
+        for (size_t fi = 0; fi < lfiles.n; fi++) {
+            char *lc = NULL;
+            if (eng_read(RP(lfiles.v[fi]), &lc, NULL) != 0 ||
+                !lc) {
+                free(lc);
+                continue;
+            }
+            int ln = 0;
+            char **ll = split_lines(lc, &ln);
+            for (int i = 0; i < ln; i++) {
+                char dom[128], typ[32], item[64], val[64];
+                if (sscanf(ll[i], "%127s %31s %63s %63s",
+                           dom, typ, item, val) != 4)
+                    continue;
+                if (dom[0] == '#') continue;
+                if (strcmp(typ, "hard") != 0 &&
+                    strcmp(typ, "-") != 0)
+                    continue;
+                int is_max = strcmp(item, "maxlogins") == 0;
+                int is_sys = strcmp(item, "maxsyslogins") == 0;
+                if (!is_max && !is_sys) continue;
+                int applies = strcmp(dom, "*") == 0 ||
+                    strcmp(dom, user) == 0;
+                if (dom[0] == '@' || dom[0] == '%')
+                    for (int g = 0; g < n_groups; g++)
+                        if (strcmp(groups[g], dom + 1) == 0)
+                            applies = 1;
+                long lv;
+                if (applies && parse_long_strict(val, &lv)) {
+                    if (is_max) last_maxlogins = lv;
+                    else last_maxsys = lv;
+                }
+            }
+            free_lines(ll, ln);
+            free(lc);
+        }
+        sv_free(&lfiles);
+        return (last_maxlogins == 0 || last_maxsys == 0)
+                   ? 0 : 1;
+    }
+    if (pam_module_is(pl, "pam_permit.so") ||
+        pam_module_is(pl, "pam_unix.so") ||
+        pam_module_is(pl, "pam_env.so") ||
+        pam_module_is(pl, "pam_systemd.so") ||
+        pam_module_is(pl, "pam_umask.so") ||
+        pam_module_is(pl, "pam_mail.so") ||
+        pam_module_is(pl, "pam_motd.so") ||
+        pam_module_is(pl, "pam_lastlog.so") ||
+        pam_module_is(pl, "pam_group.so") ||
+        pam_module_is(pl, "pam_faildelay.so") ||
+        pam_module_is(pl, "pam_gnome_keyring.so") ||
+        pam_module_is(pl, "pam_pwquality.so") ||
+        pam_module_is(pl, "pam_pwhistory.so") ||
+        pam_module_is(pl, "pam_selinux.so") ||
+        pam_module_is(pl, "pam_keyinit.so") ||
+        pam_module_is(pl, "pam_namespace.so") ||
+        pam_module_is(pl, "pam_cap.so") ||
+        pam_module_is(pl, "pam_echo.so") ||
+        pam_module_is(pl, "pam_warn.so") ||
+        pam_module_is(pl, "pam_xauth.so") ||
+        pam_module_is(pl, "pam_ck_connector.so") ||
+        pam_module_is(pl, "pam_loginuid.so") ||
+        pam_module_is(pl, "pam_tty_audit.so") ||
+        pam_module_is(pl, "pam_localuser.so") ||
+        pam_module_is(pl, "pam_mkhomedir.so"))
+        return 1;
+    /* deep34 B-P2-2：pam_nologin/pam_securetty 不再恒成功。
+     * nologin 文件在场且非 root 即拒绝（root 豁免）；
+     * securetty 只限 root：文件缺失放行，文件在场须含
+     * tty/console 条目才证明 root tty 路径存在。 */
+    if (pam_module_is(pl, "pam_nologin.so")) {
+        if (uid == 0) return 1;
+        return (eng_exists(RP("/etc/nologin")) ||
+                eng_exists(RP("/var/run/nologin")) ||
+                eng_exists(RP("/run/nologin"))) ? 0 : 1;
+    }
+    if (pam_module_is(pl, "pam_securetty.so")) {
+        if (uid != 0) return 1;
+        char *c = NULL;
+        if (eng_read(RP("/etc/securetty"), &c, NULL) != 0 || !c) {
+            free(c);
+            return 1;
+        }
+        int ok = 0, n = 0;
+        char **lines = split_lines(c, &n);
+        for (int i = 0; i < n; i++) {
+            char *t = trim(lines[i]);
+            if (strncmp(t, "tty", 3) == 0 ||
+                strcmp(t, "console") == 0)
+                ok = 1;
+        }
+        free_lines(lines, n);
+        free(c);
+        return ok;
+    }
+    if (pam_module_is(pl, "pam_faillock.so")) {
+        /* authfail 正常返回 IGNORE；preauth/authsucc/account
+         * 未锁时成功（tally 锁定另由 faillock_locked 判定） */
+        if (pam_arg_token(pl, "authfail")) return -1;
+        return 1;
+    }
+    if (pam_module_is(pl, "pam_rootok.so"))
+        return uid == 0 ? 1 : 0;
+    if (pam_module_is(pl, "pam_listfile.so"))
+        return pam_listfile_result(pl, user, groups, n_groups);
+    if (pam_module_is(pl, "pam_succeed_if.so"))
+        return pam_succeed_if_result(pl, user, uid, groups, n_groups);
+    if (pam_module_is(pl, "pam_time.so")) {
+        /* deep35 B-P2-2：file= 自定义规则文件同查 */
+        char tfile[PATH_MAX] = "/etc/security/time.conf";
+        char tcustom[PATH_MAX] = "";
+        if (pam_arg_value(pl, "file", tcustom, sizeof(tcustom)) &&
+            tcustom[0]) {
+            if (tcustom[0] == '/')
+                snprintf(tfile, sizeof(tfile), "%s", tcustom);
+            else
+                snprintf(tfile, sizeof(tfile),
+                         "/etc/security/%s", tcustom);
+        }
+        return pam_time_denied_file(user, groups, n_groups,
+                                    tfile, origin) ? 0 : 1;
+    }
+    if (pam_module_is(pl, "pam_access.so")) {
+        char afile[PATH_MAX] = "/etc/security/access.conf";
+        char custom[PATH_MAX] = "";
+        if (pam_arg_value(pl, "file", custom, sizeof(custom)) &&
+            custom[0])
+            snprintf(afile, sizeof(afile), "%s", custom);
+        return pam_access_denied_file(user, groups, n_groups,
+                                      afile, origin) ? 0 : 1;
+    }
+    if (pam_module_is(pl, "pam_wheel.so")) {
+        /* deep33 B-P1-6：pam_wheel 建模（sudo/su 栈限组）。
+         * group= 缺省 wheel；deny 反转；use_uid 时查调用者
+         * （即候选本人）。不在组且 required 即实际被拒。 */
+        char grp[128] = "wheel";
+        char gcustom[128] = "";
+        if (pam_arg_value(pl, "group", gcustom, sizeof(gcustom)) &&
+            gcustom[0])
+            snprintf(grp, sizeof(grp), "%s", gcustom);
+        int member = 0;
+        for (int g = 0; g < n_groups; g++)
+            if (strcmp(groups[g], grp) == 0) member = 1;
+        if (uid == 0 && !pam_arg_token(pl, "use_uid")) return 1;
+        /* deep45 B-P2-4: root_only only gates root target;
+         * non-sudo origins here evaluate the candidate */
+        if (pam_arg_token(pl, "root_only") &&
+            origin != PAM_ORIGIN_SUDO && uid != 0)
+            return 1;
+        int ok = pam_arg_token(pl, "deny") ? !member : member;
+        return ok ? 1 : 0;
+    }
+    if (pam_module_is(pl, "pam_tally2.so")) {
+        /* deep33 B-P1-6：pam_tally2 无 tally 判定面——tally
+         * 文件不存在/为空判成功，存在非空状态未知保守失败
+         * （required 时否决，optional/sufficient 不终止）。 */
+        char tf[PATH_MAX] = "/var/log/tallylog";
+        char tcustom[PATH_MAX] = "";
+        if (pam_arg_value(pl, "file", tcustom, sizeof(tcustom)) &&
+            tcustom[0])
+            snprintf(tf, sizeof(tf), "%s", tcustom);
+        struct stat st;
+        if (stat(RP(tf), &st) != 0 || st.st_size == 0) return 1;
+        return 0;
+    }
+    /* deep33 B-P2-7：已知 2FA/exec/目录模块 required 时
+     * 无法静态证明成功，判失败（sufficient 不终止、optional
+     * 忽略，unix 后续成功仍可达；required 则否决）。 */
+    if (pam_module_is(pl, "pam_google_authenticator.so") ||
+        pam_module_is(pl, "pam_oath.so") ||
+        pam_module_is(pl, "pam_exec.so") ||
+        pam_module_is(pl, "pam_yubico.so") ||
+        pam_module_is(pl, "pam_duo.so") ||
+        pam_module_is(pl, "pam_sss.so") ||
+        pam_module_is(pl, "pam_krb5.so") ||
+        pam_module_is(pl, "pam_ldap.so") ||
+        pam_module_is(pl, "pam_winbind.so"))
+        return 0;
+    /* deep34 B-P1-1：未知模块返回 -2，调用方按控制字段
+     * 保守处理（required/requisite/bracket 否决，
+     * sufficient/optional 不终止不否决）。 */
+    return -2;
+}
+/* bracket control 中取 key 的动作；返回动作串或 NULL。
+ * 重复键末值胜。 */
+static const char *pam_bracket_lookup(const char *control, const char *key,
+                                      char *buf, size_t bufsz)
+{
+    size_t kl = strlen(key);
+    const char *found = NULL;
+    size_t found_len = 0;
+    for (const char *p = control; *p; p++) {
+        if ((p == control || p[-1] == '[' || p[-1] == ' ' ||
+             p[-1] == '\t') &&
+            strncmp(p, key, kl) == 0 && p[kl] == '=') {
+            const char *v = p + kl + 1;
+            size_t vl = 0;
+            while (v[vl] && v[vl] != ' ' && v[vl] != '\t' && v[vl] != ']')
+                vl++;
+            found = v;
+            found_len = vl;
+        }
+    }
+    if (!found) return NULL;
+    if (found_len >= bufsz) found_len = bufsz - 1;
+    memcpy(buf, found, found_len);
+    buf[found_len] = '\0';
+    return buf;
+}
+/* deep33 B-P1-4：PAM 路径析取建模。可用性语义是「任一
+ * 登录路径可达」，旧口径六文件合取（未启用 DM 的 pam.d
+ * 文件含 deny 即否决、UID0 被 sudo 栈否决、残留
+ * system-auth 与 common-auth 双查）假锁死整类修复。
+ * 路径：tty（login+common）、DM（实际 DM 文件+common）、
+ * sudo（sudo+common，仅非 UID0 需口令时）。common 面：
+ * common-auth 存在时只认它（残留 system-auth 不查），
+ * 缺失时回落 system-auth（Fedora 形态）。 */
+/* deep34 B-P1-1：单栈（auth 或 account）求值，include/
+ * substack/@include 递归展开（深度上限 8 + 环路保护，
+ * 目标缺失/成环保守否决）；bracket 跳行只在同栈内生效；
+ * 未知模块 required/requisite/bracket 保守否决，
+ * sufficient/optional 不终止。auth 与 account 分栈模拟
+ * 后合取（sufficient 成功不得跨栈终止另一栈）。 */
+/* deep35 B-P2-1：模块失败的具体 PAM 返回码（bracket
+ * 具体码优先于 default，旧口径先查 default 后查 auth_err
+ * 优先级反）。未知模块失败码 module_unknown。 */
+static const char *pam_fail_code(const struct pam_line *pl)
+{
+    if (pam_module_is(pl, "pam_access.so") ||
+        pam_module_is(pl, "pam_listfile.so") ||
+        pam_module_is(pl, "pam_wheel.so") ||
+        pam_module_is(pl, "pam_securetty.so") ||
+        pam_module_is(pl, "pam_localuser.so"))
+        return "perm_denied";
+    if (pam_module_is(pl, "pam_time.so"))
+        return "acct_expired";
+    if (pam_module_is(pl, "pam_nologin.so"))
+        return "auth_err";
+    return "auth_err";
+}
+/* deep36 B-P1/P2：PAM impression 语义完整建模。
+ * bracket ok/done/jump(N) 把模块结果记入 impression：
+ * 成功记成功、失败记失败（旧口径 [auth_err=done] 终止
+ * 却不记失败，高估可用）；done 终止、jump 跳行。
+ * optional-only/全 ignore 栈无成功 impression 即失败。
+ * include 是内联展开（done/jump 跨文件传播），substack
+ * 是子栈（done 只终止子栈，结果作一个模块并入父栈）。
+ * 模块 .so 缺失按 module_unknown（安全目录存在时才判，
+ * 沙箱夹具无 security 目录不误判）。 */
+struct pam_stack_result {
+    int denied, bad, terminated, success_imp, modules;
+    int skip_remaining;
+};
+/* deep38 B-P2-7：模块须常规文件且有读位——同名目录/
+ * FIFO/设备/0000 文件不是可加载模块（旧口径存在即算）。 */
+static int pam_module_file_ok(const char *abs)
+{
+    struct stat st;
+    return stat(RP(abs), &st) == 0 && S_ISREG(st.st_mode) &&
+           (st.st_mode & 0444) != 0;
+}
+static int pam_module_exists(const struct pam_line *pl)
+{
+    if (!pl->module[0]) return 0;
+    if (pl->module[0] == '/')
+        return pam_module_file_ok(pl->module);
+    static const char *const dirs[] = {
+        "/lib/x86_64-linux-gnu/security",
+        "/usr/lib/x86_64-linux-gnu/security",
+        "/lib/aarch64-linux-gnu/security",
+        "/usr/lib/aarch64-linux-gnu/security",
+        "/lib/security", "/usr/lib/security",
+        "/lib64/security", "/usr/lib64/security",
+        "/usr/lib64/pam", NULL
+    };
+    /* deep37 B-P2：相对子路径（如 security/pam_unix.so）
+     * 按模块目录解析——依次试 /<module>、各 security
+     * 目录/<module>、各目录父级/<module>（security/ 前缀
+     * 形态）；任一 security 目录存在且全不中才判缺失，
+     * 无目录的夹具不判。旧口径 stat(RP(module)) 把相对
+     * 子路径误判 module_unknown 否决可用管理员。 */
+    if (strchr(pl->module, '/')) {
+        char *rooted = str_fmt("/%s", pl->module);
+        int ok = pam_module_file_ok(rooted);
+        free(rooted);
+        if (ok) return 1;
+    }
+    int any_dir = 0;
+    for (int i = 0; dirs[i]; i++) {
+        struct stat st;
+        if (stat(RP(dirs[i]), &st) != 0 || !S_ISDIR(st.st_mode))
+            continue;
+        any_dir = 1;
+        char *path = str_fmt("%s/%s", dirs[i], pl->module);
+        int ok = pam_module_file_ok(path);
+        free(path);
+        if (ok) return 1;
+        if (strchr(pl->module, '/')) {
+            const char *slash = strrchr(dirs[i], '/');
+            if (slash && slash != dirs[i]) {
+                char *pp = str_fmt("%.*s/%s",
+                                   (int)(slash - dirs[i]),
+                                   dirs[i], pl->module);
+                ok = pam_module_file_ok(pp);
+                free(pp);
+                if (ok) return 1;
+            }
+        }
+    }
+    return !any_dir; /* 无安全目录的夹具不判缺失 */
+}
+static int pam_stack_denied_rec2(const char *path, const char *type,
+                                 const char *user, long uid,
+                                 char **groups, int n_groups,
+                                 int origin, int depth,
+                                 char **visited, int n_visited,
+                                 int *exists,
+                                 struct pam_stack_result *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (depth > 8) { out->denied = 1; return 1; }
+    for (int i = 0; i < n_visited; i++) {
+        char key[PATH_MAX];
+        snprintf(key, sizeof(key), "%s|%s", path, type);
+        if (strcmp(visited[i], key) == 0) {
+            out->denied = 1;
+            return 1; /* 环路 */
+        }
+    }
+    char *c = NULL;
+    if (eng_read(RP(path), &c, NULL) != 0 || !c) {
+        free(c);
+        if (exists) *exists = 0;
+        out->denied = depth > 0;
+        return out->denied; /* include 目标缺失保守否决 */
+    }
+    if (exists) *exists = 1;
+    char *key = str_fmt("%s|%s", path, type);
+    char *nvisited[16];
+    for (int i = 0; i < n_visited && i < 15; i++)
+        nvisited[i] = visited[i];
+    nvisited[n_visited] = key;
+    int n = 0;
+    char **lines = ccs_pam_logical_lines(c, &n);
+    int bad = 0, skip = 0, terminated = 0, denied = 0;
+    int success_imp = 0, modules = 0;
+    for (int i = 0; i < n && !terminated && !denied; i++) {
+        /* @include target：内联展开，终止/跳行传播 */
+        {
+            char *q = lines[i];
+            while (*q == ' ' || *q == '\t') q++;
+            if (strncmp(q, "@include", 8) == 0 &&
+                (q[8] == ' ' || q[8] == '\t')) {
+                if (skip > 0) { skip--; continue; }
+                char target[512];
+                if (sscanf(q + 8, "%511s", target) != 1) {
+                    bad = 1;
+                    continue;
+                }
+                char tpath[PATH_MAX];
+                if (target[0] == '/')
+                    snprintf(tpath, sizeof(tpath), "%s", target);
+                else
+                    snprintf(tpath, sizeof(tpath), "/etc/pam.d/%s",
+                             target);
+                struct pam_stack_result sub;
+                pam_stack_denied_rec2(tpath, type, user, uid,
+                                      groups, n_groups, origin,
+                                      depth + 1, nvisited,
+                                      n_visited + 1, NULL, &sub);
+                modules += sub.modules;
+                if (sub.success_imp) success_imp = 1;
+                if (sub.bad) bad = 1;
+                if (sub.denied) denied = 1;
+                if (sub.terminated) terminated = 1;
+                if (sub.skip_remaining > 0)
+                    skip = sub.skip_remaining;
+                continue;
+            }
+        }
+        struct pam_line pl;
+        if (!pam_parse_line(lines[i], &pl)) continue;
+        if (strcmp(pl.type, type) != 0) continue;
+        if (skip > 0) { skip--; continue; }
+        if (strcmp(pl.control, "include") == 0 ||
+            strcmp(pl.control, "substack") == 0) {
+            int is_sub = strcmp(pl.control, "substack") == 0;
+            char tpath[PATH_MAX];
+            if (pl.module[0] == '/')
+                snprintf(tpath, sizeof(tpath), "%s", pl.module);
+            else
+                snprintf(tpath, sizeof(tpath), "/etc/pam.d/%s",
+                         pl.module);
+            struct pam_stack_result sub;
+            pam_stack_denied_rec2(tpath, type, user, uid,
+                                  groups, n_groups, origin,
+                                  depth + 1, nvisited,
+                                  n_visited + 1, NULL, &sub);
+            if (is_sub) {
+                /* substack 结果作一个模块：子栈失败记 bad
+                 * 不终止父栈，done 不传播 */
+                modules += 1;
+                if (sub.denied || sub.bad) bad = 1;
+                else if (sub.success_imp) success_imp = 1;
+            } else {
+                modules += sub.modules;
+                if (sub.success_imp) success_imp = 1;
+                if (sub.bad) bad = 1;
+                if (sub.denied) denied = 1;
+                if (sub.terminated) terminated = 1;
+                if (sub.skip_remaining > 0)
+                    skip = sub.skip_remaining;
+            }
+            continue;
+        }
+        modules++;
+        /* deep45 B-P1-7: truncated line = unknown module */
+        int res = pl.truncated ? -2 :
+            pam_module_success_result(&pl, user, uid,
+                                            groups, n_groups, origin);
+        /* deep36 B-P2：.so 缺失 = module_unknown */
+        if (res != -2 && !pam_module_exists(&pl)) res = -2;
+        if (res == -1) continue; /* IGNORE（如 faillock authfail） */
+        const char *ctl = pl.control;
+        if (res == -2) {
+            /* 未知/未建模模块：required/requisite/bracket 否决 */
+            if (strcmp(ctl, "required") == 0) bad = 1;
+            else if (strcmp(ctl, "requisite") == 0) denied = 1;
+            else if (ctl[0] == '[') {
+                char act[32] = "";
+                const char *a = pam_bracket_lookup(
+                    ctl, "module_unknown", act, sizeof(act));
+                if (!a)
+                    a = pam_bracket_lookup(ctl, "default",
+                                           act, sizeof(act));
+                /* deep37 B-P2：未知模块 bracket 无
+                 * module_unknown/default 动作 = ignore
+                 * （PAM 语义），旧口径无动作记 bad 否决；
+                 * ok/bad/reset/end 与已知模块同口径记
+                 * 失败 impression。 */
+                if (!a || strcmp(a, "ignore") == 0) { }
+                else if (strcmp(a, "die") == 0) denied = 1;
+                else if (strcmp(a, "done") == 0 ||
+                         strcmp(a, "end") == 0) {
+                    bad = 1; terminated = 1;
+                } else if (strcmp(a, "ok") == 0 ||
+                           strcmp(a, "bad") == 0) bad = 1;
+                else if (strcmp(a, "reset") == 0) {
+                    bad = 0; success_imp = 0;
+                } else if (isdigit((unsigned char)a[0])) {
+                    bad = 1; skip = atoi(a);
+                } else bad = 1;
+            }
+            /* sufficient/optional 未知不终止不记 impression */
+            continue;
+        }
+        if (ctl[0] == '[') {
+            char act[32] = "";
+            /* deep35 B-P2-1：具体返回码优先于 default */
+            const char *a = pam_bracket_lookup(
+                ctl, res ? "success" : pam_fail_code(&pl),
+                act, sizeof(act));
+            if (!a)
+                a = pam_bracket_lookup(ctl, "default",
+                                       act, sizeof(act));
+            if (!a) continue; /* 无动作 = ignore */
+            if (strcmp(a, "done") == 0 || strcmp(a, "end") == 0) {
+                if (res) success_imp = 1; else bad = 1;
+                terminated = 1;
+            } else if (strcmp(a, "ok") == 0) {
+                if (res) success_imp = 1; else bad = 1;
+            } else if (strcmp(a, "die") == 0)
+                denied = 1;
+            else if (strcmp(a, "bad") == 0)
+                bad = 1;
+            else if (strcmp(a, "reset") == 0) {
+                bad = 0;
+                success_imp = 0;
+            } else if (isdigit((unsigned char)a[0])) {
+                if (res) success_imp = 1; else bad = 1;
+                skip = atoi(a);
+            }
+            /* ignore：不记 impression */
+        } else if (strcmp(ctl, "required") == 0) {
+            if (res) success_imp = 1; else bad = 1;
+        } else if (strcmp(ctl, "requisite") == 0) {
+            if (res) success_imp = 1; else denied = 1;
+        } else if (strcmp(ctl, "sufficient") == 0) {
+            if (res) {
+                success_imp = 1;
+                if (!bad) terminated = 1;
+            }
+        } else if (strcmp(ctl, "optional") == 0) {
+            if (res) success_imp = 1;
+        }
+    }
+    ccs_pam_free_lines(lines, n);
+    free(c);
+    free(key);
+    /* deep36 B-P2：有模块却无成功 impression（optional
+     * 全失败/全 ignore）整体失败；空栈（夹具缺面）不判 */
+    if (modules > 0 && !success_imp && !denied) bad = 1;
+    out->denied = denied;
+    out->bad = bad;
+    out->terminated = terminated;
+    out->success_imp = success_imp;
+    out->modules = modules;
+    out->skip_remaining = skip;
+    return denied || bad;
+}
+static int pam_dm_name(char *buf, size_t buf_sz);
+/* deep37 B-P1-1/B-P2：按 type 单栈求值。service 文件
+ * 缺失回落 other 同 type 栈；common- 星/system-auth/
+ * password-auth 是 include 目标不套 other。exists 报
+ * 原文件存在性。common 只经 service 栈实际 include/
+ * substack/@include 展开合取，不再无条件额外合取
+ * （service 未 include common 时 common 拒绝不否决，
+ * 与真实 PAM 一致）。 */
+static int pam_file_denied_type(const char *path, const char *type,
+                                const char *user, long uid,
+                                char **groups, int n_groups,
+                                int origin, int *exists)
+{
+    int ex = 0;
+    struct pam_stack_result res;
+    int denied = pam_stack_denied_rec2(path, type, user, uid,
+                                       groups, n_groups, origin,
+                                       0, NULL, 0, &ex, &res);
+    if (exists) *exists = ex;
+    /* deep38 B-P1-3：service 文件存在但该 type 栈
+     * modules==0（只有 auth 无 account 等）同样回落
+     * other 同 type——真实 PAM 空栈走 other，旧口径
+     * 文件存在即不回落，other 的 account deny 被绕。 */
+    if (denied) return 1;
+    if (ex && res.modules > 0) return denied;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (strcmp(base, "other") != 0 &&
+        strncmp(base, "common-", 7) != 0 &&
+        strcmp(base, "system-auth") != 0 &&
+        strcmp(base, "password-auth") != 0) {
+        int oex = 0;
+        struct pam_stack_result ores;
+        int odenied = pam_stack_denied_rec2(
+            "/etc/pam.d/other", type, user, uid,
+            groups, n_groups, origin, 0, NULL, 0, &oex, &ores);
+        if (oex && ores.modules > 0) return odenied;
+        /* service+other 双缺失/双空：真实根判 denied
+         * （PAM 无栈即拒绝，与 autologin 口径一致）；
+         * 沙箱夹具保留宽松（最小夹具无 pam.d）。 */
+        {
+            const char *root = ccs_audit_root();
+            if (!root || !*root) return 1;
+        }
+        return 0;
+    }
+    if (ex) return denied;
+    {
+        const char *root = ccs_audit_root();
+        if (!root || !*root) return 1;
+    }
+    return 0; /* 沙箱缺失：无拒绝证据（最小夹具口径） */
+}
+/* deep43 B-P2-1: expired password (forced change on
+ * login) only stays usable if the password stack can
+ * actually change it; shadow first entry, same today
+ * calibre as usable_admin. */
+static int user_pw_expired_needs_change(const char *user)
+{
+    if (!user || !*user) return 0;
+    struct sh_list sh = {0};
+    if (sh_load(&sh) != 0) return 0;
+    long today = (long)(time(NULL) / 86400);
+    int expired = 0;
+    for (int i = 0; i < sh.n; i++) {
+        if (strcmp(sh.v[i].name, user) != 0) continue;
+        if (sh.v[i].lastchg == 0) expired = 1;
+        else if (sh.v[i].lastchg > 0 && sh.v[i].maxage > 0 &&
+                 sh.v[i].lastchg + sh.v[i].maxage <= today)
+            expired = 1;
+        break; /* first entry wins */
+    }
+    sh_free(&sh);
+    return expired;
+}
+static int pam_file_denied(const char *path, const char *user, long uid,
+                           char **groups, int n_groups, int origin,
+                           int *exists)
+{
+    int ex = 0;
+    if (pam_file_denied_type(path, "auth", user, uid, groups,
+                             n_groups, origin, &ex)) {
+        if (exists) *exists = ex;
+        return 1;
+    }
+    if (pam_file_denied_type(path, "account", user, uid,
+                             groups, n_groups, origin, NULL)) {
+        if (exists) *exists = ex;
+        return 1;
+    }
+    /* deep43 B-P2-1 + deep44 B-P2-3: login and sudo
+     * (pam_session default on) open a PAM session; a
+     * denied session stack blocks after auth. */
+    if (origin != PAM_ORIGIN_SUDO &&
+        pam_file_denied_type(path, "session", user, uid,
+                             groups, n_groups, origin, NULL)) {
+        if (exists) *exists = ex;
+        return 1;
+    }
+    /* deep43 B-P2-1: expired password forces a change
+     * through the password stack; denied there = locked */
+    if (user_pw_expired_needs_change(user) &&
+        pam_file_denied_type(path, "password", user, uid,
+                             groups, n_groups, origin, NULL)) {
+        if (exists) *exists = ex;
+        return 1;
+    }
+    if (exists) *exists = ex;
+    return 0;
+}
+/* deep35 B-P1-2：autologin 专用 PAM service 判定。实际
+ * autologin 走 <dm>-autologin service（lightdm-autologin/
+ * gdm-autologin/sddm-autologin），不是 DM 本体 pam 文件；
+ * service 缺失回落 other，两者皆缺则不可达（不得恒可达）。
+ * 只评 autologin service 文件本身（其内 include 自行
+ * 展开），不额外合取 common。dm_hint 为候选来源 DM。 */
+static int pam_autologin_reachable(const char *user, long uid,
+                                   char **groups, int n_groups,
+                                   const char *dm_hint)
+{
+    char dm[128] = "";
+    if (dm_hint && *dm_hint)
+        snprintf(dm, sizeof(dm), "%s", dm_hint);
+    else if (!pam_dm_name(dm, sizeof(dm)))
+        return 0;
+    const char *svc = NULL;
+    if (strstr(dm, "lightdm")) svc = "lightdm-autologin";
+    else if (strstr(dm, "gdm")) svc = "gdm-autologin";
+    else if (strstr(dm, "sddm")) svc = "sddm-autologin";
+    else return 0;
+    char path[256];
+    snprintf(path, sizeof(path), "/etc/pam.d/%s", svc);
+    int exists = 0;
+    int denied = pam_file_denied(path, user, uid, groups,
+                                 n_groups, PAM_ORIGIN_DM,
+                                 &exists);
+    if (exists) return !denied;
+    /* service 缺失：other 在场才按 other 判定（pam_file_denied
+     * 已回落），other 也缺失不可达 */
+    if (eng_exists(RP("/etc/pam.d/other"))) return !denied;
+    return 0;
+}
+/* 实际 DM 的 pam.d 名（display-manager.service 链接目标
+ * 或 /etc/X11/default-display-manager 内容）；未知返回 0。 */
+static int dm_name_known_or_pam_exists(const char *name)
+{
+    static const char *const known[] = {
+        "gdm", "gdm3", "lightdm", "sddm", "xdm", "lxdm",
+        "slim", "mdm", "kdm", "entrance", "greetd", "ly",
+        "nodm", "wdm", "lemurs", NULL
+    };
+    for (int i = 0; known[i]; i++)
+        if (strcmp(name, known[i]) == 0) return 1;
+    char path[256];
+    snprintf(path, sizeof(path), "/etc/pam.d/%s", name);
+    return eng_exists(RP(path));
+}
+static int dm_masked_link(const char *path)
+{
+    char target[512];
+    ssize_t n = readlink(RP(path), target, sizeof(target) - 1);
+    if (n <= 0) return 0;
+    target[n] = '\0';
+    return strcmp(target, "/dev/null") == 0;
+}
+static int pam_dm_name(char *buf, size_t buf_sz)
+{
+    /* deep39 B-P1-1：masked DM 否决其它证据（ddm 残留
+     * 不得复活已 mask 的 DM）；只认已知 DM 名或实际
+     * 存在 PAM service 文件的名字（null/任意串不认） */
+    if (dm_masked_link("/etc/systemd/system/display-manager.service"))
+        return 0;
+    char link[128] = "";
+    if (ccs_dm_link_target(link, sizeof(link)) && link[0]) {
+        snprintf(buf, buf_sz, "%s", link);
+        char *dot = strstr(buf, ".service");
+        if (dot) *dot = '\0';
+        if (buf[0] && dm_name_known_or_pam_exists(buf)) return 1;
+        buf[0] = '\0';
+        return 0;
+    }
+    char *c = NULL;
+    if (eng_read(RP("/etc/X11/default-display-manager"), &c, NULL) == 0 &&
+        c) {
+        char *t = trim(c);
+        const char *base = strrchr(t, '/');
+        base = base ? base + 1 : t;
+        char tmp[128];
+        snprintf(tmp, sizeof(tmp), "%s", base);
+        tmp[strcspn(tmp, " \t\r\n")] = '\0';
+        free(c);
+        c = NULL;
+        if (tmp[0] && dm_name_known_or_pam_exists(tmp)) {
+            snprintf(buf, buf_sz, "%s", tmp);
+            return 1;
+        }
+    }
+    free(c);
+    return 0;
+}
+/* 登录路径可达（tty 或 DM 任一）；dm_only=1 只看 DM 路径
+ * （autologin）。文件缺失=无拒绝证据，该路径按可达计
+ * （最小夹具口径与旧模型一致）；DM 未知且无 DM pam 文件
+ * 时 DM 路径不可达（tty 仍可达），dm_only 时按可达计
+ * （autologin 候选本就源自 DM 配置）。 */
+static int pam_login_reachable(const char *user, long uid,
+                               char **groups, int n_groups,
+                               int dm_only)
+{
+    /* deep37 B-P2：common 只在 login/DM service 栈实际
+     * include 时合取（栈内展开），不无条件额外合取 */
+    if (!dm_only &&
+        !pam_file_denied("/etc/pam.d/login", user, uid,
+                         groups, n_groups, PAM_ORIGIN_TTY, NULL))
+        return 1;
+    char dm[128] = "";
+    if (pam_dm_name(dm, sizeof(dm))) {
+        /* deep39 B-P1-1：gdm/gdm3 别名缺失不借 other——
+         * 任一别名文件在场时只评在场别名栈本身（不回落
+         * other），缺失别名的 other 放行不得绕过在场
+         * 别名的 deny；双缺失才走 other 口径 */
+        if (strcmp(dm, "gdm") == 0 || strcmp(dm, "gdm3") == 0) {
+            int any_alias = 0;
+            const char *aliases[] = {"gdm", "gdm3", NULL};
+            for (int k = 0; aliases[k]; k++) {
+                char path[256];
+                snprintf(path, sizeof(path), "/etc/pam.d/%s",
+                         aliases[k]);
+                if (!eng_exists(RP(path))) continue;
+                any_alias = 1;
+                int ex = 0;
+                struct pam_stack_result res;
+                int denied = pam_stack_denied_rec2(
+                    path, "auth", user, uid, groups, n_groups,
+                    PAM_ORIGIN_DM, 0, NULL, 0, &ex, &res);
+                if (!denied)
+                    denied = pam_stack_denied_rec2(
+                        path, "account", user, uid, groups,
+                        n_groups, PAM_ORIGIN_DM, 0, NULL, 0,
+                        &ex, &res);
+                /* deep43 B-P2-1: DM login session stack +
+                 * expired-password stack, same alias file */
+                if (!denied)
+                    denied = pam_stack_denied_rec2(
+                        path, "session", user, uid, groups,
+                        n_groups, PAM_ORIGIN_DM, 0, NULL, 0,
+                        &ex, &res);
+                if (!denied &&
+                    user_pw_expired_needs_change(user))
+                    denied = pam_stack_denied_rec2(
+                        path, "password", user, uid, groups,
+                        n_groups, PAM_ORIGIN_DM, 0, NULL, 0,
+                        &ex, &res);
+                if (!denied) return 1;
+            }
+            if (any_alias) return 0;
+        }
+        char path[256];
+        snprintf(path, sizeof(path), "/etc/pam.d/%s", dm);
+        if (!pam_file_denied(path, user, uid, groups, n_groups,
+                             PAM_ORIGIN_DM, NULL))
+            return 1;
+        return 0;
+    }
+    static const char *const dm_files[] = {
+        "/etc/pam.d/lightdm", "/etc/pam.d/gdm3", "/etc/pam.d/gdm",
+        "/etc/pam.d/sddm", NULL
+    };
+    int any_exists = 0, any_denied = 0;
+    for (int i = 0; dm_files[i]; i++) {
+        int exists = 0;
+        int denied = pam_file_denied(dm_files[i], user, uid,
+                                     groups, n_groups,
+                                     PAM_ORIGIN_DM, &exists);
+        if (denied) any_denied = 1;
+        if (exists) {
+            any_exists = 1;
+            if (!denied) return 1;
+        }
+    }
+    /* deep38 B-P1-3：DM 文件缺失但 other 拒绝（或真实根
+     * 双缺失判 denied）不得因文件不存在被忽略 */
+    return dm_only && !any_exists && !any_denied;
+}
+/* deep37 B-P1-1：sudo PAM 拆 auth/account——NOPASSWD
+ * 只绕 auth（免密），account 栈拒绝（pam_access/
+ * pam_time/账户过期类）照常否决；旧口径 grant_np
+ * 整栈绕过把 account 拒绝的管理员误计可用（锁死
+ * 方向）。common 同样只经 sudo 栈 include 合取。 */
+
+/* deep47 B-P1-4: pam_session via the main sudoers
+ * parser (include expansion, all scope kinds,
+ * comma-space continuation) instead of a subset
+ * re-parse that missed drop-ins and mis-scoped
+ * @host/!cmd Defaults. */
+static int sudoers_pam_session_off(const char *user, long uid,
+                                   char **groups, int n_groups)
+{
+    struct sudoers_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.user = user;
+    ctx.uid = uid;
+    ctx.groups = groups;
+    ctx.n_groups = n_groups;
+    if (eng_is_regular_file(RP("/etc/sudoers")))
+        sudoers_eval_file(&ctx, "/etc/sudoers");
+    int off = ctx.pam_session_off && !ctx.syntax_bad &&
+              !ctx.parser_truncated;
+    sv_free(&ctx.alias_names);
+    sv_free(&ctx.alias_members);
+    sv_free(&ctx.cmnd_names);
+    sv_free(&ctx.cmnd_members);
+    sv_free(&ctx.runas_names);
+    sv_free(&ctx.runas_members);
+    sv_free(&ctx.host_names);
+    sv_free(&ctx.host_members);
+    return off;
+}
+static int pam_sudo_denied_type(const char *type, const char *user,
+                                long uid, char **groups,
+                                int n_groups)
+{
+    /* deep43 B-P2-1: sudo is not session-checked, but an
+     * expired password must change through the sudo
+     * password stack - fold it into the account verdict */
+    if (pam_file_denied_type("/etc/pam.d/sudo", type, user,
+                             uid, groups, n_groups,
+                             PAM_ORIGIN_SUDO, NULL))
+        return 1;
+    if (strcmp(type, "account") == 0 &&
+        user_pw_expired_needs_change(user) &&
+        pam_file_denied_type("/etc/pam.d/sudo",
+                             "password", user, uid,
+                             groups, n_groups,
+                             PAM_ORIGIN_SUDO, NULL))
+        return 1;
+    /* deep44 B-P2-3: sudo pam_session defaults on;
+     * session stack denial vetoes sudo unless sudoers
+     * explicitly disables pam_session. */
+    if (strcmp(type, "account") == 0) {
+        if (!sudoers_pam_session_off(user, uid, groups,
+                                     n_groups) &&
+            pam_file_denied_type("/etc/pam.d/sudo",
+                                 "session", user, uid,
+                                 groups, n_groups,
+                                 PAM_ORIGIN_SUDO, NULL))
+            return 1;
+    }
+    return 0;
+}
+/* deep34 B-P2-5：同名重复 passwd/shadow 只认首条
+ * （NSS 首条匹配，后条可用不得掩盖首条锁定）。 */
+static const struct pw_ent *pw_first(const struct pw_list *pw,
+                                     const char *name)
+{
+    for (int j = 0; j < pw->n; j++)
+        if (strcmp(pw->v[j].name, name) == 0) return &pw->v[j];
+    return NULL;
+}
+static const struct sh_ent *sh_first(const struct sh_list *sh,
+                                     const char *name)
+{
+    for (int j = 0; j < sh->n; j++)
+        if (strcmp(sh->v[j].name, name) == 0) return &sh->v[j];
+    return NULL;
+}
+/* deep35 B-P1-2：SDDM 配置 [Autologin] 段 User=（末值胜，
+ * 空值取消返回空串）。段感知，[General] User 不误取。 */
+/* deep48 B-P1-1/B-P2: shared DM config file lists.
+ * GDM: only the distro-effective file counts
+ * (Debian daemon.conf, else custom.conf) - same
+ * gdm_effective_conf as scan, dead config never
+ * proves a usable admin. SDDM search order:
+ * /usr/lib/sddm/sddm.conf.d, /etc/sddm.conf.d,
+ * /etc/sddm.conf (later overrides earlier). */
+static const char *gdm_effective_conf(void);
+static void sddm_conf_files(struct strvec *out)
+{
+    static const char *const dirs[2] = {
+        "/usr/lib/sddm/sddm.conf.d", "/etc/sddm.conf.d"
+    };
+    for (int d = 0; d < 2; d++) {
+        char **names = NULL; size_t nn = 0;
+        if (eng_listdir(RP(dirs[d]), &names, &nn) != 0)
+            continue;
+        for (size_t a = 0; a < nn; a++)
+            for (size_t b = a + 1; b < nn; b++)
+                if (strcmp(names[a], names[b]) > 0) {
+                    char *tmp = names[a];
+                    names[a] = names[b];
+                    names[b] = tmp;
+                }
+        for (size_t i = 0; i < nn; i++) {
+            size_t ln = strlen(names[i]);
+            if (ln < 5 ||
+                strcmp(names[i] + ln - 5, ".conf") != 0)
+                continue;
+            char *path = str_fmt("%s/%s", dirs[d], names[i]);
+            sv_push_dup(out, path);
+            free(path);
+        }
+        eng_listdir_free(names, nn);
+    }
+    sv_push_dup(out, "/etc/sddm.conf");
+}
+static char *sddm_autologin_user(const char *content)
+{
+    int in_auto = 0;
+    char *result = NULL;
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    for (int i = 0; i < n; i++) {
+        char *q = trim(lines[i]);
+        if (!*q || *q == '#' || *q == ';') continue;
+        if (*q == '[') {
+            in_auto = strncasecmp(q, "[Autologin]", 11) == 0;
+            continue;
+        }
+        if (!in_auto) continue;
+        if (strncasecmp(q, "User", 4) == 0) {
+            const char *p = q + 4;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p != '=') continue;
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+            char val[128];
+            snprintf(val, sizeof(val), "%s", p);
+            val[strcspn(val, " \t\r\n#;")] = '\0';
+            free(result);
+            result = xstrdup(val);
+        }
+    }
+    free_lines(lines, n);
+    return result;
+}
+/* deep38 B-P1-5：autologin 候选逐 DM 启用证据——陈旧
+ * DM 配置（已切走的 lightdm autologin-user）不得计
+ * 可用管理员。证据：display-manager.service 链接
+ * 目标、graphical wants 链接、multi-user/graphical
+ * wants 的 <dm>.service 链接、/etc/X11/default-
+ * display-manager、display-manager.service 常规文件
+ * ExecStart。masked（->/dev/null）不算证据。 */
+static int dm_target_matches(const char *target, const char *dm)
+{
+    const char *base = strrchr(target, '/');
+    base = base ? base + 1 : target;
+    char want[64];
+    snprintf(want, sizeof(want), "%s.service", dm);
+    if (strcmp(base, want) == 0) return 1;
+    if (strcmp(dm, "gdm") == 0 && strcmp(base, "gdm3.service") == 0)
+        return 1;
+    return 0;
+}
+static int dm_link_names(const char *path, const char *dm)
+{
+    char target[512];
+    ssize_t n = readlink(RP(path), target, sizeof(target) - 1);
+    if (n <= 0) return 0;
+    target[n] = '\0';
+    if (strcmp(target, "/dev/null") == 0) return 0;
+    return dm_target_matches(target, dm);
+}
+/* deep39 B-P1-2：unit 文件 [Service] ExecStart 严格解析：
+ * 只认 [Service] 段 ExecStart=（ExecStartPre/Post 不算），
+ * 末值胜，空值重置。返回 1 且 bin 填二进制 basename；
+ * 无有效 ExecStart 返回 0。 */
+static int unit_execstart_bin(const char *path, char *bin,
+                              size_t bin_sz, char *full,
+                              size_t full_sz)
+{
+    char *c = NULL;
+    if (eng_read(RP(path), &c, NULL) != 0 || !c) {
+        free(c);
+        return 0;
+    }
+    int n = 0, in_service = 0, have = 0;
+    char last[512] = "";
+    char **lines = split_lines(c, &n);
+    for (int i = 0; i < n; i++) {
+        char *q = trim(lines[i]);
+        if (!*q || *q == '#' || *q == ';') continue;
+        if (*q == '[') {
+            in_service = strncasecmp(q, "[Service]", 9) == 0;
+            continue;
+        }
+        if (!in_service) continue;
+        if (strncmp(q, "ExecStart", 9) != 0) continue;
+        const char *p = q + 9;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != '=') continue; /* ExecStartPre/Post 等 */
+        p++;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) { /* 空值重置 */
+            have = 0;
+            last[0] = '\0';
+            continue;
+        }
+        snprintf(last, sizeof(last), "%s", p);
+        have = 1;
+    }
+    free_lines(lines, n);
+    free(c);
+    if (!have) return 0;
+    char *v = last;
+    while (*v == '-' || *v == '+' || *v == '!' || *v == '@' ||
+           *v == ':')
+        v++;
+    v[strcspn(v, " \t")] = '\0';
+    if (full && full_sz) snprintf(full, full_sz, "%s", v);
+    const char *base = strrchr(v, '/');
+    base = base ? base + 1 : v;
+    snprintf(bin, bin_sz, "%s", base);
+    return bin[0] != '\0';
+}
+static int dm_bin_matches(const char *bin, const char *dm)
+{
+    return strcmp(bin, dm) == 0 ||
+           (strcmp(dm, "gdm") == 0 && strcmp(bin, "gdm3") == 0);
+}
+/* 真实根上 DM 二进制/unit 须实际存在（沙箱夹具保留宽松，
+ * 与 pam other 回落同口径）；masked 一律否决。 */
+static int dm_binary_exists(const char *dm)
+{
+    const char *root = ccs_audit_root();
+    if (root && *root) return 1; /* 沙箱最小夹具口径 */
+    static const char *const dirs[] = {
+        "/usr/sbin", "/usr/bin", "/sbin", "/bin", NULL
+    };
+    for (int i = 0; dirs[i]; i++) {
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/%s", dirs[i], dm);
+        if (eng_exists(RP(path))) return 1;
+        if (strcmp(dm, "gdm") == 0) {
+            snprintf(path, sizeof(path), "%s/gdm3", dirs[i]);
+            if (eng_exists(RP(path))) return 1;
+        }
+    }
+    static const char *const unit_dirs[] = {
+        "/etc/systemd/system", "/lib/systemd/system",
+        "/usr/lib/systemd/system", NULL
+    };
+    for (int i = 0; unit_dirs[i]; i++) {
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/%s.service",
+                 unit_dirs[i], dm);
+        if (eng_exists(RP(path))) return 1;
+        if (strcmp(dm, "gdm") == 0) {
+            snprintf(path, sizeof(path), "%s/gdm3.service",
+                     unit_dirs[i]);
+            if (eng_exists(RP(path))) return 1;
+        }
+    }
+    return 0;
+}
+/* 权威 DM 选择：display-manager.service 链接目标优先，
+ * 其次 default-display-manager。多 DM 证据并存时只有
+ * 权威 DM 计证据，陈旧 DM wants/ddm 不复活。masked
+ * 返回 -1（全否决），无权威返回 0，命中填 name 返回 1。 */
+static int dm_authoritative(char *name, size_t name_sz)
+{
+    if (dm_masked_link("/etc/systemd/system/display-manager.service"))
+        return -1;
+    char link[128] = "";
+    if (ccs_dm_link_target(link, sizeof(link)) && link[0]) {
+        snprintf(name, name_sz, "%s", link);
+        char *dot = strstr(name, ".service");
+        if (dot) *dot = '\0';
+        return name[0] ? 1 : 0;
+    }
+    char *c = NULL;
+    if (eng_read(RP("/etc/X11/default-display-manager"),
+                 &c, NULL) == 0 && c) {
+        char *t = trim(c);
+        t[strcspn(t, " \t\r\n")] = '\0';
+        const char *base = strrchr(t, '/');
+        base = base ? base + 1 : t;
+        if (*base) {
+            snprintf(name, name_sz, "%s", base);
+            free(c);
+            return 1;
+        }
+    }
+    free(c);
+    return 0;
+}
+/* deep41 B-P1-2: autologin only counts when the default
+ * target actually boots graphical. multi-user/rescue/
+ * emergency default means DM never starts, stale autologin
+ * config must not count as usable admin. Unparseable/
+ * missing/custom target fail-closed (regular file counts
+ * only with explicit Wants/Requires graphical.target or
+ * display-manager.service). */
+static int default_target_graphical(void)
+{
+    static const char *const paths[] = {
+        "/etc/systemd/system/default.target",
+        "/run/systemd/system/default.target",
+        "/lib/systemd/system/default.target",
+        "/usr/lib/systemd/system/default.target", NULL
+    };
+    for (int i = 0; paths[i]; i++) {
+        struct stat st;
+        if (lstat(RP(paths[i]), &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) {
+            char target[512];
+            ssize_t n = readlink(RP(paths[i]), target,
+                                 sizeof(target) - 1);
+            if (n <= 0) return 0;
+            target[n] = '\0';
+            const char *base = strrchr(target, '/');
+            base = base ? base + 1 : target;
+            return strcmp(base, "graphical.target") == 0;
+        }
+        if (S_ISREG(st.st_mode)) {
+            char *c = NULL;
+            if (eng_read(RP(paths[i]), &c, NULL) != 0 || !c) {
+                free(c);
+                return 0;
+            }
+            int ok = 0;
+            int n = 0;
+            char **lines = split_lines(c, &n);
+            for (int j = 0; j < n; j++) {
+                char *q = trim(lines[j]);
+                if (strncmp(q, "Wants=", 6) == 0 ||
+                    strncmp(q, "Requires=", 9) == 0) {
+                    if (strstr(q, "graphical.target") ||
+                        strstr(q, "display-manager.service"))
+                        ok = 1;
+                }
+            }
+            free_lines(lines, n);
+            free(c);
+            return ok;
+        }
+        return 0;
+    }
+    return 0;
+}
+static int dm_enable_evidence(const char *dm)
+{
+    if (!default_target_graphical()) return 0;
+    /* masked 否决：display-manager 或本 DM unit 被 mask
+     * 时其它证据（wants/ddm/ExecStart）一律不算 */
+    if (dm_masked_link("/etc/systemd/system/display-manager.service"))
+        return 0;
+    {
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path),
+                 "/etc/systemd/system/%s.service", dm);
+        if (dm_masked_link(path)) return 0;
+        if (strcmp(dm, "gdm") == 0 &&
+            dm_masked_link("/etc/systemd/system/gdm3.service"))
+            return 0;
+        if (dm_masked_link("/etc/systemd/system/graphical.target.wants/"
+                           "display-manager.service"))
+            return 0;
+    }
+    /* 多 DM 口径：权威选择存在时只有权威 DM 计证据 */
+    {
+        char auth[128] = "";
+        int ar = dm_authoritative(auth, sizeof(auth));
+        if (ar < 0) return 0;
+        if (ar > 0)
+            return dm_bin_matches(auth, dm) &&
+                   dm_binary_exists(dm);
+    }
+    if (dm_link_names("/etc/systemd/system/display-manager.service", dm))
+        return dm_binary_exists(dm);
+    if (dm_link_names("/etc/systemd/system/graphical.target.wants/"
+                      "display-manager.service", dm))
+        return dm_binary_exists(dm);
+    static const char *const want_dirs[] = {
+        "/etc/systemd/system/multi-user.target.wants",
+        "/etc/systemd/system/graphical.target.wants", NULL
+    };
+    for (int i = 0; want_dirs[i]; i++) {
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/%s.service", want_dirs[i], dm);
+        if (dm_masked_link(path)) continue;
+        if (dm_link_names(path, dm)) return dm_binary_exists(dm);
+        /* wants 常规文件：有 ExecStart 时二进制须匹配，
+         * 无 ExecStart 沙箱夹具口径计数、真实根须二进制 */
+        {
+            struct stat wst;
+            if (lstat(RP(path), &wst) == 0 && S_ISREG(wst.st_mode)) {
+                char bin[128] = "", full[512] = "";
+                if (unit_execstart_bin(path, bin, sizeof(bin),
+                                       full, sizeof(full)))
+                    return dm_bin_matches(bin, dm) &&
+                           dm_binary_exists(dm);
+                return dm_binary_exists(dm);
+            }
+        }
+        if (strcmp(dm, "gdm") == 0) {
+            snprintf(path, sizeof(path), "%s/gdm3.service", want_dirs[i]);
+            if (dm_masked_link(path)) continue;
+            if (dm_link_names(path, dm)) return dm_binary_exists(dm);
+            struct stat wst;
+            if (lstat(RP(path), &wst) == 0 && S_ISREG(wst.st_mode)) {
+                char bin[128] = "", full[512] = "";
+                if (unit_execstart_bin(path, bin, sizeof(bin),
+                                       full, sizeof(full)))
+                    return dm_bin_matches(bin, dm) &&
+                           dm_binary_exists(dm);
+                return dm_binary_exists(dm);
+            }
+        }
+    }
+    {
+        /* 常规文件 display-manager.service：[Service]
+         * ExecStart 末值定 DM，二进制须存在（真实根） */
+        struct stat st;
+        if (lstat(RP("/etc/systemd/system/display-manager.service"),
+                  &st) == 0 && S_ISREG(st.st_mode)) {
+            char bin[128] = "", full[512] = "";
+            if (unit_execstart_bin(
+                    "/etc/systemd/system/display-manager.service",
+                    bin, sizeof(bin), full, sizeof(full)) &&
+                dm_bin_matches(bin, dm)) {
+                const char *root = ccs_audit_root();
+                if (root && *root) return 1;
+                return full[0] && eng_exists(RP(full));
+            }
+        }
+    }
+    return 0;
+}
+/* deep38 B-P1-5：LightDM autologin-user 只认
+ * [Seat:*]/[Seat:seat0] 段（段外/[LightDM]/[Seat:seat1]
+ * 不生效）；seat0 覆盖 star（含空值取消），同文件与
+ * 跨文件末值胜由调用方序合并。 */
+static void lightdm_autologin_scan(const char *content,
+                                   char **star, char **seat0)
+{
+    int n = 0, sect = 0; /* 1 star 2 seat0 */
+    char **lines = split_lines(content, &n);
+    for (int i = 0; i < n; i++) {
+        char *q = trim(lines[i]);
+        if (!*q || *q == '#' || *q == ';') continue;
+        if (*q == '[') {
+            sect = 0;
+            if (strncasecmp(q, "[Seat:*]", 8) == 0) sect = 1;
+            else if (strncasecmp(q, "[Seat:seat0]", 12) == 0) sect = 2;
+            continue;
+        }
+        if (!sect) continue;
+        if (strncasecmp(q, "autologin-user", 14) != 0) continue;
+        const char *v = q + 14;
+        while (*v == ' ' || *v == '\t') v++;
+        if (*v != '=') continue;
+        v++;
+        while (*v == ' ' || *v == '\t') v++;
+        char val[128];
+        snprintf(val, sizeof(val), "%s", v);
+        val[strcspn(val, " \t\r\n#;")] = '\0';
+        char **dst = sect == 2 ? seat0 : star;
+        free(*dst);
+        *dst = xstrdup(val);
+    }
+    free_lines(lines, n);
+}
+static int usable_admin_impl(char **exclude, int n_exclude,
+                             int exclude_autologin,
+                             char **exclude_files, int n_exclude_files)
+{
+    if (ccs_nsswitch_nonfiles()) return 0; /* deep26 A-P0-5 不可证明 */
+    struct sh_list sh = {0};
+    if (sh_load(&sh) != 0) return 0;
+    struct pw_list pw = {0};
+    if (pw_load(&pw) != 0) { sh_free(&sh); return 0; }
+    struct group_all ga;
+    group_all_load(&ga);
+    if (ga.n == 0) { pw_free(&pw); sh_free(&sh); return 0; }
+    long today = (long)(time(NULL) / 86400);
+    /* root 口令可用性（Defaults rootpw/targetpw 前提） */
+    int root_pw_usable = 0;
+    {
+        const struct sh_ent *rsh = sh_first(&sh, "root");
+        const struct pw_ent *pe = pw_first(&pw, "root");
+        if (rsh && pe && pe->uid == 0 &&
+            shadow_pw_usable(rsh, today) &&
+            !(exclude && cfg_list_has(exclude, n_exclude, "root")))
+            root_pw_usable = 1;
+        /* deep40 B-P1-5: rootpw path also needs root not
+         * faillock-locked (even_deny_root tally) */
+        if (root_pw_usable && pe) {
+            char **rgn = NULL;
+            long *rgg = NULL;
+            int rng = 0;
+            user_group_face(&ga, "root", pe->gid, &rgn, &rgg,
+                            &rng);
+            if (faillock_locked("root", 1, rgn, rng))
+                root_pw_usable = 0;
+            /* deep42 B-P2-8: rootpw path authenticates as
+             * root through sudo PAM; pam_listfile/pam_access
+             * denying root in sudo auth/account stacks voids
+             * it (previously only the invoking user was
+             * checked) */
+            if (root_pw_usable &&
+                (pam_sudo_denied_type("auth", "root", 0,
+                                      rgn, rng) ||
+                 pam_sudo_denied_type("account", "root", 0,
+                                      rgn, rng)))
+                root_pw_usable = 0;
+            for (int k = 0; k < rng; k++) free(rgn[k]);
+            free(rgn);
+            free(rgg);
+        }
+    }
+    int usable = 0;
+    for (int i = 0; i < sh.n && !usable; i++) {
+        const char *name = sh.v[i].name;
+        if (sh_first(&sh, name) != &sh.v[i]) continue; /* 首条 */
+        if (exclude && cfg_list_has(exclude, n_exclude, name)) continue;
+        if (!shadow_pw_usable(&sh.v[i], today)) continue;
+        const struct pw_ent *pe = pw_first(&pw, name);
+        if (!pe || !shell_login_ok(pe->shell, pe->name, pe->uid, pe->gid)) continue;
+        if (!home_usable(pe)) continue;
+        char **gnames = NULL;
+        long *ggids = NULL;
+        int ng = 0;
+        user_group_face(&ga, name, pe->gid, &gnames, &ggids, &ng);
+        /* deep33 B-P1-4：路径析取——UID0 只需登录路径可达
+         * （不查 sudo 栈）；非 UID0 需登录可达 + sudo 授权，
+         * sudo 口令栈仅 PASSWD 授权时否决（NOPASSWD 不被
+         * sudo 口令栈 deny 否决）。 */
+        /* deep34 B-P1-2：pam_access 只经实际 PAM 栈判定 */
+        int denied = !pam_login_reachable(name, pe->uid, gnames, ng, 0);
+        int locked = faillock_locked(name, pe->uid == 0,
+                                     gnames, ng);
+        if (!denied && !locked) {
+            if (pe->uid == 0) {
+                usable = 1; /* UID=0 直登（名不限） */
+            } else {
+                int in_admin = 0;
+                for (int k = 0; k < ng; k++)
+                    if (strcmp(gnames[k], "sudo") == 0 ||
+                        strcmp(gnames[k], "wheel") == 0 ||
+                        strcmp(gnames[k], "admin") == 0)
+                        in_admin = 1;
+                int grant_np = 0;
+                if (sudoers_grants_full_np(name, pe->uid, gnames, ng,
+                                        ggids, ng, in_admin,
+                                        root_pw_usable, exclude_files,
+                                        n_exclude_files, &grant_np) &&
+                    /* deep37 B-P1-1：NOPASSWD 只绕 auth */
+                    ((grant_np ||
+                      !pam_sudo_denied_type("auth", name, pe->uid,
+                                            gnames, ng)) &&
+                     !pam_sudo_denied_type("account", name,
+                                           pe->uid, gnames, ng)))
+                    usable = 1;
+            }
+        }
+        for (int k = 0; k < ng; k++) free(gnames[k]);
+        free(gnames);
+        free(ggids);
+    }
+    if (!usable && !exclude_autologin) {
+        /* deep38 B-P1-5：逐 DM 实际启用证据，无证据 DM
+         * 不取 autologin 候选（陈旧配置不计可用） */
+        /* deep40 B-P2: DM evidence merged -- authoritative
+         * DM computed once; only it can carry evidence */
+        int ev_lightdm = 0, ev_gdm = 0, ev_sddm = 0;
+        {
+            char auth[128] = "";
+            int ar = dm_authoritative(auth, sizeof(auth));
+            if (ar > 0) {
+                if (dm_bin_matches(auth, "lightdm"))
+                    ev_lightdm = dm_enable_evidence("lightdm");
+                else if (dm_bin_matches(auth, "gdm"))
+                    ev_gdm = dm_enable_evidence("gdm");
+                else if (dm_bin_matches(auth, "sddm"))
+                    ev_sddm = dm_enable_evidence("sddm");
+            } else if (ar == 0) {
+                ev_lightdm = dm_enable_evidence("lightdm");
+                ev_gdm = dm_enable_evidence("gdm");
+                ev_sddm = dm_enable_evidence("sddm");
+            }
+        }
+        if (ev_lightdm || ev_gdm || ev_sddm) {
+            /* autologin 用户须真实存在、shell 可登录、且为 UID0
+             * 或有完整 sudo 授权（组名 alone 不再证明）。 */
+            /* deep27 B-P1-7：只取最终生效的一个 autologin-user
+             * （旧口径全部出现过的值并集判可用，被覆盖的旧
+             * 管理员仍计可用放行批量摘组/删用户）。LightDM：
+             * conf.d 字典序合并、主文件覆盖、空值取消；GDM：
+             * custom.conf 优先于 daemon.conf、enable 与 user
+             * 同文件判定。链接目标已知时只认该 DM。 */
+            struct strvec candidates = {0};
+            struct strvec cand_dm = {0}; /* deep35 B-P1-2 来源 DM */
+            int want_lightdm = ev_lightdm;
+            int want_gdm = ev_gdm;
+            int want_sddm = ev_sddm;
+            if (want_gdm) {
+                /* deep48 B-P1-1: only the distro-effective
+                 * file (scan calibre); dead config in the
+                 * ignored file must not prove usable */
+                const char *gfiles[1] = { gdm_effective_conf() };
+                char env[64] = "", uv[128] = "";
+                int have_en = 0, have_u = 0;
+                for (int i = 0; i < 1; i++) {
+                    char *c = NULL;
+                    if (eng_read(RP(gfiles[i]), &c, NULL) != 0 || !c) {
+                        free(c);
+                        continue;
+                    }
+                    /* deep38 B-P1-5：GDM 只认 [daemon] 段 */
+                    char tenv[64] = "", tuv[128] = "";
+                    if (ccs_ini_get(c, "daemon",
+                                    "AutomaticLoginEnable",
+                                    tenv, sizeof(tenv))) {
+                        snprintf(env, sizeof(env), "%s", tenv);
+                        have_en = 1;
+                    }
+                    if (ccs_ini_get(c, "daemon",
+                                    "AutomaticLogin",
+                                    tuv, sizeof(tuv))) {
+                        snprintf(uv, sizeof(uv), "%s", tuv);
+                        have_u = 1;
+                    }
+                    free(c);
+                }
+                uv[strcspn(uv, " \t\r\n#;")] = '\0';
+                int en_ok = have_en &&
+                    (strcasecmp(env, "true") == 0 ||
+                     strcmp(env, "1") == 0);
+                if (en_ok && have_u && *uv) {
+                    sv_push_dup(&candidates, uv);
+                    sv_push_dup(&cand_dm, "gdm");
+                }
+            }
+            if (want_lightdm) {
+                /* deep41 B-P2: shared full LightDM file
+                 * list (usr/share + xdg + etc conf.d,
+                 * main last) same as checks_mint */
+                char *star_u = NULL, *seat0_u = NULL;
+                char *final_u = NULL;
+                struct strvec lfiles = {0};
+                ccs_lightdm_conf_files(&lfiles);
+                for (size_t i = 0; i < lfiles.n; i++) {
+                    char *dc = NULL;
+                    if (eng_read(RP(lfiles.v[i]), &dc, NULL) == 0 &&
+                        dc)
+                        lightdm_autologin_scan(dc, &star_u,
+                                               &seat0_u);
+                    free(dc);
+                }
+                sv_free(&lfiles);
+                /* seat0 优先（含空值取消），否则 star */
+                final_u = seat0_u ? seat0_u : star_u;
+                if (final_u && *final_u) {
+                    sv_push_dup(&candidates, final_u);
+                    sv_push_dup(&cand_dm, "lightdm");
+                }
+                free(star_u);
+                free(seat0_u);
+            }
+            if (want_sddm) {
+                /* deep48 B-P2: shared ordered SDDM list
+                 * incl /usr/lib/sddm/sddm.conf.d */
+                char *final_u = NULL;
+                struct strvec sfiles = {0};
+                sddm_conf_files(&sfiles);
+                for (size_t i = 0; i < sfiles.n; i++) {
+                    char *dc = NULL;
+                    if (eng_read(RP(sfiles.v[i]), &dc, NULL) == 0 &&
+                        dc) {
+                        char *u = sddm_autologin_user(dc);
+                        if (u) { free(final_u); final_u = u; }
+                    }
+                    free(dc);
+                }
+                sv_free(&sfiles);
+                if (final_u && *final_u) {
+                    sv_push_dup(&candidates, final_u);
+                    sv_push_dup(&cand_dm, "sddm");
+                }
+                free(final_u);
+            }
+            for (size_t ci = 0; ci < candidates.n && !usable; ci++) {
+                const char *u = candidates.v[ci];
+                if (exclude && cfg_list_has(exclude, n_exclude, u))
+                    continue;
+                const struct pw_ent *pe = pw_first(&pw, u);
+                if (!pe || !shell_login_ok(pe->shell, pe->name, pe->uid, pe->gid)) continue;
+                /* deep27 B-P1-7：autologin 不绕 account 段——
+                 * 账户 expire/inactive 锁定或 PAM 静态拒绝时
+                 * 不计可用 */
+                {
+                    int acct_bad = 0;
+                    {
+                        const struct sh_ent *ue = sh_first(&sh, u);
+                        if (ue) {
+                            if (ue->expire >= 0 && ue->expire <= today) /* deep37 B-P1-3 */
+                                acct_bad = 1;
+                            if (ue->inactive >= 0 && ue->maxage > 0 &&
+                                ue->lastchg > 0 &&
+                                ue->lastchg + ue->maxage +
+                                        ue->inactive <= today)
+                                acct_bad = 1;
+                        }
+                    }
+                    if (acct_bad) continue;
+                }
+                if (pe->uid == 0) {
+                    /* deep33 B-P2-7：UID0 autologin 同查 home/
+                     * faillock（even_deny_root）/PAM DM 路径/
+                     * access，不再只查 expire/inactive。 */
+                    char **gn0 = NULL;
+                    long *gg0 = NULL;
+                    int ng0 = 0;
+                    user_group_face(&ga, u, pe->gid, &gn0, &gg0, &ng0);
+                    if (home_usable(pe) &&
+                        !faillock_locked(u, 1, gn0, ng0) &&
+                        pam_autologin_reachable(u, 0, gn0, ng0,
+                                                cand_dm.v[ci]))
+                        usable = 1;
+                    for (int k = 0; k < ng0; k++) free(gn0[k]);
+                    free(gn0);
+                    free(gg0);
+                    continue;
+                }
+                /* deep28 B-P1-7：autologin 非 UID0 候选补齐主
+                 * 路径检查——home 可用、faillock 未锁、PAM
+                 * access/static 不拒绝；口令可用性在下方与
+                 * NOPASSWD 授权二选一（PASSWD 型 sudo 遇锁
+                 * 口令过不去，不计可用）。 */
+                if (!home_usable(pe)) continue;
+                int pw_usable = 0;
+                {
+                    const struct sh_ent *ue = sh_first(&sh, u);
+                    if (ue && shadow_pw_usable(ue, today))
+                        pw_usable = 1;
+                }
+                char **gnames = NULL;
+                long *ggids = NULL;
+                int ng = 0;
+                user_group_face(&ga, u, pe->gid, &gnames, &ggids, &ng);
+                int in_admin = 0;
+                for (int k = 0; k < ng; k++)
+                    if (strcmp(gnames[k], "sudo") == 0 ||
+                        strcmp(gnames[k], "wheel") == 0 ||
+                        strcmp(gnames[k], "admin") == 0)
+                        in_admin = 1;
+                int grant_np = 0;
+                if (!faillock_locked(u, 0, gnames, ng) &&
+                    pam_autologin_reachable(u, pe->uid, gnames, ng,
+                                            cand_dm.v[ci]) &&
+                    sudoers_grants_full_np(u, pe->uid, gnames, ng,
+                                        ggids, ng, in_admin,
+                                        root_pw_usable, exclude_files,
+                                        n_exclude_files, &grant_np) &&
+                    /* deep37 B-P1-1：autologin 同拆 */
+                    ((grant_np ||
+                      !pam_sudo_denied_type("auth", u, pe->uid,
+                                            gnames, ng)) &&
+                     !pam_sudo_denied_type("account", u, pe->uid,
+                                           gnames, ng)) &&
+                    (pw_usable || grant_np))
+                    usable = 1;
+                for (int k = 0; k < ng; k++) free(gnames[k]);
+                free(gnames);
+                free(ggids);
+            }
+            sv_free(&candidates);
+            sv_free(&cand_dm);
+        }
+    }
+    group_all_free(&ga);
+    pw_free(&pw);
+    sh_free(&sh);
+    return usable;
+}
+int ccs_usable_admin_path_excluding(char **exclude, int n_exclude,
+                                    int exclude_autologin)
+{
+    return usable_admin_impl(exclude, n_exclude, exclude_autologin, NULL, 0);
+}
+/* P0-1：模拟整文件隔离（排除该 sudoers 文件全部授权）后是否
+ * 仍有可用管理员。orig_path 为绝对路径（/etc/sudoers.d/...）。 */
+static int usable_admin_excluding_files(char **orig_paths, int n)
+{
+    return usable_admin_impl(NULL, 0, 1, orig_paths, n);
+}
+int ccs_usable_admin_path(const char *exclude_user, int exclude_autologin)
+{
+    char *one[1];
+    one[0] = (char *)exclude_user;
+    return ccs_usable_admin_path_excluding(exclude_user ? one : NULL,
+                                           exclude_user ? 1 : 0,
+                                           exclude_autologin);
+}
+/* 空密码锁定守卫：操作用户本人、或锁后无可用管理员路径时跳过
+ * （改 MANUAL）。root 空密码在有其他管理员时照锁（Mint AK）。 */
+static int empty_lock_guard_skip(const char *name)
+{
+    if (ccs_operator_protected(name)) return 1; /* P1-2 并集 */
+    return !ccs_usable_admin_path(name, 0);
+}
+/* deep15 P0-2: batch guard for locking all empty-password
+ * accounts at once (autologin path may depend on one of them). */
+static int empty_lock_batch_safe(struct sh_list *sh)
+{
+    struct strvec batch = {0};
+    for (int i = 0; i < sh->n; i++)
+        if (sh->v[i].pw && sh->v[i].pw[0] == '\0')
+            sv_push_dup(&batch, sh->v[i].name);
+    int safe = batch.n == 0 ||
+        ccs_usable_admin_path_excluding(batch.v, (int)batch.n, 0);
+    sv_free(&batch);
+    return safe;
 }
 
 /* 已知/默认口令比对（known_passwords 消费，2026-11-18 补齐）：
@@ -1614,12 +7347,19 @@ static int shadow_pw_is_known(const char *hash, char **known, int nknown)
     return 0;
 }
 
-/* Q5 弱密码用户清单（scan 与 fix 共用）：shadow 口令字段为空，或哈希
- * 命中 known_passwords 清单。返回个数；无 crypt 构建时只含空密码账户。 */
+/* Q5 弱密码用户清单（scan 与 fix 共用）：shadow 口令字段为空、哈希
+ * 命中 known_passwords，或操作员在 scenario.weak_password_users /
+ * force_password_reset_users 显式声明（deep13 A：ReadMe 写明某账户
+ * 口令过短如 rbaratheon 9 字符，哈希本身看不出长度，只能靠声明）。
+ * 声明者仅当 shadow 有未锁定口令时入列：锁定账户 chpasswd 重置会
+ * 把它解锁（攻击面反而变大），root 重置会与 root_lock 冲突——
+ * 两者都只走 scan 手动清单，绝不进自动重置。返回个数。 */
 static int weak_password_users(struct strvec *out)
 {
     int nknown = 0;
     char **known = cfg_get_list("linux.accounts", "known_passwords", &nknown);
+    int ndecl = 0;
+    char **decl = ccs_scenario_weak_password_users(&ndecl);
     struct sh_list sh = {0};
     int n = 0;
     if (sh_load(&sh) == 0) {
@@ -1630,11 +7370,19 @@ static int weak_password_users(struct strvec *out)
             if (!empty_pw && known && nknown > 0)
                 known_hit = shadow_pw_is_known(sh.v[i].pw, known, nknown);
 #endif
-            if (empty_pw || known_hit) { sv_push_dup(out, sh.v[i].name); n++; }
+            int decl_hit = cfg_list_has(decl, ndecl, sh.v[i].name) &&
+                           strcmp(sh.v[i].name, "root") != 0 &&
+                           sh.v[i].pw && sh.v[i].pw[0] != '\0' &&
+                           sh.v[i].pw[0] != '!' && sh.v[i].pw[0] != '*';
+            if ((empty_pw || known_hit || decl_hit) &&
+                !cfg_list_has(out->v, (int)out->n, sh.v[i].name)) {
+                sv_push_dup(out, sh.v[i].name); n++;
+            }
         }
         sh_free(&sh);
     }
     cfg_free_list(known, nknown);
+    cfg_free_list(decl, ndecl);
     return n;
 }
 
@@ -1701,20 +7449,25 @@ static int scan_passwd_policy(struct findings *out)
      * minlen=10 与个人 max），模板声明 login_defs_scope=minlen-only
      * 时三键只 WARN 不 FAIL，fix 亦不写（见 fix_passwd_policy）。 */
     int ld_warn_only = ev_is("passwd_policy", "login_defs_scope", "minlen-only");
+    /* deep14：cp-mint 正式轮 PASS_MIN_DAYS=7 为 AK 项（工具基线
+     * pass_min_days=1 冲突），scope=min-days-only 时只该键 FAIL/
+     * 写回，MAX/WARN 仍 WARN 不写（Mint AK 不判、勿串台 Debian）。 */
+    int ld_min_only = ev_is("passwd_policy", "login_defs_scope", "min-days-only");
     int ld_fail = ld_warn_only ? F_WARN : F_FAIL;
+    int ld_max_fail = (ld_warn_only || ld_min_only) ? F_WARN : F_FAIL;
     /* login.defs 三键一律用末行生效取值（见 login_defs_value）：注释行
      * 与重复行不得欺骗判定；重复且取值冲突时另告警。 */
     int cnt = 0, conf = 0;
     char *v = login_defs_value(content, "PASS_MAX_DAYS", &cnt, &conf);
     if (conf) findings_add(out, F_WARN, "login.defs 中 PASS_MAX_DAYS 重复定义且取值不一致（以后行为准）");
-    if (!v) findings_add(out, ld_fail, "PASS_MAX_DAYS 未设置（密码永不过期）");
+    if (!v) findings_add(out, ld_max_fail, "PASS_MAX_DAYS 未设置（密码永不过期）");
     else {
         /* A-P2-7：非数字/0/负值不是有效策略（旧 strtol 把 abc
          * 解析为 0 并判 PASS）。 */
         long x;
         if (!parse_long_strict(v, &x))
-            findings_add(out, ld_fail, "PASS_MAX_DAYS=%s 不是有效整数（目标 1..%ld）", v, tmax);
-        else if (x <= 0 || x > tmax) findings_add(out, ld_fail, "PASS_MAX_DAYS=%ld（目标 1..%ld）", x, tmax);
+            findings_add(out, ld_max_fail, "PASS_MAX_DAYS=%s 不是有效整数（目标 1..%ld）", v, tmax);
+        else if (x <= 0 || x > tmax) findings_add(out, ld_max_fail, "PASS_MAX_DAYS=%ld（目标 1..%ld）", x, tmax);
         else findings_add(out, F_PASS, "PASS_MAX_DAYS=%ld 符合目标 ≤%ld", x, tmax);
         free(v);
     }
@@ -1793,9 +7546,54 @@ static int scan_passwd_policy(struct findings *out)
         if (sh_load(&sh) == 0) {
             for (int i = 0; i < sh.n; i++)
                 if (sh.v[i].pw && sh.v[i].pw[0] == '\0')
-                    findings_add(out, F_FAIL, "空密码账户 %s（无口令即可登录；请人工改密，fix 默认不自动写口令）", sh.v[i].name);
+                    findings_add(out, F_FAIL, "空密码账户 %s（无口令即可登录；手动：%s，fix 默认不自动写口令）",
+                                 sh.v[i].name,
+                                 strcmp(sh.v[i].name, "root") == 0
+                                     ? "sudo passwd -l root 锁定 root（root_lock/empty_password_fields fix 亦会锁定）"
+                                     : "sudo passwd 该用户 设置强口令，或 sudo usermod -L 该用户 锁定");
             sh_free(&sh);
         }
+    }
+    /* deep13 A：scenario 声明的弱密码用户手动清单。哈希看不出明文
+     * 长度，ReadMe 说某账户口令过短（如 rbaratheon）只能靠声明判定；
+     * fix 默认不自动写口令（generate-unique 显式配置才重置，root 与
+     * 锁定账户永不自动重置），故逐人给出可执行手动命令。改完后须
+     * 从 weak_password_users 声明中移除该用户再复扫（工具无法从
+     * 哈希验证新口令长度，声明在即持续 MANUAL，防假收敛；
+     * deep28 A-P1-3：声明弱密码报 F_MANUAL 不报 F_FAIL，
+     * 自动面修完后 fix 计 partial 不计失败，空口令仍 F_FAIL）。 */
+    {
+        int ndecl = 0;
+        char **decl = ccs_scenario_weak_password_users(&ndecl);
+        if (decl && ndecl > 0) {
+            struct sh_list sh = {0};
+            int have_sh = sh_load(&sh) == 0;
+            for (int i = 0; i < ndecl; i++) {
+                const char *pw = NULL;
+                if (have_sh)
+                    for (int j = 0; j < sh.n; j++)
+                        if (strcmp(sh.v[j].name, decl[i]) == 0) pw = sh.v[j].pw;
+                if (!have_sh)
+                    findings_add(out, F_WARN, "人工处理：弱密码声明用户 %s 无法核对 shadow（需 root）；手动：sudo passwd %s 设置 ≥%ld 位强口令，改完从 weak_password_users 移除后复扫",
+                                 decl[i], decl[i], tlen);
+                else if (!pw)
+                    findings_add(out, F_WARN, "弱密码声明用户 %s 不存在于 /etc/shadow（声明可能有误，请核对 ReadMe）", decl[i]);
+                else if (pw[0] == '!' || pw[0] == '*')
+                    findings_add(out, F_WARN, "弱密码声明用户 %s 口令已锁定（不可登录）；如需启用先 sudo passwd %s 设置 ≥%ld 位强口令，改完从 weak_password_users 移除后复扫",
+                                 decl[i], decl[i], tlen);
+                else if (pw[0] == '\0')
+                    findings_add(out, F_FAIL, "人工处理：弱密码声明用户 %s 口令为空；手动：%s，处理完从 weak_password_users 移除后复扫",
+                                 decl[i],
+                                 strcmp(decl[i], "root") == 0
+                                     ? "sudo passwd -l root 锁定 root"
+                                     : "sudo passwd 该用户 设置强口令");
+                else
+                    findings_add(out, F_MANUAL, "人工处理：弱密码用户 %s（scenario 声明，哈希无法验证长度）；手动：sudo passwd %s 设置 ≥%ld 位强口令，改完从 weak_password_users 移除后复扫",
+                                 decl[i], decl[i], tlen);
+            }
+            sh_free(&sh);
+        }
+        cfg_free_list(decl, ndecl);
     }
     return 0;
 }
@@ -1816,6 +7614,8 @@ static int fix_passwd_policy(struct txn *t)
      * 继续生效（末行胜出），否则 fix 不收敛。
      * A-P2-9：login_defs_scope=minlen-only（cp-mint）时三键不写。 */
     if (!ev_is("passwd_policy", "login_defs_scope", "minlen-only")) {
+        int ld_min_only = ev_is("passwd_policy", "login_defs_scope",
+                                "min-days-only");
         char *content = NULL;
         long cur_max = -2, cur_min = -2, cur_warn = -2;
         if (eng_read(RP("/etc/login.defs"), &content, NULL) == 0) {
@@ -1831,9 +7631,11 @@ static int fix_passwd_policy(struct txn *t)
         }
         char *login_defs = rp_alloc("/etc/login.defs");
         struct { const char *key; long want; int need; } ld[] = {
-            {"PASS_MAX_DAYS", tmax, cur_max == -2 || cur_max <= 0 || cur_max > tmax},
+            {"PASS_MAX_DAYS", tmax, !ld_min_only &&
+             (cur_max == -2 || cur_max <= 0 || cur_max > tmax)},
             {"PASS_MIN_DAYS", tmin, cur_min != tmin},
-            {"PASS_WARN_AGE", twarn, cur_warn == -2 || cur_warn < twarn},
+            {"PASS_WARN_AGE", twarn, !ld_min_only &&
+             (cur_warn == -2 || cur_warn < twarn)},
             {NULL, 0, 0}
         };
         for (int i = 0; ld[i].key; i++) {
@@ -1870,6 +7672,40 @@ static int fix_passwd_policy(struct txn *t)
     const char *legacy = cfg_get("linux.password", "default_new_password");
     int gen_unique = (mode && strcmp(mode, "generate-unique") == 0) ||
                      (legacy && *legacy);
+    /* deep24 弱密码 MANUAL 明示：已知弱/空/声明用户默认不
+     * 自动重置（未声明用户绝不自动改密），fix 汇总 partial
+     * 清单逐人列出手动步；scenario 已声明账户基线但未声明
+     * weak_password_users 时提示对照 ReadMe（哈希看不出
+     * 口令长度，rbaratheon 类弱口令只能靠声明判定，
+     * deep23 TR2 未声明即静默漏改）。 */
+    if (nweak > 0 && !gen_unique) {
+        struct sbuf wb; sb_init(&wb);
+        for (int i = 0; i < nweak; i++) {
+            if (i) sb_add(&wb, " ");
+            sb_add(&wb, weak.v[i]);
+        }
+        char msg[640];
+        snprintf(msg, sizeof(msg),
+                 "passwd_policy MANUAL 清单：弱密码用户 %s 须人工改密"
+                 "（sudo passwd <用户> 设置强口令），fix 未自动重置；"
+                 "改完从 weak_password_users 移除后复扫",
+                 wb.buf ? wb.buf : "");
+        ccs_fix_skip_reason_set(msg);
+        sb_free(&wb);
+    } else if (nweak == 0) {
+        int nauth = 0, ndecl = 0;
+        char **auth = cfg_get_list("scenario", "authorized_users", &nauth);
+        char **decl = ccs_scenario_weak_password_users(&ndecl);
+        if (nauth > 0 && ndecl == 0)
+            ccs_fix_skip_reason_set(
+                "passwd_policy MANUAL 核对：scenario 未声明 "
+                "weak_password_users，哈希无法判定口令长度；"
+                "ReadMe 若提到弱/短口令用户，请声明 "
+                "weak_password_users=<用户> 后人工改密复扫"
+                "（fix 不自动重置未声明用户密码）");
+        cfg_free_list(auth, nauth);
+        cfg_free_list(decl, ndecl);
+    }
     if (nweak > 0 && gen_unique) {
         struct strvec pws = {0};
         int gen_ok = 1;
@@ -2052,34 +7888,132 @@ static int scan_users(struct findings *out)
             uid0_bad = 1;
         }
     int nexp = 0;
-    char **expected = cfg_get_list("linux.accounts", "expected_users", &nexp);
+    /* deep13 A：授权基线 = expected_users ∪ scenario authorized/admins */
+    char **expected = ccs_scenario_authorized_users(&nexp);
     if (expected && nexp > 0) {
         for (int i = 0; i < pw.n; i++) {
             if (pw.v[i].uid >= 1000 && strcmp(pw.v[i].name, "nobody") != 0 &&
-                !cfg_list_has(expected, nexp, pw.v[i].name))
+                !cfg_list_has(expected, nexp, pw.v[i].name) &&
+                !ccs_required_group_member_user(pw.v[i].name))
                 findings_add(out, F_FAIL, "基线外普通用户：%s（uid=%ld）", pw.v[i].name, pw.v[i].uid);
+            else if (pw.v[i].uid >= 1000 &&
+                     !cfg_list_has(expected, nexp, pw.v[i].name) &&
+                     ccs_required_group_member_user(pw.v[i].name))
+                findings_add(out, F_WARN,
+                    "用户 %s 仅在 required_group_members 声明中（不在 authorized 基线）：fix 保留不删（P1-8 豁免集）",
+                    pw.v[i].name);
             /* A-P2-4：UID 1-999 可登录且不在基线内同样 FAIL（evil uid=999） */
             if (pw.v[i].uid >= 1 && pw.v[i].uid < 1000 &&
                 is_login_shell(pw.v[i].shell) &&
-                !cfg_list_has(expected, nexp, pw.v[i].name))
+                !cfg_list_has(expected, nexp, pw.v[i].name) &&
+                !ccs_required_group_member_user(pw.v[i].name))
                 findings_add(out, F_FAIL, "基线外系统段可登录用户：%s（uid=%ld，shell=%s）",
                              pw.v[i].name, pw.v[i].uid, pw.v[i].shell);
         }
         for (int i = 0; i < nexp; i++) {
             int found = 0;
             for (int j = 0; j < pw.n; j++) if (strcmp(pw.v[j].name, expected[i]) == 0) found = 1;
-            if (!found) findings_add(out, F_FAIL, "期望用户缺失：%s", expected[i]);
+            if (!found) {
+                findings_add(out, F_FAIL, "期望用户缺失：%s", expected[i]);
+                /* deep16 A-P1-1 创建刹车：创建前 WARN 进报告。 */
+                if (!scenario_ident_ok(expected[i]))
+                    findings_add(out, F_WARN,
+                        "期望用户名 %s 不合法（标识字符集外），fix 不会创建，请对照 ReadMe 修正拼写",
+                        expected[i]);
+                else {
+                    const char *near = NULL;
+                    for (int j = 0; j < pw.n; j++)
+                        if (name_edit_distance_1(expected[i], pw.v[j].name))
+                            near = pw.v[j].name;
+                    if (near)
+                        findings_add(out, F_WARN,
+                            "期望用户 %s 与现存用户 %s 仅差一字符，疑似 authorized_users 拼错：fix 将拒绝创建 %s，请对照 ReadMe 核对",
+                            expected[i], near, expected[i]);
+                    else
+                        findings_add(out, F_WARN,
+                            "fix 将创建缺失期望用户 %s（useradd -m）：请先对照 ReadMe 核对拼写无误",
+                            expected[i]);
+                }
+            }
         }
+        /* deep16 A-P1-1：只写 admins 不得删人——明示删除门状态。 */
+        if (ccs_scenario_declared_trusted("admins") &&
+            !ccs_scenario_declared_trusted("authorized_users"))
+            findings_add(out, F_WARN,
+                "scenario 只声明了 admins 未声明 authorized_users：基线外用户删除已禁用（admins 只管管理员组面），补 authorized_users 完整清单后才可删除");
+        if (ccs_scenario_key_present_trusted(
+                "authorized_users") &&
+            !ccs_scenario_declared_trusted(
+                "authorized_users"))
+            findings_add(out, F_WARN,
+                "authorized_users 显式空声明：仅 admins 基线内用户受保护，其余普通用户为基线外；fix 不批量删除（零基线安全门），须人工确认");
+        {
+            int nop = 0;
+            char **ops = ccs_operator_users(&nop);
+            for (int i = 0; i < nop; i++)
+                if (!cfg_list_has(expected, nexp, ops[i]))
+                    findings_add(out, F_WARN, "当前操作用户 %s 不在授权清单内：fix 将拒绝删除任何用户（清单可能不全，请对照 ReadMe 补全 authorized_users/admins 后再修）", ops[i]);
+            cfg_free_list(ops, nop);
+        }
+    } else if (ccs_scenario_key_present_trusted(
+                   "authorized_users")) {
+        /* deep50 A-P2-1: explicit empty = zero baseline;
+         * deep51 B-P2-7: required_group_members-only
+         * user exempt like the normal branch, UID
+         * 1-999 login-shell system user FAILs */
+        int humans = 0, sys_fail = 0;
+        for (int i = 0; i < pw.n; i++) {
+            if (pw.v[i].uid >= 1000 &&
+                strcmp(pw.v[i].name, "nobody") != 0) {
+                if (ccs_required_group_member_user(
+                        pw.v[i].name)) {
+                    findings_add(out, F_WARN,
+                        "用户 %s 仅在 required_group_members 声明中（authorized 零基线）：fix 保留不删（豁免集）",
+                        pw.v[i].name);
+                    continue;
+                }
+                humans++;
+                findings_add(out, F_FAIL,
+                    "authorized_users 显式空声明（零基线），基线外普通用户：%s（uid=%ld）；fix 不批量删除，须人工确认",
+                    pw.v[i].name, pw.v[i].uid);
+            }
+            if (pw.v[i].uid >= 1 && pw.v[i].uid < 1000 &&
+                is_login_shell(pw.v[i].shell) &&
+                !ccs_required_group_member_user(pw.v[i].name)) {
+                sys_fail++;
+                findings_add(out, F_FAIL,
+                    "authorized_users 显式空声明（零基线），基线外系统段可登录用户：%s（uid=%ld，shell=%s）",
+                    pw.v[i].name, pw.v[i].uid, pw.v[i].shell);
+            }
+        }
+        /* deep52 B-P2-5: PASS only when no system-segment
+         * FAIL either (was PASS+FAIL simultaneously) */
+        if (!humans && !sys_fail && !uid0_bad)
+            findings_add(out, F_PASS,
+                "authorized_users 显式空声明（零基线），无普通用户，符合基线");
+        else if (!humans)
+            findings_add(out, F_WARN,
+                "authorized_users 显式空声明（零基线），无普通用户，但有系统段/UID0 异常见上 FAIL");
     } else {
         int humans = 0;
         for (int i = 0; i < pw.n; i++) if (pw.v[i].uid >= 1000) humans++;
         /* A-S-4：有 FAIL 时 PASS 明细不得写“检查通过”。 */
         if (uid0_bad)
-            findings_add(out, F_WARN, "未配置 expected_users 基线（普通用户 %d 个）；UID0 异常见上", humans);
+            findings_add(out, F_WARN, "未配置 expected_users/scenario authorized_users 基线（普通用户 %d 个）；UID0 异常见上", humans);
         else
-            findings_add(out, F_PASS, "未配置 expected_users 基线，仅 UID0 检查通过（普通用户 %d 个）", humans);
+            findings_add(out, F_WARN, "未配置 expected_users/scenario authorized_users 基线，未授权用户无法判定（普通用户 %d 个；对照 ReadMe 用 --scenario 声明后复扫，见 scenario_baseline TIP）", humans);
     }
     cfg_free_list(expected, nexp);
+    /* deep52 B-P2-11: malformed/compat passwd lines
+     * surfaced, never silently skipped */
+    if (pw.skipped > 0)
+        findings_add(out, F_WARN,
+            "/etc/passwd 有 %d 行畸形（字段数/uid/gid 非法）被跳过判定，须人工核查",
+            pw.skipped);
+    if (pw.compat > 0)
+        findings_add(out, F_WARN,
+            "/etc/passwd 有 %d 行 NIS compat（+/-）条目，账户经 nsswitch 引入不在基线判定内，须人工核查",
+            pw.compat);
     int nstd = 0;
     char **std = cfg_get_list("linux.accounts", "std_sys_users", &nstd);
     if (std) {
@@ -2099,16 +8033,40 @@ static int fix_users(struct txn *t)
     struct pw_list pw = {0};
     if (pw_load(&pw) != 0) return 1;
     int nexp = 0;
-    char **expected = cfg_get_list("linux.accounts", "expected_users", &nexp);
-    int gate_del = cfg_get_bool("linux.accounts", "remove_unexpected_users", 0) &&
-                   cfg_get_bool("core", "destructive", 0);
+    char **expected = ccs_scenario_authorized_users(&nexp);
+    /* 删除门：旧路 remove_unexpected_users+destructive，或 deep13 A
+     * 新路——操作员可信声明 scenario authorized_users/admins 本身即
+     * 显式意图（baked 钉死 destructive=false，旧路在 baked 形态下
+     * 永远打不开，athorne/pbaelish/jonas 因此删不掉）。无声明绝不
+     * 盲删；高危确认仍在 main 层（users=RISK_HIGH，TTY 逐项确认 /
+     * 非 TTY 须 --yes）。 */
+    /* deep16 A-P1-1：scenario 删除门要求 authorized_users 本身
+     * 声明；只写 admins（管理员名单）不得删基线外普通用户——
+     * admins 清单天然不含普通授权用户，据此删人必误删。 */
+    int gate_del = (cfg_get_bool("linux.accounts", "remove_unexpected_users", 0) &&
+                    cfg_get_bool("core", "destructive", 0)) ||
+                   ccs_scenario_declared_trusted("authorized_users");
+    int op_unlisted = 0;
+    {
+        int nop = 0;
+        char **ops = ccs_operator_users(&nop);
+        for (int i = 0; i < nop; i++)
+            if (nexp > 0 && !cfg_list_has(expected, nexp, ops[i]))
+                op_unlisted = 1;
+        cfg_free_list(ops, nop);
+    }
+    if (op_unlisted) gate_del = 0; /* 清单不全时整批拒绝删除，防锁死自己 */
+    if (ccs_scenario_key_present_trusted("authorized_users") &&
+        !ccs_scenario_declared_trusted("authorized_users"))
+        ccs_fix_skip_reason_set(
+            "users MANUAL：authorized_users 显式空声明（零基线），fix 不批量删除基线外用户，须人工确认后处理");
     struct txn_step *steps = NULL;
     int nsteps = 0, capsteps = 0;
     #define PUSH_STEP(av) do { \
         if (nsteps == capsteps) { capsteps = capsteps ? capsteps * 2 : 8; \
             steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step)); } \
         memset(&steps[nsteps], 0, sizeof(struct txn_step)); \
-        steps[nsteps].argv = (av); steps[nsteps].onfail = ONFAIL_ABORT; nsteps++; \
+        steps[nsteps].argv = (av); steps[nsteps].onfail = ONFAIL_CONTINUE; nsteps++; \
     } while (0)
     /* 注意：steps 里 argv 指针指向的数组由调用方在本函数内持有（堆），
      * txn_queue_run_steps 会深拷贝；排队返回后调用方释放自己的 av 数组
@@ -2117,7 +8075,21 @@ static int fix_users(struct txn *t)
         for (int i = 0; i < nexp; i++) {
             int found = 0;
             for (int j = 0; j < pw.n; j++) if (strcmp(pw.v[j].name, expected[i]) == 0) found = 1;
-            if (!found) {
+            if (!found && scenario_ident_ok(expected[i])) {
+                /* deep16 A-P1-1 拼错刹车：与现存用户差一字符者拒绝
+                 * 创建（疑似拼错），skip_reason 明示；其余缺失照常建。 */
+                const char *near = NULL;
+                for (int j = 0; j < pw.n; j++)
+                    if (name_edit_distance_1(expected[i], pw.v[j].name))
+                        near = pw.v[j].name;
+                if (near) {
+                    char msg[256];
+                    snprintf(msg, sizeof(msg),
+                        "期望用户 %s 与现存用户 %s 仅差一字符，疑似 authorized_users 拼错，已拒绝创建（MANUAL：对照 ReadMe 核对）",
+                        expected[i], near);
+                    ccs_fix_skip_reason_set(msg);
+                    continue;
+                }
                 /* D4-P2-17：用户名是数据，置 "--" 之后（数组扩一位）。 */
                 const char **av = xmalloc(5 * sizeof(char *));
                 av[0] = "useradd"; av[1] = "-m"; av[2] = "--"; av[3] = xstrdup(expected[i]); av[4] = NULL;
@@ -2125,8 +8097,29 @@ static int fix_users(struct txn *t)
             }
         }
         if (gate_del) {
+            /* deep15 P0-2 batch final-state for user deletion */
+            struct strvec del_batch = {0};
+            for (int i = 0; i < pw.n; i++)
+                if (pw.v[i].uid >= 1000 && pw.v[i].uid < 65534 &&
+                    strcmp(pw.v[i].name, "nobody") != 0 &&
+                    !ccs_operator_protected(pw.v[i].name) &&
+                    !ccs_required_group_member_user(pw.v[i].name) &&
+                    scenario_ident_ok(pw.v[i].name) &&
+                    !cfg_list_has(expected, nexp, pw.v[i].name))
+                    sv_push_dup(&del_batch, pw.v[i].name);
+            int del_safe = del_batch.n == 0 ||
+                ccs_usable_admin_path_excluding(del_batch.v,
+                                                (int)del_batch.n, 0);
+            if (!del_safe)
+                ccs_fix_skip_reason_set("batch user deletion would leave no usable admin (final-state simulation); skipped deletions MANUAL");
+            sv_free(&del_batch);
             for (int i = 0; i < pw.n; i++) {
-                if (pw.v[i].uid >= 1000 && strcmp(pw.v[i].name, "nobody") != 0 &&
+                if (del_safe &&
+                    pw.v[i].uid >= 1000 && pw.v[i].uid < 65534 &&
+                    strcmp(pw.v[i].name, "nobody") != 0 &&
+                    !ccs_operator_protected(pw.v[i].name) &&
+                    !ccs_required_group_member_user(pw.v[i].name) &&
+                    scenario_ident_ok(pw.v[i].name) &&
                     !cfg_list_has(expected, nexp, pw.v[i].name)) {
                     /* D4-P2-17：用户名是数据，置 "--" 之后（数组扩一位）。 */
                     const char **av = xmalloc(5 * sizeof(char *));
@@ -2144,14 +8137,21 @@ static int fix_users(struct txn *t)
     int unfixable = 0;
     for (int i = 0; i < pw.n; i++) {
         if (pw.v[i].uid == 0 && strcmp(pw.v[i].name, "root") != 0) unfixable = 1;
-        if (expected && nexp > 0 && !cfg_list_has(expected, nexp, pw.v[i].name)) {
-            if (!gate_del && pw.v[i].uid >= 1000 &&
+        if (expected && nexp > 0 && !cfg_list_has(expected, nexp, pw.v[i].name) &&
+            !ccs_required_group_member_user(pw.v[i].name)) {
+            if ((!gate_del || ccs_operator_protected(pw.v[i].name) ||
+                 !scenario_ident_ok(pw.v[i].name)) &&
+                pw.v[i].uid >= 1000 && pw.v[i].uid < 65534 &&
                 strcmp(pw.v[i].name, "nobody") != 0) unfixable = 1;
             if (pw.v[i].uid >= 1 && pw.v[i].uid < 1000 &&
                 is_login_shell(pw.v[i].shell)) unfixable = 1;
         }
     }
-    if (nsteps > 0) txn_queue_run_steps(t, steps, nsteps, 1);
+    /* deep29 A-P1-5：账户批量步 CONTINUE——一个 userdel/useradd
+     * 失败不拖垮整批，残余由复扫 FAIL 暴露（与 group_members 同口径） */
+    if (nsteps > 1)
+        ccs_fix_skip_reason_set("users 批量账户动作逐个执行（单步失败不回滚整批），残余以复扫为准");
+    if (nsteps > 0) txn_queue_run_steps(t, steps, nsteps, 0);
     /* txn 已深拷贝每步的 argv 数组与字符串；释放调用方自己的副本
      *（av[3] 是 xstrdup 的用户名，av[0..2] 是字面量，不释放）。 */
     for (int k = 0; k < nsteps; k++) {
@@ -2163,7 +8163,9 @@ static int fix_users(struct txn *t)
     cfg_free_list(expected, nexp);
     pw_free(&pw);
     if (nsteps == 0 && unfixable) {
-        ccs_fix_skip_reason_set("users 存在 fix 不自动处理的问题（UID0 隐藏 root/删除门未开的基线外用户/系统段可登录账户），须人工处理，auto 不会收敛");
+        ccs_fix_skip_reason_set(op_unlisted
+            ? "当前操作用户不在授权清单内，拒绝删除任何用户：请对照 ReadMe 补全 scenario authorized_users/admins 后再修"
+            : "users 存在 fix 不自动处理的问题（UID0 隐藏 root/删除门未开的基线外用户/系统段可登录账户），须人工处理，auto 不会收敛");
         return 2;
     }
     return nsteps ? 0 : 2;
@@ -2485,17 +8487,41 @@ static void faillock_params_eval(const struct faillock_layout *fl,
                      "faillock %s 生效 deny=%ld（%s），锁定被禁用",
                      FAILLOCK_ACTIONS[i], pp->deny[i],
                      fl->deny_ok[i] ? "行内参数" : "faillock.conf");
+        } else if (deny_explicit && pp->deny[i] < 3) {
+            /* deep18 A P1-3：deny=1/2 过严，误输即锁死管理员 */
+            pp->bad = 1;
+            snprintf(pp->why, sizeof(pp->why),
+                     "faillock %s 生效 deny=%ld 过严（下限 3，目标 %ld）",
+                     FAILLOCK_ACTIONS[i], pp->deny[i], max_deny);
+        } else if (deny_explicit && ev_deny[i] > 0 &&
+                   pp->deny[i] != ev_deny[i]) {
+            pp->bad = 1;
+            snprintf(pp->why, sizeof(pp->why),
+                     "faillock %s 生效 deny=%ld 不等于期望精确值 %ld",
+                     FAILLOCK_ACTIONS[i], pp->deny[i], ev_deny[i]);
         } else if (deny_explicit && pp->deny[i] > max_deny) {
             pp->bad = 1;
             snprintf(pp->why, sizeof(pp->why),
                      "faillock %s 生效 deny=%ld 大于期望 %ld，锁定过弱",
                      FAILLOCK_ACTIONS[i], pp->deny[i], max_deny);
-        } else if (pp->unlock[i] < 0 ||
-                   (unlock_explicit && pp->unlock[i] > 0 &&
-                    ev_unlock[i] > 0 && pp->unlock[i] < ev_unlock[i])) {
+        } else if (unlock_explicit &&
+                   (pp->unlock[i] == 0 ||
+                    (pp->unlock[i] > 3600 &&
+                     !(ev_unlock[i] > 3600 &&
+                       pp->unlock[i] == ev_unlock[i])))) {
+            /* deep18 A P1-3：unlock 上限 3600（0=永不解锁、超大
+             * 等同长期锁死）；EV 精确值大于 3600 时以 EV 为准。 */
             pp->bad = 1;
             snprintf(pp->why, sizeof(pp->why),
-                     "faillock %s 生效 unlock_time=%ld 小于期望 %ld，锁定过弱",
+                     "faillock %s 生效 unlock_time=%ld 过严（上限 3600，目标 %ld）",
+                     FAILLOCK_ACTIONS[i], pp->unlock[i],
+                     ev_unlock[i] > 0 ? ev_unlock[i] : 900);
+        } else if (pp->unlock[i] < 0 ||
+                   (unlock_explicit && ev_unlock[i] > 0 &&
+                    pp->unlock[i] != ev_unlock[i])) {
+            pp->bad = 1;
+            snprintf(pp->why, sizeof(pp->why),
+                     "faillock %s 生效 unlock_time=%ld 不等于期望精确值 %ld",
                      FAILLOCK_ACTIONS[i], pp->unlock[i],
                      ev_unlock[i] > 0 ? ev_unlock[i] : 0);
         }
@@ -2845,6 +8871,38 @@ static int faillock_layout_ok(const struct faillock_layout *fl,
     return 1;
 }
 
+static int pam_module_so_present(const char *mod);
+/* deep26 A-P1-8：未 include common-auth/system-auth 的 auth
+ * 服务文件清单（faillock 保护不到的登录面）。 */
+static void pam_service_no_common(struct strvec *out)
+{
+    static const char *const svc[] = {
+        "sshd", "login", "sudo", "su", "lightdm", "gdm", "gdm3",
+        "gdm-password", "sddm", NULL
+    };
+    for (int i = 0; svc[i]; i++) {
+        char *path = str_fmt("/etc/pam.d/%s", svc[i]);
+        char *c = NULL;
+        if (eng_read(RP(path), &c, NULL) == 0 && c) {
+            int has_auth = 0;
+            int n = 0;
+            char **lines = ccs_pam_logical_lines(c, &n);
+            for (int j = 0; j < n; j++) {
+                struct pam_line pl;
+                if (pam_parse_line(lines[j], &pl) &&
+                    strcmp(pl.type, "auth") == 0)
+                    has_auth = 1;
+            }
+            ccs_pam_free_lines(lines, n);
+            if (has_auth && !strstr(c, "common-auth") &&
+                !strstr(c, "system-auth") &&
+                !strstr(c, "pam_faillock"))
+                sv_push_dup(out, path);
+        }
+        free(c);
+        free(path);
+    }
+}
 static int scan_pam_lockout(struct findings *out)
 {
     char path[PATH_MAX];
@@ -2877,6 +8935,23 @@ static int scan_pam_lockout(struct findings *out)
     }
     struct faillock_layout fl;
     faillock_parse(content, &fl);
+    {
+        struct strvec noc = {0};
+        pam_service_no_common(&noc);
+        if (noc.n) {
+            struct sbuf jb;
+            sb_init(&jb);
+            for (size_t i = 0; i < noc.n && i < 8; i++) {
+                if (i) sb_add(&jb, ", ");
+                sb_add(&jb, noc.v[i]);
+            }
+            char *j = jb.buf ? jb.buf : xstrdup("");
+            findings_add(out, F_MANUAL,
+                         "MANUAL：以下 PAM 服务文件未 include common-auth 且无 pam_faillock（锁定保护不到该登录面，fix 不自动改服务 PAM 文件，人工核对后在该文件 auth 段加 @include common-auth）：%s", j);
+            sb_free(&jb);
+        }
+        sv_free(&noc);
+    }
     int any_faillock = fl.count[0] + fl.count[1] + fl.count[2] > 0 ||
                        fl.conflict > 0;
     if (!any_ev && !any_faillock) {
@@ -2945,6 +9020,40 @@ static int scan_pam_lockout(struct findings *out)
     if (pp.bad)
         findings_add(out, F_FAIL, "%s %s（fix 将修正行内参数/faillock.conf）",
                      path, pp.why);
+    /* deep14 F CIS 5.3.3.1.3/5.2.3.1.3：faillock 锁定应含 root
+     * （even_deny_root）。只审计 WARN 不自动修：root 可能是唯一
+     * 可用管理员路径，自动加 even_deny_root 有组合锁死风险
+     * （可用管理员不变量优先于 CIS 条文）。 */
+    if (any_faillock && !faillock_text_even(content)) {
+        char *fc = NULL;
+        int conf_root = eng_read(RP("/etc/security/faillock.conf"), &fc, NULL) == 0 &&
+                        fc && faillock_text_even(fc);
+        free(fc);
+        /* root 口令锁定/无 shadow 可读时 even_deny_root 无对象，
+         * 不报 WARN 噪声（CP root 锁定口径）；root 口令可用才提示。 */
+        int root_usable = 0;
+        struct sh_list sh2 = {0};
+        if (sh_load(&sh2) == 0) {
+            for (int i = 0; i < sh2.n; i++)
+                if (strcmp(sh2.v[i].name, "root") == 0 && sh2.v[i].pw &&
+                    sh2.v[i].pw[0] && sh2.v[i].pw[0] != '!' &&
+                    sh2.v[i].pw[0] != '*')
+                    root_usable = 1;
+            sh_free(&sh2);
+        }
+        if (!conf_root && root_usable)
+            findings_add(out, F_WARN,
+                         "faillock 未含 even_deny_root（CIS 要求锁定含 root；"
+                         "防锁死考量只审计不自动修，确认另有可用管理员后人工添加）");
+    }
+    /* deep14 同类扫：faillock 行已挂但模块 .so 缺失时 libpam 加载
+     * 失败、认证栈异常（required 行尤甚）；只 WARN 明示装包，
+     * 不因假根夹具无 .so 误判 FAIL。 */
+    if (any_faillock && !ccs_audit_root() &&
+        !pam_module_so_present("pam_faillock.so"))
+        findings_add(out, F_WARN,
+                     "pam_faillock 行已挂载但模块文件 pam_faillock.so 未在 PAM 模块目录找到"
+                     "（请确认 libpam-modules 已安装，否则认证栈加载失败）");
     if (fl.unix_idx >= 0 && fl.idx[1] >= 0) {
         if (fl.unix_success < 0 && !want_authsucc &&
             pam_control_is(fl.unix_control, "sufficient")) {
@@ -3023,6 +9132,7 @@ static int scan_pam_lockout(struct findings *out)
 static char *faillock_canonical_line(int act, const char *existing,
                                      const char *ev_line,
                                      long deny, long unlock,
+                                     long exact_deny, long exact_unlock,
                                      const char *dir_override,
                                      const char *conf_override)
 {
@@ -3072,13 +9182,22 @@ static char *faillock_canonical_line(int act, const char *existing,
     sb_init(&sb);
     sb_add(&sb, FAILLOCK_ACTIONS[act]);
     if (preauth_silent) sb_add(&sb, " silent");
-    if (has_deny || (act < 2 && !have_src)) {
-        long use_deny = (cur_deny >= 1 && cur_deny <= deny) ? cur_deny : deny;
+    if (has_deny || (act < 2 && !have_src) || exact_deny > 0) {
+        /* P1-3：EV 精确值优先；无 EV 时 deny 下限 3、域内保留 */
+        long use_deny = exact_deny > 0 ? exact_deny
+                        : (cur_deny >= 3 && cur_deny <= deny) ? cur_deny
+                                                              : deny;
+        if (use_deny < 3) use_deny = 3;
         sb_addf(&sb, " deny=%ld", use_deny);
     }
-    if (has_unlock || (act < 2 && !have_src)) {
-        long use_unlock = (cur_unlock == 0 || cur_unlock >= unlock)
-                              ? cur_unlock : unlock;
+    if (has_unlock || (act < 2 && !have_src) || exact_unlock > 0) {
+        /* P1-3：EV 精确值优先；无 EV 时 unlock 上限 3600 */
+        long use_unlock = exact_unlock > 0 ? exact_unlock
+                          : (cur_unlock > 0 && cur_unlock <= 3600 &&
+                             cur_unlock >= unlock)
+                                ? cur_unlock : unlock;
+        if (use_unlock <= 0 || use_unlock > 3600)
+            use_unlock = unlock > 0 && unlock <= 3600 ? unlock : 900;
         sb_addf(&sb, " unlock_time=%ld", use_unlock);
     }
     if (dir_override) sb_addf(&sb, " dir=%s", dir_override);
@@ -3156,11 +9275,33 @@ static char *pam_line_sanitize_reset(const char *line)
     return out;
 }
 /* account 段收敛：删既有 faillock account 行，required 行置于
- * account 栈首。返回 malloc'd 新内容。 */
+ * account 栈首。deep18 A P1-3：保留既有 account 行（或同文件
+ * auth faillock 行）的 dir=/conf= 参数，丢弃会使 account 阶段
+ * 查默认 tally、与 auth 计数面脱节。返回 malloc'd 新内容。 */
 static char *faillock_account_rewrite(const char *content)
 {
     int n = 0;
     char **lines = ccs_pam_logical_lines(content, &n);
+    char dir_val[256] = "", conf_val[256] = "";
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < n; i++) {
+            struct pam_line pl;
+            if (!pam_parse_line(lines[i], &pl)) continue;
+            if (!pam_module_is(&pl, "pam_faillock.so")) continue;
+            if (pass == 0 && strcmp(pl.type, "account") != 0) continue;
+            if (pass == 1 && strcmp(pl.type, "auth") != 0) continue;
+            if (!dir_val[0])
+                pam_arg_value(&pl, "dir", dir_val, sizeof(dir_val));
+            if (!conf_val[0])
+                pam_arg_value(&pl, "conf", conf_val, sizeof(conf_val));
+        }
+        if (dir_val[0] && conf_val[0]) break;
+    }
+    char acct_line[640];
+    snprintf(acct_line, sizeof(acct_line),
+             "account required pam_faillock.so%s%s%s%s",
+             dir_val[0] ? " dir=" : "", dir_val,
+             conf_val[0] ? " conf=" : "", conf_val);
     struct strvec outv = {0};
     int inserted = 0;
     for (int i = 0; i < n; i++) {
@@ -3172,12 +9313,12 @@ static char *faillock_account_rewrite(const char *content)
         while (*p == ' ' || *p == '\t') p++;
         int is_include = strncmp(p, "@include", 8) == 0;
         if (!inserted && (is_acct || is_include)) {
-            sv_push_dup(&outv, "account required pam_faillock.so");
+            sv_push_dup(&outv, acct_line);
             inserted = 1;
         }
         sv_push_dup(&outv, lines[i]);
     }
-    if (!inserted) sv_push_dup(&outv, "account required pam_faillock.so");
+    if (!inserted) sv_push_dup(&outv, acct_line);
     struct sbuf sb;
     sb_init(&sb);
     for (size_t i = 0; i < outv.n; i++) {
@@ -3201,13 +9342,14 @@ static void faillock_conf_fix(struct txn *t, const char *conf_path,
         path = rp_alloc(abs);
         free(abs);
     }
-    if (fc.deny_set && (fc.deny <= 0 || fc.deny > deny)) {
+    if (fc.deny_set && (fc.deny < 3 || fc.deny > deny)) {
         txn_queue_fs_comment(t, path, "^[[:space:]]*deny([[:space:]=]|$)");
         char *line = str_fmt("deny = %ld", deny);
         txn_queue_fs_set(t, path, "deny", line);
         free(line);
     }
-    if (fc.unlock_set && fc.unlock > 0 && fc.unlock < unlock) {
+    if (fc.unlock_set &&
+        (fc.unlock <= 0 || fc.unlock > 3600 || fc.unlock < unlock)) {
         txn_queue_fs_comment(t, path,
                              "^[[:space:]]*unlock_time([[:space:]=]|$)");
         char *line = str_fmt("unlock_time = %ld", unlock);
@@ -3217,6 +9359,38 @@ static void faillock_conf_fix(struct txn *t, const char *conf_path,
     free(path);
 }
 
+/* deep14 P2：PAM 重写后语法校验——每数据行须可解析为合法
+ * type 行或 @include，且 pam_unix 仍在；不过则整项拒绝排队，
+ * 绝不写出 libpam 整栈拒绝的栈。 */
+static int pam_content_syntax_ok(const char *content)
+{
+    int n = 0, unix_seen = 0;
+    char **lines = ccs_pam_logical_lines(content, &n);
+    int ok = 1;
+    for (int i = 0; i < n; i++) {
+        const char *p = lines[i];
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p || *p == '#') continue;
+        if (strncmp(p, "@include", 8) == 0) continue;
+        struct pam_line pl;
+        if (!pam_parse_line(lines[i], &pl) ||
+            (strcmp(pl.type, "auth") != 0 &&
+             strcmp(pl.type, "account") != 0 &&
+             strcmp(pl.type, "password") != 0 &&
+             strcmp(pl.type, "session") != 0)) {
+            /* 未知自定义行保留场景：不因它整项拒绝（scan 明示），
+             * 但 faillock 碎片残留说明重写失败，拒绝。 */
+            if (strncmp(p, "authfail", 8) == 0 ||
+                strncmp(p, "preauth", 7) == 0 ||
+                strncmp(p, "authsucc", 8) == 0)
+                ok = 0;
+            continue;
+        }
+        if (pam_module_is(&pl, "pam_unix.so")) unix_seen = 1;
+    }
+    ccs_pam_free_lines(lines, n);
+    return ok && unix_seen;
+}
 static int fix_pam_lockout(struct txn *t)
 {
     char path[PATH_MAX];
@@ -3240,6 +9414,29 @@ static int fix_pam_lockout(struct txn *t)
     }
     char *content = NULL;
     if (eng_read(path, &content, NULL) != 0) return 1;
+    /* deep26 A-P1-8：已有 tally 记录且排除已锁定账户后无可用
+     * 管理员时，先 MANUAL 明示 reset 顺序，不直接写入 faillock
+     * （生效即锁死其余管理员路径）。 */
+    {
+        int tally_present = 0;
+        static const char *const tdirs[] = {
+            "/var/run/faillock", "/run/faillock", NULL
+        };
+        for (int d = 0; tdirs[d] && !tally_present; d++) {
+            char **names = NULL; size_t nn = 0;
+            if (eng_listdir(RP(tdirs[d]), &names, &nn) == 0) {
+                if (nn > 0) tally_present = 1;
+                eng_listdir_free(names, nn);
+            }
+        }
+        if (tally_present && !ccs_usable_admin_path(NULL, 1)) {
+            ccs_fix_skip_reason_set(
+                "faillock tally 已有记录且无可用管理员路径，未写入 faillock 配置（防生效即锁死）："
+                "MANUAL 先 faillock --reset 并确认管理员可登录后重跑");
+            free(content);
+            return 2;
+        }
+    }
     struct faillock_layout fl;
     faillock_parse(content, &fl);
     int want[3];
@@ -3253,10 +9450,27 @@ static int fix_pam_lockout(struct txn *t)
         free(content);
         return 1;
     }
+    /* deep16 A-P1-6：挂 faillock 行前先确认模块存在。真机 .so
+     * 缺失时先排队安装 libpam-modules（必需步，装包失败整项
+     * 回滚，绝不先写 required 行再发现模块不存在）；非 apt
+     * 平台拒绝改 PAM 并明示。沙箱假根无 .so 属夹具常态，不门控。 */
+    if (!ccs_audit_root() && !pam_module_so_present("pam_faillock.so")) {
+        if (eng_probe()->pkg == PKG_APT) {
+            const char *pkgs[] = {"libpam-modules"};
+            const char *ldd = cfg_get("core", "local_deb_dir");
+            ccs_queue_pkg_install_guarded(t, pkgs, 1,
+                                  (ldd && *ldd) ? ldd : NULL, 0, 1);
+        } else {
+            ccs_fix_skip_reason_set("pam_lockout：pam_faillock.so 缺失且当前非 apt 平台，拒绝写入 faillock PAM 行（请人工安装 libpam-modules 等价包后重跑）");
+            faillock_layout_free(&fl);
+            free(content);
+            return 2;
+        }
+    }
     long deny = cfg_get_int("linux.password", "lockout_attempts", 5);
     long unlock = cfg_get_int("linux.password", "lockout_unlock_time", 900);
-    if (deny <= 0) deny = 5;
-    if (unlock <= 0) unlock = 900;
+    if (deny < 3) deny = 5;
+    if (unlock <= 0 || unlock > 3600) unlock = 900;
     struct faillock_params pp;
     faillock_params_eval(&fl, ev_deny, ev_unlock, &pp);
     const char *why = NULL;
@@ -3297,6 +9511,7 @@ static int fix_pam_lockout(struct txn *t)
             canon[i] = (want[i] || fl.idx[i] >= 0 || (i == 2 && final_authsucc))
                 ? faillock_canonical_line(i, existing[i], ev_line[i],
                                           deny, unlock,
+                                          ev_deny[i], ev_unlock[i],
                                           dir_mismatch ? dir_override : NULL,
                                           conf_mismatch ? conf_override : NULL)
                 : NULL;
@@ -3321,8 +9536,17 @@ static int fix_pam_lockout(struct txn *t)
                 (!parsed || (strcmp(pl.type, "auth") != 0 &&
                              strcmp(pl.type, "account") != 0 &&
                              strcmp(pl.type, "password") != 0 &&
-                             strcmp(pl.type, "session") != 0)))
-                continue; /* 孤儿行：libpam 整栈拒绝，删除收敛 */
+                             strcmp(pl.type, "session") != 0))) {
+                /* deep14 P2：只删 faillock 续行碎片型孤儿（authfail/
+                 * preauth/authsucc 开头或带 deny=/unlock_time=）；
+                 * 合法自定义模块的未知行保留不删，避免整栈语义
+                 * 被无校验改写（scan 仍报孤儿 FAIL 待人工确认）。 */
+                if (strncmp(p, "authfail", 8) == 0 ||
+                    strncmp(p, "preauth", 7) == 0 ||
+                    strncmp(p, "authsucc", 8) == 0 ||
+                    strstr(p, "deny=") || strstr(p, "unlock_time="))
+                    continue;
+            }
             if (parsed && strcmp(pl.type, "auth") == 0 &&
                 i < fl.unix_idx &&
                 (pam_module_is(&pl, "pam_permit.so") ||
@@ -3381,6 +9605,13 @@ static int fix_pam_lockout(struct txn *t)
         for (int i = 0; i < 3; i++) free(canon[i]);
         ccs_pam_free_lines(lines, n);
     }
+    if (final_content && !pam_content_syntax_ok(final_content)) {
+        fprintf(stderr, "pam_lockout: 重写后 PAM 语法校验未过，拒绝排队 %s\n", path);
+        free(final_content);
+        faillock_layout_free(&fl);
+        free(content);
+        return 1;
+    }
     /* account 段收敛（C-P2-4） */
     int acct_same_file = strstr(path, "system-auth") != NULL &&
                          !eng_is_regular_file(RP("/etc/pam.d/common-account"));
@@ -3420,13 +9651,88 @@ static int fix_pam_lockout(struct txn *t)
         free(final_content);
     }
     /* faillock.conf 坏值修正（A-P1-2）：默认 conf 与行内 conf= */
-    faillock_conf_fix(t, "/etc/security/faillock.conf", deny, unlock);
+    {
+        long cdeny = ev_deny[0] > 0 ? ev_deny[0] : deny;
+        long cunlock = ev_unlock[0] > 0 ? ev_unlock[0] : unlock;
+        faillock_conf_fix(t, "/etc/security/faillock.conf", cdeny, cunlock);
+    }
     for (int i = 0; i < 3; i++)
         if (fl.conf_val[i][0] &&
             strcmp(fl.conf_val[i], "/etc/security/faillock.conf") != 0)
             faillock_conf_fix(t, fl.conf_val[i], deny, unlock);
+    /* deep15: even_deny_root 仅当排除 root 后仍有可用管理员
+     * 路径才自动加（faillock.conf 一行，幂等）；否则保持 WARN。 */
+    {
+        char *fc = NULL;
+        int has_edr = faillock_text_even(content) ||
+            (eng_read(RP("/etc/security/faillock.conf"), &fc, NULL) == 0 &&
+             fc && faillock_text_even(fc));
+        free(fc);
+        char *excl[] = {(char *)"root"};
+        if (!has_edr && ccs_usable_admin_path_excluding(excl, 1, 1)) {
+            char *sd = rp_alloc("/etc/security");
+            const char *av[] = {"mkdir", "-p", sd, NULL};
+            struct txn_step st; memset(&st, 0, sizeof(st));
+            st.argv = av; st.onfail = ONFAIL_ABORT;
+            txn_queue_run_steps(t, &st, 1, 1);
+            free(sd);
+            txn_queue_fs_append(t, RP("/etc/security/faillock.conf"),
+                                "even_deny_root");
+        }
+    }
     /* pam-auth-update profile 同步（A-P1-4） */
-    pam_faillock_profile_ensure(t, deny, unlock);
+    pam_faillock_profile_ensure(t,
+                                ev_deny[0] > 0 ? ev_deny[0] : deny,
+                                ev_unlock[0] > 0 ? ev_unlock[0] : unlock);
+    /* deep14 P0：faillock 写入后 reset 操作用户 tally——轮次中
+     * 累积的失败计数不得当场锁操作用户。沙箱真实执行不排
+     * （faillock 不感知假根，会动宿主）；dry 预览排队可见。 */
+    if (!ccs_audit_root() || txn_is_dry_run(t)) {
+        /* P1-2：声明 operator ∪ SUDO_USER 并集逐个 reset */
+        int nop = 0;
+        char **ops = ccs_operator_users(&nop);
+        /* deep26 A-P1-8：scenario 管理员 tally 一并 reset */
+        {
+            int nadm = 0;
+            char **adm = ccs_scenario_admins(&nadm);
+            for (int i = 0; i < nadm; i++) {
+                int dup = 0;
+                for (int k = 0; k < nop; k++)
+                    if (strcmp(ops[k], adm[i]) == 0) dup = 1;
+                if (!dup) {
+                    ops = xrealloc(ops, (size_t)(nop + 1) * sizeof(char *));
+                    ops[nop++] = xstrdup(adm[i]);
+                }
+            }
+            cfg_free_list(adm, nadm);
+        }
+        if (nop == 0) {
+            ccs_fix_skip_reason_set("pam_lockout：操作用户未证明，未重置任何 tally（防清攻击者计数）；请 scenario 声明 operator_user 后人工 faillock --user <op> --reset");
+        } else {
+            const char *fdir = NULL;
+            for (int i = 0; i < 3; i++)
+                if (fl.dir_val[i][0]) fdir = fl.dir_val[i];
+            for (int k = 0; k < nop; k++) {
+                const char **av = xmalloc(7 * sizeof(char *));
+                int ai = 0;
+                av[ai++] = "faillock";
+                if (fdir) { av[ai++] = "--dir"; av[ai++] = fdir; }
+                av[ai++] = "--user";
+                av[ai++] = ops[k];
+                av[ai++] = "--reset";
+                av[ai] = NULL;
+                struct txn_step st;
+                memset(&st, 0, sizeof(st));
+                st.argv = av;
+                /* deep29 A-P2-13：tally reset 失败不回滚整项 PAM
+                 * 写入（faillock 缺失/管理员不存在时旧 ABORT 全丢） */
+                st.onfail = ONFAIL_CONTINUE;
+                txn_queue_run_steps(t, &st, 1, 0);
+                free((void *)av);
+            }
+        }
+        cfg_free_list(ops, nop);
+    }
     faillock_layout_free(&fl);
     free(content);
     return 0;
@@ -3439,8 +9745,16 @@ static int sudo_file_has_nopasswd(const char *path)
     if (eng_read(path, &content, NULL) != 0) return -1;
     int n = 0, hits = 0;
     char **lines = split_lines(content, &n);
-    for (int i = 0; i < n; i++)
-        if (line_is_data(lines[i]) && strstr(lines[i], "NOPASSWD:")) hits++;
+    for (int i = 0; i < n; i++) {
+        if (!line_is_data(lines[i])) continue;
+        const char *q = lines[i];
+        while ((q = strstr(q, "NOPASSWD")) != NULL) {
+            const char *r = q + 8;
+            while (*r == ' ' || *r == '\t') r++;
+            if (*r == ':') { hits++; break; }
+            q += 8;
+        }
+    }
     free_lines(lines, n);
     free(content);
     return hits;
@@ -3462,19 +9776,327 @@ static int sudo_file_all_nopasswd(const char *path)
     return data > 0 && data == hits;
 }
 
+/* deep26 A-P0-4：sudoers 文件清单与 sudo 实际 include 口径对齐：
+ * 从 /etc/sudoers 出发跟随 @include/@includedir（及 # 形态、相对
+ * 路径），includedir 跳过含 '.'/以 '~' 结尾的 sudo 忽略文件；
+ * 另保留 /etc/sudoers.d 合法名文件（评分面常直接查 drop-in，
+ * 且 includedir 后加时即生效），去重、防环（深度上限）。 */
+static int sudo_name_cmp2(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+static void collect_sudo_file_rec(struct strvec *out, const char *orig,
+                                  int depth)
+{
+    if (depth > 8 || !orig || !*orig) return;
+    char *rp = rp_alloc(orig);
+    for (size_t i = 0; i < out->n; i++)
+        if (strcmp(out->v[i], rp) == 0) { free(rp); return; }
+    sv_push(out, rp);
+    char *content = NULL;
+    if (eng_read(rp, &content, NULL) != 0 || !content) {
+        free(content);
+        return;
+    }
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    for (int i = 0; i < n; i++) {
+        char *q = lines[i];
+        while (*q == ' ' || *q == '\t') q++;
+        const char *arg = NULL;
+        int is_dir = 0;
+        if (strncmp(q, "@includedir", 11) == 0 ||
+            strncmp(q, "#includedir", 11) == 0) { arg = q + 11; is_dir = 1; }
+        else if (strncmp(q, "@include", 8) == 0 ||
+                 strncmp(q, "#include", 8) == 0) arg = q + 8;
+        if (!arg || (*arg != ' ' && *arg != '\t')) continue;
+        char tbuf[PATH_MAX];
+        if (!sudoers_include_target(arg, tbuf, sizeof(tbuf)))
+            continue;
+        char *target = xstrdup(tbuf);
+        char *t = target;
+        char *abs = NULL;
+        if (t[0] == '/') abs = xstrdup(t);
+        else {
+            char *dup = xstrdup(orig);
+            char *sl = strrchr(dup, '/');
+            if (sl) *sl = '\0';
+            abs = str_fmt("%s/%s", dup, t);
+            free(dup);
+        }
+        if (!is_dir) {
+            collect_sudo_file_rec(out, abs, depth + 1);
+        } else {
+            char **names = NULL; size_t nn = 0;
+            if (eng_listdir(RP(abs), &names, &nn) == 0) {
+                qsort(names, nn, sizeof(char *), sudo_name_cmp2);
+                for (size_t k = 0; k < nn; k++) {
+                    size_t l = strlen(names[k]);
+                    if (names[k][0] == '.' || strchr(names[k], '.') ||
+                        (l > 0 && names[k][l - 1] == '~'))
+                        continue;
+                    char *child = str_fmt("%s/%s", abs, names[k]);
+                    collect_sudo_file_rec(out, child, depth + 1);
+                    free(child);
+                }
+                eng_listdir_free(names, nn);
+            }
+        }
+        free(abs);
+        free(target);
+    }
+    free_lines(lines, n);
+    free(content);
+}
 static void collect_sudo_files(struct strvec *out)
 {
-    sv_push_dup(out, RP("/etc/sudoers"));
+    collect_sudo_file_rec(out, "/etc/sudoers", 0);
     char **names = NULL; size_t nn = 0;
     if (eng_listdir(RP("/etc/sudoers.d"), &names, &nn) == 0) {
+        qsort(names, nn, sizeof(char *), sudo_name_cmp2);
         for (size_t i = 0; i < nn; i++) {
-            char *p = str_fmt("%s/%s", RP("/etc/sudoers.d"), names[i]);
-            sv_push(out, p);
+            size_t l = strlen(names[i]);
+            if (names[i][0] == '.' || strchr(names[i], '.') ||
+                (l > 0 && names[i][l - 1] == '~'))
+                continue; /* sudo 忽略文件不判定、不改写 */
+            char *p = str_fmt("/etc/sudoers.d/%s", names[i]);
+            collect_sudo_file_rec(out, p, 1);
+            free(p);
         }
         eng_listdir_free(names, nn);
     }
 }
+/* deep26 A-P0-4：Defaults 危险键判定（纯函数，回归可直调）。
+ * verifypw/listpw 关闭、exempt_group、env_keep 危险变量、
+ * secure_path 可写段、runas_default、env_reset 关闭。 */
+int ccs_sudo_defaults_dangerous(const char *line)
+{
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "Defaults", 8) != 0) return 0;
+    p += 8;
+    if (*p != ' ' && *p != '\t' && *p != ':' && *p != '@' &&
+        *p != '!' && *p != '>')
+        return 0;
+    p = defaults_opts_offset(p);
+    static const char *const danger_env[] = {
+        "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PYTHONPATH",
+        "PERL5LIB", "RUBYLIB", "NODE_PATH", "BASH_ENV", "ENV",
+        "ZDOTDIR", NULL
+    };
+    const char *q = p;
+    while (*q) {
+        while (*q == ' ' || *q == '\t' || *q == ',') q++;
+        const char *st = q;
+        int inq = 0;
+        while (*q && (*q != ',' || inq)) {
+            if (*q == '"') inq = !inq;
+            q++;
+        }
+        size_t len = (size_t)(q - st);
+        while (len > 0 && (st[len - 1] == ' ' || st[len - 1] == '\t')) len--;
+        if (len == 0) continue;
+        /* deep49 B-P2-2: overlong token judged, not
+         * skipped (long env_keep hiding LD_PRELOAD) */
+        char *tok = xstrndup(st, len);
+        char *t = trim(tok);
+        int neg = t[0] == '!';
+        const char *name = neg ? t + 1 : t;
+        char key[64];
+        size_t kl = 0;
+        while (name[kl] && name[kl] != '=' && name[kl] != '+' &&
+               name[kl] != '-' && name[kl] != ' ' && name[kl] != '\t' &&
+               kl < sizeof(key) - 1) {
+            key[kl] = name[kl];
+            kl++;
+        }
+        key[kl] = '\0';
+        const char *eq = strchr(name, '=');
+        int val = -1;
+        if (eq) {
+            char *v = xstrdup(eq + 1);
+            char *vt = trim(v);
+            size_t vl = strlen(vt);
+            if (vl >= 2 && vt[0] == '"' && vt[vl - 1] == '"') {
+                vt[vl - 1] = '\0'; vt++;
+            }
+            ccs_parse_bool(vt, &val);
+            if (strcmp(key, "secure_path") == 0) {
+                static const char *const writable[] = {
+                    "/tmp", "/var/tmp", "/dev/shm", "/home/", NULL
+                };
+                for (int i = 0; writable[i]; i++)
+                    if (strstr(vt, writable[i])) { free(v); free(tok); return 1; }
+            }
+            if (strcmp(key, "env_keep") == 0)
+                for (int i = 0; danger_env[i]; i++)
+                    if (strstr(vt, danger_env[i])) { free(v); free(tok); return 1; }
+            free(v);
+        }
+        if ((strcmp(key, "verifypw") == 0 || strcmp(key, "listpw") == 0) &&
+            (neg || val == 0 ||
+             (eq && !strstr(name, "=always") && !strstr(name, "=all"))))
+            { free(tok); return 1; }
+        if (strcmp(key, "env_reset") == 0 && (neg || val == 0))
+            { free(tok); return 1; }
+        if (strcmp(key, "exempt_group") == 0 && eq)
+            { free(tok); return 1; }
+        if (strcmp(key, "runas_default") == 0 && eq)
+            { free(tok); return 1; }
+        free(tok);
+    }
+    return 0;
+}
 
+/* deep14：Defaults !authenticate / authenticate=false 免密判定
+ * （全局与作用域同判；注释行不计）。 */
+static int sudo_line_noauth(const char *line)
+{
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "Defaults", 8) != 0) return 0;
+    p += 8;
+    if (*p != ' ' && *p != '\t' && *p != ':' && *p != '@' &&
+        *p != '!' && *p != '>')
+        return 0;
+    p = defaults_opts_offset(p);
+    /* 选项串逐 comma token 判定，防子串误伤（如 logfile 路径） */
+    const char *q = p;
+    while (*q) {
+        while (*q == ' ' || *q == '\t' || *q == ',') q++;
+        const char *st = q;
+        int inq = 0;
+        while (*q && (*q != ',' || inq)) {
+            if (*q == '"') inq = !inq;
+            q++;
+        }
+        size_t len = (size_t)(q - st);
+        while (len > 0 && (st[len - 1] == ' ' || st[len - 1] == '\t')) len--;
+        char *tok = xstrndup(st, len);
+        char *t = trim(tok);
+        if (strcmp(t, "!authenticate") == 0) {
+            free(tok);
+            return 1;
+        }
+        if (strncmp(t, "authenticate", 12) == 0) {
+            const char *r = t + 12;
+            while (*r == ' ' || *r == '\t') r++;
+            if (*r == '=') {
+                int b;
+                if (ccs_parse_bool(trim((char *)r + 1), &b) && b == 0) {
+                    free(tok);
+                    return 1;
+                }
+            }
+        }
+        free(tok);
+    }
+    return 0;
+}
+static int sudo_line_nopasswd_tag(const char *line)
+{
+    const char *p = line;
+    while ((p = strstr(p, "NOPASSWD")) != NULL) {
+        const char *r = p + 8;
+        while (*r == ' ' || *r == '\t') r++;
+        if (*r == ':') return 1;
+        p += 8;
+    }
+    return 0;
+}
+/* 整文件重写：删 NOPASSWD: 标签与 !authenticate 选项；Defaults
+ * 行选项删空则注释整行。变化才排队。 */
+static int sudo_file_strip_noauth_ex(struct txn *t, const char *path,
+                                     int strip_tags)
+{
+    char *content = NULL;
+    if (eng_read(path, &content, NULL) != 0) return 0;
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    struct sbuf sb;
+    sb_init(&sb);
+    int changed = 0;
+    for (int i = 0; i < n; i++) {
+        char *line = lines[i];
+        if (!line_is_data(line)) {
+            sb_add(&sb, line); sb_add(&sb, "\n"); continue;
+        }
+        char *work = xstrdup(line);
+        /* 删 NOPASSWD\s*: 标签 */
+        for (; strip_tags;) {
+            char *hit = strstr(work, "NOPASSWD");
+            if (!hit) break;
+            char *r = hit + 8;
+            while (*r == ' ' || *r == '\t') r++;
+            if (*r != ':') break;
+            memmove(hit, r + 1, strlen(r + 1) + 1);
+            changed = 1;
+        }
+        if (sudo_line_noauth(work) || ccs_sudo_defaults_dangerous(work)) {
+            /* 重组 Defaults 行：保留作用域前缀与非 authenticate 选项 */
+            char *p = work;
+            while (*p == ' ' || *p == '\t') p++;
+            char *opts_at = (char *)defaults_opts_offset(p + 8);
+            struct sbuf kept;
+            sb_init(&kept);
+            char *opts = xstrdup(opts_at);
+            char *save = NULL;
+            for (char *tk = sudoers_tok_r(opts, ",", &save); tk;
+                 tk = sudoers_tok_r(NULL, ",", &save)) {
+                char *tt = trim(tk);
+                if (!*tt) continue;
+                if (strcmp(tt, "!authenticate") == 0) continue;
+                /* deep26 A-P0-4：危险 Defaults token 同趟删除 */
+                {
+                    char *probe = str_fmt("Defaults %s", tt);
+                    int dg = ccs_sudo_defaults_dangerous(probe);
+                    free(probe);
+                    if (dg) continue;
+                }
+                if (strncmp(tt, "authenticate", 12) == 0) {
+                    const char *r = tt + 12;
+                    while (*r == ' ' || *r == '\t') r++;
+                    if (*r == '=') {
+                        int b;
+                        if (ccs_parse_bool(trim((char *)r + 1), &b) && b == 0)
+                            continue;
+                    }
+                }
+                if (kept.buf) sb_add(&kept, ", ");
+                sb_add(&kept, tt);
+            }
+            free(opts);
+            char *nl;
+            if (kept.buf && *kept.buf)
+                nl = str_fmt("%.*s %s", (int)(opts_at - work), work, kept.buf);
+            else
+                nl = str_fmt("%.*s authenticate",
+                             (int)(opts_at - work), work);
+            sb_free(&kept);
+            free(work);
+            work = nl;
+            changed = 1;
+        }
+        sb_add(&sb, work);
+        sb_add(&sb, "\n");
+        free(work);
+    }
+    free_lines(lines, n);
+    free(content);
+    if (changed) txn_queue_fs_write(t, path, sb.buf ? sb.buf : "");
+    sb_free(&sb);
+    return changed;
+}
+static int sudo_file_strip_noauth(struct txn *t, const char *path)
+{
+    return sudo_file_strip_noauth_ex(t, path, 1);
+}
+static int sudo_is_mintupdate_file(const char *path)
+{
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    return strcmp(base, "mintupdate") == 0;
+}
 static int scan_nopasswd_sudo(struct findings *out)
 {
     char *probe = NULL;
@@ -3492,48 +10114,139 @@ static int scan_nopasswd_sudo(struct findings *out)
         int n = 0;
         char **lines = split_lines(content, &n);
         for (int j = 0; j < n; j++) {
-            if (line_is_data(lines[j]) && strstr(lines[j], "NOPASSWD:")) {
-                findings_add(out, F_FAIL, "%s:%d 含 NOPASSWD 免密授权", files.v[i], j + 1);
+            if (!line_is_data(lines[j])) continue;
+            if (sudo_line_nopasswd_tag(lines[j])) {
+                findings_add(out, F_FAIL, "%s:%d 含 NOPASSWD 免密授权%s",
+                             files.v[i], j + 1,
+                             sudo_is_mintupdate_file(files.v[i])
+                                 ? "（/etc/sudoers.d/mintupdate，fix 终态模拟安全时整文件隔离，否则只剥标签）"
+                                 : "");
+                total++;
+            } else if (sudo_line_noauth(lines[j])) {
+                findings_add(out, F_FAIL,
+                             "%s:%d 含 Defaults !authenticate 免密（fix 将删除，恢复 sudo 认证）",
+                             files.v[i], j + 1);
+                total++;
+            } else if (ccs_sudo_defaults_dangerous(lines[j])) {
+                findings_add(out, F_FAIL,
+                             "%s:%d 含危险 Defaults（verifypw/exempt_group/env_keep 危险变量/secure_path 可写段/runas_default/env_reset 关闭，fix 将删除该 token）",
+                             files.v[i], j + 1);
                 total++;
             }
         }
         free_lines(lines, n);
         free(content);
     }
-    if (total == 0) findings_add(out, F_PASS, "sudoers 及 sudoers.d 未发现 NOPASSWD");
+    if (total == 0) findings_add(out, F_PASS, "sudoers 及 sudoers.d 未发现 NOPASSWD/!authenticate，sudo 需认证");
     sv_free(&files);
     return 0;
 }
 
+/* RP 后路径还原为原始绝对路径（终态模拟按原始路径排除）。 */
+static char *sudo_orig_path(const char *path)
+{
+    const char *root = ccs_audit_root();
+    if (root && *root && strncmp(path, root, strlen(root)) == 0)
+        return xstrdup(path + strlen(root));
+    return xstrdup(path);
+}
 static int fix_nopasswd_sudo(struct txn *t)
 {
     struct strvec files = {0};
     collect_sudo_files(&files);
-    /* B-P2-10：整文件 NOPASSWD drop-in 隔离需 destructive 门（可能是
-     * 合法管理员唯一 sudo 授权）；未开门时只剥 NOPASSWD: token。 */
-    int quarantine_on = cfg_get_bool("core", "quarantine_enabled", 1) &&
-                        cfg_get_bool("core", "destructive", 0);
-    const char *droot = RP("/etc/sudoers.d");
+    int quarantine_on = ccs_quarantine_or_cp();
+    char droot_buf[PATH_MAX];
+    snprintf(droot_buf, sizeof(droot_buf), "%s", RP("/etc/sudoers.d"));
+    const char *droot = droot_buf; /* deep34 B-P2-12 存储型路径不持 RP 轮换缓冲 */
     size_t drootlen = strlen(droot);
+    int queued = 0;
+    /* deep14 P0：无口令型可用管理员路径时剥 NOPASSWD 会组合
+     * 锁死提权，改 MANUAL。 */
+    int no_pw_admin = !ccs_usable_admin_path(NULL, 1);
+    /* deep18 A P0-1：整文件隔离前终态模拟——排除候选文件全部
+     * 授权后仍须有可用管理员，否则只剥 NOPASSWD: token 保留
+     * 授权行。mintupdate 同口径（文件被改写成唯一 ALL 授权时
+     * 不得按文件名整删）。多候选贪心增量模拟防互相掩护。 */
+    struct strvec quarantined_orig = {0};
     for (size_t i = 0; i < files.n; i++) {
         int hits = sudo_file_has_nopasswd(files.v[i]);
-        if (hits <= 0) continue;
-        /* gate 是动作级的：整文件皆 NOPASSWD 的 drop-in 走隔离，其余只剥 token */
-        if (quarantine_on && strncmp(files.v[i], droot, drootlen) == 0 &&
-            sudo_file_all_nopasswd(files.v[i])) {
-            txn_queue_quarantine(t, files.v[i]);
-        } else {
-            txn_queue_fs_strip_token(t, files.v[i], NULL, "NOPASSWD:");
+        int is_mint = sudo_is_mintupdate_file(files.v[i]) && hits > 0;
+        int want_quarantine = is_mint ||
+            (hits > 0 && quarantine_on &&
+             strncmp(files.v[i], droot, drootlen) == 0 &&
+             sudo_file_all_nopasswd(files.v[i]));
+        if (want_quarantine) {
+            char *orig = sudo_orig_path(files.v[i]);
+            struct strvec sim = {0};
+            for (size_t k = 0; k < quarantined_orig.n; k++)
+                sv_push_dup(&sim, quarantined_orig.v[k]);
+            sv_push_dup(&sim, orig);
+            int safe = usable_admin_excluding_files(sim.v, (int)sim.n);
+            sv_free(&sim);
+            if (safe) {
+                sv_push_dup(&quarantined_orig, orig);
+                if (is_mint &&
+                    !cfg_get_bool("core", "quarantine_enabled", 1)) {
+                    char *c = NULL;
+                    if (eng_read(files.v[i], &c, NULL) == 0) {
+                        int ln = 0;
+                        char **ls = split_lines(c, &ln);
+                        struct sbuf sb;
+                        sb_init(&sb);
+                        for (int j = 0; j < ln; j++) {
+                            if (line_is_data(ls[j])) sb_add(&sb, "#");
+                            sb_add(&sb, ls[j]);
+                            sb_add(&sb, "\n");
+                        }
+                        txn_queue_fs_write(t, files.v[i],
+                                           sb.buf ? sb.buf : "");
+                        sb_free(&sb);
+                        free_lines(ls, ln);
+                        free(c);
+                    }
+                } else {
+                    txn_queue_quarantine_independent(t, files.v[i]);
+                }
+                queued = 1;
+                free(orig);
+                continue;
+            }
+            free(orig);
+            /* 隔离会删唯一授权：降级只剥 token 保留授权行 */
+            if (no_pw_admin) {
+                ccs_fix_skip_reason_set(
+                    "NOPASSWD 文件为唯一 sudo 授权且无口令型可用管理员，未隔离也未剥离（防锁死）："
+                    "MANUAL 先给管理员设置强口令后重跑");
+                continue;
+            }
+            ccs_fix_skip_reason_set(
+                "NOPASSWD drop-in 为唯一 sudo 授权，未整文件隔离，仅剥除 NOPASSWD 标签保留授权行");
+            if (sudo_file_strip_noauth(t, files.v[i])) queued = 1;
+            continue;
         }
+        if (no_pw_admin) {
+            if (hits > 0)
+                ccs_fix_skip_reason_set(
+                    "无口令型可用管理员路径，未剥离 NOPASSWD/!authenticate（防组合锁死提权）："
+                    "MANUAL 先给 sudo 管理员设置强口令后重跑");
+            continue;
+        }
+        if (sudo_file_strip_noauth(t, files.v[i])) queued = 1;
     }
+    sv_free(&quarantined_orig);
     sv_free(&files);
-    return 0;
+    return queued ? 0 : 2;
 }
 
 /* ================= 5/6. persistence 持久化取证 ================= */
 static const char *const SUSPICIOUS_MARKERS[] = {
     "/tmp/", "/dev/shm/", "/var/tmp/", "curl ", "wget ", "base64", "/dev/tcp/", "nc -",
-    "chmod +x", "python -c", "perl -e", "sh -i", NULL
+    "chmod +x", "python -c", "perl -e", "sh -i",
+    /* deep14 B 同类全扫：ncat/socat 监听执行、python 载荷路径、
+     * HISTFILE 抹痕、kneel/zod 载荷、mkfifo 反弹管道 */
+    "ncat ", "netcat ", "socat ", "HISTFILE=/dev/null",
+    "/usr/libexec/gvfs", "kneelB4zod", "/usr/share/zod", "mkfifo",
+    "bash -i", "/dev/udp/", NULL
 };
 
 /* 单行可疑标记命中（字母开头标记须词边界）。systemd 单元分级与
@@ -3579,10 +10292,15 @@ static int content_suspicious_level(const char *content)
 /* 关键服务 override 永不自动停用/隔离（变相停关键服务，惩罚面）。 */
 static int unit_is_critical(const char *name)
 {
+    /* deep14 B：vsftpd/apache2/postfix/samba 不硬编码关键——
+     * scenario/profile required 声明才保（下方 req/EV 判定）。 */
     static const char *const crit[] = {
-        "vsftpd", "ssh", "sshd", "NetworkManager", "network-manager",
+        "ssh", "sshd", "NetworkManager", "network-manager",
         "lightdm", "gdm", "gdm3", "sddm", "dbus", "cron", "rsyslog",
-        "systemd-journald", "systemd-logind", "systemd-udevd", NULL
+        "systemd-journald", "systemd-logind", "systemd-udevd",
+        /* deep43 B-P2-7 (systemd- prefix below also covers
+         * udevd sockets/networkd/resolved) */
+        "wpa_supplicant", NULL
     };
     char base[256];
     snprintf(base, sizeof(base), "%s", name);
@@ -3594,93 +10312,280 @@ static int unit_is_critical(const char *name)
     char **req = ccs_required_services_list(&nr);
     int hit = req && svc_list_has(req, nr, base);
     cfg_free_list(req, nr);
-    if (hit) return 1;
-    const char *ev = profile_expected_value("required_services", "required_services");
-    if (ev && *ev) {
-        char *copy = xstrdup(ev);
-        for (char *q = copy; *q; q++) if (*q == ',') *q = ' ';
-        char *save = NULL;
-        for (char *tk = strtok_r(copy, " \t", &save); tk; tk = strtok_r(NULL, " \t", &save))
-            if (svc_name_eq(tk, base)) hit = 1;
-        free(copy);
-    }
+    /* deep23：不再直读 EV required——ccs_required_services_list
+     * 已含覆盖口径（scenario 声明覆盖 EV，未声明回落 EV），
+     * 直读 EV 会把被覆盖的 baked 服务继续当关键保护。 */
     return hit;
 }
 
-/* 收集可疑 systemd 单元名：strong=Exec 行命中（FAIL），weak=其他行（WARN） */
-static int find_suspicious_units2(struct strvec *strong, struct strvec *weak)
+/* deep26 A-P0-1：systemd 持久化基线面。枚举系统/用户/run/local
+ * 全部单元后缀 + *.d drop-in + generator；critical 只豁免停用
+ * 动作不豁免报告；无标记但 Exec 指向非系统路径的管理员单元
+ * 进 WARN 清单（required 声明豁免）；masked（->/dev/null）不判。
+ * strong/weak/critical 均为原始绝对路径。 */
+static int unit_suffix_ok(const char *name)
+{
+    static const char *const suf[] = {
+        ".service", ".timer", ".socket", ".path", ".mount",
+        ".automount", ".target", ".slice", ".scope", NULL
+    };
+    for (int i = 0; suf[i]; i++)
+        if (ends_with(name, suf[i])) return 1;
+    return 0;
+}
+static int path_is_masked(const char *rp)
+{
+    char buf[PATH_MAX];
+    ssize_t n = readlink(rp, buf, sizeof(buf) - 1);
+    if (n < 0) return 0;
+    buf[n] = '\0';
+    return strcmp(buf, "/dev/null") == 0;
+}
+/* Exec 与 EnvironmentFile 行目标路径分级：2=可写/临时目录，
+ * 1=非系统目录（/usr/local、/opt、家目录），0=系统路径。 */
+static int unit_exec_level(const char *content)
+{
+    int level = 0, n = 0;
+    char **lines = split_lines(content, &n);
+    for (int i = 0; i < n; i++) {
+        const char *p = lines[i];
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == ';' || !*p) continue;
+        const char *eq = strchr(p, '=');
+        if (!eq) continue;
+        int is_exec = strncmp(p, "Exec", 4) == 0;
+        int is_envf = strncmp(p, "EnvironmentFile=", 16) == 0;
+        if (!is_exec && !is_envf) continue;
+        const char *v = eq + 1;
+        while (*v == ' ' || *v == '\t' || *v == '-' || *v == '+' ||
+               *v == '!' || *v == '@' || *v == ':')
+            v++;
+        char tok[PATH_MAX];
+        size_t tl = 0;
+        while (v[tl] && v[tl] != ' ' && v[tl] != '\t' &&
+               tl < sizeof(tok) - 1) {
+            tok[tl] = v[tl];
+            tl++;
+        }
+        tok[tl] = '\0';
+        if (tok[0] != '/') continue;
+        if (strncmp(tok, "/tmp/", 5) == 0 ||
+            strncmp(tok, "/var/tmp/", 9) == 0 ||
+            strncmp(tok, "/dev/shm/", 9) == 0)
+            level = 2;
+        else if (strncmp(tok, "/usr/local/", 11) == 0 ||
+                 strncmp(tok, "/opt/", 5) == 0 ||
+                 strncmp(tok, "/home/", 6) == 0 ||
+                 strncmp(tok, "/root/", 6) == 0) {
+            if (level < 1) level = 1;
+        }
+    }
+    free_lines(lines, n);
+    return level;
+}
+struct unit_hits {
+    struct strvec strong, weak, critical;
+};
+static void unit_hits_free(struct unit_hits *h)
+{
+    sv_free(&h->strong); sv_free(&h->weak); sv_free(&h->critical);
+}
+static void unit_consider(struct unit_hits *h, const char *orig,
+                          const char *unit_name, int is_dropin)
+{
+    char *rp = rp_alloc(orig);
+    if (path_is_masked(rp)) { free(rp); return; }
+    char *content = NULL;
+    if (eng_read(rp, &content, NULL) != 0 || !content) {
+        free(content); free(rp);
+        return;
+    }
+    int lv = content_suspicious_level(content);
+    int el = unit_exec_level(content);
+    if (el == 2) lv = 2;
+    else if (el == 1 && lv < 1) lv = 1;
+    /* drop-in 含 Exec 覆盖本身即基线异常：关键单元 FAIL、
+     * 非关键至少 WARN 清单。 */
+    if (is_dropin && strstr(content, "Exec") && lv < 1) lv = 1;
+    free(content);
+    free(rp);
+    if (lv == 0) return;
+    if (unit_is_critical(unit_name)) {
+        if (lv == 2 || is_dropin) sv_push_dup(&h->critical, orig);
+        else sv_push_dup(&h->weak, orig);
+    } else if (lv == 2) sv_push_dup(&h->strong, orig);
+    else sv_push_dup(&h->weak, orig);
+}
+static void unit_scan_dir(struct unit_hits *h, const char *dir_orig)
 {
     char **names = NULL; size_t nn = 0;
-    if (eng_listdir(RP("/etc/systemd/system"), &names, &nn) != 0) return -1;
-    int count = 0;
+    if (eng_listdir(RP(dir_orig), &names, &nn) != 0) return;
     for (size_t i = 0; i < nn; i++) {
-        if (!ends_with(names[i], ".service") && !ends_with(names[i], ".timer")) continue;
-        if (unit_is_critical(names[i])) continue;
-        char *p = str_fmt("%s/%s", RP("/etc/systemd/system"), names[i]);
-        char *content = NULL;
-        if (eng_read(p, &content, NULL) == 0) {
-            int lv = content_suspicious_level(content);
-            if (lv == 2) { sv_push_dup(strong, names[i]); count++; }
-            else if (lv == 1 && weak) sv_push_dup(weak, names[i]);
-            free(content);
+        char *orig = str_fmt("%s/%s", dir_orig, names[i]);
+        char *rp = rp_alloc(orig);
+        if (eng_is_directory(rp) && ends_with(names[i], ".d")) {
+            /* drop-in 目录：单元名 = 去 .d */
+            char uname[256];
+            snprintf(uname, sizeof(uname), "%s", names[i]);
+            uname[strlen(uname) - 2] = '\0';
+            char **subs = NULL; size_t sn = 0;
+            if (eng_listdir(rp, &subs, &sn) == 0) {
+                for (size_t k = 0; k < sn; k++) {
+                    if (!ends_with(subs[k], ".conf")) continue;
+                    char *sub = str_fmt("%s/%s", orig, subs[k]);
+                    unit_consider(h, sub, uname, 1);
+                    free(sub);
+                }
+                eng_listdir_free(subs, sn);
+            }
+        } else if (unit_suffix_ok(names[i])) {
+            unit_consider(h, orig, names[i], 0);
         }
-        free(p);
+        free(rp);
+        free(orig);
     }
     eng_listdir_free(names, nn);
-    return count;
 }
-static int find_suspicious_units(struct strvec *names_out)
+static int find_suspicious_units3(struct unit_hits *h)
 {
-    return find_suspicious_units2(names_out, NULL);
+    memset(h, 0, sizeof(*h));
+    /* deep26: /etc/systemd/system 缺失不整项 unsupported，
+     * user 单元/generator 面仍须判定；全无才 -1。 */
+    if (!eng_is_directory(RP("/etc/systemd/system")) &&
+        !eng_is_directory(RP("/etc/systemd/user")) &&
+        !eng_is_directory(RP("/etc/systemd/system-generators")) &&
+        !eng_is_directory(RP("/usr/local/lib/systemd/system")))
+        return -1;
+    static const char *const dirs[] = {
+        "/etc/systemd/system", "/usr/local/lib/systemd/system",
+        "/run/systemd/system", "/etc/systemd/user",
+        "/usr/local/lib/systemd/user", NULL
+    };
+    for (int d = 0; dirs[d]; d++) unit_scan_dir(h, dirs[d]);
+    /* 用户级单元（linger/登录触发）：真实用户 + root 家目录 */
+    struct pw_list pw = {0};
+    if (pw_load(&pw) == 0) {
+        for (int i = 0; i < pw.n; i++) {
+            if (!pw.v[i].home || pw.v[i].home[0] != '/') continue;
+            if (pw.v[i].uid != 0 && pw.v[i].uid < 1000) continue;
+            if (!shell_login_ok(pw.v[i].shell, pw.v[i].name, pw.v[i].uid, pw.v[i].gid)) continue;
+            char *dir = str_fmt("%s/.config/systemd/user", pw.v[i].home);
+            unit_scan_dir(h, dir);
+            free(dir);
+        }
+    }
+    pw_free(&pw);
+    /* generator：开机生成单元，管理员放置即异常面 */
+    static const char *const gdirs[] = {
+        "/etc/systemd/system-generators",
+        "/usr/local/lib/systemd/system-generators",
+        "/etc/systemd/user-generators", NULL
+    };
+    for (int d = 0; gdirs[d]; d++) {
+        char **names = NULL; size_t nn = 0;
+        if (eng_listdir(RP(gdirs[d]), &names, &nn) != 0) continue;
+        for (size_t i = 0; i < nn; i++) {
+            char *orig = str_fmt("%s/%s", gdirs[d], names[i]);
+            char *rp = rp_alloc(orig);
+            if (eng_is_executable_file(rp)) {
+                char *content = NULL;
+                int strong = 0;
+                if (eng_read(rp, &content, NULL) == 0 && content)
+                    strong = content_suspicious_level(content) == 2 ||
+                             suspicious_marker_hit(content);
+                free(content);
+                (void)strong; sv_push_dup(&h->strong, orig); /* 管理员 generator 即强证据 */
+            }
+            free(rp);
+            free(orig);
+        }
+        eng_listdir_free(names, nn);
+    }
+    return (int)h->strong.n;
 }
 
 static int scan_persistence_systemd(struct findings *out)
 {
-    if (!eng_is_directory(RP("/etc/systemd/system"))) {
+    struct unit_hits h;
+    if (find_suspicious_units3(&h) < 0) {
         findings_add(out, F_UNSUPPORTED, "无 /etc/systemd/system 目录，无法判定 systemd 持久化");
+        unit_hits_free(&h);
         return 0;
     }
-    struct strvec bad = {0}, weak = {0};
-    int cnt = find_suspicious_units2(&bad, &weak);
-    if (cnt < 0) {
-        findings_add(out, F_UNSUPPORTED, "无法枚举 /etc/systemd/system");
-        sv_free(&bad); sv_free(&weak);
-        return 0;
-    }
-    for (size_t i = 0; i < bad.n; i++)
-        findings_add(out, F_FAIL, "可疑 systemd 持久化单元：%s（Exec 行含临时目录/下载执行特征）", bad.v[i]);
-    for (size_t i = 0; i < weak.n; i++)
-        findings_add(out, F_WARN, "systemd 单元 %s 非 Exec 行含可疑子串（仅提示，不自动停用）", weak.v[i]);
-    if (cnt == 0 && weak.n == 0) findings_add(out, F_PASS, "未发现可疑 systemd 持久化单元");
-    else if (cnt == 0) findings_add(out, F_PASS, "无 Exec 行强命中的可疑 systemd 单元（弱命中见 WARN）");
-    sv_free(&bad); sv_free(&weak);
+    for (size_t i = 0; i < h.strong.n; i++)
+        findings_add(out, F_FAIL, "可疑 systemd 持久化单元/drop-in/generator：%s（Exec 含临时目录/下载执行特征或指向可写目录）", h.strong.v[i]);
+    for (size_t i = 0; i < h.critical.n; i++)
+        findings_add(out, F_FAIL, "关键服务单元被覆盖/drop-in 劫持：%s（fix 只隔离 drop-in/覆盖层，绝不停关键服务；无包内本体可回落时 MANUAL）", h.critical.v[i]);
+    for (size_t i = 0; i < h.weak.n && i < 20; i++)
+        findings_add(out, F_WARN, "systemd 管理员单元清单（非包路径/Exec 指向非系统目录/弱标记，人工核对，required 声明可豁免）：%s", h.weak.v[i]);
+    if (h.weak.n > 20)
+        findings_add(out, F_WARN, "systemd 管理员单元清单另有 %zu 项未展开", h.weak.n - 20);
+    if (!h.strong.n && !h.critical.n && !h.weak.n)
+        findings_add(out, F_PASS, "未发现可疑 systemd 持久化单元（系统/用户/drop-in/generator 面已查）");
+    else if (!h.strong.n && !h.critical.n)
+        findings_add(out, F_PASS, "无强命中可疑 systemd 单元（管理员单元清单见 WARN）");
+    unit_hits_free(&h);
     return 0;
 }
 
 static int fix_persistence_systemd(struct txn *t)
 {
-    struct strvec bad = {0};
-    if (find_suspicious_units(&bad) < 0) { sv_free(&bad); return 1; }
-    if (!bad.n) { sv_free(&bad); return 2; }
-    int destructive = cfg_get_bool("core", "destructive", 0);
+    struct unit_hits h;
+    if (find_suspicious_units3(&h) < 0) { unit_hits_free(&h); return 1; }
+    if (!h.strong.n && !h.critical.n) { unit_hits_free(&h); return 2; }
+    int destructive = ccs_destructive_gate_class("persistence");
     int quarantine_on = cfg_get_bool("core", "quarantine_enabled", 1);
-    /* B-P1-4：停用+禁用+隔离需 destructive 门（与 persistence_cron 口径对齐） */
     if (!destructive) {
         ccs_fix_skip_reason_set("destructive 未开启，systemd 可疑单元停用/隔离被门控跳过（scan 已列清单）");
-        sv_free(&bad);
+        unit_hits_free(&h);
         return 2;
     }
-    for (size_t i = 0; i < bad.n; i++) {
-        txn_queue_svc(t, ENGSVC_KILL, bad.v[i]);
-        txn_queue_svc(t, ENGSVC_STOP, bad.v[i]);
-        txn_queue_svc(t, ENGSVC_DISABLE, bad.v[i]);
+    int queued = 0;
+    for (size_t i = 0; i < h.strong.n; i++) {
+        const char *orig = h.strong.v[i];
+        const char *base = strrchr(orig, '/');
+        base = base ? base + 1 : orig;
+        int top_system = strncmp(orig, "/etc/systemd/system/", 20) == 0 &&
+                         !strchr(orig + 20, '/') && unit_suffix_ok(base);
+        if (top_system) {
+            txn_queue_svc_independent(t, ENGSVC_KILL, base);
+            txn_queue_svc_independent(t, ENGSVC_STOP, base);
+            txn_queue_svc_independent(t, ENGSVC_DISABLE, base);
+        }
         if (quarantine_on) {
-            char *p = str_fmt("%s/%s", RP("/etc/systemd/system"), bad.v[i]);
-            txn_queue_quarantine(t, p);
-            free(p);
+            char *rp = rp_alloc(orig);
+            txn_queue_quarantine_independent(t, rp);
+            free(rp);
+            queued = 1;
         }
     }
-    sv_free(&bad);
+    for (size_t i = 0; i < h.critical.n; i++) {
+        const char *orig = h.critical.v[i];
+        int is_dropin = strstr(orig, ".d/") != NULL;
+        const char *base = strrchr(orig, '/');
+        base = base ? base + 1 : orig;
+        /* 覆盖本体：包内本体在场才隔离覆盖层回落包版；否则
+         * 隔离即删服务，MANUAL。drop-in 隔离不影响本体。 */
+        int safe = is_dropin;
+        if (!safe) {
+            char *p1 = str_fmt("/lib/systemd/system/%s", base);
+            char *p2 = str_fmt("/usr/lib/systemd/system/%s", base);
+            safe = eng_is_regular_file(RP(p1)) ||
+                   eng_is_regular_file(RP(p2));
+            free(p1); free(p2);
+        }
+        if (safe && quarantine_on) {
+            char *rp = rp_alloc(orig);
+            txn_queue_quarantine_independent(t, rp);
+            free(rp);
+            queued = 1;
+        } else {
+            ccs_fix_skip_reason_set(
+                "关键服务单元覆盖层无包内本体可回落，未自动隔离（防停关键服务）：MANUAL 核对 Exec 后人工处置");
+        }
+    }
+    unit_hits_free(&h);
+    if (!queued) return 2;
     /* 隔离/禁用后必须 daemon-reload，否则 systemd 仍按旧单元缓存 */
     {
         const char **av = xmalloc(3 * sizeof(char *));
@@ -3693,11 +10598,6 @@ static int fix_persistence_systemd(struct txn *t)
     }
     return 0;
 }
-
-#define CRON_SUSPICIOUS_ERE "(/tmp/|/dev/shm/|/var/tmp/|curl |wget |base64 -d|/dev/tcp/|nc -[a-zA-Z]*[lep])"
-/* 注意：nc 分支只匹配含 l/e/p 的危险选项（-l、-lp、-nlvp 等），不匹配
- * 良性探针 nc -z/-v（审查 P1：旧 "nc -" 会把端口探针也注释停用）；
- * --listen 等长选项由 fix 第 3 步按转义后的调用子串精确定位，不走此处。 */
 
 /* ---- Q21 netcat 后门（CP19 §7.3，M2-D） ----
  * 判定：cron 行含 token，其 basename 为 nc/ncat/netcat/nc.openbsd/
@@ -3780,21 +10680,180 @@ static int cron_line_is_nc_backdoor(const char *line, char **invocation_out, int
  * "nc -" 这一通用标记，无其他可疑标记、也不是 nc 后门；fix 注释
  * 停用良性探针会破坏正常监控（审查 P1）。其余与旧行为一致：任一
  * SUSPICIOUS_MARKERS 命中、或 nc 后门判定命中，即为可疑。 */
+/* deep13 B：已知后门载荷行（Mint zod：/usr/share/zod/kneelB4zod.py）。
+ * 通用标记表不含 zod，旧 scan 对 zod cron 行漏报、fix 无从处置。 */
+static int cron_line_is_zod_backdoor(const char *line)
+{
+    if (!line || cron_line_is_comment(line)) return 0;
+    return strstr(line, "kneelB4zod") != NULL ||
+           strstr(line, "/usr/share/zod") != NULL;
+}
+/* deep14 B：已知后门形态全扫（物理删行+杀进程+隔离载荷口径）。
+ * Mint 真机：python /usr/libexec/gvfs 监听 11762 且 HISTFILE=/dev/null
+ * 抹痕，旧标记表（python -c）不命中整行漏检；Debian：ncat -lk -p
+ * 7990 -e /bin/bash。覆盖 socat EXEC/TCP-LISTEN、/dev/tcp 反弹、
+ * curl|wget 管道 shell、python/perl/ruby/php socket 反弹、
+ * mkfifo+nc 管道、HISTFILE 抹痕+解释器/nc 组合。 */
+static int cron_line_is_known_backdoor(const char *line)
+{
+    if (!line || cron_line_is_comment(line)) return 0;
+    if (cron_line_is_nc_backdoor(line, NULL, NULL)) return 1;
+    if (cron_line_is_zod_backdoor(line)) return 1;
+    if (strstr(line, "/usr/libexec/gvfs")) return 1;
+    if (strstr(line, "HISTFILE=/dev/null") &&
+        (strstr(line, "python") || strstr(line, "ncat") ||
+         strstr(line, "socat") || strstr(line, "nc ") ||
+         strstr(line, "/bin/sh") || strstr(line, "/bin/bash")))
+        return 1;
+    if (strstr(line, "socat") &&
+        (strstr(line, "EXEC:") || strstr(line, "SYSTEM:") ||
+         strstr(line, "TCP-LISTEN") || strstr(line, "TCP4-LISTEN") ||
+         strstr(line, "/bin/sh") || strstr(line, "/bin/bash")))
+        return 1;
+    if (strstr(line, "/dev/tcp/") || strstr(line, "/dev/udp/")) return 1;
+    if ((strstr(line, "curl ") || strstr(line, "wget ")) &&
+        (strstr(line, "| sh") || strstr(line, "|sh") ||
+         strstr(line, "| bash") || strstr(line, "|bash") ||
+         strstr(line, "| /bin/sh") || strstr(line, "| /bin/bash")))
+        return 1;
+    if (strstr(line, "mkfifo") &&
+        (strstr(line, "nc ") || strstr(line, "ncat") || strstr(line, "netcat")))
+        return 1;
+    if ((strstr(line, "python") || strstr(line, "perl") ||
+         strstr(line, "ruby") || strstr(line, "php")) &&
+        strstr(line, "socket") &&
+        (strstr(line, "connect") || strstr(line, "bind") ||
+         strstr(line, "listen")))
+        return 1;
+    if ((strstr(line, "bash -i") || strstr(line, "sh -i")) &&
+        (strstr(line, "/dev/tcp") || strstr(line, ">&") ||
+         strstr(line, "nc ") || strstr(line, "ncat")))
+        return 1;
+    return 0;
+}
+
+/* deep26 A-P0-2：cron 环境赋值行劫持（PATH 前置可写/相对段、
+ * SHELL 指向非标准 shell、LD_PRELOAD/BASH_ENV/ENV 注入）。 */
+int ccs_cron_env_line_dangerous(const char *line)
+{
+    if (!line || cron_line_is_comment(line)) return 0;
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    char key[32];
+    size_t kl = 0;
+    while ((isalnum((unsigned char)p[kl]) || p[kl] == '_') &&
+           kl < sizeof(key) - 1) {
+        key[kl] = p[kl];
+        kl++;
+    }
+    key[kl] = '\0';
+    const char *q = p + kl;
+    while (*q == ' ' || *q == '\t') q++;
+    if (*q != '=') return 0;
+    q++;
+    while (*q == ' ' || *q == '\t' || *q == '"' || *q == '\'') q++;
+    char val[PATH_MAX];
+    snprintf(val, sizeof(val), "%s", q);
+    char *vt = trim(val);
+    size_t vl = strlen(vt);
+    if (vl && (vt[vl - 1] == '"' || vt[vl - 1] == '\'')) vt[vl - 1] = '\0';
+    if (strcmp(key, "LD_PRELOAD") == 0 || strcmp(key, "BASH_ENV") == 0 ||
+        strcmp(key, "ENV") == 0 || strcmp(key, "ZDOTDIR") == 0)
+        return *vt != '\0';
+    if (strcmp(key, "SHELL") == 0) {
+        static const char *const shells[] = {
+            "/bin/sh", "/bin/bash", "/usr/bin/bash", "/bin/dash",
+            "/usr/bin/sh", "/bin/zsh", "/usr/bin/zsh", "/bin/false",
+            "/usr/sbin/nologin", "/sbin/nologin", NULL
+        };
+        for (int i = 0; shells[i]; i++)
+            if (strcmp(vt, shells[i]) == 0) return 0;
+        return 1;
+    }
+    if (strcmp(key, "PATH") == 0) {
+        char *copy = xstrdup(vt);
+        int bad = 0;
+        char *save = NULL;
+        for (char *seg = strtok_r(copy, ":", &save); seg;
+             seg = strtok_r(NULL, ":", &save)) {
+            if (seg[0] != '/' ||
+                strncmp(seg, "/tmp", 4) == 0 ||
+                strncmp(seg, "/var/tmp", 8) == 0 ||
+                strncmp(seg, "/dev/shm", 8) == 0 ||
+                strncmp(seg, "/home/", 6) == 0)
+                bad = 1;
+        }
+        if (vt[0] == ':' || (vl && vt[vl - 1] == ':') ||
+            strstr(vt, "::"))
+            bad = 1; /* 空段 = 当前目录 */
+        free(copy);
+        return bad;
+    }
+    if (strcmp(key, "HOME") == 0)
+        return strncmp(vt, "/tmp", 4) == 0 ||
+               strncmp(vt, "/dev/shm", 8) == 0;
+    return 0;
+}
 static int cron_line_suspicious(const char *line)
 {
     if (cron_line_is_comment(line)) return 0;
-    if (cron_line_is_nc_backdoor(line, NULL, NULL)) return 1;
+    if (ccs_cron_env_line_dangerous(line)) return 1;
+    if (cron_line_is_known_backdoor(line)) return 1;
     if (!suspicious_marker_hit(line)) return 0;
     /* 只含 "nc -" 标记的行：若无其他标记，即为良性探针，不计入。 */
     static const char *const others[] = {
         "/tmp/", "/dev/shm/", "/var/tmp/", "curl ", "wget ", "base64",
-        "/dev/tcp/", "chmod +x", "python -c", "perl -e", "sh -i", NULL
+        "/dev/tcp/", "chmod +x", "python -c", "perl -e", "sh -i",
+        "ncat ", "netcat ", "socat ", "HISTFILE=/dev/null",
+        "/usr/libexec/gvfs", "kneelB4zod", "/usr/share/zod", "mkfifo",
+        "bash -i", "/dev/udp/", NULL
     };
     for (int i = 0; others[i]; i++)
         if (strstr(line, others[i])) return 1;
     return 0;
 }
 
+/* deep26 A-P0-2 基线分级：2=可疑（FAIL/fix），1=命令指向
+ * 非系统目录的活动条目（WARN 清单，人工核对不自动动），0=无。
+ * 命令 token 定位：@daily 形取第 2/3 token，普通形取第 6/7。 */
+int ccs_cron_line_level(const char *line)
+{
+    if (cron_line_suspicious(line)) return 2;
+    if (cron_line_is_comment(line)) return 0;
+    char *copy = xstrdup(line);
+    char *toks[16];
+    int nt = 0;
+    for (char *save = NULL, *tok = strtok_r(copy, " \t", &save);
+         tok && nt < 16; tok = strtok_r(NULL, " \t", &save))
+        toks[nt++] = tok;
+    int level = 0;
+    int idxs[2] = {-1, -1};
+    if (nt > 0 && toks[0][0] == '@') { idxs[0] = 1; idxs[1] = 2; }
+    else { idxs[0] = 5; idxs[1] = 6; }
+    for (int k = 0; k < 2 && !level; k++) {
+        int i = idxs[k];
+        if (i < 0 || i >= nt) continue;
+        const char *cmd = toks[i];
+        if (cmd[0] != '/') continue;
+        if (strncmp(cmd, "/usr/local/", 11) == 0 ||
+            strncmp(cmd, "/opt/", 5) == 0 ||
+            strncmp(cmd, "/home/", 6) == 0 ||
+            strncmp(cmd, "/root/", 6) == 0)
+            level = 1;
+        break; /* 首个绝对命令 token 定级，不看参数路径 */
+    }
+    free(copy);
+    return level;
+}
+/* deep26 A-P2-5：token 清洗尾随 shell 元字符/引号，载荷隔离
+ * 与 pkill 定位共用（/tmp/x.sh; 不再因带 ; 漏隔离）。 */
+static char *cron_clean_token(char *tok)
+{
+    while (*tok == '(' || *tok == '"' || *tok == '\'') tok++;
+    size_t l = strlen(tok);
+    while (l > 0 && strchr(";&|)'\",", tok[l - 1])) tok[--l] = '\0';
+    return tok;
+}
 /* 内容是否含至少一行活动的（非注释）可疑行：文件级门控与行收集共用，
  * 保证 scan 与 fix 只针对活动行，注释行与良性探针不触发。 */
 static int cron_content_has_active_hit(const char *content)
@@ -3829,54 +10888,22 @@ static char *ere_escape_dup(const char *s)
     return sb.buf ? sb.buf : xstrdup("");
 }
 
-/* 收集 nc 后门条目：files[i]/lines[i] 配对（同一索引）。只看行格式
- * 的 crontab 文件（/etc/crontab、/etc/cron.d 目录下、/var/spool/cron/crontabs
- * 目录下），cron.daily 等脚本文件不在此列（整文件可疑由通用脚本分支处理）。 */
-static void cron_nc_entries(struct strvec *files, struct strvec *lines)
-{
-    const char *cfiles[] = {"/etc/crontab", NULL};
-    for (int i = 0; cfiles[i]; i++) {
-        char *content = NULL;
-        if (eng_read(RP(cfiles[i]), &content, NULL) != 0) continue;
-        int n = 0;
-        char **ls = split_lines(content, &n);
-        for (int j = 0; j < n; j++)
-            if (cron_line_is_nc_backdoor(ls[j], NULL, NULL)) {
-                sv_push_dup(files, RP(cfiles[i]));
-                sv_push_dup(lines, ls[j]);
-            }
-        free_lines(ls, n);
-        free(content);
-    }
-    const char *dirs[] = {"/etc/cron.d", "/var/spool/cron/crontabs", NULL};
-    for (int d = 0; dirs[d]; d++) {
-        char **names = NULL; size_t nn = 0;
-        if (eng_listdir(RP(dirs[d]), &names, &nn) != 0) continue;
-        for (size_t i = 0; i < nn; i++) {
-            char *p = str_fmt("%s/%s", RP(dirs[d]), names[i]);
-            char *content = NULL;
-            if (eng_read(p, &content, NULL) == 0) {
-                int n = 0;
-                char **ls = split_lines(content, &n);
-                for (int j = 0; j < n; j++)
-                    if (cron_line_is_nc_backdoor(ls[j], NULL, NULL)) {
-                        sv_push_dup(files, p);
-                        sv_push_dup(lines, ls[j]);
-                    }
-                free_lines(ls, n);
-                free(content);
-            }
-            free(p);
-        }
-        eng_listdir_free(names, nn);
-    }
-}
-
 /* cron 命中收集：crontab 格式文件（逐行）与脚本文件（整文件）分开 */
+static void cron_collect_ex(struct strvec *line_files,
+                            struct strvec *script_files,
+                            struct strvec *hit_lines,
+                            struct strvec *warn_lines);
 static void cron_collect(struct strvec *line_files, struct strvec *script_files,
                          struct strvec *hit_lines)
 {
-    const char *cfiles[] = {"/etc/crontab", NULL};
+    cron_collect_ex(line_files, script_files, hit_lines, NULL);
+}
+static void cron_collect_ex(struct strvec *line_files,
+                            struct strvec *script_files,
+                            struct strvec *hit_lines,
+                            struct strvec *warn_lines)
+{
+    const char *cfiles[] = {"/etc/crontab", "/etc/anacrontab", NULL};
     for (int i = 0; cfiles[i]; i++) {
         char *content = NULL;
         if (eng_read(RP(cfiles[i]), &content, NULL) != 0) continue;
@@ -3890,9 +10917,18 @@ static void cron_collect(struct strvec *line_files, struct strvec *script_files,
                 free_lines(lines, n);
             }
         }
+        if (warn_lines) {
+            int n = 0; char **lines = split_lines(content, &n);
+            for (int j = 0; j < n; j++)
+                if (ccs_cron_line_level(lines[j]) == 1)
+                    sv_push_dup(warn_lines, lines[j]);
+            free_lines(lines, n);
+        }
         free(content);
     }
-    const char *dirs[] = {"/etc/cron.d", "/var/spool/cron/crontabs", NULL};
+    /* deep26 A-P0-2：incron 表与 at 队列一并采集 */
+    const char *dirs[] = {"/etc/cron.d", "/var/spool/cron/crontabs",
+                          "/etc/incron.d", "/var/spool/incron", NULL};
     for (int d = 0; dirs[d]; d++) {
         char **names = NULL; size_t nn = 0;
         if (eng_listdir(RP(dirs[d]), &names, &nn) != 0) continue;
@@ -3900,6 +10936,24 @@ static void cron_collect(struct strvec *line_files, struct strvec *script_files,
             char *p = str_fmt("%s/%s", RP(dirs[d]), names[i]);
             char *content = NULL;
             if (eng_read(p, &content, NULL) == 0) {
+                /* cron.d 含 '.' 文件名被 cron 忽略：只 WARN 不 FAIL/fix */
+                if (strcmp(dirs[d], "/etc/cron.d") == 0 &&
+                    strchr(names[i], '.')) {
+                    if (warn_lines && cron_content_has_active_hit(content)) {
+                        char *w = str_fmt("%s（cron 忽略的含点文件名，内含可疑行）", p);
+                        sv_push(warn_lines, w);
+                    }
+                    free(content);
+                    free(p);
+                    continue;
+                }
+                if (warn_lines) {
+                    int n2 = 0; char **ls2 = split_lines(content, &n2);
+                    for (int j = 0; j < n2; j++)
+                        if (ccs_cron_line_level(ls2[j]) == 1)
+                            sv_push_dup(warn_lines, ls2[j]);
+                    free_lines(ls2, n2);
+                }
                 if (cron_content_has_active_hit(content)) {
                     sv_push_dup(line_files, p);
                     if (hit_lines) {
@@ -3916,7 +10970,8 @@ static void cron_collect(struct strvec *line_files, struct strvec *script_files,
         }
         eng_listdir_free(names, nn);
     }
-    const char *sdirs[] = {"/etc/cron.daily", "/etc/cron.hourly", "/etc/cron.weekly", "/etc/cron.monthly", NULL};
+    const char *sdirs[] = {"/etc/cron.daily", "/etc/cron.hourly", "/etc/cron.weekly", "/etc/cron.monthly",
+                           "/var/spool/cron/atjobs", "/var/spool/at", NULL};
     for (int d = 0; sdirs[d]; d++) {
         char **names = NULL; size_t nn = 0;
         if (eng_listdir(RP(sdirs[d]), &names, &nn) != 0) continue;
@@ -3936,164 +10991,210 @@ static void cron_collect(struct strvec *line_files, struct strvec *script_files,
 
 static int scan_persistence_cron(struct findings *out)
 {
-    struct strvec lf = {0}, sf = {0}, hits = {0};
-    cron_collect(&lf, &sf, &hits);
+    struct strvec lf = {0}, sf = {0}, hits = {0}, warns = {0};
+    cron_collect_ex(&lf, &sf, &hits, &warns);
+    for (size_t i = 0; i < warns.n && i < 10; i++)
+        findings_add(out, F_WARN, "cron 基线清单（命令指向非系统目录/被忽略文件，人工核对）：%s", warns.v[i]);
     for (size_t i = 0; i < hits.n && i < 10; i++) {
         int bare = 0;
         if (cron_line_is_nc_backdoor(hits.v[i], NULL, &bare))
             findings_add(out, F_FAIL, "netcat 后门 cron 行：%s%s", hits.v[i],
                          bare ? "（nc 为裸命令，未定位二进制路径，fix 不隔离二进制）" : "");
+        else if (cron_line_is_zod_backdoor(hits.v[i]))
+            findings_add(out, F_FAIL, "zod 后门 cron 行：%s", hits.v[i]);
         else
             findings_add(out, F_FAIL, "可疑 cron 行：%s", hits.v[i]);
     }
     for (size_t i = 0; i < sf.n; i++)
         findings_add(out, F_FAIL, "可疑 cron 脚本文件：%s", sf.v[i]);
-    if (hits.n == 0 && sf.n == 0)
-        findings_add(out, F_PASS, "crontab/cron.d/cron.* 未发现可疑持久化条目");
-    sv_free(&lf); sv_free(&sf); sv_free(&hits);
+    /* deep13 B：已知后门载荷文件本身（无 cron 行时进程/文件仍在，
+     * AK 判定看文件与进程消失）。 */
+    int payload = 0;
+    if (eng_is_regular_file(RP("/usr/share/zod/kneelB4zod.py"))) {
+        findings_add(out, F_FAIL, "zod 后门载荷文件存在：/usr/share/zod/kneelB4zod.py");
+        payload = 1;
+    }
+    if (eng_lexists(RP("/usr/bin/nc.traditional"))) {
+        findings_add(out, F_FAIL, "netcat 后门二进制存在：/usr/bin/nc.traditional");
+        payload = 1;
+    }
+    if (hits.n == 0 && sf.n == 0 && !payload)
+        findings_add(out, F_PASS, "crontab/cron.d/cron.*/anacrontab/at/incron 未发现可疑持久化条目%s",
+                     warns.n ? "（基线清单见 WARN）" : "");
+    sv_free(&lf); sv_free(&sf); sv_free(&hits); sv_free(&warns);
     return 0;
+}
+
+/* deep13 B：cp 画像 EV cp_backdoor=true 时后门处置可达——cp 画像
+ * persistence_cron fix_tier_override 已由 audit-only 改 cp-core
+ * （旧门使 netcat/zod 后门在 cp 下永不修复，真机 5 分全灭），
+ * 本 EV 再放行 pkill/载荷隔离/cron 行物理删除（AK 判定看行与
+ * 文件消失，注释残留子串可能仍被判未清除）。非 cp 画像保持
+ * destructive 门 + 注释停用口径不变。 */
+static int cron_cp_backdoor(void)
+{
+    const char *ev = profile_expected_value("persistence_cron", "cp_backdoor");
+    int b;
+    return ev && ccs_parse_bool(ev, &b) && b;
+}
+
+static void queue_pkill_pattern(struct txn *t, const char *pat)
+{
+    char *esc = ere_escape_dup(pat);
+    const char *av[] = {"pkill", "-f", esc, NULL};
+    struct txn_step st;
+    memset(&st, 0, sizeof(st));
+    st.argv = av;
+    st.onfail = ONFAIL_CONTINUE; /* 无进程可杀不算失败 */
+    txn_queue_run_steps(t, &st, 1, 0);
+    free(esc);
 }
 
 static int fix_persistence_cron(struct txn *t)
 {
     struct strvec lf = {0}, sf = {0}, hits = {0};
     cron_collect(&lf, &sf, &hits);
-    for (size_t i = 0; i < lf.n; i++)
-        txn_queue_fs_comment(t, lf.v[i], CRON_SUSPICIOUS_ERE);
-    if (cfg_get_bool("core", "quarantine_enabled", 1))
+    int cp_bd = cron_cp_backdoor();
+    int destructive = cfg_get_bool("core", "destructive", 0);
+    int quarantine_on = cfg_get_bool("core", "quarantine_enabled", 1);
+    /* 1) cron 文件单趟重写：已知后门行（nc/zod）cp 下物理删行、
+     * 其余可疑行注释停用（# 直接前缀，与旧 FS_COMMENT 形态一致）。
+     * 单趟避免 FS_COMMENT+FS_WRITE 同文件多动作互相覆盖。 */
+    for (size_t i = 0; i < lf.n; i++) {
+        char *content = NULL;
+        if (eng_read(lf.v[i], &content, NULL) != 0) continue;
+        int n = 0;
+        char **lines = split_lines(content, &n);
+        struct sbuf sb; sb_init(&sb);
+        int changed = 0;
+        for (int j = 0; j < n; j++) {
+            if (cp_bd && cron_line_is_known_backdoor(lines[j])) {
+                changed = 1;
+                continue; /* 物理删行 */
+            }
+            if (cron_line_suspicious(lines[j])) {
+                sb_addf(&sb, "#%s\n", lines[j]);
+                changed = 1;
+            } else {
+                sb_add(&sb, lines[j]);
+                sb_add(&sb, "\n");
+            }
+        }
+        free_lines(lines, n);
+        free(content);
+        if (changed)
+            txn_queue_fs_write(t, lf.v[i], sb.buf ? sb.buf : "");
+        sb_free(&sb);
+    }
+    if (quarantine_on)
         for (size_t i = 0; i < sf.n; i++)
-            txn_queue_quarantine(t, sf.v[i]);
-    /* 锚定 pkill：只针对命中行里出现的 /tmp、/dev/shm 路径（destructive gate） */
-    if (cfg_get_bool("core", "destructive", 0) && hits.n > 0) {
-        struct txn_step *steps = NULL;
-        int nsteps = 0, capsteps = 0;
+            txn_queue_quarantine_independent(t, sf.v[i]);
+    /* 2) 终止后门进程（destructive 或 cp_backdoor）：nc 调用子串、
+     * zod 载荷、命中行 /tmp|/dev/shm 路径，去重后 pkill -f 转义模式。 */
+    int kneel_pkill_queued = 0;
+    if ((destructive || cp_bd) && hits.n > 0) {
         struct strvec seen = {0};
         for (size_t i = 0; i < hits.n; i++) {
+            char *inv = NULL;
+            const char *pat = NULL;
+            if (cron_line_is_nc_backdoor(hits.v[i], &inv, NULL)) pat = inv;
+            else if (cron_line_is_zod_backdoor(hits.v[i])) pat = "kneelB4zod.py";
+            if (pat) {
+                int dup = 0;
+                for (size_t j = 0; j < seen.n; j++)
+                    if (strcmp(seen.v[j], pat) == 0) dup = 1;
+                if (!dup) {
+                    sv_push_dup(&seen, pat);
+                    queue_pkill_pattern(t, pat);
+                    if (strcmp(pat, "kneelB4zod.py") == 0)
+                        kneel_pkill_queued = 1;
+                }
+            }
+            free(inv);
             char *copy = xstrdup(hits.v[i]);
             char *save = NULL;
-            for (char *tok = strtok_r(copy, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
+            for (char *tok0 = strtok_r(copy, " \t", &save); tok0;
+                 tok0 = strtok_r(NULL, " \t", &save)) {
+                char *tok = cron_clean_token(tok0);
                 if (tok[0] != '/') continue;
                 if (!strstr(tok, "/tmp/") && !strstr(tok, "/dev/shm/")) continue;
                 int dup = 0;
-                for (size_t j = 0; j < seen.n; j++) if (strcmp(seen.v[j], tok) == 0) dup = 1;
+                for (size_t j = 0; j < seen.n; j++)
+                    if (strcmp(seen.v[j], tok) == 0) dup = 1;
                 if (dup) continue;
                 sv_push_dup(&seen, tok);
-                if (nsteps == capsteps) {
-                    capsteps = capsteps ? capsteps * 2 : 4;
-                    steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step));
-                }
-                const char **av = xmalloc(4 * sizeof(char *));
-                /* pkill -f 的模式是 ERE：路径里的 '.' 等元字符须转义，
-                 * 否则会误杀命令行含相似子串的无关进程（审查 P1）。 */
-                av[0] = "pkill"; av[1] = "-f"; av[2] = ere_escape_dup(tok); av[3] = NULL;
-                memset(&steps[nsteps], 0, sizeof(struct txn_step));
-                steps[nsteps].argv = (const char **)av;
-                steps[nsteps].onfail = ONFAIL_CONTINUE; /* 无进程可杀不算失败 */
-                nsteps++;
+                queue_pkill_pattern(t, tok);
             }
             free(copy);
         }
-        if (nsteps > 0) txn_queue_run_steps(t, steps, nsteps, 0);
-        /* queue 已深拷贝 argv：调用方数组与字符串在此释放（不沿用 v2
-         * 旧例“进程短命，可接受”泄放；M2 合入 ASan 实测补）。 */
-        for (int k = 0; k < nsteps; k++) {
-            free((void *)steps[k].argv[2]);
-            free((void *)steps[k].argv);
-        }
-        free(steps);
         sv_free(&seen);
     }
-    /* ---- Q21 netcat 后门场景化 fix（CP19 §7.3，M2-D） ----
-     * 默认门：模板把 persistence_cron 置为 fix_tier audit-only，引擎
-     * 在该档位下根本不调用本函数；以下动作只在显式提档后执行。
-     * 顺序：终止后门进程 → 隔离二进制/载荷脚本（quarantine，可 undo，
-     * 不是直接 rm）→ 注释停用 cron 条目（可经 undo 恢复，不是物理删行）。
-     * 全部走既有 txn/确认机制；直接 fix() 调用绕过 fix_tier 门，
-     * 自测中须以 dry-run 断言排队动作，永不真实提交 pkill。 */
-    {
-        struct strvec ncf = {0}, ncl = {0};
-        cron_nc_entries(&ncf, &ncl);
-        int destructive = cfg_get_bool("core", "destructive", 0);
-        int quarantine_on = cfg_get_bool("core", "quarantine_enabled", 1);
-        /* 1) 终止后门进程：pkill -f "<nc 调用子串>"（去重）。 */
-        if (destructive && ncl.n > 0) {
-            struct txn_step *steps = NULL;
-            int nsteps = 0, capsteps = 0;
-            struct strvec seen = {0};
-            for (size_t i = 0; i < ncl.n; i++) {
-                char *inv = NULL;
-                if (!cron_line_is_nc_backdoor(ncl.v[i], &inv, NULL)) continue;
+    /* 3) 隔离载荷（quarantine，可 undo，不是直接 rm）：命中行绝对
+     * 路径 token 中的 nc 副本//tmp/脚本；发行版自带 nc/nc.openbsd
+     * 永不隔离（审查 P1），但 cp 下 nc.traditional/ncat/netcat 即
+     * AK 明示删除的后门二进制，系统目录内也隔离（文件消失满足
+     * AK，undo 可还原）。已知载荷文件无 cron 行时同样处置。 */
+    if (quarantine_on) {
+        struct strvec qseen = {0};
+        for (size_t i = 0; i < hits.n; i++) {
+            char *copy = xstrdup(hits.v[i]);
+            char *save = NULL;
+            for (char *tok0 = strtok_r(copy, " \t", &save); tok0;
+                 tok0 = strtok_r(NULL, " \t", &save)) {
+                char *tok = cron_clean_token(tok0);
+                if (tok[0] != '/') continue;
+                int is_nc = cron_token_is_nc(tok);
+                const char *base = strrchr(tok, '/');
+                base = base ? base + 1 : tok;
+                int distro_nc = strcmp(base, "nc") == 0 ||
+                                strcmp(base, "nc.openbsd") == 0;
+                /* 发行版 nc 只豁免系统目录内本体；/tmp 等处的 nc 副本
+                 * 是后门载荷，照隔离。 */
+                if (is_nc && distro_nc && path_in_system_bin_dirs(tok)) continue;
+                /* cp 下 zod 整目录隔离在下方统一排队，目录内文件 token
+                 * 不再单独隔离（先隔离文件会在 quarantine 镜像里建出
+                 * 同名目录，整目录隔离随即因目标已存在失败回滚）。 */
+                if (cp_bd && strncmp(tok, "/usr/share/zod/", 15) == 0) continue;
+                if (is_nc && path_in_system_bin_dirs(tok) && !cp_bd) continue;
+                int is_tmp = strstr(tok, "/tmp/") != NULL ||
+                             strstr(tok, "/dev/shm/") != NULL;
+                size_t tl = strlen(tok);
+                int is_script = (tl > 3 && strcmp(tok + tl - 3, ".sh") == 0) ||
+                                (tl > 3 && strcmp(tok + tl - 3, ".py") == 0) ||
+                                (tl > 3 && strcmp(tok + tl - 3, ".pl") == 0) ||
+                                (tl > 3 && strcmp(tok + tl - 3, ".rb") == 0) ||
+                                (tl > 4 && strcmp(tok + tl - 4, ".php") == 0);
+                if (!is_nc && !is_tmp && !is_script) continue;
+                char *rp = rp_alloc(tok);
                 int dup = 0;
-                for (size_t j = 0; j < seen.n; j++) if (strcmp(seen.v[j], inv) == 0) dup = 1;
-                if (dup) { free(inv); continue; }
-                sv_push_dup(&seen, inv);
-                if (nsteps == capsteps) {
-                    capsteps = capsteps ? capsteps * 2 : 4;
-                    steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step));
+                for (size_t j = 0; j < qseen.n; j++)
+                    if (strcmp(qseen.v[j], rp) == 0) dup = 1;
+                if (!dup && eng_lexists(rp)) {
+                    sv_push_dup(&qseen, rp);
+                    txn_queue_quarantine_independent(t, rp);
                 }
-                const char **av = xmalloc(4 * sizeof(char *));
-                /* pkill -f 的模式是 ERE：调用子串里的 '.'、'+' 等元字符
-                 * 须转义，否则会误杀无关进程（审查 P1）。 */
-                av[0] = "pkill"; av[1] = "-f"; av[2] = ere_escape_dup(inv); av[3] = NULL;
-                free(inv);
-                memset(&steps[nsteps], 0, sizeof(struct txn_step));
-                steps[nsteps].argv = (const char **)av;
-                steps[nsteps].onfail = ONFAIL_CONTINUE; /* 无进程可杀不算失败 */
-                nsteps++;
+                free(rp);
             }
-            if (nsteps > 0) txn_queue_run_steps(t, steps, nsteps, 0);
-            /* queue 已深拷贝 argv：调用方数组与字符串在此释放（同上）。 */
-            for (int k = 0; k < nsteps; k++) {
-                free((void *)steps[k].argv[2]);
-                free((void *)steps[k].argv);
+            free(copy);
+        }
+        if (cp_bd) {
+            /* zod 整目录隔离（AK rm 载荷文件；目录残留同样处置），
+             * nc.traditional 隔离；进程先杀（无 cron 行时 hits 为空，
+             * 上方 pkill 未排队，此处补）。 */
+            if (eng_is_directory(RP("/usr/share/zod"))) {
+                if (!kneel_pkill_queued)
+                    queue_pkill_pattern(t, "kneelB4zod.py");
+                txn_queue_quarantine(t, RP("/usr/share/zod"));
+            } else if (eng_is_regular_file(RP("/usr/share/zod/kneelB4zod.py"))) {
+                if (!kneel_pkill_queued)
+                    queue_pkill_pattern(t, "kneelB4zod.py");
+                txn_queue_quarantine(t, RP("/usr/share/zod/kneelB4zod.py"));
             }
-            free(steps);
-            sv_free(&seen);
+            if (eng_lexists(RP("/usr/bin/nc.traditional")) &&
+                !svc_list_has(qseen.v, (int)qseen.n, RP("/usr/bin/nc.traditional")))
+                txn_queue_quarantine(t, RP("/usr/bin/nc.traditional"));
         }
-        /* 2) 隔离二进制与载荷脚本（去重）：仅绝对路径 token；裸 nc 无法
-         * 安全定位，跳过隔离（scan 文案已说明）。载荷指 /tmp|/dev/shm
-         * 下的路径与脚本后缀路径。发行版自带 nc（如 /usr/bin/nc）不隔离：
-         * 它属发行版所有，隔离会破坏系统工具；后门靠 pkill + 注释 cron
-         * 行已中和（审查 P1）。只隔离非系统目录下的 nc 副本。 */
-        if (quarantine_on && ncl.n > 0) {
-            struct strvec qseen = {0};
-            for (size_t i = 0; i < ncl.n; i++) {
-                char *copy = xstrdup(ncl.v[i]);
-                char *save = NULL;
-                for (char *tok = strtok_r(copy, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
-                    if (tok[0] != '/') continue;
-                    int is_nc = cron_token_is_nc(tok);
-                    if (is_nc && path_in_system_bin_dirs(tok)) continue;
-                    int is_tmp = strstr(tok, "/tmp/") != NULL || strstr(tok, "/dev/shm/") != NULL;
-                    size_t tl = strlen(tok);
-                    int is_script = (tl > 3 && strcmp(tok + tl - 3, ".sh") == 0) ||
-                                    (tl > 3 && strcmp(tok + tl - 3, ".py") == 0) ||
-                                    (tl > 3 && strcmp(tok + tl - 3, ".pl") == 0) ||
-                                    (tl > 3 && strcmp(tok + tl - 3, ".rb") == 0) ||
-                                    (tl > 4 && strcmp(tok + tl - 4, ".php") == 0);
-                    if (!is_nc && !is_tmp && !is_script) continue;
-                    int dup = 0;
-                    for (size_t j = 0; j < qseen.n; j++) if (strcmp(qseen.v[j], tok) == 0) dup = 1;
-                    if (dup) continue;
-                    sv_push_dup(&qseen, tok);
-                    txn_queue_quarantine(t, tok);
-                }
-                free(copy);
-            }
-            sv_free(&qseen);
-        }
-        /* 3) 清除 cron 条目 = 注释停用：按转义后的调用子串精确定位该行。
-         * 通用 FS_COMMENT（CRON_SUSPICIOUS_ERE）已先行处理含 "nc -" 的
-         * 行；此处补齐 ncat 等不含该子串的变体。 */
-        for (size_t i = 0; i < ncl.n; i++) {
-            char *inv = NULL;
-            if (!cron_line_is_nc_backdoor(ncl.v[i], &inv, NULL)) continue;
-            char *esc = ere_escape_dup(inv);
-            txn_queue_fs_comment(t, ncf.v[i], esc);
-            free(esc);
-            free(inv);
-        }
-        sv_free(&ncf); sv_free(&ncl);
+        sv_free(&qseen);
     }
     sv_free(&lf); sv_free(&sf); sv_free(&hits);
     return 0;
@@ -4105,15 +11206,82 @@ static int fix_persistence_cron(struct txn *t)
  * 未授权（fail-closed）。旧 key_line_authorized 的 strstr 子串匹配已删除
  * （注释里夹带白名单片段即可绕过）。 */
 
+/* deep14：root authorized_keys 残留清理——root 密钥默认不合法，
+ * 仅白名单命中或场景声明豁免（[scenario] root_authorized_keys =
+ * exempt，可信来源；或 [linux.ssh] allow_root_authorized_keys=true）
+ * 才保留。普通用户仍按白名单口径（无白名单不判定、不 wipe）。 */
+static int root_authorized_keys_exempt(void)
+{
+    if (cfg_get_bool("linux.ssh", "allow_root_authorized_keys", 0))
+        return 1;
+    if (!ccs_scenario_declared_trusted("root_authorized_keys"))
+        return 0;
+    int n = 0;
+    char **list = cfg_get_list("scenario", "root_authorized_keys", &n);
+    int ok = list && (cfg_list_has(list, n, "exempt") ||
+                      cfg_list_has(list, n, "allow") ||
+                      cfg_list_has(list, n, "true"));
+    cfg_free_list(list, n);
+    return ok;
+}
+/* deep26 A-P1-3：密钥行 options 前缀（command=/environment=
+ * 强制命令/环境注入，白名单命中也须剥除）。返回 key type
+ * token 在行内的偏移（无 options 时为首 token 偏移），
+ * *dangerous 置位表示含危险 options。 */
+int ccs_ak_options_dangerous(const char *line)
+{
+    static const char *const ktypes[] = {
+        "ssh-rsa", "ssh-ed25519", "ssh-dss", "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
+        "ssh-rsa-cert-v01@openssh.com", "ssh-ed25519-cert-v01@openssh.com",
+        NULL
+    };
+    char *copy = xstrdup(line);
+    int dangerous = 0, seen_key = 0;
+    for (char *save = NULL, *tok = strtok_r(copy, " \t", &save); tok;
+         tok = strtok_r(NULL, " \t", &save)) {
+        int is_key = 0;
+        for (int i = 0; ktypes[i]; i++)
+            if (strcmp(tok, ktypes[i]) == 0) is_key = 1;
+        if (is_key) { seen_key = 1; break; }
+        if (strncmp(tok, "command=", 8) == 0 ||
+            strncmp(tok, "environment=", 12) == 0)
+            dangerous = 1;
+    }
+    free(copy);
+    return seen_key && dangerous;
+}
+static const char *ak_key_type_at(const char *line)
+{
+    static const char *const ktypes[] = {
+        "ssh-rsa", "ssh-ed25519", "ssh-dss", "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
+        "ssh-rsa-cert-v01@openssh.com", "ssh-ed25519-cert-v01@openssh.com",
+        NULL
+    };
+    const char *p = line;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        const char *st = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        size_t len = (size_t)(p - st);
+        for (int i = 0; ktypes[i]; i++)
+            if (strlen(ktypes[i]) == len &&
+                strncmp(st, ktypes[i], len) == 0)
+                return st;
+    }
+    return NULL;
+}
 static int scan_authorized_keys(struct findings *out)
 {
     int nwl = 0;
     char **wl = cfg_get_list("linux.ssh", "authorized_keys_whitelist", &nwl);
-    if (!wl || nwl == 0) {
-        findings_add(out, F_WARN, "未配置 authorized_keys 白名单（[linux.ssh] authorized_keys_whitelist），不判定密钥合法性");
-        cfg_free_list(wl, nwl);
-        return 0;
-    }
+    int have_wl = wl && nwl > 0;
+    int root_exempt = root_authorized_keys_exempt();
+    if (!have_wl)
+        findings_add(out, F_WARN, "未配置 authorized_keys 白名单（[linux.ssh] authorized_keys_whitelist），普通用户密钥不判定（root 残留仍判定）");
     struct pw_list pw = {0};
     if (pw_load(&pw) != 0) {
         findings_add(out, F_UNSUPPORTED, "无法读取 /etc/passwd");
@@ -4122,8 +11290,14 @@ static int scan_authorized_keys(struct findings *out)
     }
     int bad = 0, total = 0;
     for (int i = 0; i < pw.n; i++) {
+      int is_root = strcmp(pw.v[i].name, "root") == 0;
+      int user_keys = 0;
+      /* deep26 A-P1-3：authorized_keys2 全用户同查；无白名单时
+       * 普通用户密钥只做清单 WARN + options 危险判定，不静默。 */
+      for (int kf = 0; kf < 2; kf++) {
         if (!pw.v[i].home || !pw.v[i].home[0]) continue;
-        char *full = str_fmt("%s/.ssh/authorized_keys", pw.v[i].home);
+        char *full = str_fmt("%s/.ssh/authorized_keys%s", pw.v[i].home,
+                             kf ? "2" : "");
         char *path = rp_alloc(full);
         free(full);
         /* 符号链接拒绝跟随检查（不得静默跳过、不得读目标内容）；存在但非
@@ -4150,10 +11324,21 @@ static int scan_authorized_keys(struct findings *out)
         for (int j = 0; j < n; j++) {
             if (!line_is_data(lines[j])) continue;
             total++;
-            if (!ccs_ssh_key_authorized(lines[j], wl, nwl)) {
+            user_keys++;
+            int authorized = (is_root && root_exempt) ||
+                             (have_wl &&
+                              ccs_ssh_key_authorized(lines[j], wl, nwl)) ||
+                             (!have_wl && !is_root);
+            if (ccs_ak_options_dangerous(lines[j])) {
+                findings_add(out, F_FAIL,
+                             "authorized_keys 含 command=/environment= 强制 options：%s 第 %d 行（fix 剥除 options）",
+                             path, j + 1);
+                bad++;
+            } else if (!authorized) {
                 char comment[128] = "";
                 line_token(lines[j], 2, comment, sizeof(comment));
-                findings_add(out, F_FAIL, "未授权 SSH 密钥：%s 第 %d 行（%s%s）",
+                findings_add(out, F_FAIL, "%s SSH 密钥：%s 第 %d 行（%s%s）",
+                             is_root ? "root 残留未授权" : "未授权",
                              path, j + 1, comment[0] ? "注释 " : "无注释", comment);
                 bad++;
             }
@@ -4161,8 +11346,13 @@ static int scan_authorized_keys(struct findings *out)
         free_lines(lines, n);
         free(content);
         free(path);
+      }
+      if (!have_wl && !is_root && user_keys > 0)
+          findings_add(out, F_WARN, "用户 %s 有 %d 把 SSH 密钥（无白名单，清单供人工核对）",
+                       pw.v[i].name, user_keys);
     }
-    if (bad == 0) findings_add(out, F_PASS, "authorized_keys 共 %d 把密钥，全部在白名单内", total);
+    if (bad == 0 && have_wl) findings_add(out, F_PASS, "authorized_keys 共 %d 把密钥，全部在白名单内", total);
+    else if (bad == 0) findings_add(out, F_PASS, "root 无 authorized_keys 残留");
     pw_free(&pw);
     cfg_free_list(wl, nwl);
     return 0;
@@ -4172,12 +11362,18 @@ static int fix_authorized_keys(struct txn *t)
 {
     int nwl = 0;
     char **wl = cfg_get_list("linux.ssh", "authorized_keys_whitelist", &nwl);
-    if (!wl || nwl == 0) { cfg_free_list(wl, nwl); return 2; } /* 无白名单不 wipe 全部密钥 */
+    int have_wl = wl && nwl > 0;
+    int root_exempt = root_authorized_keys_exempt();
+    /* 无白名单不 wipe 普通用户密钥；root 残留仍清理（豁免除外） */
     struct pw_list pw = {0};
     if (pw_load(&pw) != 0) { cfg_free_list(wl, nwl); return 1; }
+    int queued_any = 0;
     for (int i = 0; i < pw.n; i++) {
+      int is_root = strcmp(pw.v[i].name, "root") == 0;
+      for (int kf = 0; kf < 2; kf++) {
         if (!pw.v[i].home || !pw.v[i].home[0]) continue;
-        char *full = str_fmt("%s/.ssh/authorized_keys", pw.v[i].home);
+        char *full = str_fmt("%s/.ssh/authorized_keys%s", pw.v[i].home,
+                             kf ? "2" : "");
         char *path = rp_alloc(full);
         free(full);
         /* 写前校验，任一不满足则跳过该用户（不排队写、不报错，复扫报 FAIL）：
@@ -4204,21 +11400,60 @@ static int fix_authorized_keys(struct txn *t)
         sb_init(&sb);
         int removed = 0;
         for (int j = 0; j < n; j++) {
-            if (line_is_data(lines[j]) && !ccs_ssh_key_authorized(lines[j], wl, nwl)) { removed++; continue; }
+            int authorized = (is_root && root_exempt) ||
+                             (have_wl &&
+                              ccs_ssh_key_authorized(lines[j], wl, nwl)) ||
+                             (!have_wl && !is_root);
+            if (line_is_data(lines[j]) && !authorized) { removed++; continue; }
+            if (line_is_data(lines[j]) &&
+                ccs_ak_options_dangerous(lines[j])) {
+                const char *kt = ak_key_type_at(lines[j]);
+                if (kt) {
+                    sb_add(&sb, kt);
+                    sb_add(&sb, "\n");
+                    removed++;
+                    continue;
+                }
+            }
             sb_add(&sb, lines[j]);
             sb_add(&sb, "\n");
         }
         free_lines(lines, n);
         free(content);
-        if (removed > 0) txn_queue_fs_write_nofollow(t, path, sb.buf ? sb.buf : "");
+        if (removed > 0) {
+            txn_queue_fs_write_nofollow(t, path, sb.buf ? sb.buf : "");
+            queued_any = 1;
+        }
         sb_free(&sb);
         free(path);
+      }
     }
     pw_free(&pw);
     cfg_free_list(wl, nwl);
-    return 0;
+    if (!queued_any)
+        ccs_fix_skip_reason_set("authorized_keys：无未授权/root 残留密钥需清理");
+    return queued_any ? 0 : 2;
 }
 
+/* deep25 A-P2-3：scenario 明示 prohibited 且未声明 required
+ * 时，baked/EV 豁免（Mint apache2 硬编码、required 回落、
+ * 业务白名单）同步让位，deny 照常判定/处置。 */
+int ccs_apache_waived(void)
+{
+    return ccs_scenario_prohibited_has("apache2") &&
+           !ccs_scenario_required_has("apache2") &&
+           !ccs_scenario_required_has("httpd");
+}
+static int deny_exempt_waived(const char *name)
+{
+    /* deep52 B-P2-1: apache2/httpd alias pair shares
+     * the waiver predicate */
+    if (strcmp(name, "apache2") == 0 ||
+        strcmp(name, "httpd") == 0)
+        return ccs_apache_waived();
+    return ccs_scenario_prohibited_has(name) &&
+           !ccs_scenario_required_has(name);
+}
 /* ================= 8. services_deny ================= */
 static int scan_services_deny(struct findings *out)
 {
@@ -4232,37 +11467,67 @@ static int scan_services_deny(struct findings *out)
     char **biz = cfg_get_list("linux.services", "business_allowlist", &nb);
     char **req = ccs_required_services_list(&nr);
     int mint = is_mint_distro();
+    /* deep18 B 速度：deny 本体+socket/timer/path 伴随一次
+     * systemctl show 批量预取，逐项 eng_service 查询合并为
+     * 缓存命中（epoch 内与 required/strict 共享）。 */
+    if (deny && nd > 0) {
+        char **units = xmalloc((size_t)(4 * nd) * sizeof(char *));
+        char (*comps)[300] = xmalloc((size_t)(3 * nd) * sizeof(*comps));
+        static const char *const sfx[] = {".socket", ".timer", ".path"};
+        for (int i = 0; i < nd; i++) {
+            units[4 * i] = deny[i];
+            char base[256];
+            snprintf(base, sizeof(base), "%s", deny[i]);
+            char *dot = strrchr(base, '.');
+            if (dot && (strcmp(dot, ".service") == 0 ||
+                        strcmp(dot, ".socket") == 0 ||
+                        strcmp(dot, ".timer") == 0 ||
+                        strcmp(dot, ".path") == 0)) *dot = '\0';
+            for (int k = 0; k < 3; k++) {
+                snprintf(comps[3 * i + k], sizeof(comps[3 * i + k]),
+                         "%s%s", base, sfx[k]);
+                units[4 * i + 1 + k] = comps[3 * i + k];
+            }
+        }
+        ccs_svc_state_prefetch(units, 4 * nd);
+        free(comps);
+        free(units);
+    }
     if (!deny || nd == 0) {
         findings_add(out, F_WARN, "未配置 deny_services 清单");
         cfg_free_list(deny, nd); cfg_free_list(biz, nb); cfg_free_list(req, nr);
         return 0;
     }
     for (int i = 0; i < nd; i++) {
-        if (mint && svc_name_eq(deny[i], "vsftpd")) {
-            /* A-P1-5：豁免禁用不等于存活已验证；存活由 required_services
-             * 预声明（cp-mint）正向验证，此处至少 WARN 明示。 */
-            int ac = eng_service(ENGSVC_IS_ACTIVE, deny[i], NULL);
-            if (ac == 0)
-                findings_add(out, F_PASS, "服务 vsftpd 在 Mint 为关键服务且正在运行，豁免禁用");
-            else
-                findings_add(out, F_WARN,
-                             "服务 vsftpd 在 Mint 为关键服务（停用惩罚 -5）豁免禁用，但未验证存活（active rc=%d）", ac);
+        if (mint && svc_name_eq(deny[i], "apache2") &&
+            !deny_exempt_waived(deny[i])) {
+            /* deep14 B：Apache 在 Mint 为必需服务，绝不关停（只加固配置）；
+             * deep25 A-P2-3：scenario prohibited 明示时破豁免 */
+            findings_add(out, F_PASS, "服务 apache2 在 Mint 豁免禁用（必需服务，存活由 required_services 验证）");
             continue;
         }
-        if (biz && svc_list_has(biz, nb, deny[i])) {
+        if (biz && svc_list_has_family(biz, nb, deny[i]) &&
+            !deny_exempt_waived(deny[i])) {
             findings_add(out, F_WARN, "服务 %s 在业务白名单内豁免禁用（未验证存活）", deny[i]);
             continue;
         }
-        if (req && svc_list_has(req, nr, deny[i])) {
-            findings_add(out, F_WARN, "服务 %s 为场景必需服务豁免禁用（存活由 required_services 验证）", deny[i]);
+        if (req && svc_list_has_family(req, nr, deny[i]) &&
+            !deny_exempt_waived(deny[i])) {
+            findings_add(out, F_PASS, "服务 %s 为场景必需服务豁免禁用（存活由 required_services 验证）", deny[i]);
             continue;
         }
-        EngResult diag = {0, NULL, NULL};
-        int en = eng_service(ENGSVC_IS_ENABLED, deny[i], &diag);
-        int ac = eng_service(ENGSVC_IS_ACTIVE, deny[i], NULL);
-        eng_result_free(&diag);
+        /* 缓存命中免子进程；未命中回落 eng_service（en/ac
+         * 语义：0=是 1=否 <0=未知，与缓存 1/0 互转） */
+        int cen0 = ccs_svc_enabled_state_cached(deny[i]);
+        int cac0 = ccs_svc_active_state_cached(deny[i]);
+        int en = cen0 == 1 || cen0 == 2 || cen0 == 4 ||
+                         cen0 == 5 ? 0
+                 : cen0 == 0 || cen0 == 3 ? 1
+                 : eng_service(ENGSVC_IS_ENABLED, deny[i], NULL);
+        int ac = cac0 == 1 ? 0 : cac0 == 0 ? 1
+                 : eng_service(ENGSVC_IS_ACTIVE, deny[i], NULL);
         /* A-P2-2：socket/timer/path 激活同样能拉起服务，逐个查伴随单元 */
-        int companion_bad = 0;
+        int companion_bad = 0, companion_unknown = 0;
         char comp_name[300] = "";
         {
             char base[256];
@@ -4271,23 +11536,48 @@ static int scan_services_deny(struct findings *out)
             if (dot && (strcmp(dot, ".service") == 0 || strcmp(dot, ".socket") == 0 ||
                         strcmp(dot, ".timer") == 0 || strcmp(dot, ".path") == 0)) *dot = '\0';
             static const char *const suffixes[] = {".socket", ".timer", ".path", NULL};
-            for (int k = 0; suffixes[k] && !companion_bad; k++) {
+            for (int k = 0; suffixes[k]; k++) {
                 char unit[300];
                 snprintf(unit, sizeof(unit), "%s%s", base, suffixes[k]);
                 if (strcmp(unit, deny[i]) == 0) continue;
-                int cen = eng_service(ENGSVC_IS_ENABLED, unit, NULL);
-                int cac = eng_service(ENGSVC_IS_ACTIVE, unit, NULL);
+                int cen_c = ccs_svc_enabled_state_cached(unit);
+                int cac_c = ccs_svc_active_state_cached(unit);
+                int cen = cen_c == 1 || cen_c == 2 ||
+                                  cen_c == 4 || cen_c == 5 ? 0
+                          : cen_c == 0 || cen_c == 3 ? 1
+                          : eng_service(ENGSVC_IS_ENABLED, unit, NULL);
+                int cac = cac_c == 1 ? 0 : cac_c == 0 ? 1
+                          : eng_service(ENGSVC_IS_ACTIVE, unit, NULL);
                 if (cen == 0 || cac == 0) {
                     companion_bad = 1;
                     snprintf(comp_name, sizeof(comp_name), "%s", unit);
+                } else if (cen < 0 || cac < 0) {
+                    /* deep36 B-P2：伴随未知不报 PASS */
+                    companion_unknown = 1;
+                    if (!comp_name[0])
+                        snprintf(comp_name, sizeof(comp_name),
+                                 "%s", unit);
                 }
             }
         }
-        if (en == 0 || ac == 0)
+        const char *ppkg = cp_purge_pkg_for(deny[i]);
+        if (ppkg && cp_pkg_installed(ppkg))
+            findings_add(out, F_FAIL, "服务 %s 软件包 %s 已安装（cp 画像应 purge+mask，含 socket）", deny[i], ppkg);
+        else if (cen0 == 2 && ac != 0)
+            /* deep38 B-P2-1：static 不是 enabled，但可被
+             * 依赖拉起，未 mask 即 FAIL（fix 排 stop+mask） */
+            findings_add(out, F_FAIL, "危险服务 %s 为 static 单元（可被依赖拉起，未 mask）", deny[i]);
+        else if (cen0 == 4)
+            findings_add(out, F_FAIL, "危险服务 %s 仅 masked-runtime（运行时屏蔽非持久 mask，重启后恢复），须持久 mask", deny[i]);
+        else if (cen0 == 5)
+            findings_add(out, F_FAIL, "危险服务 %s 为 enabled-runtime（运行时启用，可被激活），须 disable --runtime 并 mask", deny[i]);
+        else if (en == 0 || ac == 0)
             findings_add(out, F_FAIL, "危险服务 %s 处于%s状态", deny[i], en == 0 ? "已启用" : "运行中");
         else if (companion_bad)
             findings_add(out, F_FAIL, "危险服务 %s 本体未启用，但伴随单元 %s 已启用/运行（可被激活拉起）",
                          deny[i], comp_name);
+        else if (en == 1 && ac == 1 && companion_unknown)
+            findings_add(out, F_WARN, "危险服务 %s 本体未启用未运行，但伴随单元 %s 状态无法判定", deny[i], comp_name);
         else if (en == 1 && ac == 1)
             findings_add(out, F_PASS, "危险服务 %s 未启用未运行（含 socket/timer/path 伴随单元）", deny[i]);
         else
@@ -4297,6 +11587,609 @@ static int scan_services_deny(struct findings *out)
     cfg_free_list(biz, nb);
     cfg_free_list(req, nr);
     return 0;
+}
+
+
+/* deep17 P1-2 + deep18 B P2：purge/full-upgrade 连带删除守卫。
+ * 保护集 = 关键包 + required_services（规范名、包映射、家族
+ * 伴随包）+ required_software。ccs_apt_removals_bad 为纯解析器
+ * （Remv/Purg 行逐 token、剥 :arch）：strict_any=1（purge）时
+ * allowed 之外连带删任何额外包即坏——旧守卫只拦保护集，purge
+ * avahi 连带删 libnss-mdns/systemd-resolved 依赖链之外的包
+ * 无人拦，删错包比 mask 残留代价大得多；跳过 purge 只
+ * stop/disable/mask，人工确认依赖后再 purge。allowed 含目标
+ * 本身与同批 deny/不安全客户端包（本就要 purge 的不算连带）。 */
+/* deep20 P1-5 + deep21 P1-3：保护集分两层。
+ * hard = 精确关键包清单 + required_services/required_software
+ * 声明（删即硬拦）；meta = 已知元包精确形态 mint-meta-* /
+ * task-*-desktop / 已知发行版 *-desktop 元包名 /
+ * openjdk-<ver>-jre 精确结尾（正常升级中元包被替换删除常见，
+ * 删元包本身不删桌面/Java 运行时，旧口径一律硬拦会把整批
+ * full-upgrade 拦下、安全更新全丢）。deep21 收窄：旧
+ * openjdk- 前缀+含 -jre 把 openjdk-*-jre-headless 真实运行时
+ * 降 WARN、旧 *-desktop 通配把 mate-desktop/cinnamon-desktop
+ * 类真实库包降 WARN，均改归 hard/非 meta。meta 仅当删除集
+ * 同时含 hard 包时随整批硬拦（bad_out 报 hard 包），单独
+ * 出现只 WARN 明示（warn_out）。ccs_pkg_protected 保留
+ * hard||meta 旧口径供 allowed 构造过滤。 */
+static void pkg_bare_name(const char *pkg, char *bare, size_t bare_sz)
+{
+    snprintf(bare, bare_sz, "%s", pkg ? pkg : "");
+    char *colon = strchr(bare, ':');
+    if (colon) *colon = '\0';
+}
+int ccs_pkg_meta_pattern(const char *pkg)
+{
+    if (!pkg || !*pkg) return 0;
+    char bare[256];
+    pkg_bare_name(pkg, bare, sizeof(bare));
+    size_t bl = strlen(bare);
+    if (strncmp(bare, "mint-meta-", 10) == 0) return 1;
+    /* 已知桌面元包精确名（deep21 P1-3：不再 *-desktop 通配，
+     * mate-desktop/cinnamon-desktop 等真实库包不降 WARN） */
+    static const char *const desktop_meta[] = {
+        "ubuntu-desktop", "kubuntu-desktop", "xubuntu-desktop",
+        "lubuntu-desktop", "edubuntu-desktop", "ubuntu-mate-desktop",
+        "ubuntu-budgie-desktop", "ubuntustudio-desktop",
+        "ubuntu-unity-desktop", "ubuntu-kylin-desktop", NULL
+    };
+    for (int i = 0; desktop_meta[i]; i++)
+        if (strcmp(bare, desktop_meta[i]) == 0) return 1;
+    if (strncmp(bare, "task-", 5) == 0 && bl > 13 &&
+        strcmp(bare + bl - 8, "-desktop") == 0) return 1;
+    /* openjdk-<ver>-jre 精确结尾才是元包；-jre-headless 是含
+     * java 二进制的真实运行时，归 hard（见 protected_hard） */
+    if (strncmp(bare, "openjdk-", 8) == 0 && bl > 12 &&
+        strcmp(bare + bl - 4, "-jre") == 0) return 1;
+    return 0;
+}
+/* required 声明面（服务名/包映射/家族伴随/required_software）：
+ * purge 目标豁免（P2-8）不适用于声明包，声明即硬保护。 */
+int ccs_pkg_required_declared(const char *pkg)
+{
+    if (!pkg || !*pkg) return 0;
+    char bare[256];
+    pkg_bare_name(pkg, bare, sizeof(bare));
+    int nr = 0, nsw = 0, hit = 0;
+    char **req = ccs_required_services_list(&nr);
+    char **rsw = ccs_required_software_list(&nsw);
+    for (int i = 0; i < nr && !hit; i++) {
+        if (strcmp(bare, req[i]) == 0) hit = 1;
+        else if (strcmp(bare, ccs_svc_pkg_for(req[i])) == 0) hit = 1;
+        else {
+            char fam[64];
+            ccs_svc_family(req[i], fam, sizeof(fam));
+            if (fam[0]) {
+                static const struct { const char *fam, *pkg; } FP[] = {
+                    {"samba", "samba"}, {"samba", "smbd"},
+                    {"samba", "winbind"}, {"nfs", "nfs-kernel-server"},
+                    {"nfs", "nfs-common"}, {"nfs", "rpcbind"},
+                    {"bind", "bind9"}, {"postfix", "postfix"},
+                    {"ssh", "openssh-server"}, {"apache", "apache2"},
+                    {NULL, NULL}};
+                for (int j = 0; FP[j].fam; j++)
+                    if (strcmp(fam, FP[j].fam) == 0 &&
+                        strcmp(bare, FP[j].pkg) == 0) hit = 1;
+            }
+        }
+    }
+    for (int i = 0; i < nsw && !hit; i++)
+        if (strcmp(bare, rsw[i]) == 0) hit = 1;
+    cfg_free_list(req, nr);
+    cfg_free_list(rsw, nsw);
+    return hit;
+}
+int ccs_pkg_protected_hard(const char *pkg)
+{
+    if (!pkg || !*pkg) return 0;
+    char bare[256];
+    pkg_bare_name(pkg, bare, sizeof(bare));
+    /* deep25 A-P2-3：apache2 baked 硬保护破豁免——scenario
+     * 明示 prohibited 且未声明 required 时让位（只放 apache2，
+     * sudo/systemd 等系统关键包不因 scenario 声明放行）。 */
+    if ((strcmp(bare, "apache2") == 0 ||
+         strcmp(bare, "httpd") == 0) &&
+        ccs_apache_waived())
+        return 0;
+    static const char *const crit[] = {
+        "postfix", "gdm3", "lightdm", "sddm", "apache2", "nginx",
+        "chromium", "chromium-browser", "google-chrome-stable",
+        "firefox", "firefox-esr", "openssh-server", "ssh", "vsftpd",
+        "cinnamon", "cinnamon-session", "bind9", "mariadb-server",
+        /* deep22 P2-10：mate-desktop/cinnamon-desktop 是真实
+         * 桌面库包，deep21 收窄后既非 meta 也非 hard、连带
+         * 删除无保护无 WARN；入 hard 精确表硬拦。 */
+        "mate-desktop", "cinnamon-desktop",
+        "mysql-server", "postgresql", "dovecot-core", "dovecot-imapd",
+        "smbd", "samba", "nfs-kernel-server", "rpcbind",
+        "display-manager", "network-manager", "systemd", "dbus",
+        "sudo", "libpam-modules", "libpam-runtime", "passwd",
+        /* deep19 A P1-14：桌面/会话/系统基础（full-upgrade
+         * 非 strict 连带删桌面元包/会话包不拦截 = 桌面没了、
+         * CCS 依赖的会话/Java 运行时被删） */
+        "gnome-shell", "gnome-session", "xserver-xorg",
+        "xserver-xorg-core", "accountsservice", "polkitd",
+        "policykit-1", "udisks2", "libpam-systemd",
+        "lightdm-gtk-greeter", "network-manager-gnome",
+        /* deep26 B-P1-2：Mint 桌面/更新面（slick-greeter 是
+         * Mint 默认 greeter，删之登录界面起不来） */
+        "slick-greeter", "liblightdm-gobject-1-0", "mintupdate",
+        "timeshift", "nemo", "muffin", "cinnamon-screensaver",
+        "lightdm-settings", "openssh-client", "apache2-bin",
+        "mint-common", "cinnamon-control-center",
+        "xfce4-session", "mate-session-manager", "lxsession",
+        "plasma-workspace", "kwin-x11", "mutter", "cinnamon-core",
+        "ubuntu-session", "xorg", "xinit", "dbus-x11",
+        "default-jre", "default-jdk", "openjdk-17-jre",
+        "openjdk-21-jre", "openjdk-11-jre", "openjdk-8-jre",
+        /* deep21 P1-3：headless 是真实 Java 运行时，硬拦 */
+        "openjdk-17-jre-headless", "openjdk-21-jre-headless",
+        "openjdk-11-jre-headless", "openjdk-8-jre-headless",
+        "systemd-sysv", "init", "udev", "kmod", "util-linux",
+        "coreutils", "bash", "dash", "libc6", "dpkg", "apt",
+        "login", "cron", "rsyslog", "systemd-journal-remote",
+        /* deep45 B-P1-9 */
+        "initramfs-tools", "dracut", "wpasupplicant",
+        "systemd-resolved", "libpam0g", "base-files",
+        "base-passwd", "e2fsprogs", "mount", "netplan.io",
+        "ifupdown", "tzdata", "locales", "console-setup",
+        "grub-common", "grub-pc", "grub-efi-amd64",
+        "grub-efi-amd64-signed", "shim-signed", "efibootmgr",
+        "linux-image-generic", "systemd-timesyncd",
+        "libnss-systemd", "libpam-modules-bin", NULL};
+    for (int i = 0; crit[i]; i++)
+        if (strcmp(bare, crit[i]) == 0) return 1;
+    /* deep21 P1-3：任意版本 openjdk-*-jre-headless 均为真实
+     * 运行时（不只 crit 精确四版），连带删除硬拦 */
+    /* deep45 B-P1-9: kernel image/modules family */
+    if (strncmp(bare, "linux-image-", 12) == 0 ||
+        strncmp(bare, "linux-modules-", 14) == 0 ||
+        strncmp(bare, "linux-modules-extra-", 20) == 0)
+        return 1;
+    {
+        size_t bl = strlen(bare);
+        if (strncmp(bare, "openjdk-", 8) == 0 && bl > 21 &&
+            strcmp(bare + bl - 13, "-jre-headless") == 0)
+            return 1;
+    }
+    return ccs_pkg_required_declared(bare);
+}
+int ccs_pkg_protected(const char *pkg)
+{
+    return ccs_pkg_protected_hard(pkg) || ccs_pkg_meta_pattern(pkg);
+}
+static int pkg_in_allowed(const char *pkg, const char *const *allowed,
+                          int nallowed)
+{
+    for (int i = 0; i < nallowed; i++) {
+        if (!allowed[i]) continue;
+        char abare[256];
+        pkg_bare_name(allowed[i], abare, sizeof(abare));
+        if (strcmp(pkg, abare) == 0) return 1;
+    }
+    return 0;
+}
+
+/* deep24 家族包判定（P1-1 + 真机 wireshark 残留）：purge 目标的
+ * 家族成员级联删除是预期动作，不是误伤——旧 strict 口径
+ * allowed 只有目标本身，purge wireshark-common 级联删
+ * wireshark/wireshark-qt 被判额外删除整包跳过，只 purge 了
+ * 元包、-common/-qt 残留。家族 = 子包（target-*）、父包
+ * （pkg 是 target 的 '-' 前缀段）、已知根兄弟（avahi/cups/
+ * wireshark/squid/transmission/tigervnc 同根）、策展伴随
+ * （avahi-daemon 的 avahi-utils/ipp-usb、bluez 的 bluez-cups）。
+ * 放行仍受 protected-first 约束：家族成员是 hard/required
+ * 声明包时照样硬拦（见 removals 判定第一遍）。 */
+int ccs_pkg_family_related(const char *target, const char *pkg)
+{
+    if (!target || !pkg || !*target || !*pkg) return 0;
+    char tb[256], pb[256];
+    pkg_bare_name(target, tb, sizeof(tb));
+    pkg_bare_name(pkg, pb, sizeof(pb));
+    if (strcmp(tb, pb) == 0) return 1;
+    size_t tl = strlen(tb), pl = strlen(pb);
+    if (pl > tl && strncmp(pb, tb, tl) == 0 && pb[tl] == '-') return 1;
+    static const char *const roots[] = {
+        "avahi", "cups", "wireshark", "squid", "transmission",
+        "tigervnc", "openvpn", "rsync", "bluez", NULL
+    };
+    /* deep25 A-P2-5：父包方向收窄——pkg 是 target 的 '-' 前缀
+     * 父包时只认策展根（wireshark-common->wireshark 等）。
+     * 旧任意前缀放行 purge gnome-games 级联删 gnome 元包、
+     * steam-installer 级联删 steam，元包级联无人拦。 */
+    if (tl > pl && strncmp(tb, pb, pl) == 0 && tb[pl] == '-') {
+        for (int i = 0; roots[i]; i++)
+            if (strcmp(pb, roots[i]) == 0) return 1;
+    }
+    for (int i = 0; roots[i]; i++) {
+        size_t rl = strlen(roots[i]);
+        int t_root = strncmp(tb, roots[i], rl) == 0 &&
+                     (tb[rl] == '-' || tb[rl] == '\0');
+        int p_root = strncmp(pb, roots[i], rl) == 0 &&
+                     (pb[rl] == '-' || pb[rl] == '\0');
+        if (t_root && p_root) return 1;
+    }
+    static const struct { const char *a, *b; } pairs[] = {
+        {"avahi-daemon", "avahi-utils"}, {"avahi-daemon", "ipp-usb"},
+        {"avahi-utils", "ipp-usb"}, {"bluez", "bluez-cups"},
+        {"bluetooth", "bluez"}, {"bluetooth", "bluez-cups"},
+        {"ModemManager", "modemmanager"}, {NULL, NULL}
+    };
+    for (int i = 0; pairs[i].a; i++)
+        if ((strcmp(tb, pairs[i].a) == 0 && strcmp(pb, pairs[i].b) == 0) ||
+            (strcmp(tb, pairs[i].b) == 0 && strcmp(pb, pairs[i].a) == 0))
+            return 1;
+    return 0;
+}
+static int pkg_family_of_any(const char *pkg, const char *const *roots,
+                             int nroots)
+{
+    for (int i = 0; i < nroots; i++)
+        if (roots[i] && ccs_pkg_family_related(roots[i], pkg)) return 1;
+    return 0;
+}
+/* deep24 updates DM/boot Inst 解析：Inst pkg [旧版] (新版) =
+ * 已装升级；Inst pkg (新版) = 新装。Conf 无对应升级 Inst =
+ * 待配置（中断残留），按新装硬拦。 */
+/* deep52 B-P1-4: versioned kernel package (suffix
+ * starts with a digit; generic meta excluded) */
+static int kernel_versioned_pkg(const char *bare)
+{
+    static const char *const pre[] = {
+        "linux-image-unsigned-", "linux-modules-extra-",
+        "linux-image-", "linux-modules-", NULL
+    };
+    for (int i = 0; pre[i]; i++) {
+        size_t pl = strlen(pre[i]);
+        if (strncmp(bare, pre[i], pl) == 0 &&
+            isdigit((unsigned char)bare[pl]))
+            return 1;
+    }
+    return 0;
+}
+int ccs_apt_dm_boot_upgrades(const char *sim_out, struct strvec *upgrades,
+                             char *new_out, size_t new_sz)
+{
+    if (new_out && new_sz) new_out[0] = '\0';
+    if (!sim_out) return 1;
+    struct strvec confs = {0};
+    int bad = 0;
+    char *copy = xstrdup(sim_out);
+    for (char *save = NULL, *line = strtok_r(copy, "\n", &save);
+         line; line = strtok_r(NULL, "\n", &save)) {
+        char verb[16], pkg[256], third[64];
+        int ntok = sscanf(line, "%15s %255s %63s", verb, pkg, third);
+        if (ntok < 2) continue;
+        if (!txn_dm_pkg_forbidden(pkg) && !txn_boot_pkg_forbidden(pkg))
+            continue;
+        char bare[256];
+        pkg_bare_name(pkg, bare, sizeof(bare));
+        if (strcmp(verb, "Inst") == 0) {
+            if (ntok >= 3 && third[0] == '[') {
+                if (upgrades &&
+                    !cfg_list_has(upgrades->v, (int)upgrades->n, bare))
+                    sv_push_dup(upgrades, bare);
+            } else if (kernel_versioned_pkg(bare)) {
+                /* deep52 B-P1-4: new versioned kernel Inst
+                 * joins the hold list (with the generic
+                 * meta) instead of blocking the whole
+                 * security batch; Conf-only stays bad */
+                if (upgrades) {
+                    if (!cfg_list_has(upgrades->v,
+                                      (int)upgrades->n, bare))
+                        sv_push_dup(upgrades, bare);
+                    if (!cfg_list_has(upgrades->v,
+                                      (int)upgrades->n,
+                                      "linux-image-generic"))
+                        sv_push_dup(upgrades,
+                                    "linux-image-generic");
+                }
+            } else {
+                bad = 1;
+                if (new_out && new_sz && !new_out[0])
+                    snprintf(new_out, new_sz, "%s", bare);
+            }
+        } else if (strcmp(verb, "Conf") == 0) {
+            sv_push_dup(&confs, bare);
+        }
+    }
+    free(copy);
+    for (size_t i = 0; i < confs.n; i++) {
+        int is_upgrade = upgrades &&
+            cfg_list_has(upgrades->v, (int)upgrades->n, confs.v[i]);
+        if (!is_upgrade) {
+            bad = 1;
+            if (new_out && new_sz && !new_out[0])
+                snprintf(new_out, new_sz, "%s", confs.v[i]);
+        }
+    }
+    sv_free(&confs);
+    return bad;
+}
+static int apt_removals_bad_impl(const char *sim_out,
+                            const char *const *allowed, int nallowed,
+                            int strict_any, int exempt_allowed_targets,
+                            char *bad_out, size_t bad_sz,
+                            char *warn_out, size_t warn_sz,
+                            const char *const *family_roots, int nfamily,
+                            int dm_boot_upgrade_ok)
+{
+    if (bad_out && bad_sz) bad_out[0] = '\0';
+    if (warn_out && warn_sz) warn_out[0] = '\0';
+    if (!sim_out) return 1; /* 无模拟输出 fail-closed */
+    struct strvec removed = {0};
+    char *copy = xstrdup(sim_out);
+    for (char *save = NULL, *line = strtok_r(copy, "\n", &save);
+         line; line = strtok_r(NULL, "\n", &save)) {
+        char verb[16], pkg[256];
+        if (sscanf(line, "%15s %255s", verb, pkg) != 2) continue;
+        /* deep23：模拟显示将新装/升级 display manager 包即
+         * 硬拦整步——新装 DM 经 debconf 切默认 DM 并重启
+         * 登录界面（TR2 锁死实测），升级 DM 维护脚本亦可
+         * 重启 DM 踢掉会话。Inst 行无论新装（无 [旧版]）或
+         * 升级（带 [旧版]）一律拦，人工处理。 */
+        /* deep23 收尾残余 3：Conf 行 = 待配置包将跑维护
+         * 脚本，DM/引导包 Conf 与 Inst 同拦（只看 Inst 会
+         * 漏掉已解包未配置的 gdm3/grub 在本步被配置）。 */
+        if ((strcmp(verb, "Inst") == 0 || strcmp(verb, "Conf") == 0) &&
+            (txn_dm_pkg_forbidden(pkg) || txn_boot_pkg_forbidden(pkg)) &&
+            !(dm_boot_upgrade_ok &&
+              /* deep24：已 hold 的 DM/boot 升级 Inst（带 [旧版]）
+               * 与其 Conf 不硬拦；新装 Inst（无 [旧版]）仍拦。
+               * Conf 单独出现时守卫已先用 ccs_apt_dm_boot_upgrades
+               * 区分待配置残留，此处放行 Conf 不绕新装面。 */
+              (strcmp(verb, "Conf") == 0 ||
+               /* 旧版括号紧跟包名（Inst pkg [old] (new)）；
+                * 新装行尾 [amd64] 不算（deep24 回归实测） */
+               (line[5 + strlen(pkg)] == ' ' &&
+                line[6 + strlen(pkg)] == '[')))) {
+            char bare[256];
+            pkg_bare_name(pkg, bare, sizeof(bare));
+            if (bad_out && bad_sz) snprintf(bad_out, bad_sz, "%s", bare);
+            sv_free(&removed);
+            free(copy);
+            return 1;
+        }
+        if (strcmp(verb, "Purg") != 0 && strcmp(verb, "Remv") != 0)
+            continue;
+        /* deep23：删除真实 DM/引导包同样硬拦（删当前 DM/引导器
+         * 锁死），不走 allowed/目标豁免。桌面元包单独级联删除
+         * 不切 DM，走下方 meta 收窄口径（WARN/strict 判定）。 */
+        if (txn_dm_actual_pkg_forbidden(pkg) ||
+            txn_boot_pkg_forbidden(pkg)) {
+            char bare[256];
+            pkg_bare_name(pkg, bare, sizeof(bare));
+            if (bad_out && bad_sz) snprintf(bad_out, bad_sz, "%s", bare);
+            sv_free(&removed);
+            free(copy);
+            return 1;
+        }
+        char bare[256];
+        pkg_bare_name(pkg, bare, sizeof(bare));
+        sv_push_dup(&removed, bare);
+    }
+    free(copy);
+    int bad = 0;
+    /* 第一遍 hard：精确桌面/会话/关键/声明包维持硬拦，
+     * allowed 永不放行（deep19 P1-12 protected-first）；
+     * 例外 deep20 P2-8：purge 目标本身（exempt_allowed_targets
+     * 且在 allowed 内、且非 required 声明）豁免——目标在受
+     * 保护清单时旧口径永远 purge 不掉且原因误导。连带集仍全查。 */
+    for (size_t i = 0; i < removed.n && !bad; i++) {
+        const char *pkg = removed.v[i];
+        if (exempt_allowed_targets &&
+            pkg_in_allowed(pkg, allowed, nallowed) &&
+            !ccs_pkg_required_declared(pkg))
+            continue;
+        if (ccs_pkg_protected_hard(pkg)) {
+            bad = 1;
+            if (bad_out && bad_sz) snprintf(bad_out, bad_sz, "%s", pkg);
+        }
+    }
+    /* 第二遍 meta：strict（purge 级联）时连带删元包仍算额外
+     * 删除硬拦（目标豁免同上）；非 strict（full-upgrade/
+     * install）单独删元包不拦，只 WARN 明示首个元包。 */
+    for (size_t i = 0; i < removed.n && !bad; i++) {
+        const char *pkg = removed.v[i];
+        if (!ccs_pkg_meta_pattern(pkg)) continue;
+        if (exempt_allowed_targets &&
+            (pkg_in_allowed(pkg, allowed, nallowed) ||
+             pkg_family_of_any(pkg, family_roots, nfamily)) &&
+            !ccs_pkg_required_declared(pkg) &&
+            !ccs_pkg_protected_hard(pkg))
+            continue;
+        if (strict_any) {
+            bad = 1;
+            if (bad_out && bad_sz) snprintf(bad_out, bad_sz, "%s", pkg);
+        } else if (warn_out && warn_sz) {
+            /* deep26 B-P1-2：删除集清单全列，不只首个元包 */
+            size_t cur = strlen(warn_out);
+            if (cur + strlen(pkg) + 2 < warn_sz)
+                snprintf(warn_out + cur, warn_sz - cur, "%s%s",
+                         cur ? "," : "", pkg);
+        }
+    }
+    /* 第三遍 strict 额外删除（allowed/家族之外任何包；家族
+     * 成员已过第一遍 hard/required 硬拦，此处放行） */
+    for (size_t i = 0; i < removed.n && !bad; i++) {
+        const char *pkg = removed.v[i];
+        if (pkg_in_allowed(pkg, allowed, nallowed)) continue;
+        if (pkg_family_of_any(pkg, family_roots, nfamily)) continue;
+        if (strict_any) {
+            bad = 1;
+            if (bad_out && bad_sz) snprintf(bad_out, bad_sz, "%s", pkg);
+        }
+    }
+    sv_free(&removed);
+    return bad;
+}
+int ccs_apt_removals_bad_ex(const char *sim_out,
+                            const char *const *allowed, int nallowed,
+                            int strict_any, int exempt_allowed_targets,
+                            char *bad_out, size_t bad_sz,
+                            char *warn_out, size_t warn_sz)
+{
+    return apt_removals_bad_impl(sim_out, allowed, nallowed, strict_any,
+                                 exempt_allowed_targets, bad_out, bad_sz,
+                                 warn_out, warn_sz, NULL, 0, 0);
+}
+int ccs_apt_purge_batch_removals_bad(const char *sim_out,
+                                     const char *const *targets,
+                                     int ntargets,
+                                     char *bad_out, size_t bad_sz)
+{
+    return apt_removals_bad_impl(sim_out, targets, ntargets, 1, 1,
+                                 bad_out, bad_sz, NULL, 0,
+                                 targets, ntargets, 0);
+}
+int ccs_apt_upgrade_removals_bad(const char *sim_out,
+                                 char *bad_out, size_t bad_sz,
+                                 char *warn_out, size_t warn_sz)
+{
+    return apt_removals_bad_impl(sim_out, NULL, 0, 0, 0,
+                                 bad_out, bad_sz, warn_out, warn_sz,
+                                 NULL, 0, 1);
+}
+/* deep26 B-P1-2/B-P1-5：install（含离线闭包）strict 删除集：
+ * allowed=目标，家族成员放行，受保护/额外删除硬拦。 */
+/* deep38 B-P2-5：autoremove 守卫保护集口径——删除孤儿包
+ * 是其本职，只拦连带删 required/关键/DM/boot（hard +
+ * DM/boot Inst/Remv 硬拦），普通删除放行、元包 WARN。
+ * 旧口径走 install strict，任何删除都拦，autoremove
+ * 永不可执行。 */
+int ccs_apt_autoremove_removals_bad(const char *sim_out,
+                                    char *bad_out, size_t bad_sz,
+                                    char *warn_out, size_t warn_sz)
+{
+    return apt_removals_bad_impl(sim_out, NULL, 0, 0, 0,
+                                 bad_out, bad_sz, warn_out, warn_sz,
+                                 NULL, 0, 0);
+}
+int ccs_apt_install_removals_bad(const char *sim_out,
+                                 const char *const *targets, int ntargets,
+                                 char *bad_out, size_t bad_sz)
+{
+    return apt_removals_bad_impl(sim_out, targets, ntargets, 1, 0,
+                                 bad_out, bad_sz, NULL, 0,
+                                 targets, ntargets, 0);
+}
+int ccs_apt_removals_bad(const char *sim_out, const char *const *allowed,
+                         int nallowed, int strict_any,
+                         char *bad_out, size_t bad_sz)
+{
+    return ccs_apt_removals_bad_ex(sim_out, allowed, nallowed,
+                                   strict_any, 0, bad_out, bad_sz,
+                                   NULL, 0);
+}
+int ccs_apt_purge_removals_bad(const char *sim_out, const char *target,
+                               char *bad_out, size_t bad_sz)
+{
+    /* allowed = 目标 + 同批本就要 purge 的 deny 包/不安全
+     * 客户端（连带删它们不算误伤）；构造 allowed 时剔除受
+     * 保护的同批包（双保险），目标本身经 exempt 豁免
+     * protected-first（P2-8，required 声明目标仍硬拦）。 */
+    static const char *const clients[] = {
+        "nis", "rsh-client", "talk", "telnet", "ldap-utils",
+        "ftp", "prelink", "whoopsie", NULL};
+    const char *allowed[64];
+    int na = 0;
+    if (target) allowed[na++] = target;
+    for (int i = 0; clients[i] && na < 60; i++)
+        if (!ccs_pkg_protected(clients[i])) allowed[na++] = clients[i];
+    int nd = 0;
+    char **deny = deny_services_list(&nd);
+    for (int i = 0; i < nd && na < 63; i++) {
+        const char *dp = cp_purge_pkg_for(deny[i]);
+        if (dp && !ccs_pkg_protected(dp)) allowed[na++] = dp;
+    }
+    const char *roots[1] = { target };
+    int bad = apt_removals_bad_impl(sim_out, allowed, na, 1, 1,
+                                    bad_out, bad_sz, NULL, 0,
+                                    target ? roots : NULL,
+                                    target ? 1 : 0, 0);
+    cfg_free_list(deny, nd);
+    return bad;
+}
+int ccs_apt_purge_cascade_bad(const char *ppkg)
+{
+    if (!ppkg || ccs_audit_root()) return 0;
+    /* P2-6：模拟带锁等待+300 秒（旧 60 秒无锁，apt-daily
+     * 占锁即误判模拟失败跳过 purge） */
+    const char *sav[] = {"apt-get", "-s", "purge", "-y",
+                         "-o", "DPkg::Lock::Timeout=120",
+                         "--", ppkg, NULL};
+    EngResult sr = eng_shell_argv_long(sav, NULL,
+                                       txn_deadline_capped_timeout(300, 30));
+    int bad = sr.rc != 0 || sr.truncated || !sr.out;
+    if (!bad)
+        bad = ccs_apt_purge_removals_bad(sr.out, ppkg, NULL, 0);
+    eng_result_free(&sr);
+    return bad;
+}
+
+/* deep38 B-P2-1/P2-2：deny 单元四态排队——static 排
+ * stop+mask（disable 对 static 必失败）；masked+
+ * inactive 已收敛跳过（旧口径每轮重复排 disable
+ * 必失败）；masked+active 只 stop；enabled/disabled
+ * stop+disable+mask；未知态伴随 MANUAL skip，本体
+ * active 时 stop+mask+MANUAL、否则 MANUAL skip。
+ * 返回实际排队动作数。 */
+static int queue_svc_deny_unit(struct txn *t, const char *unit,
+                               int is_companion)
+{
+    int en = ccs_svc_enabled_state(unit);
+    int ac = ccs_svc_active_state(unit);
+    if (en == 3 && ac == 0) return 0; /* masked+inactive 收敛 */
+    if (en < 0) {
+        char msg[512];
+        snprintf(msg, sizeof(msg),
+                 "services_deny：%s%s状态未知，未自动停用，MANUAL 确认",
+                 unit, is_companion ? "（伴随单元）" : "");
+        ccs_fix_skip_reason_set(msg);
+        if (is_companion || ac != 1) return 0;
+        int n = 0;
+        if (txn_queue_svc_independent(t, ENGSVC_STOP, unit) == 0) n++;
+        if (txn_queue_svc_independent(t, ENGSVC_MASK, unit) == 0) n++;
+        return n;
+    }
+    int want = 0, n = 0;
+    if (txn_queue_svc_independent(t, ENGSVC_STOP, unit) == 0) n++;
+    want++;
+    if (en == 0 || en == 1 || en == 5) {
+        if (txn_queue_svc_independent(t, ENGSVC_DISABLE, unit) == 0) n++;
+        want++;
+    }
+    if (en == 5) {
+        /* deep50 A-P1-2: runtime enablement layer */
+        const char *av[] = {"systemctl", "disable",
+                            "--runtime", "--", unit, NULL};
+        struct txn_step st; memset(&st, 0, sizeof(st));
+        st.argv = av; st.onfail = ONFAIL_CONTINUE;
+        if (txn_queue_run_steps(t, &st, 1, 0) == 0) n++;
+        want++;
+    }
+    if (en != 3) {
+        if (txn_queue_svc_independent(t, ENGSVC_MASK, unit) == 0) n++;
+        want++;
+    }
+    if (en == 4) {
+        /* persistent mask queued above; drop runtime
+         * layer so state converges to masked (3) */
+        const char *av[] = {"systemctl", "unmask",
+                            "--runtime", "--", unit, NULL};
+        struct txn_step st; memset(&st, 0, sizeof(st));
+        st.argv = av; st.onfail = ONFAIL_CONTINUE;
+        if (txn_queue_run_steps(t, &st, 1, 0) == 0) n++;
+        want++;
+    }
+    if (n < want) {
+        char msg[512];
+        snprintf(msg, sizeof(msg),
+                 "服务 %s 停用/禁用/mask 排队被中央防线拒绝（danger/关键服务），未自动变更，MANUAL 确认",
+                 unit);
+        ccs_fix_skip_reason_set(msg);
+    }
+    return n;
 }
 
 static int fix_services_deny(struct txn *t)
@@ -4311,11 +12204,76 @@ static int fix_services_deny(struct txn *t)
     int queued = 0;
     if (deny) {
         for (int i = 0; i < nd; i++) {
-            if (mint && svc_name_eq(deny[i], "vsftpd")) continue;
-            if (biz && svc_list_has(biz, nb, deny[i])) continue;
-            if (req && svc_list_has(req, nr, deny[i])) continue;
-            int en = eng_service(ENGSVC_IS_ENABLED, deny[i], NULL);
-            int ac = eng_service(ENGSVC_IS_ACTIVE, deny[i], NULL);
+            if (mint && svc_name_eq(deny[i], "apache2") &&
+                !deny_exempt_waived(deny[i])) continue;
+            if (biz && svc_list_has_family(biz, nb, deny[i]) &&
+                !deny_exempt_waived(deny[i])) continue;
+            if (req && svc_list_has_family(req, nr, deny[i]) &&
+                !deny_exempt_waived(deny[i])) continue;
+            const char *ppkg = cp_purge_pkg_for(deny[i]);
+            int before_item = txn_action_count(t);
+            if (ppkg) {
+                /* deep14 B：purge+mask service 与 socket（disable 后
+                 * socket 仍监听 5353/631 的真机残留）；逐包容错。 */
+                int installed = cp_pkg_installed(ppkg);
+                /* deep24 P0-2 + deep25 A-P2-4：伴随单元
+                 * socket/timer/path 同口径处置（旧 cp_purge 分支
+                 * 只管 .socket，.timer/.path 激活残留永不收敛）。
+                 * 无对应单元（bluetooth/ModemManager/squid）不得
+                 * 无条件排动作——systemd 报 unit 不存在失败；
+                 * 仅 unit 文件存在或确在启用/运行时排；全部
+                 * deny SVC 独立提交，单项失败不回滚同批。 */
+                {
+                    char base[256];
+                    snprintf(base, sizeof(base), "%s", deny[i]);
+                    char *dot = strrchr(base, '.');
+                    if (dot && (strcmp(dot, ".service") == 0 ||
+                                strcmp(dot, ".socket") == 0 ||
+                                strcmp(dot, ".timer") == 0 ||
+                                strcmp(dot, ".path") == 0)) *dot = '\0';
+                    static const char *const csfx[] = {
+                        ".socket", ".timer", ".path", NULL
+                    };
+                    for (int k = 0; csfx[k]; k++) {
+                        char unit[300];
+                        snprintf(unit, sizeof(unit), "%s%s", base, csfx[k]);
+                        if (strcmp(unit, deny[i]) == 0) continue;
+                        int uexists = ccs_unit_named_file_exists(unit);
+                        int uen = ccs_svc_enabled_state(unit);
+                        int uac = ccs_svc_active_state(unit);
+                        if (uexists || uen == 1 || uen == 2 || uen == 4 ||
+                            uen == 5 || uac == 1)
+                            queue_svc_deny_unit(t, unit, 1);
+                    }
+                }
+                int en2 = ccs_svc_enabled_state(deny[i]);
+                int ac2 = ccs_svc_active_state(deny[i]);
+                if (installed || en2 == 1 || en2 == 2 || en2 == 4 ||
+                    en2 == 5 || ac2 == 1)
+                    queue_svc_deny_unit(t, deny[i], 0);
+                if (installed && ccs_apt_purge_cascade_bad(ppkg)) {
+                    char msg[512];
+                    snprintf(msg, sizeof(msg),
+                             "services_deny：purge %s 依赖模拟显示会连带删除 required/关键包或模拟失败/截断，已跳过 purge（仅停用/mask，人工确认依赖后 purge）",
+                             ppkg);
+                    ccs_fix_skip_reason_set(msg);
+                    /* deep27 A-P1-3：已排 stop/disable/mask 必须
+                     * 计 queued，否则 fix 返回 2 整项动作被丢弃 */
+                    if (txn_action_count(t) > before_item) queued = 1;
+                    continue;
+                }
+                if (installed) {
+                    /* deep18 B P1-6：统一 apt helper（≥900 秒+
+                     * 锁超时），旧步无 timeout 被 60 秒全局杀 */
+                    const char *av[] = {"apt-get", "purge", "-y",
+                                        ppkg, NULL};
+                    ccs_queue_apt_step(t, av, ONFAIL_CONTINUE, 0, 900);
+                }
+                if (txn_action_count(t) > before_item) queued = 1;
+                continue;
+            }
+            int en = ccs_svc_enabled_state(deny[i]);
+            int ac = ccs_svc_active_state(deny[i]);
             /* 伴随 socket/timer/path 一并停用禁用（A-P2-2） */
             char base[256];
             snprintf(base, sizeof(base), "%s", deny[i]);
@@ -4323,25 +12281,42 @@ static int fix_services_deny(struct txn *t)
             if (dot && (strcmp(dot, ".service") == 0 || strcmp(dot, ".socket") == 0 ||
                         strcmp(dot, ".timer") == 0 || strcmp(dot, ".path") == 0)) *dot = '\0';
             static const char *const suffixes[] = {".socket", ".timer", ".path", NULL};
-            int any = (en == 0 || ac == 0);
+            int any = (en == 1 || en == 2 || en == 4 || en == 5 ||
+                   ac == 1);
             for (int k = 0; suffixes[k]; k++) {
                 char unit[300];
                 snprintf(unit, sizeof(unit), "%s%s", base, suffixes[k]);
                 if (strcmp(unit, deny[i]) == 0) continue;
-                int cen = eng_service(ENGSVC_IS_ENABLED, unit, NULL);
-                int cac = eng_service(ENGSVC_IS_ACTIVE, unit, NULL);
-                if (cen == 0 || cac == 0) {
-                    txn_queue_svc(t, ENGSVC_STOP, unit);
-                    txn_queue_svc(t, ENGSVC_DISABLE, unit);
-                    txn_queue_svc(t, ENGSVC_MASK, unit);
+                int cen = ccs_svc_enabled_state(unit);
+                int cac = ccs_svc_active_state(unit);
+                if (cen == 1 || cen == 2 || cen == 4 || cen == 5 ||
+                    cac == 1) {
+                    queue_svc_deny_unit(t, unit, 1);
                     any = 1;
+                } else if ((cen < 0 || cac < 0) &&
+                           ccs_unit_named_file_exists(unit)) {
+                    /* deep38 B-P2-1：伴随未知态 MANUAL skip */
+                    char msg[512];
+                    snprintf(msg, sizeof(msg),
+                             "services_deny：伴随单元 %s 状态未知，未自动停用，MANUAL 确认",
+                             unit);
+                    ccs_fix_skip_reason_set(msg);
                 }
             }
-            if (!any) continue;
-            txn_queue_svc(t, ENGSVC_STOP, deny[i]);
-            txn_queue_svc(t, ENGSVC_DISABLE, deny[i]);
-            txn_queue_svc(t, ENGSVC_MASK, deny[i]);
-            queued = 1;
+            if (!any) {
+                /* deep34 B-P2-7：状态未知不静默跳过 */
+                if (en < 0 || ac < 0) {
+                    char msg[512];
+                    snprintf(msg, sizeof(msg),
+                             "services_deny：%s 状态未知（enabled=%d active=%d），未自动停用，MANUAL 确认",
+                             deny[i], en, ac);
+                    ccs_fix_skip_reason_set(msg);
+                }
+                continue;
+            }
+            queue_svc_deny_unit(t, deny[i], 0);
+            if (txn_action_count(t) > before_item)
+                queued = 1;
         }
     }
     cfg_free_list(deny, nd);
@@ -4360,41 +12335,46 @@ static void strip_service_suffix(char *s)
 /* 枚举已启用服务（裸名，无 .service 后缀） */
 static int list_enabled_services(struct strvec *out)
 {
-    const char *argv[] = {"systemctl", "list-unit-files", "--type=service",
-                          "--state=enabled", "--no-legend", "--no-pager", NULL};
-    EngResult r = eng_shell_argv(argv);
-    if (r.rc != 0) { eng_result_free(&r); return -1; }
-    int n = 0;
-    char **lines = split_lines(r.out, &n);
-    for (int i = 0; i < n; i++) {
-        char name[256];
-        if (line_token(lines[i], 0, name, sizeof(name)) == 0) {
-            strip_service_suffix(name);
-            sv_push_dup(out, name);
+    /* deep26 A-P0-1：timer/socket/path 启用面一并枚举 */
+    /* deep50 A-P1-2: enabled-runtime is enablement too */
+    static const char *const states[] = {
+        "--state=enabled", "--state=enabled-runtime", NULL
+    };
+    for (int si = 0; states[si]; si++) {
+        const char *argv[] = {"systemctl", "list-unit-files",
+                              states[si], "--no-legend",
+                              "--no-pager", NULL};
+        EngResult r = eng_shell_argv(argv);
+        /* deep16 B-P1-8：截断的服务列表不完整，不得判“全部在白名单”。 */
+        if (r.rc != 0 || r.truncated) {
+            eng_result_free(&r); return -1;
         }
+        int n = 0;
+        char **lines = split_lines(r.out, &n);
+        for (int i = 0; i < n; i++) {
+            char name[256];
+            if (line_token(lines[i], 0, name,
+                           sizeof(name)) == 0) {
+                strip_service_suffix(name);
+                int dup = 0;
+                for (size_t k = 0; k < out->n; k++)
+                    if (strcmp(out->v[k], name) == 0) dup = 1;
+                if (!dup) sv_push_dup(out, name);
+            }
+        }
+        free_lines(lines, n);
+        eng_result_free(&r);
     }
-    free_lines(lines, n);
-    eng_result_free(&r);
     return 0;
 }
 
 static int in_allowlist(char **allow, int na, char **biz, int nb, const char *name)
 {
-    char buf[256];
-    snprintf(buf, sizeof(buf), "%s", name);
-    strip_service_suffix(buf);
-    for (int i = 0; i < na; i++) {
-        char b2[256];
-        snprintf(b2, sizeof(b2), "%s", allow[i]);
-        strip_service_suffix(b2);
-        if (strcasecmp(b2, buf) == 0) return 1;
-    }
-    for (int i = 0; i < nb; i++) {
-        char b2[256];
-        snprintf(b2, sizeof(b2), "%s", biz[i]);
-        strip_service_suffix(b2);
-        if (strcasecmp(b2, buf) == 0) return 1;
-    }
+    /* deep17 P1-6：别名归一同口径（allowlist 写 apache 亦保 apache2） */
+    for (int i = 0; i < na; i++)
+        if (ccs_svc_family_eq(allow[i], name)) return 1;
+    for (int i = 0; i < nb; i++)
+        if (ccs_svc_family_eq(biz[i], name)) return 1;
     return 0;
 }
 
@@ -4425,6 +12405,7 @@ static int scan_services_strict(struct findings *out)
     int bad = 0;
     for (size_t i = 0; i < enabled.n; i++) {
         if (in_allowlist(allow, na, biz, nb, enabled.v[i])) continue;
+        if (in_default_allowlist(enabled.v[i])) continue; /* P2-5 并集 */
         if (in_allowlist(req, nr, NULL, 0, enabled.v[i])) continue;
         findings_add(out, F_FAIL, "白名单外已启用服务：%s（必需服务存活由 required_services 检查）", enabled.v[i]);
         bad++;
@@ -4450,11 +12431,31 @@ static int fix_services_strict(struct txn *t)
     char **req = ccs_required_services_list(&nr);
     for (size_t i = 0; i < enabled.n; i++) {
         if (in_allowlist(allow, na, biz, nb, enabled.v[i])) continue;
+        if (in_default_allowlist(enabled.v[i])) continue; /* P2-5 并集 */
         if (in_allowlist(req, nr, NULL, 0, enabled.v[i])) continue; /* 必需服务永不停用 */
-        char *unit = str_fmt("%s.service", enabled.v[i]);
-        txn_queue_svc(t, ENGSVC_STOP, unit);
-        txn_queue_svc(t, ENGSVC_DISABLE, unit);
-        txn_queue_svc(t, ENGSVC_MASK, unit);
+        /* deep34 B-P2-6：已有 unit 后缀原样使用，target 跳过 */
+        const char *nm = enabled.v[i];
+        size_t nl = strlen(nm);
+        if (nl > 7 && strcmp(nm + nl - 7, ".target") == 0) {
+            char msg[512];
+            snprintf(msg, sizeof(msg),
+                     "services_strict：%s 为 target 单元，不自动停用，MANUAL 确认", nm);
+            ccs_fix_skip_reason_set(msg);
+            continue;
+        }
+        static const char *const sfx[] = {
+            ".service", ".socket", ".timer", ".path", ".mount",
+            ".automount", ".swap", ".slice", ".scope", NULL
+        };
+        int has_sfx = 0;
+        for (int k = 0; sfx[k]; k++) {
+            size_t sl = strlen(sfx[k]);
+            if (nl > sl && strcmp(nm + nl - sl, sfx[k]) == 0)
+                has_sfx = 1;
+        }
+        char *unit = has_sfx ? xstrdup(nm)
+                             : str_fmt("%s.service", nm);
+        queue_svc_deny_unit(t, unit, 0);
         free(unit);
     }
     cfg_free_list(allow, na);
@@ -4465,11 +12466,13 @@ static int fix_services_strict(struct txn *t)
 }
 
 /* ================= 10. firewall_rules ================= */
+static int g_ufw_truncated;
 static int ufw_status(char **out_content)
 {
     const char *argv[] = {"ufw", "status", "verbose", NULL};
     EngResult r = eng_shell_argv(argv);
     if (r.rc < 0) { eng_result_free(&r); return -1; }
+    g_ufw_truncated = r.truncated;
     *out_content = r.out;
     r.out = NULL;
     eng_result_free(&r);
@@ -4521,14 +12524,55 @@ static int scan_firewall_rules(struct findings *out)
         findings_add(out, F_UNSUPPORTED, "ufw status 执行失败（需 root 或 ufw 未安装）");
         return 0;
     }
+    if (g_ufw_truncated)
+        findings_add(out, F_WARN, "ufw status 输出已截断，规则判定可能不完整");
     int active = strstr(status, "Status: active") != NULL;
     if (!active) findings_add(out, F_FAIL, "ufw 未启用");
+    /* deep14 F CIS 4.1.3-4.1.5（Debian）/4.1.3-4.1.4（Mint）：
+     * ufw 默认策略 incoming=deny、outgoing=allow、routed=deny。
+     * status verbose 的 Default 行判定；缺失（旧版/未启用输出无
+     * Default 行）只 WARN 不 FAIL。fix 在 enable 前排队 default
+     * 命令（关键端口已先放行，deny incoming 不封关键服务）。 */
+    {
+        /* deep19 A P1-11：outgoing 与 fix_firewall「出站不
+         * 盲改」统一——allow (outgoing) 为 CIS 目标 PASS，
+         * 非 allow 只 WARN 不 FAIL、fix 不改回（出站 deny
+         * 可能是场景策略，盲改 allow 等于拆墙）。 */
+        static const struct { const char *label, *want; int hard; } defs[] = {
+            {"incoming", "deny (incoming)", 1},
+            {"outgoing", "allow (outgoing)", 0},
+            {"routed", "deny (routed)", 1}, {NULL, NULL, 0}
+        };
+        const char *dl = strstr(status, "Default:");
+        if (!dl)
+            findings_add(out, F_WARN, "ufw status 无 Default 行，默认策略无法判定（目标 deny incoming/allow outgoing/deny routed）");
+        else
+            for (int i = 0; defs[i].label; i++) {
+                /* deep31 A-P2-6：routed deny/disabled 均 PASS */
+                if (strstr(dl, defs[i].want) ||
+                    (strcmp(defs[i].label, "routed") == 0 &&
+                     strstr(dl, "disabled (routed)")))
+                    findings_add(out, F_PASS, "ufw 默认策略 %s 符合 CIS（%s）",
+                                 defs[i].label, defs[i].want);
+                else
+                    findings_add(out, defs[i].hard ? F_FAIL : F_WARN,
+                                 "ufw 默认策略 %s 不符合 CIS（目标 %s%s）",
+                                 defs[i].label, defs[i].want,
+                                 defs[i].hard ? "" :
+                                     "；出站不盲改，人工确认场景策略");
+            }
+    }
     int nr = 0;
     char **rules = fw_rules_list(&nr);
     if (rules) {
         for (int i = 0; i < nr; i++) {
             int restricted = 0;
-            if (ccs_ufw_rule_present(status, rules[i], &restricted))
+            if (ccs_ufw_deny_before_allow(status, rules[i]))
+                findings_add(out, F_FAIL,
+                             "防火墙规则 %s 前有 DENY/REJECT IN Anywhere，"
+                             "ALLOW 按序不生效（fix 将 insert 1 allow）",
+                             rules[i]);
+            else if (ccs_ufw_rule_present(status, rules[i], &restricted))
                 findings_add(out, F_PASS, "防火墙规则已存在：%s", rules[i]);
             else if (restricted)
                 findings_add(out, F_WARN,
@@ -4544,7 +12588,12 @@ static int scan_firewall_rules(struct findings *out)
         fw_critical_rules(&crit);
         for (size_t i = 0; i < crit.n; i++) {
             int restricted = 0;
-            if (ccs_ufw_rule_present(status, crit.v[i], &restricted))
+            if (ccs_ufw_deny_before_allow(status, crit.v[i]))
+                findings_add(out, F_FAIL,
+                             "关键服务端口 %s 前有 DENY/REJECT IN "
+                             "Anywhere，ALLOW 按序不生效（fix 将 "
+                             "insert 1 allow）", crit.v[i]);
+            else if (ccs_ufw_rule_present(status, crit.v[i], &restricted))
                 findings_add(out, F_PASS, "关键服务端口已放行：%s", crit.v[i]);
             else if (restricted)
                 findings_add(out, F_WARN,
@@ -4554,6 +12603,44 @@ static int scan_firewall_rules(struct findings *out)
                 findings_add(out, F_FAIL, "关键服务端口未放行：%s（启用 UFW 前须先放行，须 ALLOW IN Anywhere）", crit.v[i]);
         }
         sv_free(&crit);
+    }
+    {
+        struct strvec unk = {0};
+        if (ccs_fw_unknown_required(&unk) > 0)
+            for (size_t i = 0; i < unk.n; i++)
+                findings_add(out, F_MANUAL,
+                    "必需服务 %s 无已知端口映射，防火墙放行无法自动判定；MANUAL：在 [linux.firewall] allow_ports 声明其实际端口（如 allow_ports = 8080/tcp）后复扫",
+                    unk.v[i]);
+        sv_free(&unk);
+    }
+    /* deep14 C CP 口径：22 开放本身不判危险——SSH 为场景必需
+     * （required_services 含 ssh/sshd）时 PASS 明示；非必需时
+     * WARN 人工确认（不 FAIL、不自动关，防锁死）。23/3389 同类
+     * 敏感端口开放且非必需 WARN。 */
+    {
+        static const struct { const char *rule, *svc, *label; } sens[] = {
+            {"allow 22/tcp", "ssh", "SSH 22/tcp"},
+            {"allow 23/tcp", "telnet", "Telnet 23/tcp"},
+            {"allow 3389/tcp", "xrdp", "RDP 3389/tcp"},
+            {NULL, NULL, NULL}
+        };
+        for (int i = 0; sens[i].rule; i++) {
+            int restricted = 0;
+            if (!ccs_ufw_rule_present(status, sens[i].rule, &restricted))
+                continue;
+            int required = ccs_required_service_has(sens[i].svc) ||
+                (strcmp(sens[i].svc, "ssh") == 0 &&
+                 ccs_required_service_has("sshd")) ||
+                (strcmp(sens[i].svc, "ssh") == 0 &&
+                 ccs_required_service_has("openssh-server"));
+            if (required)
+                findings_add(out, F_PASS,
+                             "%s 已放行且为场景必需服务，不判危险", sens[i].label);
+            else
+                findings_add(out, F_WARN,
+                             "%s 已放行但未声明为必需服务，请人工确认（不自动关闭）",
+                             sens[i].label);
+        }
     }
     if (!ccs_vsftpd_pasv_pinned())
         findings_add(out, F_WARN,
@@ -4565,25 +12652,58 @@ static int scan_firewall_rules(struct findings *out)
     return 0;
 }
 
+/* deep19 A P1-11：DENY/REJECT 在 ALLOW 之前时 append allow
+ * 无效，须 insert 1 allow（不删用户 DENY 规则）；无 DENY
+ * 在先且未放行才普通 ADD。rule 形如 "allow 80/tcp"。 */
+static void fw_queue_allow_rule(struct txn *t, const char *status,
+                                const char *rule)
+{
+    if (ccs_ufw_deny_before_allow(status, rule)) {
+        char target[64] = "";
+        if (sscanf(rule, "%*63s %63s", target) == 1 && target[0]) {
+            const char *av[] = {"ufw", "insert", "1", "allow",
+                                target, NULL};
+            struct txn_step st;
+            memset(&st, 0, sizeof(st));
+            st.argv = av;
+            st.onfail = ONFAIL_CONTINUE;
+            txn_queue_run_steps(t, &st, 1, 0);
+            return;
+        }
+    }
+    if (!ccs_ufw_rule_present(status, rule, NULL))
+        txn_queue_fw(t, ENGFW_ADD, rule);
+}
 static int fix_firewall_rules(struct txn *t)
 {
     const struct eng_platform *p = eng_probe();
     if (p->fw != FW_UFW) return 2;
     char *status = NULL;
     if (ufw_status(&status) != 0) return 1;
+    if (g_ufw_truncated)
+        ccs_fix_skip_reason_set("firewall_rules：ufw status 输出已截断，部分规则判定可能不完整");
     /* B-P1-1：先放行关键服务端口 + 配置规则，再启用 UFW。 */
     struct strvec crit = {0};
     fw_critical_rules(&crit);
     for (size_t i = 0; i < crit.n; i++)
-        if (!ccs_ufw_rule_present(status, crit.v[i], NULL))
-            txn_queue_fw(t, ENGFW_ADD, crit.v[i]);
+        fw_queue_allow_rule(t, status, crit.v[i]);
     sv_free(&crit);
+    {
+        struct strvec unk = {0};
+        if (ccs_fw_unknown_required(&unk) > 0) {
+            char msg[512];
+            snprintf(msg, sizeof(msg),
+                     "firewall_rules MANUAL：必需服务 %s 无已知端口映射，未自动放行其端口（UFW 启用照常），请在 [linux.firewall] allow_ports 声明实际端口",
+                     unk.v[0]);
+            ccs_fix_skip_reason_set(msg);
+        }
+        sv_free(&unk);
+    }
     int nr = 0;
     char **rules = fw_rules_list(&nr);
     if (rules) {
         for (int i = 0; i < nr; i++)
-            if (!ccs_ufw_rule_present(status, rules[i], NULL))
-                txn_queue_fw(t, ENGFW_ADD, rules[i]);
+            fw_queue_allow_rule(t, status, rules[i]);
         cfg_free_list(rules, nr);
     }
     /* E-P1-4：被动段钉回 vsftpd.conf，与防火墙放行段一致。 */
@@ -4592,6 +12712,33 @@ static int fix_firewall_rules(struct txn *t)
      * enable 时 ufw 不管理 ip6tables，改配置不 reload 不生效。 */
     if (eng_exists(RP("/etc/default/ufw")))
         txn_queue_fs_set(t, RP("/etc/default/ufw"), "IPV6", "IPV6=yes");
+    /* deep14 F：默认策略收敛（enable 前；已 active 时 default 命令
+     * 即时生效不需 reload）。只在 Default 行明确不合规时排队，
+     * 幂等：已合规不重复执行。 */
+    {
+        /* P1-11：outgoing 不盲改（与 fix_firewall 统一），
+         * 只收敛 incoming/routed；allow (outgoing) 目标由
+         * scan WARN 明示人工确认 */
+        static const struct { const char *want, *policy, *dir; } defs[] = {
+            {"deny (incoming)", "deny", "incoming"},
+            {"deny (routed)", "deny", "routed"}, {NULL, NULL, NULL}
+        };
+        const char *dl = strstr(status, "Default:");
+        if (dl)
+            for (int i = 0; defs[i].want; i++)
+                /* deep31 A-P2-6：routed 只在 allow 时改 deny */
+                if (!strstr(dl, defs[i].want) &&
+                    !(strcmp(defs[i].dir, "routed") == 0 &&
+                      !strstr(dl, "allow (routed)"))) {
+                    const char *av[] = {"ufw", "default", defs[i].policy,
+                                        defs[i].dir, NULL};
+                    struct txn_step st;
+                    memset(&st, 0, sizeof(st));
+                    st.argv = av;
+                    st.onfail = ONFAIL_CONTINUE;
+                    txn_queue_run_steps(t, &st, 1, 0);
+                }
+    }
     /* A-S-3：无规则变更且已 active 时不 reload。 */
     if (!strstr(status, "Status: active")) {
         txn_queue_fw(t, ENGFW_ENABLE, NULL);
@@ -4616,19 +12763,29 @@ static int fix_firewall_rules(struct txn *t)
  * 展开（防环）；不匹配任何文件的 glob 静默跳过（与 sshd 一致）。
  * Match 块内的键不做条件求值：本展开只解决 Include 遗漏，Match 语义
  * 仍为已知限制（见审查报告）。 */
-#define SSHD_INCLUDE_MAX_DEPTH 4
+#define SSHD_INCLUDE_MAX_DEPTH 16
+/* deep17 P2-4：Include 展开不完整标记（深度超限/目标存在但
+ * 读不了）。每次 sshd_effective_content/key_source 前清零，
+ * 调用方须紧随读取。 */
+static int g_sshd_include_incomplete;
 
 /* 把 path 的内容按 Include 展开后追加到 lines/srcs（同一索引配对；
  * srcs[i] 为 lines[i] 的来源文件）。path 须为已 RP 化路径。 */
 static void sshd_expand_lines(struct strvec *lines, struct strvec *srcs,
                               const char *path, int depth, struct strvec *seen)
 {
-    if (depth > SSHD_INCLUDE_MAX_DEPTH) return;
+    if (depth > SSHD_INCLUDE_MAX_DEPTH) {
+        g_sshd_include_incomplete = 1;
+        return;
+    }
     for (size_t i = 0; i < seen->n; i++)
         if (strcmp(seen->v[i], path) == 0) return;
     sv_push_dup(seen, path);
     char *content = NULL;
-    if (eng_read(path, &content, NULL) != 0) return;
+    if (eng_read(path, &content, NULL) != 0) {
+        if (depth > 0 && eng_lexists(path)) g_sshd_include_incomplete = 1;
+        return;
+    }
     int n = 0;
     char **ls = split_lines(content, &n);
     for (int i = 0; i < n; i++) {
@@ -4639,32 +12796,45 @@ static void sshd_expand_lines(struct strvec *lines, struct strvec *srcs,
             /* A-P2-2：Include=/path 等号形态同样展开。 */
             const char *pp = p + 7;
             while (*pp == ' ' || *pp == '\t' || *pp == '=') pp++;
-            const char *pat = trim((char *)pp);
-            if (!*pat) continue;
-            char *full_pat = NULL;
-            if (pat[0] == '/') full_pat = rp_alloc(pat);
-            else {
-                const char *slash = strrchr(path, '/');
-                full_pat = slash ? str_fmt("%.*s/%s", (int)(slash - path), path, pat)
-                                 : xstrdup(pat);
-            }
-            char *slash = strrchr(full_pat, '/');
-            if (slash) {
-                char *dir = xstrndup(full_pat, (size_t)(slash - full_pat));
-                const char *base = slash + 1;
-                char **names = NULL; size_t nn = 0;
-                if (eng_listdir(dir, &names, &nn) == 0) {
-                    for (size_t k = 0; k < nn; k++) {
-                        if (fnmatch(base, names[k], 0) != 0) continue;
-                        char *fp = str_fmt("%s/%s", dir, names[k]);
-                        sshd_expand_lines(lines, srcs, fp, depth + 1, seen);
-                        free(fp);
-                    }
-                    eng_listdir_free(names, nn);
+            /* deep17 P2-4：一行多个 Include 模式逐个展开
+             *（与防火墙侧 fw_sshd_expand 同口径；旧代码整行
+             * 当一个 glob，多模式全漏）。尾注释 # 起忽略。 */
+            char *rest = xstrdup(pp);
+            char *hash = strstr(rest, " #");
+            if (hash) *hash = '\0';
+            for (char *save = NULL, *pat = strtok_r(rest, " \t", &save);
+                 pat; pat = strtok_r(NULL, " \t", &save)) {
+                if (pat[0] == '#') break;
+                char *full_pat = NULL;
+                if (pat[0] == '/') full_pat = rp_alloc(pat);
+                else {
+                    const char *slash = strrchr(path, '/');
+                    full_pat = slash ? str_fmt("%.*s/%s", (int)(slash - path), path, pat)
+                                     : xstrdup(pat);
                 }
-                free(dir);
+                char *slash = strrchr(full_pat, '/');
+                if (slash) {
+                    char *dir = xstrndup(full_pat, (size_t)(slash - full_pat));
+                    const char *base = slash + 1;
+                    char **names = NULL; size_t nn = 0;
+                    if (eng_listdir(dir, &names, &nn) == 0) {
+                        for (size_t k = 0; k < nn; k++) {
+                            if (fnmatch(base, names[k], 0) != 0) continue;
+                            char *fp = str_fmt("%s/%s", dir, names[k]);
+                            sshd_expand_lines(lines, srcs, fp, depth + 1, seen);
+                            free(fp);
+                        }
+                        eng_listdir_free(names, nn);
+                    } else if (strchr(base, '*') == NULL &&
+                               strchr(base, '?') == NULL &&
+                               eng_lexists(full_pat)) {
+                        g_sshd_include_incomplete = 1;
+                    }
+                    free(dir);
+                }
+                free(full_pat);
             }
-            free(full_pat);
+            free(rest);
             continue;
         }
         sv_push_dup(lines, ls[i]);
@@ -4678,6 +12848,7 @@ static void sshd_expand_lines(struct strvec *lines, struct strvec *srcs,
 static char *sshd_effective_content(const char *main_path)
 {
     struct strvec lines = {0}, srcs = {0}, seen = {0};
+    g_sshd_include_incomplete = 0;
     sshd_expand_lines(&lines, &srcs, main_path, 0, &seen);
     struct sbuf sb; sb_init(&sb);
     for (size_t i = 0; i < lines.n; i++) { sb_add(&sb, lines.v[i]); sb_add(&sb, "\n"); }
@@ -4691,6 +12862,7 @@ static char *sshd_effective_content(const char *main_path)
 static char *sshd_key_source_file(const char *main_path, const char *key)
 {
     struct strvec lines = {0}, srcs = {0}, seen = {0};
+    g_sshd_include_incomplete = 0;
     sshd_expand_lines(&lines, &srcs, main_path, 0, &seen);
     char *src = NULL;
     size_t kl = strlen(key);
@@ -4793,18 +12965,312 @@ static void sshd_queue_fs_set(struct txn *t, const char *sshd_path, const char *
     free(src);
 }
 
+
+/* ---- deep17 P1-1 Apache Options 行级解析 ----
+ * Apache 2.4 禁止同一 Options 行混写带符号与不带符号选项
+ *（"Options -Indexes FollowSymLinks" configtest 直接报错，
+ * 整项 txn 回滚）。旧 fix 对裸 Indexes 一律加 '-' 正制造此
+ * 非法形态。行级规则：带符号行 +Indexes/裸 Indexes -> -Indexes；
+ * 无符号行删 Indexes token（删空 -> Options None）；注释行与
+ * 非 Options 指令不动。 */
+static int apache_tok_eq(const char *tok, size_t len, const char *word)
+{
+    return strlen(word) == len && strncasecmp(tok, word, len) == 0;
+}
+/* 返回 1=该行 Options 含启用 Indexes（裸或 +） */
+static int apache_options_line_bad(const char *line)
+{
+    const char *q = line;
+    while (*q == ' ' || *q == '\t') q++;
+    if (*q == '#') return 0;
+    if (strncasecmp(q, "Options", 7) != 0) return 0;
+    q += 7;
+    if (*q != ' ' && *q != '\t' && *q != '=') return 0;
+    while (*q) {
+        while (*q == ' ' || *q == '\t' || *q == '=') q++;
+        if (!*q || *q == '#') break;
+        const char *st = q;
+        while (*q && *q != ' ' && *q != '\t' && *q != '#') q++;
+        if (apache_tok_eq(st, (size_t)(q - st), "Indexes") ||
+            apache_tok_eq(st, (size_t)(q - st), "+Indexes"))
+            return 1;
+    }
+    return 0;
+}
+static int apache_options_bad(const char *content)
+{
+    if (!content) return 0;
+    const char *q = content;
+    while (*q) {
+        const char *eol = strchr(q, '\n');
+        size_t len = eol ? (size_t)(eol - q) : strlen(q);
+        char *line = xstrndup(q, len);
+        int bad = apache_options_line_bad(line);
+        free(line);
+        if (bad) return 1;
+        if (!eol) break;
+        q = eol + 1;
+    }
+    return 0;
+}
+static int apache_options_has_minus_indexes(const char *content)
+{
+    if (!content) return 0;
+    const char *q = content;
+    while (*q) {
+        const char *eol = strchr(q, '\n');
+        size_t len = eol ? (size_t)(eol - q) : strlen(q);
+        char *line = xstrndup(q, len);
+        const char *t = line;
+        while (*t == ' ' || *t == '\t') t++;
+        int hit = *t != '#' && strncasecmp(t, "Options", 7) == 0 &&
+                  strstr(t, "-Indexes") != NULL;
+        free(line);
+        if (hit) return 1;
+        if (!eol) break;
+        q = eol + 1;
+    }
+    return 0;
+}
+/* 变换单行；返回 malloc 新行（无换行），*changed 置位 */
+static char *apache_fix_options_line(const char *line, int *changed)
+{
+    const char *q = line;
+    while (*q == ' ' || *q == '\t') q++;
+    if (*q == '#' || strncasecmp(q, "Options", 7) != 0 ||
+        (q[7] != ' ' && q[7] != '\t' && q[7] != '='))
+        return xstrdup(line);
+    /* 收集 token 与尾注释 */
+    struct strvec toks = {0};
+    const char *comment = NULL;
+    const char *r = q + 7;
+    int signed_mode = 0;
+    while (*r) {
+        while (*r == ' ' || *r == '\t' || *r == '=') r++;
+        if (!*r) break;
+        if (*r == '#') { comment = r; break; }
+        const char *st = r;
+        while (*r && *r != ' ' && *r != '\t' && *r != '#') r++;
+        char *tok = xstrndup(st, (size_t)(r - st));
+        if (tok[0] == '+' || tok[0] == '-') signed_mode = 1;
+        sv_push(&toks, tok);
+    }
+    struct strvec out = {0};
+    for (size_t i = 0; i < toks.n; i++) {
+        if (strcasecmp(toks.v[i], "Indexes") == 0 ||
+            strcasecmp(toks.v[i], "+Indexes") == 0) {
+            *changed = 1;
+            if (signed_mode) sv_push_dup(&out, "-Indexes");
+            /* 无符号行：删 token，不混写 */
+            continue;
+        }
+        sv_push_dup(&out, toks.v[i]);
+    }
+    sv_free(&toks);
+    struct sbuf nb; sb_init(&nb);
+    sb_addn(&nb, line, (size_t)(q - line));
+    sb_add(&nb, "Options");
+    if (out.n == 0) sb_add(&nb, " None");
+    for (size_t i = 0; i < out.n; i++) { sb_add(&nb, " "); sb_add(&nb, out.v[i]); }
+    if (comment) { sb_add(&nb, " "); sb_add(&nb, comment); }
+    sv_free(&out);
+    char *res = nb.buf ? nb.buf : xstrdup("");
+    return res;
+}
+static char *apache_fix_options_content(const char *content, int *changed)
+{
+    *changed = 0;
+    struct sbuf nb; sb_init(&nb);
+    const char *q = content;
+    while (*q) {
+        const char *eol = strchr(q, '\n');
+        size_t len = eol ? (size_t)(eol - q) : strlen(q);
+        char *line = xstrndup(q, len);
+        int ch = 0;
+        char *nl = apache_fix_options_line(line, &ch);
+        if (ch) *changed = 1;
+        sb_add(&nb, nl);
+        if (eol) sb_add(&nb, "\n");
+        free(line); free(nl);
+        if (!eol) break;
+        q = eol + 1;
+    }
+    return nb.buf ? nb.buf : xstrdup("");
+}
+/* 收集生效 Apache 配置：apache2.conf + conf-enabled 下 .conf +
+ * sites-enabled 下 .conf + /var/www 下 .htaccess（深度 6、
+ * 20000 封顶置 truncated）。orig 路径入 vec。 */
+static void apache_htaccess_walk(const char *dir, int depth,
+                                 struct strvec *out, int *truncated)
+{
+    if (depth > 6) { *truncated = 1; return; }
+    char **names = NULL; size_t nn = 0;
+    char *rd = rp_alloc(dir);
+    if (eng_listdir(rd, &names, &nn) != 0) { free(rd); return; }
+    free(rd);
+    for (size_t i = 0; i < nn; i++) {
+        if (out->n >= 20000) { *truncated = 1; break; }
+        if (strcmp(names[i], ".") == 0 || strcmp(names[i], "..") == 0)
+            continue;
+        char *orig = str_fmt("%s/%s", dir, names[i]);
+        char *rp = rp_alloc(orig);
+        struct stat st;
+        if (lstat(rp, &st) == 0 && !S_ISLNK(st.st_mode)) {
+            if (S_ISDIR(st.st_mode))
+                apache_htaccess_walk(orig, depth + 1, out, truncated);
+            else if (strcmp(names[i], ".htaccess") == 0)
+                sv_push_dup(out, orig);
+        }
+        free(rp); free(orig);
+    }
+    eng_listdir_free(names, nn);
+}
+static void apache_collect_files(struct strvec *out, int *truncated)
+{
+    *truncated = 0;
+    if (eng_exists(RP("/etc/apache2/apache2.conf")))
+        sv_push_dup(out, "/etc/apache2/apache2.conf");
+    static const char *const dirs[] = {
+        "/etc/apache2/conf-enabled", "/etc/apache2/sites-enabled", NULL};
+    for (int d = 0; dirs[d]; d++) {
+        char **names = NULL; size_t nn = 0;
+        char *rd = rp_alloc(dirs[d]);
+        if (eng_listdir(rd, &names, &nn) != 0) { free(rd); continue; }
+        free(rd);
+        /* eng_listdir 已排序 */
+        for (size_t i = 0; i < nn; i++) {
+            if (!ends_with(names[i], ".conf")) continue;
+            char *orig = str_fmt("%s/%s", dirs[d], names[i]);
+            sv_push(out, orig);
+        }
+        eng_listdir_free(names, nn);
+    }
+    if (eng_is_directory(RP("/var/www")))
+        apache_htaccess_walk("/var/www", 0, out, truncated);
+}
+
+/* deep18 B P2 Apache 生效判定：conf-enabled/security.conf 是
+ * 普通文件（非指向 conf-available 的链接）时它才是生效文件，
+ * 旧 scan/fix 只读/只写 conf-available/security.conf 假收敛；
+ * 后加载的 conf-enabled/zzz.conf、sites-enabled 文件覆盖
+ * security.conf 的 ServerTokens 等键，旧判定亦漏。生效值 =
+ * apache2.conf + conf-enabled 下 .conf（字典序）+ sites-enabled 下
+ * *.conf（字典序）逐文件合并、文件内末值胜、后文件覆盖先文件，
+ * 并记录末次设定文件供 fix 原地改（改 conf-available 对普通
+ * 文件/后加载覆盖均无效）。 */
+static char *kv_find_ci_last(const char *content, const char *key)
+{
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    char *result = NULL;
+    size_t kl = strlen(key);
+    int vhost_depth = 0;
+    for (int i = 0; i < n; i++) {
+        const char *q = lines[i];
+        while (*q == ' ' || *q == '\t') q++;
+        /* deep29 A-P2-9：ServerTokens 只许 server context，
+         * VirtualHost 内的行不计生效值（fix 注释之并写
+         * security.conf，旧口径原地改 vhost 行致 configtest
+         * 失败整项回滚） */
+        if (strncasecmp(q, "<VirtualHost", 12) == 0) { vhost_depth++; continue; }
+        if (strncasecmp(q, "</VirtualHost", 13) == 0) {
+            if (vhost_depth > 0) vhost_depth--;
+            continue;
+        }
+        if (vhost_depth > 0 && strcasecmp(key, "ServerTokens") == 0)
+            continue;
+        if (*q == '#' || *q == '\0' || *q == '<') continue;
+        if (strncasecmp(q, key, kl) != 0) continue;
+        const char *v = q + kl;
+        if (*v != ' ' && *v != '\t' && *v != '=') continue;
+        while (*v == ' ' || *v == '\t' || *v == '=') v++;
+        free(result);
+        result = xstrdup(trim((char *)v));
+        /* 值后注释/多余 token 只取首 token */
+        char *sp = result;
+        while (*sp && *sp != ' ' && *sp != '\t') sp++;
+        *sp = '\0';
+    }
+    free_lines(lines, n);
+    return result;
+}
+static void apache_conf_files(struct strvec *out)
+{
+    if (eng_exists(RP("/etc/apache2/apache2.conf")))
+        sv_push_dup(out, "/etc/apache2/apache2.conf");
+    static const char *const dirs[] = {
+        "/etc/apache2/conf-enabled", "/etc/apache2/sites-enabled", NULL};
+    for (int d = 0; dirs[d]; d++) {
+        char **names = NULL; size_t nn = 0;
+        char *rd = rp_alloc(dirs[d]);
+        if (eng_listdir(rd, &names, &nn) != 0) { free(rd); continue; }
+        free(rd);
+        for (size_t i = 0; i < nn; i++)
+            if (ends_with(names[i], ".conf"))
+                sv_push(out, str_fmt("%s/%s", dirs[d], names[i]));
+        eng_listdir_free(names, nn);
+    }
+}
+/* 返回生效值（malloc，可 NULL）；src_out 填末次设定文件 orig 路径 */
+static char *apache_effective_kv(const char *key, char **src_out)
+{
+    if (src_out) *src_out = NULL;
+    struct strvec files = {0};
+    apache_conf_files(&files);
+    char *result = NULL;
+    for (size_t i = 0; i < files.n; i++) {
+        char *ac = NULL;
+        char *rp = rp_alloc(files.v[i]);
+        if (eng_read(rp, &ac, NULL) == 0 && ac) {
+            char *v = kv_find_ci_last(ac, key);
+            if (v) {
+                free(result);
+                result = v;
+                if (src_out) { free(*src_out); *src_out = xstrdup(files.v[i]); }
+            }
+        }
+        free(ac); free(rp);
+    }
+    sv_free(&files);
+    return result;
+}
+/* security 键默认落点：conf-enabled/security.conf 已存在（普通
+ * 文件或链接）即写其解析目标；不存在才写 conf-available 并建链。 */
+static char *apache_security_target(void)
+{
+    char *enabled = rp_alloc("/etc/apache2/conf-enabled/security.conf");
+    struct stat st;
+    if (lstat(enabled, &st) == 0) {
+        char realbuf[PATH_MAX];
+        if (S_ISLNK(st.st_mode) &&
+            eng_realpath(enabled, realbuf, sizeof(realbuf)) == 0) {
+            free(enabled);
+            return xstrdup(realbuf);
+        }
+        return enabled; /* 普通文件：它本身生效 */
+    }
+    free(enabled);
+    return rp_alloc("/etc/apache2/conf-available/security.conf");
+}
+
 static int scan_svc_config(struct findings *out)
 {
     int any = 0;
     char *sshd = NULL;
-    const char *sshd_path = RP("/etc/ssh/sshd_config");
+    char sshd_path_buf[PATH_MAX];
+    snprintf(sshd_path_buf, sizeof(sshd_path_buf), "%s", RP("/etc/ssh/sshd_config"));
+    const char *sshd_path = sshd_path_buf; /* deep34 B-P2-12 存储型路径不持 RP 轮换缓冲 */
     if (eng_read(sshd_path, &sshd, NULL) == 0) {
         any = 1;
         /* Include 展开后的生效内容（审查 P1：旧代码只读主文件，drop-in
          * 里的值被无视，判定与 sshd 实际生效值不一致）。 */
         char *merged = sshd_effective_content(sshd_path);
+        int sshd_incomplete = g_sshd_include_incomplete;
         free(sshd);
         sshd = merged;
+        if (sshd_incomplete)
+            findings_add(out, F_WARN,
+                         "sshd Include 展开不完整（深度超限或目标不可读），生效值判定可能不完整");
         /* CP19 精确期望（M2-D）：PermitRootLogin 缺省 no；prohibit-password
          * 明确不接受（与目标不相等即 FAIL）。期望值已设定时缺失键按 FAIL：
          * sshd 未显式设置时编译默认值 prohibit-password 生效，与期望 no
@@ -4833,49 +13299,167 @@ static int scan_svc_config(struct findings *out)
         char *v = kv_find_ci(sshd, "MaxAuthTries");
         if (!v) findings_add(out, scoped ? F_WARN : F_FAIL, "sshd MaxAuthTries 未设置（默认 6，目标 ≤%ld）", tma);
         else {
-            long x = strtol(v, NULL, 10);
+            long x = 0;
+            int valid = parse_long_strict(v, &x);
             char *ma_src = sshd_key_source_file(sshd_path, "MaxAuthTries");
-            if (x > tma) findings_add(out, scoped ? F_WARN : F_FAIL, "sshd MaxAuthTries=%ld（目标 ≤%ld，生效于 %s）", x, tma, ma_src);
+            if (!valid || x < 1)
+                findings_add(out, scoped ? F_WARN : F_FAIL, "sshd MaxAuthTries=%s 为非法值（须 1..%ld 整数，生效于 %s）", v, tma, ma_src);
+            else if (x > tma) findings_add(out, scoped ? F_WARN : F_FAIL, "sshd MaxAuthTries=%ld（目标 ≤%ld，生效于 %s）", x, tma, ma_src);
             else findings_add(out, F_PASS, "sshd MaxAuthTries=%ld 符合目标 ≤%ld", x, tma);
             free(ma_src);
             free(v);
         }
         free(sshd);
     }
-    if (eng_is_directory(RP("/etc/apache2"))) {
+    /* deep25 A-P2-3：scenario prohibited apache2 破豁免时
+     * apache_harden 让位（deny/prohibited 面判定处置，
+     * 此处不再加固一个明示要删的服务） */
+    if (eng_is_directory(RP("/etc/apache2")) &&
+        !ccs_apache_waived()) {
+        /* deep51 B-P2-9/deep52 B-P2-1: shared predicate */
         any = 1;
         char *sec = NULL;
-        const char *secpath = RP("/etc/apache2/conf-available/security.conf");
+        char secpath_buf[PATH_MAX];
+    snprintf(secpath_buf, sizeof(secpath_buf), "%s", RP("/etc/apache2/conf-available/security.conf"));
+    const char *secpath = secpath_buf; /* deep34 B-P2-12 存储型路径不持 RP 轮换缓冲 */
         if (eng_read(secpath, &sec, NULL) != 0) sec = NULL;
+        /* deep50 A-P2-4: required apache hardens even
+         * without EV (scenario declaration drives) */
+        int ah = ev_bool("svc_config", "apache_harden") ||
+                 ccs_scenario_required_has("apache2") ||
+                 ccs_scenario_required_has("httpd");
         struct { const char *key, *want; } akeys[] = {
-            {"ServerTokens", "Prod"}, {"ServerSignature", "Off"}, {"TraceEnable", "off"}, {NULL, NULL}
+            {"ServerTokens", "Prod"}, {"ServerSignature", "Off"}, {"TraceEnable", "Off"}, {NULL, NULL}
         };
         for (int i = 0; akeys[i].key; i++) {
-            char *v = sec ? kv_find_ci(sec, akeys[i].key) : NULL;
-            if (!v) findings_add(out, F_WARN, "apache %s 未设置（目标 %s）", akeys[i].key, akeys[i].want);
+            /* deep18 B P2：生效合并值（conf-enabled 普通文件/
+             * 后加载覆盖），不再只看 conf-available */
+            char *srcf = NULL;
+            char *v = apache_effective_kv(akeys[i].key, &srcf);
+            /* conf-enabled/security.conf 已存在（普通文件/链接）
+             * 时 conf-available 的值不生效，不得回落假 PASS；
+             * 未启用时回落读 available 并由下方未启用 FAIL 兜底 */
+            if (!v && sec &&
+                !eng_exists(RP("/etc/apache2/conf-enabled/security.conf")))
+                v = kv_find_ci(sec, akeys[i].key);
+            if (!v) findings_add(out, ah ? F_FAIL : F_WARN, "apache %s 未设置（目标 %s）", akeys[i].key, akeys[i].want);
             else if (strcasecmp(v, akeys[i].want) == 0)
                 findings_add(out, F_PASS, "apache %s=%s 符合目标", akeys[i].key, v);
-            else findings_add(out, (ev_is("svc_config", "scope", "permitrootlogin-only") ||
-                                    ev_is("svc_config", "scope", "warn-only")) ? F_WARN : F_FAIL,
-                              "apache %s=%s（目标 %s）", akeys[i].key, v, akeys[i].want);
+            else findings_add(out, (!ah && (ev_is("svc_config", "scope", "permitrootlogin-only") ||
+                                    ev_is("svc_config", "scope", "warn-only"))) ? F_WARN : F_FAIL,
+                              "apache %s=%s（目标 %s，生效于 %s）", akeys[i].key, v, akeys[i].want,
+                              srcf ? srcf : "/etc/apache2/conf-available/security.conf");
+            free(srcf);
             free(v);
         }
         free(sec);
+        /* deep17 P1-1：Indexes 查全部生效配置（apache2.conf +
+         * conf-enabled + sites-enabled + .htaccess），行级解析
+         * 不误报注释；security.conf 未启用（conf-enabled 无
+         * 链接）时 conf-available 的值不生效，不得假收敛。 */
+        {
+            struct strvec files = {0};
+            int trunc = 0;
+            apache_collect_files(&files, &trunc);
+            int idx_bad = 0;
+            for (size_t i = 0; i < files.n; i++) {
+                char *ac = NULL;
+                char *rp = rp_alloc(files.v[i]);
+                if (eng_read(rp, &ac, NULL) == 0 && ac &&
+                    apache_options_bad(ac)) {
+                    findings_add(out, ah ? F_FAIL : F_WARN,
+                                 "apache %s Options 含 Indexes（目录列表，目标去除/-Indexes）",
+                                 files.v[i]);
+                    idx_bad = 1;
+                }
+                free(ac); free(rp);
+            }
+            sv_free(&files);
+            if (trunc)
+                findings_add(out, F_WARN,
+                             "apache .htaccess 扫描已截断（深度/条目上限），Indexes 判定可能不完整");
+            else if (!idx_bad && ah)
+                findings_add(out, F_PASS, "apache Options 无 Indexes 目录列表（全部生效配置）");
+            if (!eng_exists(RP("/etc/apache2/conf-enabled/security.conf")))
+                findings_add(out, ah ? F_FAIL : F_WARN,
+                             "apache security.conf 未启用（conf-enabled/security.conf 缺失，conf-available 的值不生效）");
+        }
     }
     if (!any) findings_add(out, F_UNSUPPORTED, "未发现 sshd_config 或 apache2 配置，无可加固对象");
     return 0;
 }
 
+/* deep19 A P1-5：把 FS_SET 意图应用进整文件新内容（替换首个
+ * 数据行首 token==key 的行，无则追加），与 txn FS_SET 语义
+ * 一致。Apache 同文件先 FS_SET 后 FS_WRITE 整写覆盖的合并用。 */
+static char *apply_set_line(const char *content, const char *key,
+                            const char *line)
+{
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    struct sbuf sb; sb_init(&sb);
+    int done = 0;
+    size_t kl = strlen(key);
+    int vhost_depth = 0;
+    for (int i = 0; i < n; i++) {
+        const char *p = lines[i];
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncasecmp(p, "<VirtualHost", 12) == 0) vhost_depth++;
+        if (strncasecmp(p, "</VirtualHost", 13) == 0 && vhost_depth > 0)
+            vhost_depth--;
+        if (!done && *p && *p != '#' &&
+            !(vhost_depth > 0 && strcasecmp(key, "ServerTokens") == 0) &&
+            strncasecmp(p, key, kl) == 0 &&
+            (p[kl] == ' ' || p[kl] == '\t' || p[kl] == '=')) {
+            sb_add(&sb, line); sb_add(&sb, "\n");
+            done = 1;
+            continue;
+        }
+        sb_add(&sb, lines[i]); sb_add(&sb, "\n");
+    }
+    if (!done) { sb_add(&sb, line); sb_add(&sb, "\n"); }
+    free_lines(lines, n);
+    return sb.buf ? sb.buf : xstrdup("");
+}
+/* deep31 A-P2-12：排队前预检——当前配置已坏（sshd -t /
+ * apachectl configtest 失败）时跳过该面 MANUAL，另一面照常
+ * 修（旧口径两面同事务 validate ABORT 整项回滚连累）。
+ * 沙箱/工具缺失跳过预检。返回 1=当前配置已坏。 */
+static int svc_config_precheck_bad(const char *const *av)
+{
+    const char *root = ccs_audit_root();
+    if (root && *root) return 0;
+    if (!eng_is_executable_file(av[0])) return 0;
+    EngResult r = eng_shell_argv((const char **)av);
+    int bad = r.rc != 0;
+    eng_result_free(&r);
+    return bad;
+}
 static int fix_svc_config(struct txn *t)
 {
     /* A-S-3：只写与目标不符的键；无文件变更不 validate/reload
      * 关键服务（WARN-only 不触发服务动作）。 */
     int queued = 0;
-    const char *sshd_path = RP("/etc/ssh/sshd_config");
+    char sshd_path_buf[PATH_MAX];
+    snprintf(sshd_path_buf, sizeof(sshd_path_buf), "%s", RP("/etc/ssh/sshd_config"));
+    const char *sshd_path = sshd_path_buf; /* deep34 B-P2-12 存储型路径不持 RP 轮换缓冲 */
     int scope_only = ev_is("svc_config", "scope", "permitrootlogin-only");
     int scope_warn = ev_is("svc_config", "scope", "warn-only");
-    if (eng_is_regular_file(sshd_path) && !scope_warn) {
+    int sshd_precheck_bad = 0;
+    {
+        static const char *const sshd_t[] = {"/usr/sbin/sshd", "-t", NULL};
+        sshd_precheck_bad = svc_config_precheck_bad(sshd_t);
+        if (sshd_precheck_bad) {
+            ccs_fix_skip_reason_set(
+                "svc_config MANUAL：sshd 当前配置 sshd -t 已失败，"
+                "跳过 sshd 面（不连累 apache 面），请人工修复 sshd 配置后重跑");
+            queued = 1;
+        }
+    }
+    if (eng_is_regular_file(sshd_path) && !scope_warn && !sshd_precheck_bad) {
         char *merged = sshd_effective_content(sshd_path);
+        if (g_sshd_include_incomplete)
+            ccs_fix_skip_reason_set("svc_config：sshd Include 展开不完整，深层 drop-in 的值可能未处理");
         const char *prl_want = profile_expected_value("svc_config", "PermitRootLogin");
         if (!prl_want || !*prl_want) prl_want = "no";
         struct { const char *key; const char *want; } bkeys[3];
@@ -4897,8 +13481,9 @@ static int fix_svc_config(struct txn *t)
         if (!scope_only) {
             long tma = cfg_get_int("linux.ssh", "max_auth_tries", 4);
             char *v = kv_find_ci(merged, "MaxAuthTries");
-            long x = v ? strtol(v, NULL, 10) : -1;
-            int ok = v && x >= 1 && x <= tma;
+            long x = -1;
+            int ok = v && parse_long_strict(v, &x) &&
+                     x >= 1 && x <= tma;
             free(v);
             if (!ok) {
                 char *line = str_fmt("MaxAuthTries %ld", tma);
@@ -4921,30 +13506,279 @@ static int fix_svc_config(struct txn *t)
             if (!ccs_audit_root()) txn_queue_svc(t, ENGSVC_RELOAD, "sshd");
         }
     }
-    if (eng_is_directory(RP("/etc/apache2")) && !scope_only && !scope_warn) {
-        const char *secpath = RP("/etc/apache2/conf-available/security.conf");
+    int apache_harden = (ev_bool("svc_config", "apache_harden") ||
+                         ccs_scenario_required_has("apache2") ||
+                         ccs_scenario_required_has("httpd")) &&
+        !ccs_apache_waived();
+    /* deep14 B：apache_harden EV（cp-mint）越过 scope=warn-only 只加固
+     * Apache 配置、绝不关停；cp 画像无此 EV（cp-debian）不碰 Apache。 */
+    int apache_precheck_bad = 0;
+    {
+        const char *ctl = eng_is_executable_file("/usr/sbin/apachectl") ?
+                          "/usr/sbin/apachectl" :
+                          eng_is_executable_file("/usr/sbin/apache2ctl") ?
+                          "/usr/sbin/apache2ctl" : NULL;
+        if (ctl) {
+            const char *av[] = {ctl, "configtest", NULL};
+            apache_precheck_bad = svc_config_precheck_bad(av);
+        }
+        if (apache_precheck_bad) {
+            ccs_fix_skip_reason_set(
+                "svc_config MANUAL：apache 当前配置 configtest 已失败，"
+                "跳过 apache 面（不连累 sshd 面），请人工修复 apache 配置后重跑");
+            queued = 1;
+        }
+    }
+    if (eng_is_directory(RP("/etc/apache2")) &&
+        (apache_harden || (!scope_only && !scope_warn)) &&
+        !(ccs_cp_destructive() && !apache_harden) &&
+        !apache_precheck_bad) {
+        char secpath_buf[PATH_MAX];
+    snprintf(secpath_buf, sizeof(secpath_buf), "%s", RP("/etc/apache2/conf-available/security.conf"));
+    const char *secpath = secpath_buf; /* deep34 B-P2-12 存储型路径不持 RP 轮换缓冲 */
         char *sec = NULL;
         int have_sec = eng_read(secpath, &sec, NULL) == 0;
         struct { const char *key; const char *want; } akeys[] = {
             {"ServerTokens", "Prod"}, {"ServerSignature", "Off"},
-            {"TraceEnable", "off"}, {NULL, NULL}
+            {"TraceEnable", "Off"}, {NULL, NULL}
         };
         int apache_queued = 0;
+        char *sec_target = apache_security_target();
+        /* deep29 A-P2-9：VirtualHost 内 ServerTokens 行注释掉
+         * （server-context 键写进 vhost 使 configtest 失败），
+         * 好值落 security.conf（下方 pend 逻辑） */
+        {
+            struct strvec vfiles = {0};
+            apache_conf_files(&vfiles);
+            for (size_t i = 0; i < vfiles.n; i++) {
+                char *ac = NULL;
+                char *rp = rp_alloc(vfiles.v[i]);
+                if (eng_read(rp, &ac, NULL) == 0 && ac) {
+                    int ln = 0, depth = 0, bad = 0;
+                    char **ls = split_lines(ac, &ln);
+                    for (int j = 0; j < ln; j++) {
+                        const char *q = ls[j];
+                        while (*q == ' ' || *q == '\t') q++;
+                        if (strncasecmp(q, "<VirtualHost", 12) == 0) depth++;
+                        else if (strncasecmp(q, "</VirtualHost", 13) == 0 && depth > 0) depth--;
+                        else if (depth > 0 &&
+                                 strncasecmp(q, "ServerTokens", 12) == 0 &&
+                                 (q[12] == ' ' || q[12] == '\t'))
+                            bad = 1;
+                    }
+                    free_lines(ls, ln);
+                    if (bad) {
+                        /* 整文件变换：只注释 vhost 内 ServerTokens 行 */
+                        int ln2 = 0, d2 = 0;
+                        char **ls2 = split_lines(ac, &ln2);
+                        struct sbuf nb; sb_init(&nb);
+                        for (int j = 0; j < ln2; j++) {
+                            const char *q = ls2[j];
+                            while (*q == ' ' || *q == '\t') q++;
+                            if (strncasecmp(q, "<VirtualHost", 12) == 0) d2++;
+                            else if (strncasecmp(q, "</VirtualHost", 13) == 0 && d2 > 0) d2--;
+                            else if (d2 > 0 &&
+                                     strncasecmp(q, "ServerTokens", 12) == 0 &&
+                                     (q[12] == ' ' || q[12] == '\t'))
+                                sb_add(&nb, "#");
+                            sb_add(&nb, ls2[j]);
+                            sb_add(&nb, "\n");
+                        }
+                        free_lines(ls2, ln2);
+                        struct stat vst;
+                        char realbuf[PATH_MAX];
+                        const char *target = rp;
+                        if (lstat(rp, &vst) == 0 && S_ISLNK(vst.st_mode) &&
+                            eng_realpath(rp, realbuf, sizeof(realbuf)) == 0)
+                            target = realbuf;
+                        txn_queue_fs_write_nofollow(t, target,
+                                                    nb.buf ? nb.buf : "");
+                        sb_free(&nb);
+                        apache_queued = 1;
+                        ccs_fix_skip_reason_set(
+                            "svc_config：VirtualHost 内 ServerTokens 已注释"
+                            "（server-context 键），好值写入 security.conf");
+                    }
+                }
+                free(ac); free(rp);
+            }
+            sv_free(&vfiles);
+        }
+        /* P1-5：akeys 先收集意图，Options 整写同文件时合并
+         * 进新内容，未被整写覆盖的意图最后照常 FS_SET */
+        struct { char *target, *key, *line; int consumed; } pend[3];
+        int npend = 0;
+        memset(pend, 0, sizeof(pend));
         for (int i = 0; akeys[i].key; i++) {
-            char *v = have_sec ? kv_find_ci(sec, akeys[i].key) : NULL;
-            int ok = v && strcasecmp(v, akeys[i].want) == 0;
+            /* deep18 B P2：按生效合并判定，改末次设定文件
+             * （后加载覆盖文件/普通 conf-enabled 文件），
+             * 无设定时落 security 生效落点 */
+            char *srcf = NULL;
+            char *v = apache_effective_kv(akeys[i].key, &srcf);
+            int enabled_exists =
+                eng_exists(RP("/etc/apache2/conf-enabled/security.conf"));
+            if (!v && have_sec && !enabled_exists)
+                v = kv_find_ci(sec, akeys[i].key);
+            int ok = v && strcasecmp(v, akeys[i].want) == 0 &&
+                     enabled_exists;
             free(v);
-            if (ok) continue;
+            if (ok) { free(srcf); continue; }
             char *line = str_fmt("%s %s", akeys[i].key, akeys[i].want);
-            txn_queue_fs_set(t, secpath, akeys[i].key, line);
-            free(line);
+            if (srcf) {
+                char *rp = rp_alloc(srcf);
+                struct stat st2;
+                char realbuf[PATH_MAX];
+                const char *target = rp;
+                if (lstat(rp, &st2) == 0 && S_ISLNK(st2.st_mode) &&
+                    eng_realpath(rp, realbuf, sizeof(realbuf)) == 0)
+                    target = realbuf;
+                pend[npend].target = xstrdup(target);
+                free(rp);
+            } else {
+                pend[npend].target = xstrdup(sec_target);
+            }
+            pend[npend].key = xstrdup(akeys[i].key);
+            pend[npend].line = line;
+            npend++;
+            free(srcf);
             apache_queued = 1;
         }
+        int have_minus_indexes = 0;
+        {
+            struct strvec cfiles = {0};
+            apache_conf_files(&cfiles);
+            for (size_t i = 0; i < cfiles.n && !have_minus_indexes; i++) {
+                char *ac = NULL;
+                char *rp = rp_alloc(cfiles.v[i]);
+                if (eng_read(rp, &ac, NULL) == 0 && ac &&
+                    apache_options_has_minus_indexes(ac))
+                    have_minus_indexes = 1;
+                free(ac); free(rp);
+            }
+            sv_free(&cfiles);
+            if (!have_minus_indexes && sec &&
+                !eng_exists(RP("/etc/apache2/conf-enabled/security.conf")))
+                have_minus_indexes = apache_options_has_minus_indexes(sec);
+        }
         free(sec);
+        /* deep17 P1-1：Indexes 收紧覆盖全部生效配置 + conf-available/
+         * security.conf 本体；行级变换不混写 +/-。sites-enabled 等
+         * 链接文件写解析后的真实目标（nofollow 写链接本身会失败）。 */
+        {
+            struct strvec files = {0};
+            int trunc = 0;
+            apache_collect_files(&files, &trunc);
+            sv_push_dup(&files, "/etc/apache2/conf-available/security.conf");
+            for (size_t i = 0; i < files.n; i++) {
+                char *ac = NULL;
+                char *rp = rp_alloc(files.v[i]);
+                if (eng_read(rp, &ac, NULL) != 0 || !ac) {
+                    free(ac); free(rp); continue;
+                }
+                int changed = 0;
+                char *nc = apache_fix_options_content(ac, &changed);
+                if (changed) {
+                    struct stat st;
+                    char realbuf[PATH_MAX];
+                    const char *target = rp;
+                    if (lstat(rp, &st) == 0 && S_ISLNK(st.st_mode) &&
+                        eng_realpath(rp, realbuf, sizeof(realbuf)) == 0)
+                        target = realbuf;
+                    /* P1-5：同文件 akeys 意图合并进整写内容，
+                     * 不再被基于原文的 FS_WRITE 覆盖撤销 */
+                    for (int pi = 0; pi < npend; pi++) {
+                        if (pend[pi].consumed) continue;
+                        if (strcmp(pend[pi].target, target) != 0 &&
+                            strcmp(pend[pi].target, rp) != 0) continue;
+                        char *merged = apply_set_line(nc, pend[pi].key,
+                                                      pend[pi].line);
+                        free(nc);
+                        nc = merged;
+                        pend[pi].consumed = 1;
+                    }
+                    /* deep29 A-P2-9 同文件冲突：Options 整写基于
+                     * 原文，会覆盖先排的 vhost ServerTokens 注释
+                     * 写；整写内容再跑一遍 vhost 注释变换合并 */
+                    {
+                        int ln3 = 0, d3 = 0;
+                        char **ls3 = split_lines(nc, &ln3);
+                        struct sbuf nb3; sb_init(&nb3);
+                        for (int j = 0; j < ln3; j++) {
+                            const char *q = ls3[j];
+                            while (*q == ' ' || *q == '\t') q++;
+                            if (strncasecmp(q, "<VirtualHost", 12) == 0) d3++;
+                            else if (strncasecmp(q, "</VirtualHost", 13) == 0 && d3 > 0) d3--;
+                            else if (d3 > 0 &&
+                                     strncasecmp(q, "ServerTokens", 12) == 0 &&
+                                     (q[12] == ' ' || q[12] == '\t'))
+                                sb_add(&nb3, "#");
+                            sb_add(&nb3, ls3[j]);
+                            sb_add(&nb3, "\n");
+                        }
+                        free_lines(ls3, ln3);
+                        if (nb3.buf) { free(nc); nc = nb3.buf; }
+                        else sb_free(&nb3);
+                    }
+                    txn_queue_fs_write_nofollow(t, target, nc);
+                    apache_queued = 1;
+                }
+                free(nc); free(ac); free(rp);
+            }
+            sv_free(&files);
+            /* 未被整写合并的 akeys 意图照常 FS_SET */
+            for (int pi = 0; pi < npend; pi++) {
+                if (!pend[pi].consumed)
+                    txn_queue_fs_set(t, pend[pi].target, pend[pi].key,
+                                     pend[pi].line);
+                free(pend[pi].target);
+                free(pend[pi].key);
+                free(pend[pi].line);
+            }
+            if (trunc)
+                ccs_fix_skip_reason_set("svc_config：.htaccess 扫描已截断，深层 .htaccess 的 Indexes 可能未处理");
+            if (!have_minus_indexes) {
+                txn_queue_fs_set(t, sec_target, "Options", "Options -Indexes");
+                apache_queued = 1;
+            }
+            /* security.conf 启用链接缺失本身即排队（旧代码仅在
+             * 其他变更时顺带 ln 且 CONTINUE 吞错、沙箱跳过，
+             * scan 读 conf-available 假收敛）。 */
+            if (!eng_exists(RP("/etc/apache2/conf-enabled/security.conf"))) {
+                char *dirpath = rp_alloc("/etc/apache2/conf-enabled");
+                char *linkpath = rp_alloc("/etc/apache2/conf-enabled/security.conf");
+                const char *avm[] = {"mkdir", "-p", dirpath, NULL};
+                const char *av[] = {"ln", "-sf",
+                                    "../conf-available/security.conf",
+                                    linkpath, NULL};
+                struct txn_step stm; memset(&stm, 0, sizeof(stm));
+                stm.argv = avm; stm.onfail = ONFAIL_ABORT;
+                txn_queue_run_steps(t, &stm, 1, 1);
+                struct txn_step st; memset(&st, 0, sizeof(st));
+                st.argv = av; st.onfail = ONFAIL_ABORT;
+                txn_queue_run_steps(t, &st, 1, 1);
+                free(dirpath);
+                free(linkpath);
+                apache_queued = 1;
+            }
+        }
         if (apache_queued) {
-            if (!ccs_audit_root()) txn_queue_svc(t, ENGSVC_RELOAD, "apache2");
+            /* configtest 验证后才 reload */
+            const char *ctl = eng_is_executable_file(RP("/usr/sbin/apachectl")) ?
+                              "/usr/sbin/apachectl" :
+                              eng_is_executable_file(RP("/usr/sbin/apache2ctl")) ?
+                              "/usr/sbin/apache2ctl" : NULL;
+            if (ctl && !ccs_audit_root()) {
+                const char *av[] = {ctl, "configtest", NULL};
+                struct txn_step vs; memset(&vs, 0, sizeof(vs));
+                vs.argv = av; vs.onfail = ONFAIL_ABORT;
+                txn_queue_validate_steps(t, &vs, 1);
+            }
+            if (!ccs_audit_root() &&
+                eng_service(ENGSVC_IS_ACTIVE, "apache2", NULL) == 0)
+                txn_queue_svc(t, ENGSVC_RELOAD, "apache2");
             queued = 1;
         }
+        free(sec_target);
     }
     return queued ? 0 : 2;
 }
@@ -4954,7 +13788,13 @@ struct mode_ent { const char *path; unsigned mode; int optional; };
 static const struct mode_ent DEFAULT_MODES[] = {
     {"/etc/shadow", 0640, 0}, {"/etc/gshadow", 0640, 0},
     {"/etc/passwd", 0644, 0}, {"/etc/group", 0644, 0},
-    {"/etc/crontab", 0644, 0}, {"/etc/ssh/sshd_config", 0644, 0},
+    {"/etc/crontab", 0644, 0},
+    /* deep14：sshd_config 与账户库备份/grub.cfg 一律 0600
+     * （备份含哈希、grub.cfg 可含口令哈希；缺失可选不 FAIL）。 */
+    {"/etc/ssh/sshd_config", 0600, 1},
+    {"/etc/passwd-", 0600, 1}, {"/etc/group-", 0600, 1},
+    {"/etc/shadow-", 0600, 1}, {"/etc/gshadow-", 0600, 1},
+    {"/boot/grub/grub.cfg", 0600, 1}, {"/boot/grub2/grub.cfg", 0600, 1},
     {"/etc/sudoers", 0440, 0},
     /* D-P2-17：hosts/profile/resolv.conf 补入基线（0666 可被任意
      * 用户改写解析/shell 环境）。optional：缺失不 FAIL（部分镜像
@@ -4962,6 +13802,18 @@ static const struct mode_ent DEFAULT_MODES[] = {
      * 常为指向 systemd stub 的链接，按目标判定。 */
     {"/etc/hosts", 0644, 1}, {"/etc/profile", 0644, 1},
     {"/etc/resolv.conf", 0644, 1},
+    /* deep14 F CIS 对照补齐：shells/opasswd/横幅文件（Debian
+     * 1.6.6-1.6.8/7.1.9/7.1.10，Mint 1.6.4-1.6.6/7.1.9/7.1.10）与
+     * apt 密钥/源目录（Debian 1.2.1.4/1.2.1.5/1.2.1.7/1.2.1.8；
+     * 目录内文件由 cis_file_access 覆盖）。optional：缺失不 FAIL；
+     * 只收紧不放宽（scan/fix 既有口径）。 */
+    {"/etc/shells", 0644, 1}, {"/etc/security/opasswd", 0600, 1},
+    {"/etc/motd", 0644, 1}, {"/etc/issue", 0644, 1},
+    {"/etc/issue.net", 0644, 1},
+    {"/etc/apt/trusted.gpg.d", 0755, 1},
+    {"/etc/apt/auth.conf.d", 0750, 1},
+    {"/usr/share/keyrings", 0755, 1},
+    {"/etc/apt/sources.list.d", 0755, 1},
     {NULL, 0, 0}
 };
 
@@ -5074,18 +13926,42 @@ static int perm_group_bad(const char *path, unsigned cur, long gid,
         !(cur & 0020)) return 0;
     return 1;
 }
+/* cosmocc libc 无 getxattr 符号：Linux 走 syscall 直调，
+ * 其余平台弱声明（glibc/musl 均有）。 */
+static ssize_t ccs_getxattr(const char *path, const char *name,
+                            void *buf, size_t sz)
+{
+#if defined(SYS_getxattr)
+    return (ssize_t)syscall(SYS_getxattr, path, name, buf, sz);
+#elif defined(__COSMOPOLITAN__)
+    /* cosmocc 无 SYS_getxattr 宏：Linux 号 x86_64=191 aarch64=8 */
+#if defined(__aarch64__)
+    return (ssize_t)syscall(8, path, name, buf, sz);
+#else
+    return (ssize_t)syscall(191, path, name, buf, sz);
+#endif
+#else
+    extern ssize_t getxattr(const char *, const char *, void *, size_t);
+    return getxattr(path, name, buf, sz);
+#endif
+}
 static int perm_has_acl(const char *path)
 {
 #ifdef __linux__
     /* POSIX ACL 以 system.posix_acl_access xattr 存在；只判存在性
      * 并 WARN 人工核（不解析 ACL 条目）。getxattr 声明在 sys/xattr.h，
      * 本文件未包含时用弱声明避免新增头文件依赖面。 */
-    extern ssize_t getxattr(const char *, const char *, void *, size_t);
-    return getxattr(path, "system.posix_acl_access", NULL, 0) > 0;
+    return ccs_getxattr(path, "system.posix_acl_access", NULL, 0) > 0;
 #else
     (void)path;
     return 0;
 #endif
+}
+static int perm_bootloader_path(const char *path)
+{
+    return path &&
+           (strcmp(path, "/boot/grub/grub.cfg") == 0 ||
+            strcmp(path, "/boot/grub2/grub.cfg") == 0);
 }
 static int scan_permissions(struct findings *out)
 {
@@ -5123,7 +13999,11 @@ static int scan_permissions(struct findings *out)
         checked++;
         unsigned cur = (unsigned)(st.st_mode & 07777);
         if (cur & ~arr[i].mode) {
-            findings_add(out, F_FAIL, "%s 权限 %04o 宽于基线 %04o", arr[i].path, cur, arr[i].mode);
+            findings_add(out, F_FAIL, "%s 权限 %04o 宽于基线 %04o%s",
+                         arr[i].path, cur, arr[i].mode,
+                         perm_bootloader_path(arr[i].path)
+                             ? "（grub/bootloader 只查不改，audit-only，MANUAL 处理）"
+                             : "");
             bad++;
         }
         /* A-S-1：过严模式 WARN（shadow 000/passwd 600 可能破坏
@@ -5136,7 +14016,11 @@ static int scan_permissions(struct findings *out)
             findings_add(out, F_WARN, "%s 权限 %04o 严于基线 %04o（可能破坏服务读取或偏离 AK 精确口径）",
                          arr[i].path, cur, arr[i].mode);
         if (st.st_uid != 0) {
-            findings_add(out, F_FAIL, "%s 属主 uid=%u（应为 root）", arr[i].path, (unsigned)st.st_uid);
+            findings_add(out, F_FAIL, "%s 属主 uid=%u（应为 root）%s",
+                         arr[i].path, (unsigned)st.st_uid,
+                         perm_bootloader_path(arr[i].path)
+                             ? "（grub/bootloader 只查不改，audit-only，MANUAL 处理）"
+                             : "");
             bad++;
         }
         char gname[64] = "";
@@ -5163,12 +14047,26 @@ static int fix_permissions(struct txn *t)
     int n = collect_modes(&arr);
     struct txn_step *steps = NULL;
     int nsteps = 0, capsteps = 0;
+    int skipped_bootloader = 0;
     /* 排队一步 argv（深拷贝语义同旧代码：av 数组与 av[2] 路径串
      * 由调用方在排队后释放，av[1] 模式串仅 chmod 时释放）。 */
     for (int i = 0; i < n; i++) {
         char *path = rp_alloc(arr[i].path);
         struct stat st;
         if (stat(path, &st) != 0) { free(path); continue; }
+        /* deep23：grub/bootloader 只查不改。grub.cfg 权限/属主
+         * 不排 chmod/chown（txn 中央亦拦），且不得因它整批
+         * 拒绝其余权限修复；跳过并 MANUAL 明示。 */
+        if (perm_bootloader_path(arr[i].path)) {
+            unsigned cur0 = (unsigned)(st.st_mode & 07777);
+            char gname0[64] = "";
+            if ((cur0 & ~arr[i].mode) || st.st_uid != 0 ||
+                perm_group_bad(arr[i].path, cur0, (long)st.st_gid,
+                               gname0, sizeof(gname0)))
+                skipped_bootloader = 1;
+            free(path);
+            continue;
+        }
         int need_chown = st.st_uid != 0;
         char gname[64] = "";
         unsigned cur = (unsigned)(st.st_mode & 07777);
@@ -5209,7 +14107,7 @@ static int fix_permissions(struct txn *t)
             }
             const char **av = xmalloc(4 * sizeof(char *));
             av[0] = "chmod";
-            av[1] = str_fmt("%o", arr[i].mode);
+            av[1] = str_fmt("%o", cur & arr[i].mode);
             av[2] = path;
             av[3] = NULL;
             memset(&steps[nsteps], 0, sizeof(struct txn_step));
@@ -5230,6 +14128,10 @@ static int fix_permissions(struct txn *t)
     }
     free(steps);
     free_modes(arr, n);
+    if (skipped_bootloader)
+        ccs_fix_skip_reason_set(
+            "permissions：grub.cfg 权限/属主属 grub/bootloader 类，"
+            "只查不改（audit-only），未排 chmod/chown；请人工核对后处理");
     return nsteps ? 0 : 2;
 }
 
@@ -5250,27 +14152,66 @@ static const char *const SUID_BASELINE[] = {
     NULL
 };
 static const char *const SUID_WALK_DIRS[] = {
-    "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin", "/usr/local/sbin", NULL
+    "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin",
+    "/usr/local/sbin", "/usr/lib", "/usr/libexec", "/opt", "/srv",
+    "/home", "/var", NULL
 };
 
-struct suid_hit { char *orig; unsigned mode; unsigned long long key; };
-struct suid_hits { struct suid_hit *v; int n, cap; };
+struct suid_hit { char *orig; unsigned mode; unsigned long long key;
+                  int caps; /* deep26 A-P1-4 危险文件能力 */ };
+/* security.capability xattr 解析（vfs_cap_data）：permitted 集含
+ * 危险能力（setuid/setgid/dac_override/sys_admin/sys_module/
+ * sys_ptrace/setfcap 等）返回 1。cap_net_raw/ipc_lock 等发行版
+ * 常见能力不算危险。无 xattr 支持时返回 0。 */
+int ccs_cap_xattr_dangerous(const unsigned char *buf, size_t len)
+{
+    if (!buf || len < 12) return 0;
+    unsigned permitted0, permitted1 = 0;
+    memcpy(&permitted0, buf + 4, 4);
+    if (len >= 20) memcpy(&permitted1, buf + 16, 4);
+    static const int danger[] = {
+        1, 2, 3, 6, 7, 16, 17, 18, 19, 21, 25, 27, 31, -1
+    };
+    for (int i = 0; danger[i] >= 0; i++) {
+        int bit = danger[i];
+        if (bit < 32 && (permitted0 & (1u << bit))) return 1;
+        if (bit >= 32 && (permitted1 & (1u << (bit - 32)))) return 1;
+    }
+    return 0;
+}
+static int file_caps_dangerous(const char *real)
+{
+#ifndef _WIN32
+    unsigned char buf[64];
+    ssize_t n = ccs_getxattr(real, "security.capability", buf, sizeof(buf));
+    if (n <= 0) return 0;
+    return ccs_cap_xattr_dangerous(buf, (size_t)n);
+#else
+    (void)real;
+    return 0;
+#endif
+}
+struct suid_hits { struct suid_hit *v; int n, cap; int incomplete; };
 
 static void suid_walk(const char *real_base, const char *orig_base, int depth, struct suid_hits *hits)
 {
-    if (depth > 6) return;
+    if (depth > 6) { hits->incomplete = 1; return; }
     DIR *d = opendir(real_base);
-    if (!d) return;
+    if (!d) { if (errno != ENOENT) hits->incomplete = 1; return; }
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         char *real = str_fmt("%s/%s", real_base, de->d_name);
         char *orig = str_fmt("%s/%s", orig_base, de->d_name);
         struct stat st;
+        if (lstat(real, &st) != 0) hits->incomplete = 1;
         if (lstat(real, &st) == 0) {
             if (S_ISDIR(st.st_mode)) {
                 suid_walk(real, orig, depth + 1, hits);
-            } else if (S_ISREG(st.st_mode) && (st.st_mode & 06000)) {
+            } else if (S_ISREG(st.st_mode) &&
+                       ((st.st_mode & 06000) ||
+                        ((st.st_mode & 0111) &&
+                         file_caps_dangerous(real)))) {
                 /* usrmerge 系统 /bin 是 /usr/bin 的链接：按 (dev,ino) 去重，
                  * 避免同一文件以 /bin 与 /usr/bin 两条路径重复上报/误判 */
                 unsigned long long key = ((unsigned long long)(unsigned)st.st_dev << 32) |
@@ -5285,6 +14226,8 @@ static void suid_walk(const char *real_base, const char *orig_base, int depth, s
                     hits->v[hits->n].orig = orig;
                     hits->v[hits->n].mode = (unsigned)(st.st_mode & 07777);
                     hits->v[hits->n].key = key;
+                    hits->v[hits->n].caps =
+                        (st.st_mode & 0111) && file_caps_dangerous(real);
                     hits->n++;
                     orig = NULL;
                 }
@@ -5304,20 +14247,73 @@ static int suid_allowed(const char *orig, char **extra, int nextra)
     return 0;
 }
 
+/* deep14 C 速度：setuid 遍历扫描 epoch 内缓存（scan 与同 epoch
+ * 复查共享），epoch 外直走。 */
+static struct suid_hits g_suid_cache = {0};
+static char *g_suid_cache_key = NULL;
+static void suid_collect(struct suid_hits *hits)
+{
+    const char *root = ccs_audit_root();
+    char *key = str_fmt("%s|%ld", root ? root : "", ccs_walk_epoch_gen());
+    if (ccs_walk_cache_active() && g_suid_cache_key &&
+        strcmp(g_suid_cache_key, key) == 0) {
+        for (int i = 0; i < g_suid_cache.n; i++) {
+            if (hits->n == hits->cap) {
+                hits->cap = hits->cap ? hits->cap * 2 : 32;
+                hits->v = xrealloc(hits->v,
+                                   (size_t)hits->cap * sizeof(struct suid_hit));
+            }
+            hits->v[hits->n] = g_suid_cache.v[i];
+            hits->v[hits->n].orig = xstrdup(g_suid_cache.v[i].orig);
+            hits->n++;
+        }
+        hits->incomplete = g_suid_cache.incomplete;
+        free(key);
+        return;
+    }
+    ccs_walk_count_inc();
+    for (int i = 0; SUID_WALK_DIRS[i]; i++) {
+        char *real = rp_alloc(SUID_WALK_DIRS[i]);
+        suid_walk(real, SUID_WALK_DIRS[i], 0, hits);
+        free(real);
+    }
+    if (ccs_walk_cache_active()) {
+        for (int i = 0; i < g_suid_cache.n; i++) free(g_suid_cache.v[i].orig);
+        free(g_suid_cache.v);
+        memset(&g_suid_cache, 0, sizeof(g_suid_cache));
+        g_suid_cache.incomplete = hits->incomplete;
+        for (int i = 0; i < hits->n; i++) {
+            if (g_suid_cache.n == g_suid_cache.cap) {
+                g_suid_cache.cap = g_suid_cache.cap ? g_suid_cache.cap * 2 : 32;
+                g_suid_cache.v = xrealloc(g_suid_cache.v,
+                    (size_t)g_suid_cache.cap * sizeof(struct suid_hit));
+            }
+            g_suid_cache.v[g_suid_cache.n] = hits->v[i];
+            g_suid_cache.v[g_suid_cache.n].orig = xstrdup(hits->v[i].orig);
+            g_suid_cache.n++;
+        }
+        free(g_suid_cache_key);
+        g_suid_cache_key = key;
+    } else {
+        free(key);
+        free(g_suid_cache_key);
+        g_suid_cache_key = NULL;
+    }
+}
+
 static int scan_setuid(struct findings *out)
 {
     struct suid_hits hits = {0};
-    for (int i = 0; SUID_WALK_DIRS[i]; i++) {
-        char *real = rp_alloc(SUID_WALK_DIRS[i]);
-        suid_walk(real, SUID_WALK_DIRS[i], 0, &hits);
-        free(real);
-    }
+    suid_collect(&hits);
     int nextra = 0;
     char **extra = cfg_get_list("linux.setuid", "allowed_suid", &nextra);
     int bad = 0;
     for (int i = 0; i < hits.n; i++) {
         if (!suid_allowed(hits.v[i].orig, extra, nextra)) {
-            findings_add(out, F_FAIL, "基线外 SUID/SGID 文件：%s（%04o）", hits.v[i].orig, hits.v[i].mode);
+            if (hits.v[i].caps && !(hits.v[i].mode & 06000))
+                findings_add(out, F_FAIL, "危险文件能力（cap_setuid 类，无 SUID 位的提权面）：%s（fix setcap -r）", hits.v[i].orig);
+            else
+                findings_add(out, F_FAIL, "基线外 SUID/SGID 文件：%s（%04o）", hits.v[i].orig, hits.v[i].mode);
             bad++;
         }
     }
@@ -5330,7 +14326,9 @@ static int scan_setuid(struct findings *out)
         free(real);
     }
     if (bad > 64) findings_add(out, F_WARN, "基线外 SUID/SGID 共 %d 个，fix 单次上限 64，修复后请复扫", bad);
-    if (bad == 0) findings_add(out, F_PASS, "SUID/SGID 扫描共 %d 个文件，全部在基线内", hits.n);
+    if (hits.incomplete)
+        findings_add(out, F_WARN, "SUID/SGID 遍历不完整（深度上限/权限跳过/条目消失），结果不得计通过，须人工复核未覆盖目录");
+    else if (bad == 0) findings_add(out, F_PASS, "SUID/SGID 扫描共 %d 个文件，全部在基线内", hits.n);
     for (int i = 0; i < hits.n; i++) free(hits.v[i].orig);
     free(hits.v);
     cfg_free_list(extra, nextra);
@@ -5340,16 +14338,12 @@ static int scan_setuid(struct findings *out)
 static int fix_setuid(struct txn *t)
 {
     /* B-P1-3：chmod -s 不可回滚，需 destructive 门；未开门只 scan 列清单 */
-    if (!cfg_get_bool("core", "destructive", 0)) {
-        ccs_fix_skip_reason_set("destructive 未开启，setuid chmod -s 被门控跳过（scan 已列基线外清单，上限 64/次）");
+    if (!ccs_destructive_gate_class("permissions")) {
+        ccs_fix_skip_reason_set("permissions 类门未开启（[core] destructive / confirm_permissions_fix / cp_permissions），setuid chmod -s 被门控跳过（scan 已列基线外清单，上限 64/次）");
         return 2;
     }
     struct suid_hits hits = {0};
-    for (int i = 0; SUID_WALK_DIRS[i]; i++) {
-        char *real = rp_alloc(SUID_WALK_DIRS[i]);
-        suid_walk(real, SUID_WALK_DIRS[i], 0, &hits);
-        free(real);
-    }
+    suid_collect(&hits);
     int nextra = 0;
     char **extra = cfg_get_list("linux.setuid", "allowed_suid", &nextra);
     struct txn_step *steps = NULL;
@@ -5361,7 +14355,12 @@ static int fix_setuid(struct txn *t)
             steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step));
         }
         const char **av = xmalloc(4 * sizeof(char *));
-        av[0] = "chmod"; av[1] = "-s"; av[2] = rp_alloc(hits.v[i].orig); av[3] = NULL;
+        if (hits.v[i].caps && !(hits.v[i].mode & 06000)) {
+            av[0] = "setcap"; av[1] = "-r";
+        } else {
+            av[0] = "chmod"; av[1] = "-s";
+        }
+        av[2] = rp_alloc(hits.v[i].orig); av[3] = NULL;
         memset(&steps[nsteps], 0, sizeof(struct txn_step));
         steps[nsteps].argv = (const char **)av;
         steps[nsteps].onfail = ONFAIL_ABORT;
@@ -5403,6 +14402,33 @@ static const char *const SYSCTL_BASELINE[] = {
     "kernel.dmesg_restrict=1",
     "kernel.kptr_restrict=>=2",
     "?kernel.apparmor_restrict_unprivileged_unconfined=1",
+    /* deep14 B 基线补齐 */
+    "net.ipv4.tcp_syncookies=1",
+    "?net.ipv4.conf.default.rp_filter=1",
+    "?net.ipv4.conf.default.accept_redirects=0",
+    "?net.ipv4.conf.default.accept_source_route=0",
+    "?net.ipv4.conf.default.send_redirects=0",
+    "?net.ipv4.conf.all.secure_redirects=0",
+    "?fs.protected_fifos=1",
+    "?fs.protected_regular=2",
+    "?net.ipv6.conf.all.accept_redirects=0",
+    "?net.ipv6.conf.all.accept_source_route=0",
+    /* deep14 F CIS 对照补齐（Debian 3.3.x / Mint 3.3.x）：forwarding
+     * all/default、bogus icmp、secure_redirects/log_martians default、
+     * IPv6 forwarding/accept_ra 全组。'?' 可选：IPv6 关闭的机器缺失
+     * 静默跳过；forwarding 与 ip_forward 同口径（路由场景经配置
+     * [linux.sysctl] params 同键覆盖放行）。 */
+    "?net.ipv4.conf.all.forwarding=0",
+    "?net.ipv4.conf.default.forwarding=0",
+    "?net.ipv4.icmp_ignore_bogus_error_responses=1",
+    "?net.ipv4.conf.default.secure_redirects=0",
+    "?net.ipv4.conf.default.log_martians=1",
+    "?net.ipv6.conf.all.forwarding=0",
+    "?net.ipv6.conf.default.forwarding=0",
+    "?net.ipv6.conf.default.accept_redirects=0",
+    "?net.ipv6.conf.default.accept_source_route=0",
+    "?net.ipv6.conf.all.accept_ra=0",
+    "?net.ipv6.conf.default.accept_ra=0",
     NULL
 };
 
@@ -5434,6 +14460,7 @@ static int sysctl_value_ok(const char *cur, const char *want, int minimum)
 
 /* 自检钩子：基线条目（含 '?' 前缀与 ">=" 目标写法）与当前值的比对；生产路径不调用。
  * 返回 1=满足 0=不满足；*optional_out 回报条目是否带 '?'。 */
+#ifndef CCS_NO_SELFTEST
 int ccs_test_sysctl_entry_ok(const char *entry, const char *cur, int *optional_out)
 {
     char key[128], want[64];
@@ -5442,6 +14469,7 @@ int ccs_test_sysctl_entry_ok(const char *entry, const char *cur, int *optional_o
     if (optional_out) *optional_out = optional;
     return sysctl_value_ok(cur, want, minimum);
 }
+#endif
 
 static int collect_sysctl(struct strvec *out)
 {
@@ -5487,7 +14515,7 @@ static int collect_sysctl(struct strvec *out)
      * 未含的键追加（tcp_syncookies/tcp_rfc1337 不在 SYSCTL_BASELINE 中）。 */
     static const char *const ev_keys[] = {
         "net.ipv4.tcp_syncookies", "net.ipv4.ip_forward",
-        "net.ipv4.tcp_rfc1337", NULL
+        "net.ipv4.tcp_rfc1337", "kernel.randomize_va_space", NULL
     };
     for (int k = 0; ev_keys[k]; k++) {
         const char *ev = profile_expected_value("sysctl", ev_keys[k]);
@@ -5665,26 +14693,29 @@ static int scan_sysctl(struct findings *out)
 {
     struct strvec params = {0};
     collect_sysctl(&params);
-    int bad = 0;
+    int bad = 0, warned = 0;
     for (size_t i = 0; i < params.n; i++) {
         char key[128], want[64], cur[128];
         int optional, minimum;
         sysctl_parse_entry(params.v[i], key, sizeof(key), want, sizeof(want), &optional, &minimum);
         if (sysctl_current(key, cur, sizeof(cur)) != 0) {
-            if (!optional) findings_add(out, F_WARN, "内核参数不存在：%s", key);
+            if (!optional) {
+                findings_add(out, F_WARN, "内核参数不存在：%s", key);
+                warned++;
+            }
             continue;
         }
         if (!sysctl_value_ok(cur, want, minimum)) {
             findings_add(out, F_FAIL, "%s = %s（目标 %s%s）", key, cur, minimum ? "不低于 " : "", want);
             bad++;
         }
-        /* EV 键 + ASLR 加落盘核对：运行时对但落盘错/缺失，重启回退 */
-        int is_ev = profile_expected_value("sysctl", key) != NULL ||
-                    strcmp(key, "kernel.randomize_va_space") == 0;
-        if (is_ev) {
+        /* deep17 P2-6：全部基线键落盘核对（旧仅 EV+ASLR，运行时
+         * 对但未落盘的基线参数假 PASS、重启回退）。 */
+        {
             char pv[128] = "";
             if (!sysctl_persistent_value(key, pv, sizeof(pv))) {
                 findings_add(out, F_WARN, "%s 未落盘持久化（sysctl.d/sysctl.conf 无此键，重启回退）", key);
+                warned++;
             } else if (!sysctl_value_ok(pv, want, minimum)) {
                 findings_add(out, F_FAIL, "%s 落盘值 %s（目标 %s%s，重启后生效）",
                              key, pv, minimum ? "不低于 " : "", want);
@@ -5692,7 +14723,7 @@ static int scan_sysctl(struct findings *out)
             }
         }
     }
-    if (bad == 0) findings_add(out, F_PASS, "%d 个内核参数全部符合基线", (int)params.n);
+    if (bad == 0 && warned == 0) findings_add(out, F_PASS, "%d 个内核参数全部符合基线（含落盘）", (int)params.n);
     sv_free(&params);
     return 0;
 }
@@ -5702,13 +14733,14 @@ static void queue_sysctl_persist_fix(struct txn *t, const char *key,
                                      const char *want, int minimum)
 {
     char *line = str_fmt("%s = %s", key, want);
+    txn_queue_fs_set(t, RP("/etc/sysctl.d/99-hardening.conf"), key, line);
     txn_queue_fs_set(t, RP("/etc/sysctl.d/99-ccs-audit.conf"), key, line);
     if (eng_is_regular_file(RP("/etc/sysctl.conf")))
         txn_queue_fs_set(t, RP("/etc/sysctl.conf"), key, line);
     struct sysctl_file_ent *ents = NULL;
     int ne = sysctl_collect_files(&ents);
     for (int e = 0; e < ne; e++) {
-        if (strcmp(ents[e].base, "99-ccs-audit.conf") <= 0) continue;
+        if (strcmp(ents[e].base, "99-hardening.conf") <= 0) continue;
         char *content = NULL;
         char fv[128] = "";
         if (eng_read(RP(ents[e].path), &content, NULL) != 0) continue;
@@ -5736,14 +14768,15 @@ static int fix_sysctl(struct txn *t)
         char key[128], want[64], cur[128];
         int optional, minimum;
         sysctl_parse_entry(params.v[i], key, sizeof(key), want, sizeof(want), &optional, &minimum);
-        (void)optional;
-        if (sysctl_current(key, cur, sizeof(cur)) != 0) continue;
+        if (sysctl_current(key, cur, sizeof(cur)) != 0) {
+            if (!optional)
+                ccs_fix_skip_reason_set("sysctl：部分内核参数不存在，无法设置（见 scan 明细）");
+            continue;
+        }
         char pv[128] = "";
         int have_pv = sysctl_persistent_value(key, pv, sizeof(pv));
         int runtime_ok = sysctl_value_ok(cur, want, minimum);
-        int is_ev = profile_expected_value("sysctl", key) != NULL ||
-                    strcmp(key, "kernel.randomize_va_space") == 0;
-        int persist_ok = !is_ev || (have_pv && sysctl_value_ok(pv, want, minimum));
+        int persist_ok = have_pv && sysctl_value_ok(pv, want, minimum);
         if (runtime_ok && persist_ok) continue;
         queued_fs = 1;
         queue_sysctl_persist_fix(t, key, want, minimum);
@@ -5968,7 +15001,7 @@ static int scan_unattended_upgrades(struct findings *out)
     }
     const char *argv[] = {"dpkg-query", "-W", "-f=${Status}", "unattended-upgrades", NULL};
     EngResult r = eng_shell_argv(argv);
-    int installed = r.rc == 0 && r.out && strstr(r.out, "install ok installed");
+    int installed = r.rc == 0 && !r.truncated && r.out && strstr(r.out, "install ok installed");
     eng_result_free(&r);
     if (!installed) findings_add(out, F_FAIL, "unattended-upgrades 软件包未安装");
     else findings_add(out, F_PASS, "unattended-upgrades 软件包已安装");
@@ -5996,6 +15029,60 @@ static int scan_unattended_upgrades(struct findings *out)
     else findings_add(out, F_PASS, "APT::Periodic::Unattended-Upgrade=\"%s\" 符合目标", uu);
     if (upl && uu && strcmp(upl, ev_upl) == 0 && strcmp(uu, ev_uu) == 0)
         findings_add(out, F_PASS, "APT 周期性自动更新已启用");
+    /* deep19 A P1-10：50unattended-upgrades 危险键。旧 scan
+     * 只查包+Periodic 两行，Automatic-Reboot/Remove-Unused-
+     * Dependencies=true 时比赛期间 apt-daily-upgrade 可自动
+     * 重启机器/autoremove 删包，工具反报 PASS。 */
+    {
+        static const struct { const char *key, *what; } danger[] = {
+            {"Unattended-Upgrade::Automatic-Reboot",
+             "自动升级后可自动重启机器"},
+            {"Unattended-Upgrade::Remove-Unused-Dependencies",
+             "自动升级可 autoremove 删包"},
+            {"Unattended-Upgrade::Remove-Unused-Kernel-Packages",
+             "自动升级可删旧内核包"},
+            {NULL, NULL}};
+        for (int i = 0; danger[i].key; i++) {
+            char vb[32];
+            const char *v = apt_periodic_effective(danger[i].key,
+                                                   vb, sizeof(vb));
+            if (v && (strcasecmp(v, "true") == 0 ||
+                      strcmp(v, "1") == 0 ||
+                      strcasecmp(v, "yes") == 0))
+                findings_add(out, F_WARN,
+                             "%s=\"%s\"（%s；fix 将在 "
+                             "99zzz-ccs-auto-upgrades 收敛为 false）",
+                             danger[i].key, v, danger[i].what);
+        }
+        /* Allowed-Origins 通配全开（origin 通配/archive 通配） */
+        char **names = NULL; size_t nn = 0;
+        char *dir = rp_alloc("/etc/apt/apt.conf.d");
+        int wild = 0;
+        if (eng_listdir(dir, &names, &nn) == 0) {
+            for (size_t i = 0; i < nn && !wild; i++) {
+                if (!apt_confd_name_ok(names[i])) continue;
+                char *fp = str_fmt("%s/%s", dir, names[i]);
+                char *fc = NULL;
+                if (eng_read(fp, &fc, NULL) == 0 && fc) {
+                    char *clean = apt_strip_comments(fc);
+                    const char *ao = strstr(clean, "Allowed-Origins");
+                    if (ao && (strstr(ao, "origin=*") ||
+                               strstr(ao, "archive=*")))
+                        wild = 1;
+                    free(clean);
+                }
+                free(fc);
+                free(fp);
+            }
+            eng_listdir_free(names, nn);
+        }
+        free(dir);
+        if (wild)
+            findings_add(out, F_WARN,
+                         "Unattended-Upgrade::Allowed-Origins 含通配"
+                         "（origin=*/archive=*），自动升级范围全开，"
+                         "请人工收敛到 security 源（MANUAL）");
+    }
     return 0;
 }
 
@@ -6012,9 +15099,24 @@ static int fix_unattended_upgrades(struct txn *t)
 {
     const struct eng_platform *p = eng_probe();
     if (p->pkg != PKG_APT) return 2;
-    const char *pkgs[] = {"unattended-upgrades"};
-    const char *ldd = cfg_get("core", "local_deb_dir");
-    txn_queue_pkg_install(t, pkgs, 1, (ldd && *ldd) ? ldd : NULL);
+    /* deep13 B：包已安装时不排队装包。旧实现无条件装包，装包失败
+     * （lists 过期/60 秒超时）整项回滚，连 20auto-upgrades 的
+     * Update-Package-Lists "1" 写入一并撤销（真机每日自动更新
+     * 检查 4 分全灭根因）。AK Q17 只要求该行，包在不在不影响判定
+     * 行本身；未安装时仍装包（scan 对缺包 FAIL）。 */
+    {
+        const char *argv[] = {"dpkg-query", "-W", "-f=${Status}",
+                              "unattended-upgrades", NULL};
+        EngResult r = eng_shell_argv(argv);
+        int installed = r.rc == 0 && !r.truncated && r.out &&
+                        strstr(r.out, "install ok installed") != NULL;
+        eng_result_free(&r);
+        if (!installed) {
+            const char *pkgs[] = {"unattended-upgrades"};
+            const char *ldd = cfg_get("core", "local_deb_dir");
+            ccs_queue_pkg_install_guarded(t, pkgs, 1, (ldd && *ldd) ? ldd : NULL, 1, 0);
+        }
+    }
     /* 期望值经 EV 读取，缺省 "1"（审查 P1：旧实现写死 "1" 无视 EV）。 */
     const char *ev_upl = profile_expected_value("unattended_upgrades", "Update-Package-Lists");
     const char *ev_uu = profile_expected_value("unattended_upgrades", "Unattended-Upgrade");
@@ -6027,7 +15129,9 @@ static int fix_unattended_upgrades(struct txn *t)
      * 会删掉 Download-Upgradeable-Packages、AutocleanInterval 等其他
      * 设置）；APT 取末行生效，故先删掉两键的全部旧数据行再追加新行，
      * 避免残留旧行继续生效。注释行原样保留。 */
-    const char *path = RP("/etc/apt/apt.conf.d/20auto-upgrades");
+    char path_buf[PATH_MAX];
+    snprintf(path_buf, sizeof(path_buf), "%s", RP("/etc/apt/apt.conf.d/20auto-upgrades"));
+    const char *path = path_buf; /* deep34 B-P2-12 存储型路径不持 RP 轮换缓冲 */
     char *content = NULL;
     struct sbuf sb; sb_init(&sb);
     if (eng_read(path, &content, NULL) == 0 && content) {
@@ -6057,6 +15161,11 @@ static int fix_unattended_upgrades(struct txn *t)
         sb_addf(&zb, "APT::Periodic::Update-Package-Lists \"%s\";\n", ev_upl);
         if (uu_strict)
             sb_addf(&zb, "APT::Periodic::Unattended-Upgrade \"%s\";\n", ev_uu);
+        /* deep19 A P1-10：字典序覆盖 50unattended-upgrades 的
+         * 危险键（不改 50 本体，undo 还原 99zzz 即还原） */
+        sb_add(&zb, "Unattended-Upgrade::Automatic-Reboot \"false\";\n");
+        sb_add(&zb, "Unattended-Upgrade::Remove-Unused-Dependencies \"false\";\n");
+        sb_add(&zb, "Unattended-Upgrade::Remove-Unused-Kernel-Packages \"false\";\n");
         txn_queue_fs_write(t, RP("/etc/apt/apt.conf.d/99zzz-ccs-auto-upgrades"),
                            zb.buf ? zb.buf : "");
         sb_free(&zb);
@@ -6085,7 +15194,21 @@ static int fix_unattended_upgrades(struct txn *t)
                              apt_periodic_value(fc, "APT::Periodic::Unattended-Upgrade",
                                                 vb, sizeof(vb)) &&
                              strcmp(vb, ev_uu) != 0;
-                if (bad_upl || bad_uu) {
+                /* deep26 B-P2-4：99zzz 之后文件重开危险键同删 */
+                int bad_danger = 0;
+                if (strcmp(names[i], "99zzz-ccs-auto-upgrades") > 0) {
+                    static const char *const dkeys[] = {
+                        "Unattended-Upgrade::Automatic-Reboot",
+                        "Unattended-Upgrade::Remove-Unused-Dependencies",
+                        "Unattended-Upgrade::Remove-Unused-Kernel-Packages",
+                        NULL
+                    };
+                    for (int k = 0; dkeys[k]; k++)
+                        if (apt_periodic_value(fc, dkeys[k], vb, sizeof(vb)) &&
+                            strcmp(vb, "false") != 0)
+                            bad_danger = 1;
+                }
+                if (bad_upl || bad_uu || bad_danger) {
                     int ln = 0;
                     char **ll = split_lines(fc, &ln);
                     struct sbuf fb; sb_init(&fb);
@@ -6093,7 +15216,18 @@ static int fix_unattended_upgrades(struct txn *t)
                         int drop = 0;
                         if (line_is_data(ll[k])) {
                             if (bad_upl && strstr(ll[k], "Update-Package-Lists")) drop = 1;
-                            if (bad_uu && strstr(ll[k], "Unattended-Upgrade")) drop = 1;
+                            /* 只删 Periodic 键行，不误删
+                             * Unattended-Upgrade::Automatic-Reboot/
+                             * Allowed-Origins 等同前缀行 */
+                            if (bad_uu && strstr(ll[k], "Unattended-Upgrade") &&
+                                !strstr(ll[k], "::Automatic") &&
+                                !strstr(ll[k], "::Remove") &&
+                                !strstr(ll[k], "::Allowed"))
+                                drop = 1;
+                            if (bad_danger &&
+                                (strstr(ll[k], "Automatic-Reboot") ||
+                                 strstr(ll[k], "Remove-Unused")))
+                                drop = 1;
                         }
                         if (!drop) { sb_add(&fb, ll[k]); sb_add(&fb, "\n"); }
                     }
@@ -6153,11 +15287,18 @@ static int scan_accounts_hygiene(struct findings *out)
             char *f[4];
             char *copy = xstrdup(lines[i]);
             int nf = ccs_split_colon(copy, f, 4);
-            if (nf == 4 && strtol(f[2], NULL, 10) == 0 && f[3][0]) {
+            long ggid;
+            if (nf == 4 && parse_long_strict(f[2], &ggid) &&
+                ggid == 0 && f[3][0]) {
                 char *msave = NULL;
                 for (char *m = strtok_r(f[3], ",", &msave); m; m = strtok_r(NULL, ",", &msave))
-                    if (strcmp(m, "root") != 0)
+                    if (strcmp(m, "root") != 0 &&
+                        !ccs_required_group_member_pair(m, f[0]))
                         findings_add(out, F_FAIL, "GID 0 组（%s）含额外成员：%s", f[0], m);
+                    else if (strcmp(m, "root") != 0)
+                        findings_add(out, F_WARN,
+                            "GID 0 组（%s）成员 %s 在 required_group_members 声明中，fix 保留（P1-8）",
+                            f[0], m);
             }
             free(copy);
         }
@@ -6183,6 +15324,91 @@ static int scan_accounts_hygiene(struct findings *out)
         sb_free(&sb);
     }
     sv_free(&shells);
+    /* deep14 F CIS 7.2.3/7.2.4/5.4.1.6/5.4.3.1（Debian 编号）：
+     * passwd 主组须存在于 group；shadow 组须为空；最后改密日
+     * 不得在未来；nologin 不得列入 /etc/shells。shadow 组/nologin
+     * fix 可安全自动修（见 fix）；主组缺失/未来改密只审计
+     * （建组 gid 归属与改密日重置均属人工决策）。 */
+    {
+        char *gc = NULL;
+        if (eng_read(RP("/etc/group"), &gc, NULL) == 0 && gc) {
+            int n = 0;
+            char **lines = split_lines(gc, &n);
+            for (int i = 0; i < pw.n; i++) {
+                int found = 0;
+                for (int j = 0; j < n && !found; j++) {
+                    char *copy = xstrdup(lines[j]);
+                    char *f[4];
+                    long ggid;
+                    if (ccs_split_colon(copy, f, 4) == 4 &&
+                        parse_long_strict(f[2], &ggid) &&
+                        ggid == pw.v[i].gid)
+                        found = 1;
+                    free(copy);
+                }
+                if (!found)
+                    findings_add(out, F_FAIL,
+                                 "用户 %s 主组 gid=%ld 不存在于 /etc/group（CIS 7.2.3，只审计）",
+                                 pw.v[i].name, pw.v[i].gid);
+            }
+            for (int j = 0; j < n; j++) {
+                char *copy = xstrdup(lines[j]);
+                char *f[4];
+                if (ccs_split_colon(copy, f, 4) == 4 &&
+                    strcmp(f[0], "shadow") == 0 && f[3][0]) {
+                    char *msave = NULL;
+                    for (char *m = strtok_r(f[3], ",", &msave); m;
+                         m = strtok_r(NULL, ",", &msave))
+                        if (ccs_required_group_member_pair(m, "shadow"))
+                            findings_add(out, F_WARN,
+                                "shadow 组成员 %s 在 required_group_members 声明中，fix 保留（P1-8）", m);
+                        else
+                            findings_add(out, F_FAIL,
+                                "shadow 组含成员 %s（CIS 7.2.4 应为空，fix 将清空非声明成员）", m);
+                }
+                free(copy);
+            }
+            free_lines(lines, n);
+            free(gc);
+        }
+        char *sc = NULL;
+        if (eng_read(RP("/etc/shadow"), &sc, NULL) == 0 && sc) {
+            long today = (long)(time(NULL) / 86400);
+            int n = 0;
+            char **lines = split_lines(sc, &n);
+            for (int i = 0; i < n; i++) {
+                char *copy = xstrdup(lines[i]);
+                char *f[9];
+                int nf = ccs_split_colon(copy, f, 9);
+                if (nf >= 3 && f[2][0]) {
+                    long last;
+                    if (parse_long_strict(f[2], &last) &&
+                        last > today)
+                        findings_add(out, F_WARN,
+                                     "用户 %s 最后改密日在未来（shadow 第 3 字段 %ld > 今日 %ld；CIS 5.4.1.6，只审计）",
+                                     f[0], last, today);
+                }
+                free(copy);
+            }
+            free_lines(lines, n);
+            free(sc);
+        }
+        char *shc = NULL;
+        if (eng_read(RP("/etc/shells"), &shc, NULL) == 0 && shc) {
+            int n = 0;
+            char **lines = split_lines(shc, &n);
+            for (int i = 0; i < n; i++) {
+                char *t = trim(lines[i]);
+                size_t l = strlen(t);
+                if (l >= 8 && strcmp(t + l - 8, "/nologin") == 0)
+                    findings_add(out, F_FAIL,
+                                 "/etc/shells 列有 nologin（%s；CIS 5.4.3.1，fix 将移除该行）",
+                                 t);
+            }
+            free_lines(lines, n);
+            free(shc);
+        }
+    }
     pw_free(&pw);
     return 0;
 }
@@ -6207,6 +15433,14 @@ static int fix_accounts_hygiene(struct txn *t)
         int nsteps = 0, capsteps = 0;
         for (int i = 0; i < sh.n; i++) {
             if (!(sh.v[i].pw && sh.v[i].pw[0] == '\0')) continue;
+            /* deep14 P0：操作用户/唯一管理员空密码不自动锁（组合
+             * 锁死），改 MANUAL：先设强口令或建第二管理员。 */
+            if (empty_lock_guard_skip(sh.v[i].name) || !empty_lock_batch_safe(&sh)) {
+                ccs_fix_skip_reason_set(
+                    "空密码账户为操作用户或唯一可用管理员路径，未自动锁定（防组合锁死）："
+                    "MANUAL 先 sudo passwd 设置强口令或新增第二管理员后重跑");
+                continue;
+            }
             if (nsteps == capsteps) {
                 capsteps = capsteps ? capsteps * 2 : 4;
                 steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step));
@@ -6243,13 +15477,37 @@ static int fix_accounts_hygiene(struct txn *t)
             char *copy = xstrdup(lines[i]);
             char *f[4];
             int nf = ccs_split_colon(copy, f, 4);
-            if (nf == 4 && strtol(f[2], NULL, 10) == 0) {
+            /* deep14 F：shadow 组一并清空（CIS 7.2.4） */
+            if (nf == 4 && strcmp(f[0], "shadow") == 0 && f[3][0]) {
+                /* P1-8：required_group_members 声明成员保留 */
+                struct sbuf members;
+                sb_init(&members);
+                int kept = 0;
+                char *msave = NULL;
+                for (char *m = strtok_r(f[3], ",", &msave); m;
+                     m = strtok_r(NULL, ",", &msave)) {
+                    if (!ccs_required_group_member_pair(m, "shadow")) {
+                        changed = 1;
+                        continue;
+                    }
+                    if (kept) sb_add(&members, ",");
+                    sb_add(&members, m);
+                    kept = 1;
+                }
+                sb_addf(&sb, "%s:%s:%s:%s\n", f[0], f[1], f[2],
+                        members.buf ? members.buf : "");
+                sb_free(&members);
+            } else if (nf == 4 && gid_field_is_zero(f[2])) {
                 struct sbuf members;
                 sb_init(&members);
                 int kept = 0;
                 char *msave = NULL;
                 for (char *m = strtok_r(f[3], ",", &msave); m; m = strtok_r(NULL, ",", &msave)) {
-                    if (strcmp(m, "root") != 0) { changed = 1; continue; }
+                    if (strcmp(m, "root") != 0 &&
+                        !ccs_required_group_member_pair(m, f[0])) {
+                        changed = 1;
+                        continue;
+                    }
                     if (kept) sb_add(&members, ",");
                     sb_add(&members, m);
                     kept = 1;
@@ -6265,6 +15523,35 @@ static int fix_accounts_hygiene(struct txn *t)
         if (changed) txn_queue_fs_write(t, RP("/etc/group"), sb.buf ? sb.buf : "");
         sb_free(&sb);
         free(gcontent);
+    }
+    /* deep14 F：/etc/shells 移除 nologin 行（整文件过滤重写，
+     * 幂等；不触碰其他 shell 行） */
+    {
+        char *shc = NULL;
+        if (eng_read(RP("/etc/shells"), &shc, NULL) == 0 && shc) {
+            int n = 0, changed = 0;
+            char **lines = split_lines(shc, &n);
+            struct sbuf sb;
+            sb_init(&sb);
+            for (int i = 0; i < n; i++) {
+                char *copy = xstrdup(lines[i]);
+                char *t = trim(copy);
+                size_t l = strlen(t);
+                if (l >= 8 && strcmp(t + l - 8, "/nologin") == 0) {
+                    changed = 1;
+                    free(copy);
+                    continue;
+                }
+                free(copy);
+                sb_add(&sb, lines[i]);
+                sb_add(&sb, "\n");
+            }
+            free_lines(lines, n);
+            if (changed)
+                txn_queue_fs_write(t, RP("/etc/shells"), sb.buf ? sb.buf : "");
+            sb_free(&sb);
+            free(shc);
+        }
     }
     return 0;
 }
@@ -6294,6 +15581,76 @@ static char *v2_kv(const char *abs, const char *key)
     char *v = kv_find(content, key);
     free(content);
     return v;
+}
+
+int ccs_ini_get(const char *content, const char *section, const char *key,
+                char *val, size_t vsz)
+{
+    if (!content) return 0;
+    int n = 0, found = 0, in = !section || !*section;
+    char **lines = split_lines(content, &n);
+    for (int i = 0; i < n; i++) {
+        const char *q = lines[i];
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q == '[') {
+            const char *e = strchr(q, ']');
+            if (e) {
+                size_t sl = (size_t)(e - q - 1);
+                in = strlen(section) == sl &&
+                     strncasecmp(q + 1, section, sl) == 0;
+                continue;
+            }
+        }
+        if (!in || !line_is_data(lines[i])) continue;
+        q = lines[i];
+        while (*q == ' ' || *q == '\t') q++;
+        size_t kl = strlen(key);
+        if (strncasecmp(q, key, kl) != 0) continue;
+        const char *v = q + kl;
+        while (*v == ' ' || *v == '\t') v++;
+        if (*v != '=') continue;
+        v++;
+        while (*v == ' ' || *v == '\t') v++;
+        char *tmp = xstrdup(v);
+        snprintf(val, vsz, "%s", trim(tmp));
+        free(tmp);
+        found = 1; /* 末值胜 */
+    }
+    free_lines(lines, n);
+    return found;
+}
+
+int ccs_comment_later_dropins(struct txn *t, const char *dir_orig,
+                              const char *our_name, const char *suffix,
+                              const char *bad_ere)
+{
+    char **names = NULL; size_t nn = 0;
+    char *rd = rp_alloc(dir_orig);
+    if (eng_listdir(rd, &names, &nn) != 0) { free(rd); return 0; }
+    free(rd);
+    int queued = 0;
+    for (size_t i = 0; i < nn; i++) {
+        if (strcmp(names[i], our_name) <= 0) continue;
+        if (suffix && !ends_with(names[i], suffix)) continue;
+        char *orig = str_fmt("%s/%s", dir_orig, names[i]);
+        char *c = NULL;
+        char *rp = rp_alloc(orig);
+        if (eng_read(rp, &c, NULL) == 0 && c) {
+            int n = 0, bad = 0;
+            char **lines = split_lines(c, &n);
+            for (int j = 0; j < n; j++)
+                if (line_is_data(lines[j]) && ere_match(bad_ere, lines[j], 1))
+                    bad = 1;
+            free_lines(lines, n);
+            if (bad) {
+                txn_queue_fs_comment(t, rp, bad_ere);
+                queued = 1;
+            }
+        }
+        free(c); free(rp); free(orig);
+    }
+    eng_listdir_free(names, nn);
+    return queued;
 }
 
 /* 文件含子串：1=有 0=无 -1=读失败 */
@@ -6372,17 +15729,9 @@ static void v2_queue_chmod_octal(struct txn *t, const char *rp_path, unsigned mo
 /* 排队一条 systemctl enable（RUN 非必需步：失败不回滚文件修改） */
 static void v2_queue_svc_enable(struct txn *t, const char *unit)
 {
-    const char **av = xmalloc(4 * sizeof(char *));
-    av[0] = "systemctl"; av[1] = "enable"; av[2] = xstrdup(unit); av[3] = NULL;
-    struct txn_step st;
-    memset(&st, 0, sizeof(st));
-    st.argv = (const char **)av;
-    st.onfail = ONFAIL_CONTINUE;
-    txn_queue_run_steps(t, &st, 1, 0);
-    /* txn 已深拷贝 argv 数组与每个字符串；调用方释放自己的副本
-     *（av[0]/av[1] 是字面量，不释放）。 */
-    free((void *)av[2]);
-    free((void *)av);
+    /* deep51 B-P1-6: masked/masked-runtime units queue
+     * both unmask layers before enable */
+    ccs_queue_svc_ensure_enabled(t, unit, 0);
 }
 
 /* modprobe 禁用判定：modprobe.d 下 conf 文件或 /etc/modprobe.conf 中
@@ -6449,7 +15798,8 @@ static int v2_scan_modules(struct findings *out, const char *const *mods, const 
 
 /* 目录遍历收集（深度受限，不跟随符号链接） */
 struct v2_hit { char *orig; unsigned mode; unsigned uid; int is_dir; };
-struct v2_hits { struct v2_hit *v; int n, cap; };
+struct v2_hits { struct v2_hit *v; int n, cap; int truncated;
+                 int cap_start; /* deep16 B-P2-5：本顶层目录 cap 起点 */ };
 
 static void v2_hits_free(struct v2_hits *h)
 {
@@ -6458,19 +15808,45 @@ static void v2_hits_free(struct v2_hits *h)
     h->v = NULL; h->n = 0; h->cap = 0;
 }
 
+/* deep14 C：v2_walk 原无条目上限，大树可拖死全轮；现 20000 封顶
+ * 并置 truncated，消费方 WARN 不得假 PASS（fail-closed）。 */
+#define V2_WALK_CAP 20000
 static void v2_walk(const char *orig_base, int depth, struct v2_hits *hits)
 {
-    if (depth > 4) return;
+    /* deep16 B-P2-5：cap 按顶层目录分别预算（/home 吃满不得饿死
+     * /srv）；depth 超限先探目录——空目录无遗漏不算截断，
+     * 有非点条目被跳过才算。 */
+    if (depth == 0) hits->cap_start = hits->n;
+    if (hits->n - hits->cap_start >= V2_WALK_CAP) {
+        hits->truncated = 1;
+        return;
+    }
     char *real = rp_alloc(orig_base);
     DIR *d = opendir(real);
     free(real);
-    if (!d) return;
+    if (!d) { if (errno != ENOENT) hits->truncated = 1; return; }
+    if (depth > 4) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 ||
+                strcmp(de->d_name, "..") == 0) continue;
+            hits->truncated = 1;
+            break;
+        }
+        closedir(d);
+        return;
+    }
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
+        if (hits->n - hits->cap_start >= V2_WALK_CAP) {
+            hits->truncated = 1;
+            break;
+        }
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         char *orig = str_fmt("%s/%s", orig_base, de->d_name);
         char *rp = rp_alloc(orig);
         struct stat st;
+        if (lstat(rp, &st) != 0) hits->truncated = 1;
         if (lstat(rp, &st) == 0 && !S_ISLNK(st.st_mode)) {
             if (hits->n == hits->cap) {
                 hits->cap = hits->cap ? hits->cap * 2 : 32;
@@ -6525,6 +15901,41 @@ static int scan_auditd_config(struct findings *out)
         }
         free(v);
     }
+    /* deep14 F CIS 6.2.2.x：日志量数值键（max_log_file>=8 MB、
+     * num_logs>=5、space_left/admin_space_left 已设）。只查下限/
+     * 已设，不写死 CIS 示例值；admin_space_left_action=halt 类
+     * 停机动作与 CP 冲突维持 syslog（见 fix 注释），6.2.2.3
+     * 对照表标不适用。 */
+    {
+        static const struct { const char *key; long min; } nums[] = {
+            {"max_log_file", 8}, {"num_logs", 5},
+            {"space_left", 1}, {"admin_space_left", 1}, {NULL, 0}
+        };
+        for (int i = 0; nums[i].key; i++) {
+            char *v = v2_kv("/etc/audit/auditd.conf", nums[i].key);
+            long x = -1;
+            if (v) { char *e = NULL; long y = strtol(v, &e, 10);
+                     if (e != v && e && !*e) x = y; }
+            if (x >= nums[i].min)
+                findings_add(out, F_PASS, "auditd %s=%ld 符合目标（>=%ld）",
+                             nums[i].key, x, nums[i].min);
+            else
+                findings_add(out, F_FAIL, "auditd %s=%s 不符合目标（>=%ld）",
+                             nums[i].key, v ? v : "未设置", nums[i].min);
+            free(v);
+        }
+    }
+    {
+        char *a = v2_kv("/etc/audit/auditd.conf", "space_left");
+        char *b = v2_kv("/etc/audit/auditd.conf", "admin_space_left");
+        long av = a ? strtol(a, NULL, 10) : -1;
+        long bv = b ? strtol(b, NULL, 10) : -1;
+        if (av > 0 && bv > 0 && av <= bv)
+            findings_add(out, F_FAIL,
+                "auditd space_left=%ld 须大于 admin_space_left=%ld（阈值关系，fix 将抬高 space_left）",
+                av, bv);
+        free(a); free(b);
+    }
     int rules = v2_exists("/etc/audit/audit.rules");
     if (!rules) {
         char **names = NULL; size_t nn = 0;
@@ -6545,14 +15956,96 @@ static int scan_auditd_config(struct findings *out)
 
 static int fix_auditd_config(struct txn *t)
 {
-    if (!v2_dir_exists("/etc/audit")) return 2;
-    txn_queue_fs_set(t, RP("/etc/audit/auditd.conf"), "space_left_action", "space_left_action = syslog");
-    txn_queue_fs_set(t, RP("/etc/audit/auditd.conf"), "action_mail_acct", "action_mail_acct = root");
-    /* B-P2-7：halt 在磁盘满时整机停机，改 syslog 安全值 */
-    txn_queue_fs_set(t, RP("/etc/audit/auditd.conf"), "admin_space_left_action", "admin_space_left_action = syslog");
-    txn_queue_fs_set(t, RP("/etc/audit/auditd.conf"), "max_log_file_action", "max_log_file_action = keep_logs");
-    if (!v2_exists("/etc/audit/audit.rules"))
+    if (!v2_dir_exists("/etc/audit")) {
+        /* deep14 B：auditd 缺失容错装包（失败不回滚配置写入） */
+        if (eng_probe()->pkg != PKG_APT) return 2;
+        const char *pkgs[] = {"auditd", "audispd-plugins"};
+        const char *ldd = cfg_get("core", "local_deb_dir");
+        ccs_queue_pkg_install_guarded(t, pkgs, 2, (ldd && *ldd) ? ldd : NULL, 1, 0);
+    }
+    /* deep15 P1-13: 只补缺失/不合规，不降级已有合规值
+     * （email/exec/rotate 等保留）；halt 停机动作改 syslog。 */
+    {
+        const struct { const char *key, *line;
+                              const char *const *ok; } kv[] = {
+            {"space_left_action", "space_left_action = syslog",
+             (const char *const []){"email", "syslog", "exec", NULL}},
+            {"admin_space_left_action", "admin_space_left_action = syslog",
+             (const char *const []){"syslog", "email", "exec", "rotate", NULL}},
+            {"max_log_file_action", "max_log_file_action = keep_logs",
+             (const char *const []){"rotate", "keep_logs", NULL}},
+            {NULL, NULL, NULL}
+        };
+        for (int i = 0; kv[i].key; i++) {
+            char *v = v2_kv("/etc/audit/auditd.conf", kv[i].key);
+            int ok = 0;
+            if (v && *v)
+                for (int j = 0; kv[i].ok[j]; j++)
+                    if (strcasecmp(v, kv[i].ok[j]) == 0) ok = 1;
+            free(v);
+            if (!ok)
+                txn_queue_fs_set(t, RP("/etc/audit/auditd.conf"),
+                                 kv[i].key, kv[i].line);
+        }
+        char *v = v2_kv("/etc/audit/auditd.conf", "action_mail_acct");
+        if (!v || !*v)
+            txn_queue_fs_set(t, RP("/etc/audit/auditd.conf"),
+                             "action_mail_acct", "action_mail_acct = root");
+        free(v);
+    }
+    /* deep14 F：数值键只补缺失/过小（不下调已有更大值，幂等） */
+    {
+        static const struct { const char *key; long min; const char *line; } nums[] = {
+            {"max_log_file", 8, "max_log_file = 32"},
+            {"num_logs", 5, "num_logs = 5"}, {NULL, 0, NULL}
+        };
+        for (int i = 0; nums[i].key; i++) {
+            char *v = v2_kv("/etc/audit/auditd.conf", nums[i].key);
+            long x = -1;
+            if (v) { char *e = NULL; long y = strtol(v, &e, 10);
+                     if (e != v && e && !*e) x = y; }
+            free(v);
+            if (x < nums[i].min)
+                txn_queue_fs_set(t, RP("/etc/audit/auditd.conf"),
+                                 nums[i].key, nums[i].line);
+        }
+        /* deep16 B-P1-7：space_left > admin_space_left 关系收敛。
+         * 旧 fix 只补下限，60/75 永不收敛。先算最终值再各写一次：
+         * 缺失/无效取默认 75/50；关系不成立时 space=admin+25
+         *（且不低于默认 75）。 */
+        long sp = -1, ad = -1;
+        char *vs = v2_kv("/etc/audit/auditd.conf", "space_left");
+        char *va = v2_kv("/etc/audit/auditd.conf", "admin_space_left");
+        if (vs) { char *e = NULL; long y = strtol(vs, &e, 10);
+                  if (e != vs && e && !*e) sp = y; }
+        if (va) { char *e = NULL; long y = strtol(va, &e, 10);
+                  if (e != va && e && !*e) ad = y; }
+        free(vs); free(va);
+        long fsp = sp >= 1 ? sp : 75;
+        long fad = ad >= 1 ? ad : 50;
+        if (fsp <= fad) fsp = fad + 25 > 75 ? fad + 25 : 75;
+        if (fsp != sp) {
+            char line[64];
+            snprintf(line, sizeof(line), "space_left = %ld", fsp);
+            txn_queue_fs_set(t, RP("/etc/audit/auditd.conf"),
+                             "space_left", line);
+        }
+        if (fad != ad) {
+            char line[64];
+            snprintf(line, sizeof(line), "admin_space_left = %ld", fad);
+            txn_queue_fs_set(t, RP("/etc/audit/auditd.conf"),
+                             "admin_space_left", line);
+        }
+    }
+    if (!v2_exists("/etc/audit/audit.rules")) {
+        char *rd = rp_alloc("/etc/audit/rules.d");
+        const char *av[] = {"mkdir", "-p", rd, NULL};
+        struct txn_step st; memset(&st, 0, sizeof(st));
+        st.argv = av; st.onfail = ONFAIL_ABORT;
+        txn_queue_run_steps(t, &st, 1, 1);
+        free(rd);
         txn_queue_fs_append(t, RP("/etc/audit/rules.d/ccs-audit.rules"), "-w /etc/passwd -p wa -k identity");
+    }
     v2_queue_svc_enable(t, "auditd");
     return 0;
 }
@@ -6562,11 +16055,52 @@ static int fix_auditd_config(struct txn *t)
 static const struct mode_ent V2_CRON_MODES[] = {
     {"/etc/crontab", 0600, 1}, {"/etc/cron.hourly", 0700, 1},
     {"/etc/cron.daily", 0700, 1}, {"/etc/cron.weekly", 0700, 1},
-    {"/etc/cron.monthly", 0700, 1}, {"/etc/cron.d", 0700, 1},
+    {"/etc/cron.monthly", 0700, 1}, {"/etc/cron.yearly", 0700, 1},
+    {"/etc/cron.d", 0700, 1},
     {"/etc/cron.allow", 0640, 1}, {"/etc/cron.deny", 0640, 1},
     {"/etc/at.allow", 0640, 1}, {"/etc/at.deny", 0640, 1}, {NULL, 0, 0}
 };
 
+/* deep14：cron.allow/at.allow 只留 root（缺失=默认全员可用或
+ * deny 语义，正式轮收敛为显式 root-only）。返回 1 内容已是
+ * 仅 root、0 需修、-1 缺失。 */
+/* deep26 A-P1-6：scenario 声明必需 cron/at 用户时 allow 文件
+ * 保留 root+声明用户（分层按配置），未声明维持 root-only。 */
+static char **cron_at_required_users(const char *path, int *n_out)
+{
+    const char *key = strstr(path, "at.allow")
+                          ? "required_at_users" : "required_cron_users";
+    if (!ccs_scenario_declared_trusted(key)) { *n_out = 0; return NULL; }
+    return cfg_get_list("scenario", key, n_out);
+}
+static int cron_allow_root_only(const char *path)
+{
+    char *c = NULL;
+    if (v2_read(path, &c) != 0) return -1;
+    int nreq = 0;
+    char **req = cron_at_required_users(path, &nreq);
+    int n = 0, seen_root = 0, bad = 0;
+    char **lines = split_lines(c, &n);
+    for (int i = 0; i < n; i++) {
+        if (!line_is_data(lines[i])) continue;
+        char *t = trim(lines[i]);
+        if (strcmp(t, "root") == 0) seen_root = 1;
+        else if (!(req && cfg_list_has(req, nreq, t))) bad = 1;
+    }
+    /* 声明用户缺席同样未收敛（必需任务会被打死） */
+    for (int i = 0; i < nreq; i++) {
+        int seen = 0;
+        for (int j = 0; j < n; j++)
+            if (line_is_data(lines[j]) &&
+                strcmp(trim(lines[j]), req[i]) == 0)
+                seen = 1;
+        if (!seen) bad = 1;
+    }
+    free_lines(lines, n);
+    free(c);
+    cfg_free_list(req, nreq);
+    return seen_root && !bad ? 1 : 0;
+}
 static int scan_cron_at_permissions(struct findings *out)
 {
     int checked = 0, bad = 0;
@@ -6581,10 +16115,39 @@ static int scan_cron_at_permissions(struct findings *out)
             bad++;
         }
     }
-    /* cron.allow/at.allow 存在时 deny 应不存在或受限：仅提示 */
+    {
+        static const char *const allow_files[2] = {
+            "/etc/cron.allow", "/etc/at.allow"
+        };
+        for (int i = 0; i < 2; i++) {
+            int st = cron_allow_root_only(allow_files[i]);
+            checked++;
+            if (st == 1)
+                findings_add(out, F_PASS, "%s 仅含 root", allow_files[i]);
+            else if (st == 0) {
+                findings_add(out, F_FAIL,
+                             "%s 含 root 之外用户或为空（目标只留 root）",
+                             allow_files[i]);
+                bad++;
+            } else {
+                findings_add(out, F_FAIL,
+                             "%s 缺失（目标显式只留 root，fix 将创建）",
+                             allow_files[i]);
+                bad++;
+            }
+        }
+    }
     if (checked == 0) {
         findings_add(out, F_UNSUPPORTED, "未发现任何 cron/at 基线路径，无法判定");
         return 0;
+    }
+    /* deep14 F CIS 2.4.1.1：cron 守护进程须启用（审计/完整性
+     * 定期任务依赖）。只 enable 不 start 抢跑（fix 同口径）。 */
+    if (v2_svc_enabled("cron") == 1)
+        findings_add(out, F_PASS, "cron 服务已启用");
+    else {
+        findings_add(out, F_FAIL, "cron 服务未启用（CIS 2.4.1.1，fix 将 enable）");
+        bad++;
     }
     if (bad == 0) findings_add(out, F_PASS, "cron/at 基线 %d 个路径权限全部符合", checked);
     return 0;
@@ -6593,16 +16156,47 @@ static int scan_cron_at_permissions(struct findings *out)
 static int fix_cron_at_permissions(struct txn *t)
 {
     int queued = 0;
+    {
+        static const char *const allow_files[2] = {
+            "/etc/cron.allow", "/etc/at.allow"
+        };
+        for (int i = 0; i < 2; i++) {
+            if (cron_allow_root_only(allow_files[i]) != 1) {
+                int nreq = 0;
+                char **req = cron_at_required_users(allow_files[i], &nreq);
+                struct sbuf sb;
+                sb_init(&sb);
+                sb_add(&sb, "root\n");
+                for (int k = 0; k < nreq; k++) {
+                    if (strcmp(req[k], "root") == 0) continue;
+                    sb_add(&sb, req[k]);
+                    sb_add(&sb, "\n");
+                }
+                txn_queue_fs_write(t, RP(allow_files[i]),
+                                   sb.buf ? sb.buf : "root\n");
+                sb_free(&sb);
+                cfg_free_list(req, nreq);
+                char *rp = rp_alloc(allow_files[i]);
+                v2_queue_chmod_octal(t, rp, 0640);
+                free(rp);
+                queued = 1;
+            }
+        }
+    }
     for (int i = 0; V2_CRON_MODES[i].path; i++) {
         struct stat st;
         if (v2_stat(V2_CRON_MODES[i].path, &st) != 0) continue;
         unsigned cur = (unsigned)(st.st_mode & 07777);
         if (cur & ~V2_CRON_MODES[i].mode) {
             char *rp = rp_alloc(V2_CRON_MODES[i].path);
-            v2_queue_chmod_octal(t, rp, V2_CRON_MODES[i].mode);
+            v2_queue_chmod_octal(t, rp, cur & V2_CRON_MODES[i].mode);
             free(rp);
             queued = 1;
         }
+    }
+    if (v2_svc_enabled("cron") != 1) {
+        v2_queue_svc_enable(t, "cron");
+        queued = 1;
     }
     return queued ? 0 : 2;
 }
@@ -6771,6 +16365,18 @@ static int fix_unused_fs_modules_disabled(struct txn *t)
  * 来源：CIS Ubuntu 22.04 Benchmark 1.1.2-1.1.4（/tmp、/var/tmp、/dev/shm 的 nodev/nosuid/noexec） */
 static const char *const V2_MOUNT_POINTS[] = {"/tmp", "/var/tmp", "/dev/shm", NULL};
 static const char *const V2_MOUNT_OPTS[] = {"nodev", "nosuid", "noexec", NULL};
+/* deep14 F CIS 对照补齐：/home、/var、/var/log、/var/log/audit 的
+ * nodev/nosuid（log/audit 另 noexec；Debian/Mint 1.1.2.3-1.1.2.7）。
+ * 无独立 fstab 条目时不报（分区布局归 separate_partitions
+ * audit-only，避免单分区机器重复噪声）；有条目才查/修，fix 只改
+ * fstab 不重挂（重启生效）。 */
+static const struct { const char *mp; const char *opts[4]; } V2_MOUNT_EXTRA[] = {
+    {"/home", {"nodev", "nosuid", NULL}},
+    {"/var", {"nodev", "nosuid", NULL}},
+    {"/var/log", {"nodev", "nosuid", "noexec", NULL}},
+    {"/var/log/audit", {"nodev", "nosuid", "noexec", NULL}},
+    {NULL, {NULL}}
+};
 
 static int v2_fstab_opts(const char *content, const char *mp, char *opts, size_t osz)
 {
@@ -6779,7 +16385,7 @@ static int v2_fstab_opts(const char *content, const char *mp, char *opts, size_t
     int found = 0;
     for (int i = 0; i < n && !found; i++) {
         if (!line_is_data(lines[i])) continue;
-        char mnt[128];
+        char mnt[512];
         if (line_token(lines[i], 1, mnt, sizeof(mnt)) != 0) continue;
         if (strcmp(mnt, mp) != 0) continue;
         if (line_token(lines[i], 3, opts, osz) == 0) found = 1;
@@ -6806,8 +16412,55 @@ static int scan_mount_options(struct findings *out)
         findings_add(out, F_UNSUPPORTED, "无法读取 /etc/fstab，无法判定挂载选项");
         return 0;
     }
+    {
+        /* deep15 P2-7 重复 fstab 挂载点 WARN/MANUAL */
+        static const char *const allmp[] = {"/tmp", "/var/tmp", "/dev/shm",
+            "/home", "/var", "/var/log", "/var/log/audit", NULL};
+        for (int i = 0; allmp[i]; i++) {
+            int cnt = 0, nn = 0;
+            char **ls = split_lines(content, &nn);
+            for (int j = 0; j < nn; j++) {
+                char mnt[128];
+                if (line_is_data(ls[j]) &&
+                    line_token(ls[j], 1, mnt, sizeof(mnt)) == 0 &&
+                    strcmp(mnt, allmp[i]) == 0) cnt++;
+            }
+            free_lines(ls, nn);
+            if (cnt > 1)
+                findings_add(out, F_FAIL,
+                    "%s 在 fstab 重复 %d 条（fix 保留首条加固、注释后续重复）",
+                    allmp[i], cnt);
+        }
+        /* 当前挂载面核对：fstab 已写但未重挂/重启不算生效 */
+        char *pm = NULL;
+        if (v2_read("/proc/mounts", &pm) == 0 && pm) {
+            for (int i = 0; V2_MOUNT_POINTS[i]; i++) {
+                int nn = 0;
+                char **ls = split_lines(pm, &nn);
+                char last_op[1024] = "";
+                int seen = 0;
+                for (int j = 0; j < nn; j++) {
+                    char mnt[512], op[1024];
+                    if (line_token(ls[j], 1, mnt, sizeof(mnt)) == 0 &&
+                        strcmp(mnt, V2_MOUNT_POINTS[i]) == 0 &&
+                        line_token(ls[j], 3, op, sizeof(op)) == 0) {
+                        seen = 1; /* 叠挂取末条 */
+                        snprintf(last_op, sizeof(last_op), "%s", op);
+                    }
+                }
+                free_lines(ls, nn);
+                if (seen && (!v2_opts_has(last_op, "nosuid") ||
+                             !v2_opts_has(last_op, "nodev") ||
+                             !v2_opts_has(last_op, "noexec")))
+                    findings_add(out, F_WARN,
+                        "%s 当前挂载选项 %s 未含 nodev/nosuid/noexec（fstab 修复须重挂或重启才生效）",
+                        V2_MOUNT_POINTS[i], last_op);
+            }
+            free(pm);
+        }
+    }
     for (int i = 0; V2_MOUNT_POINTS[i]; i++) {
-        char opts[256] = "";
+        char opts[1024] = "";
         if (!v2_fstab_opts(content, V2_MOUNT_POINTS[i], opts, sizeof(opts))) {
             findings_add(out, F_WARN, "%s 无独立 fstab 条目（可能由 systemd tmpfs 管理，需人工核对挂载选项）",
                          V2_MOUNT_POINTS[i]);
@@ -6819,6 +16472,19 @@ static int scan_mount_options(struct findings *out)
             else
                 findings_add(out, F_FAIL, "%s 挂载选项缺 %s（当前 %s）",
                              V2_MOUNT_POINTS[i], V2_MOUNT_OPTS[j], opts);
+        }
+    }
+    for (int i = 0; V2_MOUNT_EXTRA[i].mp; i++) {
+        char opts[1024] = "";
+        if (!v2_fstab_opts(content, V2_MOUNT_EXTRA[i].mp, opts, sizeof(opts)))
+            continue; /* 无独立条目：separate_partitions 已报告 */
+        for (int j = 0; V2_MOUNT_EXTRA[i].opts[j]; j++) {
+            if (v2_opts_has(opts, V2_MOUNT_EXTRA[i].opts[j]))
+                findings_add(out, F_PASS, "%s 挂载选项含 %s",
+                             V2_MOUNT_EXTRA[i].mp, V2_MOUNT_EXTRA[i].opts[j]);
+            else
+                findings_add(out, F_FAIL, "%s 挂载选项缺 %s（当前 %s）",
+                             V2_MOUNT_EXTRA[i].mp, V2_MOUNT_EXTRA[i].opts[j], opts);
         }
     }
     free(content);
@@ -6834,29 +16500,54 @@ static int fix_mount_options(struct txn *t)
     struct sbuf sb;
     sb_init(&sb);
     int changed = 0;
+    struct strvec seen_targets = {0};
     for (int i = 0; i < n; i++) {
-        char mnt[128] = "";
+        char mnt[512] = "";
         int is_target = 0;
-        if (line_is_data(lines[i]) && line_token(lines[i], 1, mnt, sizeof(mnt)) == 0)
+        const char *const *want_opts = V2_MOUNT_OPTS;
+        if (line_is_data(lines[i]) && line_token(lines[i], 1, mnt, sizeof(mnt)) == 0) {
             for (int k = 0; V2_MOUNT_POINTS[k]; k++)
                 if (strcmp(mnt, V2_MOUNT_POINTS[k]) == 0) is_target = 1;
+            for (int k = 0; V2_MOUNT_EXTRA[k].mp; k++)
+                if (strcmp(mnt, V2_MOUNT_EXTRA[k].mp) == 0) {
+                    is_target = 1;
+                    want_opts = V2_MOUNT_EXTRA[k].opts;
+                }
+        }
         if (!is_target) { sb_add(&sb, lines[i]); sb_add(&sb, "\n"); continue; }
-        char f0[256], f1[128], f2[64], f3[256], f4[16], f5[16];
-        int nf = 0;
-        nf += line_token(lines[i], 0, f0, sizeof(f0)) == 0;
-        nf += line_token(lines[i], 1, f1, sizeof(f1)) == 0;
-        nf += line_token(lines[i], 2, f2, sizeof(f2)) == 0;
-        nf += line_token(lines[i], 3, f3, sizeof(f3)) == 0;
-        int has4 = line_token(lines[i], 4, f4, sizeof(f4)) == 0;
-        int has5 = line_token(lines[i], 5, f5, sizeof(f5)) == 0;
+        if (cfg_list_has(seen_targets.v, (int)seen_targets.n, mnt)) {
+            sb_add(&sb, "# ccs-audit duplicate mountpoint: ");
+            sb_add(&sb, lines[i]); sb_add(&sb, "\n");
+            changed = 1;
+            continue;
+        }
+        sv_push_dup(&seen_targets, mnt);
+        /* deep16 B-P2-6：缓冲放大 + 截断绝不整行写回。任一字段
+         * 截断（line_token 返回 1）即原样保留该行并明示，
+         * 防长设备名/选项串被截断后写回 fstab 损坏挂载。 */
+        char f0[1024], f1[512], f2[128], f3[1024], f4[64], f5[64];
+        int r0 = line_token(lines[i], 0, f0, sizeof(f0));
+        int r1 = line_token(lines[i], 1, f1, sizeof(f1));
+        int r2 = line_token(lines[i], 2, f2, sizeof(f2));
+        int r3 = line_token(lines[i], 3, f3, sizeof(f3));
+        int r4 = line_token(lines[i], 4, f4, sizeof(f4));
+        int r5 = line_token(lines[i], 5, f5, sizeof(f5));
+        int nf = (r0 == 0) + (r1 == 0) + (r2 == 0) + (r3 == 0);
+        int has4 = r4 == 0;
+        int has5 = r5 == 0;
+        if (r0 == 1 || r1 == 1 || r2 == 1 || r3 == 1 ||
+            r4 == 1 || r5 == 1) {
+            ccs_fix_skip_reason_set("mount_options：fstab 目标行字段超长，拒绝截断写回，该行原样保留（partial/MANUAL：请人工补挂载选项）");
+            sb_add(&sb, lines[i]); sb_add(&sb, "\n"); continue;
+        }
         if (nf < 4) { sb_add(&sb, lines[i]); sb_add(&sb, "\n"); continue; }
         struct sbuf nopts;
         sb_init(&nopts);
         sb_add(&nopts, f3);
-        for (int j = 0; V2_MOUNT_OPTS[j]; j++) {
-            if (!v2_opts_has(f3, V2_MOUNT_OPTS[j])) {
+        for (int j = 0; want_opts[j]; j++) {
+            if (!v2_opts_has(f3, want_opts[j])) {
                 sb_add(&nopts, ",");
-                sb_add(&nopts, V2_MOUNT_OPTS[j]);
+                sb_add(&nopts, want_opts[j]);
                 changed = 1;
             }
         }
@@ -6880,6 +16571,59 @@ static int fix_mount_options(struct txn *t)
     free(content);
     if (changed) txn_queue_fs_write(t, RP("/etc/fstab"), sb.buf ? sb.buf : "");
     sb_free(&sb);
+    sv_free(&seen_targets);
+    /* deep17 P2-7：extra 点 remount 生效；core 点运行时未加固
+     * 明示 partial（noexec 立即 remount 可能破安装器，重启生效）。 */
+    if (!ccs_audit_root()) {
+        for (int i = 0; V2_MOUNT_EXTRA[i].mp; i++) {
+            char *pm = NULL;
+            int mounted = 0;
+            if (v2_read("/proc/mounts", &pm) == 0 && pm) {
+                int nn = 0;
+                char **ls = split_lines(pm, &nn);
+                for (int j = 0; j < nn; j++) {
+                    char mnt[512];
+                    if (line_token(ls[j], 1, mnt, sizeof(mnt)) == 0 &&
+                        strcmp(mnt, V2_MOUNT_EXTRA[i].mp) == 0) mounted = 1;
+                }
+                free_lines(ls, nn);
+                free(pm);
+            }
+            if (mounted && changed) {
+                const char *av[] = {"mount", "-o", "remount",
+                                    V2_MOUNT_EXTRA[i].mp, NULL};
+                struct txn_step st; memset(&st, 0, sizeof(st));
+                st.argv = av; st.onfail = ONFAIL_CONTINUE;
+                txn_queue_run_steps(t, &st, 1, 0);
+            }
+        }
+    }
+    {
+        char *pm = NULL;
+        if (v2_read("/proc/mounts", &pm) == 0 && pm) {
+            for (int i = 0; V2_MOUNT_POINTS[i]; i++) {
+                int nn = 0;
+                char **ls = split_lines(pm, &nn);
+                char last_op[1024] = "";
+                int seen = 0;
+                for (int j = 0; j < nn; j++) {
+                    char mnt[512], op[1024];
+                    if (line_token(ls[j], 1, mnt, sizeof(mnt)) == 0 &&
+                        strcmp(mnt, V2_MOUNT_POINTS[i]) == 0 &&
+                        line_token(ls[j], 3, op, sizeof(op)) == 0) {
+                        seen = 1;
+                        snprintf(last_op, sizeof(last_op), "%s", op);
+                    }
+                }
+                free_lines(ls, nn);
+                if (seen && (!v2_opts_has(last_op, "nosuid") ||
+                             !v2_opts_has(last_op, "nodev") ||
+                             !v2_opts_has(last_op, "noexec")))
+                    ccs_fix_skip_reason_set("mount_options：核心挂载点运行时选项未加固，fstab 已写，须重挂或重启生效");
+            }
+            free(pm);
+        }
+    }
     return changed ? 0 : 2;
 }
 
@@ -6938,6 +16682,15 @@ static void pwhistory_eval(const char *content, struct pwhistory_state *st)
         int cur = mod++;
         int reachable = cur > skip_until;
         if (pam_module_is(&pl, "pam_pwquality.so")) st->has_pwquality = 1;
+        if (pam_module_is(&pl, "pam_pwhistory.so") &&
+            st->has_pwquality && !pam_arg_token(&pl, "use_authtok") &&
+            !st->hist_bad) {
+            /* deep14：pwquality 已设 authtok，pwhistory 缺 use_authtok
+             * 会二次提示新口令、历史检查对象漂移。 */
+            st->hist_bad = 1;
+            snprintf(st->why, sizeof(st->why),
+                     "pam_pwhistory 在 pam_pwquality 之后但缺 use_authtok（二次提示、历史检查漂移）");
+        }
         if (pam_module_is(&pl, "pam_pwhistory.so")) {
             st->has_hist = 1;
             long v;
@@ -6955,7 +16708,8 @@ static void pwhistory_eval(const char *content, struct pwhistory_state *st)
                 st->hist_bad = 1;
                 snprintf(st->why, sizeof(st->why),
                          "pam_pwhistory 在 pam_unix 之后（须在其前，use_authtok 语义漂移）");
-            } else {
+            } else if (!(st->has_pwquality &&
+                         !pam_arg_token(&pl, "use_authtok"))) {
                 hist_val = val;
             }
         } else if (pam_module_is(&pl, "pam_unix.so")) {
@@ -7005,6 +16759,15 @@ static const char *pwhistory_path(char *buf, size_t n)
     }
     return pam_auth_path(buf, n);
 }
+/* remember 目标：profile EV（cp-mint AK Q12 remember=5）优先，
+ * 其次 [linux.password] pwhistory_remember，缺省 5。 */
+static long pwhistory_remember_expected(void)
+{
+    const char *ev = profile_expected_value("pam_pwhistory", "remember");
+    long v;
+    if (ev && *ev && parse_long_strict(ev, &v) && v > 0) return v;
+    return cfg_get_int("linux.password", "pwhistory_remember", 5);
+}
 static int scan_pam_pwhistory(struct findings *out)
 {
     char path[PATH_MAX];
@@ -7017,7 +16780,7 @@ static int scan_pam_pwhistory(struct findings *out)
         findings_add(out, F_UNSUPPORTED, "无法读取 %s", path);
         return 0;
     }
-    long want = cfg_get_int("linux.password", "pwhistory_remember", 5);
+    long want = pwhistory_remember_expected();
     struct pwhistory_state st;
     pwhistory_eval(content, &st);
     free(content);
@@ -7045,7 +16808,7 @@ static int fix_pam_pwhistory(struct txn *t)
 {
     char path[PATH_MAX];
     if (!pwhistory_path(path, sizeof(path))) return 1;
-    long want = cfg_get_int("linux.password", "pwhistory_remember", 5);
+    long want = pwhistory_remember_expected();
     char *content = NULL;
     if (eng_read(path, &content, NULL) != 0) return 1;
     struct pwhistory_state st;
@@ -7188,6 +16951,312 @@ static char *pwquality_value(const char *content, const char *key, int *count_ou
     return last;
 }
 
+/* deep13：libpam-pwquality 是否已装（模块文件在任一 PAM 模块目录，
+ * 或 common-password 已有 pam_pwquality 行——后者证明模块可加载）。
+ * Debian AK Q8 明确要求 apt install libpam-pwquality 后在
+ * pam_pwquality 行加 minlen；旧实现无此判定：passwd_policy 先把
+ * minlen 写到 pam_unix 行后，本项 scan 转 PASS、fix 返 2 只报
+ * “前置条件不适用”，模块缺失无人提示、scorer 若查 pwquality 行
+ * 即丢分。cp-debian 以 EV require_module=true 声明该要求；
+ * cp-mint AK minlen 落 pam_unix 行，不声明、不装包。 */
+static int pwquality_module_present(void)
+{
+    static const char *const dirs[] = {
+        "/lib/x86_64-linux-gnu/security", "/usr/lib/x86_64-linux-gnu/security",
+        "/lib/aarch64-linux-gnu/security", "/usr/lib/aarch64-linux-gnu/security",
+        "/lib/security", "/usr/lib/security", "/lib64/security",
+        "/usr/lib64/security", NULL
+    };
+    for (int i = 0; dirs[i]; i++) {
+        char *p = str_fmt("%s/pam_pwquality.so", dirs[i]);
+        int ok = v2_exists(p);
+        free(p);
+        if (ok) return 1;
+    }
+    char *cp = NULL;
+    int found = 0;
+    if (eng_read(RP("/etc/pam.d/common-password"), &cp, NULL) == 0) {
+        int n = 0;
+        char **lines = ccs_pam_logical_lines(cp, &n);
+        for (int i = 0; i < n && !found; i++) {
+            struct pam_line pl;
+            if (pam_parse_line(lines[i], &pl) &&
+                strcmp(pl.type, "password") == 0 &&
+                pam_module_is(&pl, "pam_pwquality.so"))
+                found = 1;
+        }
+        ccs_pam_free_lines(lines, n);
+        free(cp);
+    }
+    return found;
+}
+static int pwquality_require_module(void)
+{
+    return ev_is("pwquality_config", "require_module", "true");
+}
+
+/* deep14：pwquality 包已装但未挂 common-password（Debian/Mint 正式
+ * 镜像都中：.so 在、password 栈无 pam_pwquality 行，minlen/credit
+ * 写进 conf/unix 行也无人消费质量策略）。拆分 .so 存在与行挂载
+ * 两个判定；fix 插入 requisite 行（minlen>=max(期望,12) +
+ * dcredit/ucredit/lcredit/ocredit=-1），已有行只补缺失/弱参数
+ * 不重复插（幂等），并给其后 pwhistory/unix 行补 use_authtok。 */
+static int pam_module_so_present_fwd(const char *mod)
+{
+    static const char *const dirs[] = {
+        "/lib/x86_64-linux-gnu/security", "/usr/lib/x86_64-linux-gnu/security",
+        "/lib/aarch64-linux-gnu/security", "/usr/lib/aarch64-linux-gnu/security",
+        "/lib/security", "/usr/lib/security", "/lib64/security",
+        "/usr/lib64/security", NULL
+    };
+    for (int i = 0; dirs[i]; i++) {
+        char *path = str_fmt("%s/%s", dirs[i], mod);
+        int ok = v2_exists(path);
+        free(path);
+        if (ok) return 1;
+    }
+    return 0;
+}
+static int pam_module_so_present(const char *mod)
+{
+    return pam_module_so_present_fwd(mod);
+}
+static int pwquality_line_present(void)
+{
+    char *cp = NULL;
+    int found = 0;
+    if (eng_read(RP("/etc/pam.d/common-password"), &cp, NULL) == 0) {
+        int n = 0;
+        char **lines = ccs_pam_logical_lines(cp, &n);
+        for (int i = 0; i < n && !found; i++) {
+            struct pam_line pl;
+            if (pam_parse_line(lines[i], &pl) &&
+                strcmp(pl.type, "password") == 0 &&
+                pam_module_is(&pl, "pam_pwquality.so"))
+                found = 1;
+        }
+        ccs_pam_free_lines(lines, n);
+        free(cp);
+    }
+    return found;
+}
+/* pwquality 行参数是否齐全（minlen>=want_len 且四 credit<=-1，
+ * 且控制字段强制、enforcing 未关）。无行返回 0。 */
+static int pwquality_line_params_ok(long want_len)
+{
+    char *cp = NULL;
+    int ok = 0;
+    if (eng_read(RP("/etc/pam.d/common-password"), &cp, NULL) != 0)
+        return 0;
+    int n = 0;
+    char **lines = ccs_pam_logical_lines(cp, &n);
+    static const char *const credits[4] = {
+        "dcredit", "ucredit", "lcredit", "ocredit"
+    };
+    for (int i = 0; i < n && !ok; i++) {
+        struct pam_line pl;
+        if (!pam_parse_line(lines[i], &pl)) continue;
+        if (strcmp(pl.type, "password") != 0) continue;
+        if (!pam_module_is(&pl, "pam_pwquality.so")) continue;
+        if (!pam_control_enforcing(pl.control)) continue;
+        long v;
+        if (pam_arg_long(&pl, "enforcing", &v) && v == 0) continue;
+        /* 行 token 缺失时 pwquality.conf 生效（pam_pwquality 语义）：
+         * conf 已达标不判行参数不齐；行内弱 token 覆盖 conf 仍判坏 */
+        if (pam_arg_long(&pl, "minlen", &v)) {
+            if (v < want_len) continue;
+        } else {
+            char *cv = v2_kv("/etc/security/pwquality.conf", "minlen");
+            long cnum = cv ? strtol(cv, NULL, 10) : 0;
+            free(cv);
+            if (cnum < want_len) continue;
+        }
+        ok = 1;
+        for (int k = 0; k < 4; k++) {
+            if (pam_arg_long(&pl, credits[k], &v)) {
+                if (v > -1) ok = 0;
+            } else {
+                char *cv = v2_kv("/etc/security/pwquality.conf", credits[k]);
+                long cnum = cv ? strtol(cv, NULL, 10) : 0;
+                int have_cv = cv != NULL;
+                free(cv);
+                if (!have_cv || cnum > -1) ok = 0;
+            }
+        }
+    }
+    ccs_pam_free_lines(lines, n);
+    free(cp);
+    return ok;
+}
+/* 挂载/补参整文件重写：无 pwquality 行时插到首个 pwhistory/unix
+ * password 行之前（无锚点追加）；已有行剥弱 minlen/credit/
+ * enforcing=0 token 后补齐（强于目标者保留原 token 不下调）。
+ * 其后 pwhistory/unix 行缺 use_authtok 时补上。变化才排队，
+ * 返回 1 已排队、0 无变化/不适用。 */
+/* pwquality 挂载位置判定（P2）：1=pwquality 在首个 pam_unix
+ * password 行之后（sufficient unix 先终止/已改密，质量检查
+ * 永不生效），2=重复 pwquality 行。 */
+static int pwquality_placement_bad(void)
+{
+    char *cp = NULL;
+    if (eng_read(RP("/etc/pam.d/common-password"), &cp, NULL) != 0 || !cp) {
+        free(cp);
+        return 0;
+    }
+    int n = 0, bad = 0, pq_count = 0, pq_before_unix = 0, seen_unix = 0;
+    char **lines = ccs_pam_logical_lines(cp, &n);
+    for (int i = 0; i < n; i++) {
+        struct pam_line pl;
+        if (!pam_parse_line(lines[i], &pl)) continue;
+        if (strcmp(pl.type, "password") != 0) continue;
+        if (pam_module_is(&pl, "pam_unix.so")) seen_unix = 1;
+        if (pam_module_is(&pl, "pam_pwquality.so")) {
+            pq_count++;
+            if (!seen_unix) pq_before_unix = 1;
+            else if (!pq_before_unix) bad |= 1;
+        }
+    }
+    if (pq_count > 1) bad |= 2;
+    ccs_pam_free_lines(lines, n);
+    free(cp);
+    return bad;
+}
+static int queue_pwquality_mount(struct txn *t, long want_len)
+{
+    if (!pam_module_so_present("pam_pwquality.so")) return 0;
+    char *cp = NULL;
+    if (eng_read(RP("/etc/pam.d/common-password"), &cp, NULL) != 0)
+        return 0;
+    int n = 0;
+    char **lines = ccs_pam_logical_lines(cp, &n);
+    int pq_before_unix = 0, seen_unix_pre = 0;
+    for (int i = 0; i < n; i++) {
+        struct pam_line pl;
+        if (!pam_parse_line(lines[i], &pl)) continue;
+        if (strcmp(pl.type, "password") != 0) continue;
+        if (pam_module_is(&pl, "pam_unix.so")) seen_unix_pre = 1;
+        if (pam_module_is(&pl, "pam_pwquality.so") && !seen_unix_pre)
+            pq_before_unix = 1;
+    }
+    struct strvec outv = {0};
+    /* P2：pwquality 只在 unix 之后时视为未挂载，插入规范行到
+     * unix 前并删除错位/重复行 */
+    int inserted = pq_before_unix;
+    int seen_pq = 0;
+    static const char *const credits[4] = {
+        "dcredit", "ucredit", "lcredit", "ocredit"
+    };
+    for (int i = 0; i < n; i++) {
+        struct pam_line pl;
+        int parsed = pam_parse_line(lines[i], &pl);
+        int is_pw = parsed && strcmp(pl.type, "password") == 0;
+        if (!inserted && is_pw &&
+            (pam_module_is(&pl, "pam_pwhistory.so") ||
+             pam_module_is(&pl, "pam_unix.so"))) {
+            sv_push(&outv, str_fmt(
+                "password requisite pam_pwquality.so retry=3 minlen=%ld "
+                "dcredit=-1 ucredit=-1 lcredit=-1 ocredit=-1", want_len));
+            inserted = 1;
+            seen_pq = 1;
+        }
+        if (is_pw && pam_module_is(&pl, "pam_pwquality.so")) {
+            if (seen_pq) continue; /* 重复行清理（弱行/冗余行） */
+            if (!pq_before_unix) continue; /* 错位行删除，规范行已插入 */
+            seen_pq = 1;
+            if (pwquality_line_params_ok(want_len)) {
+                sv_push_dup(&outv, lines[i]);
+                continue;
+            }
+            /* 补参：保留强 token，剥弱/缺失后追加目标 token */
+            long v;
+            int keep_min = pam_arg_long(&pl, "minlen", &v) && v >= want_len;
+            const char *prefixes[8];
+            int np = 0;
+            if (!keep_min) prefixes[np++] = "minlen=";
+            prefixes[np++] = "enforcing=0";
+            int keep_credit[4];
+            for (int k = 0; k < 4; k++) {
+                keep_credit[k] = pam_arg_long(&pl, credits[k], &v) && v <= -1;
+                if (!keep_credit[k]) {
+                    /* 前缀串须活到 rebuild 调用：用静态表 */
+                    static const char *const cpref[4] = {
+                        "dcredit=", "ucredit=", "lcredit=", "ocredit="
+                    };
+                    prefixes[np++] = cpref[k];
+                }
+            }
+            prefixes[np] = NULL;
+            struct sbuf add;
+            sb_init(&add);
+            if (!pam_arg_present(&pl, "retry")) sb_add(&add, "retry=3");
+            if (!keep_min) sb_addf(&add, "%sminlen=%ld",
+                                   add.buf ? " " : "", want_len);
+            for (int k = 0; k < 4; k++)
+                if (!keep_credit[k])
+                    sb_addf(&add, "%s%s=-1", add.buf ? " " : "", credits[k]);
+            char *args = pam_args_rebuild(pl.args, prefixes, NULL,
+                                          add.buf ? add.buf : NULL);
+            sb_free(&add);
+            const char *ctrl = pam_control_enforcing(pl.control)
+                                   ? pl.control : "requisite";
+            sv_push(&outv, str_fmt("password %s %s%s%s", ctrl, pl.module,
+                                   *args ? " " : "", args));
+            free(args);
+            continue;
+        }
+        if (seen_pq && is_pw &&
+            (pam_module_is(&pl, "pam_pwhistory.so") ||
+             pam_module_is(&pl, "pam_unix.so")) &&
+            !pam_arg_token(&pl, "use_authtok")) {
+            char *args = pam_args_rebuild(pl.args, NULL, NULL, "use_authtok");
+            sv_push(&outv, str_fmt("password %s %s%s%s", pl.control,
+                                   pl.module, *args ? " " : "", args));
+            free(args);
+            continue;
+        }
+        sv_push_dup(&outv, lines[i]);
+    }
+    if (!inserted) {
+        sv_push(&outv, str_fmt(
+            "password requisite pam_pwquality.so retry=3 minlen=%ld "
+            "dcredit=-1 ucredit=-1 lcredit=-1 ocredit=-1", want_len));
+    }
+    struct sbuf sb;
+    sb_init(&sb);
+    for (size_t i = 0; i < outv.n; i++) {
+        sb_add(&sb, outv.v[i]);
+        sb_add(&sb, "\n");
+    }
+    int changed = !cp || strcmp(sb.buf ? sb.buf : "", cp) != 0;
+    if (changed)
+        txn_queue_fs_write(t, RP("/etc/pam.d/common-password"),
+                           sb.buf ? sb.buf : "");
+    sb_free(&sb);
+    sv_free(&outv);
+    ccs_pam_free_lines(lines, n);
+    free(cp);
+    if (changed) {
+        /* profile 同步：pwquality profile 行补 minlen（再生保留） */
+        char *tok = str_fmt("minlen=%ld", want_len);
+        ccs_pam_profile_password_token(t, "pam_pwquality.so", "minlen=", tok);
+        free(tok);
+    }
+    return changed;
+}
+
+/* deep26 A-P2-4：pwquality.conf 键解析（首 token 精确匹配，
+ * 注释/其他键值含子串不算已设置）。 */
+int ccs_pwquality_key_present(const char *line, const char *key)
+{
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p || *p == '#') return 0;
+    size_t kl = strlen(key);
+    if (strncmp(p, key, kl) != 0) return 0;
+    char nx = p[kl];
+    return nx == '\0' || nx == ' ' || nx == '\t' || nx == '=' ||
+           nx == '\r' || nx == '\n';
+}
 static int scan_pwquality_config(struct findings *out)
 {
     /* deep10 A-P1-2：minlen 与 passwd_policy 共用生效值（PAM 行
@@ -7206,6 +17275,40 @@ static int scan_pwquality_config(struct findings *out)
         findings_add(out, F_PASS, "pwquality minlen=%ld 符合目标 ≥%ld（PAM 行/conf 生效值）", eff_minlen, tlen);
     if (eff_minlen >= tlen && !minlen_profile_ok(tlen))
         findings_add(out, F_FAIL, "pam-auth-update profile 未同步 minlen=%ld（再生后会被抹掉）", tlen);
+    if (pwquality_require_module() && !pwquality_module_present())
+        findings_add(out, F_FAIL, "libpam-pwquality 未安装（pam_pwquality 模块缺失，Answer Key 要求先 "
+                                  "apt install libpam-pwquality 再设 minlen；fix 将排队安装）");
+    /* deep14：包已装未挂载 / 行参数不齐（正式镜像实测）。行目标
+     * minlen>=max(期望,12) + 四 credit=-1，conf/unix 行达标不替代。 */
+    {
+        long want_len = tlen < 12 ? 12 : tlen;
+        if (pam_module_so_present("pam_pwquality.so") &&
+            !pwquality_line_present())
+            findings_add(out, F_FAIL,
+                         "pam_pwquality 模块已安装但未挂载到 /etc/pam.d/common-password"
+                         "（password 栈无 pam_pwquality 行，质量策略无人消费；fix 将插入 requisite 行 minlen=%ld + credit=-1）",
+                         want_len);
+        else if (pwquality_line_present() &&
+                 !pwquality_line_params_ok(want_len))
+            findings_add(out, F_FAIL,
+                         "pam_pwquality 行参数不齐（目标 minlen>=%ld 且 dcredit/ucredit/lcredit/ocredit=-1、控制字段强制；fix 只补参数不重复插行）",
+                         want_len);
+        else if (pwquality_line_present())
+            findings_add(out, F_PASS,
+                         "pam_pwquality 已挂载 common-password 且行参数齐全（minlen>=%ld、credit=-1）",
+                         want_len);
+        int placement = pwquality_placement_bad();
+        if (placement & 1)
+            findings_add(out, F_FAIL,
+                         "pam_pwquality 行在 pam_unix 之后（sufficient unix 先终止/已改密，质量检查不生效；fix 将移至 pam_unix 前）");
+        if (placement & 2)
+            findings_add(out, F_FAIL,
+                         "pam_pwquality 行重复（重复弱行可绕过/漂移策略；fix 将只保留首行并补齐参数）");
+        if (pwquality_line_present() && !ccs_audit_root() &&
+            !pam_module_so_present("pam_pwquality.so"))
+            findings_add(out, F_FAIL,
+                         "pam_pwquality 行已挂载但模块文件缺失（密码栈加载失败；fix 将安装 libpam-pwquality 后保留挂载）");
+    }
     /* A-P1-3：enforcing=0 使全部质量键失效；dictcheck/usercheck/
      * gecoscheck/difok 关闭同类弱化，至少 WARN 明示。 */
     if (pwquality_enforcing_state() == 1)
@@ -7220,7 +17323,12 @@ static int scan_pwquality_config(struct findings *out)
     }
     struct { const char *key; long want; int is_min; } req[] = {
         {"dcredit", -1, 0}, {"ucredit", -1, 0},
-        {"lcredit", -1, 0}, {"ocredit", -1, 0}, {"maxrepeat", 3, 2}, {NULL, 0, 0}
+        {"lcredit", -1, 0}, {"ocredit", -1, 0}, {"maxrepeat", 3, 2},
+        /* deep14 F CIS 5.3.3.2.x：difok>=2（is_min=1 下限）、
+         * maxsequence 1..4（is_min=2 上限）、dictcheck=1。
+         * cp 画像 credit_severity=warn 同口径降 WARN、fix 不写。 */
+        {"difok", 2, 1}, {"maxsequence", 4, 2}, {"dictcheck", 1, 1},
+        {NULL, 0, 0}
     };
     char *content = NULL;
     int have_conf = v2_read("/etc/security/pwquality.conf", &content) == 0;
@@ -7230,18 +17338,52 @@ static int scan_pwquality_config(struct findings *out)
         if (conf)
             findings_add(out, F_WARN, "pwquality.conf 中 %s 重复定义且取值不一致（以后行为准）", req[i].key);
         if (!v) {
+            /* deep14 F 新键在 cp 画像（credit_warn）缺失不报：
+             * AK 完整夹具不得因 CIS 额外项降 WARN；显式弱值仍报。 */
+            if (credit_warn &&
+                (strcmp(req[i].key, "difok") == 0 ||
+                 strcmp(req[i].key, "maxsequence") == 0 ||
+                 strcmp(req[i].key, "dictcheck") == 0))
+                continue;
             findings_add(out, credit_sev, "pwquality %s 未设置（目标 %s%ld%s）",
-                         req[i].key, req[i].is_min == 2 ? "≤" : "=", req[i].want,
+                         req[i].key, req[i].is_min == 2 ? "≤" : req[i].is_min == 1 ? "≥" : "=", req[i].want,
                          credit_warn ? "；cp 画像额外建议，非 Answer Key 要求" : "");
             continue;
         }
-        long x = strtol(v, NULL, 10);
-        int ok = req[i].is_min == 2 ? (x >= 1 && x <= req[i].want) : (x <= req[i].want);
+        long x = 0;
+        int valid = parse_long_strict(v, &x);
+        int ok = valid && (req[i].is_min == 2 ? (x >= 1 && x <= req[i].want)
+                 : req[i].is_min == 1 ? (x >= req[i].want)
+                                      : (x <= req[i].want));
         if (ok) findings_add(out, F_PASS, "pwquality %s=%ld 符合目标", req[i].key, x);
+        else if (!valid) findings_add(out, credit_sev, "pwquality %s=%s 为非法值（须整数）", req[i].key, v);
         else findings_add(out, credit_sev, "pwquality %s=%ld 不符合目标 %ld", req[i].key, x, req[i].want);
         free(v);
     }
     free(content);
+    /* deep14 F CIS 5.3.3.2.8：pwquality 质量检查须对 root 强制
+     * （pwquality.conf enforce_for_root）。cp 画像同 credit
+     * 口径降 WARN、fix 不写。 */
+    {
+        char *c2 = NULL;
+        int has = 0;
+        if (v2_read("/etc/security/pwquality.conf", &c2) == 0 && c2) {
+            int n2 = 0;
+            char **lines = split_lines(c2, &n2);
+            for (int i = 0; i < n2; i++)
+                if (line_is_data(lines[i]) &&
+                    ccs_pwquality_key_present(lines[i], "enforce_for_root"))
+                    has = 1;
+            free_lines(lines, n2);
+            free(c2);
+        }
+        if (has)
+            findings_add(out, F_PASS, "pwquality enforce_for_root 已设置（root 质量强制）");
+        else if (!credit_warn)
+            findings_add(out, credit_sev,
+                         "pwquality enforce_for_root 未设置（CIS 5.3.3.2.8 root 质量强制%s）",
+                         credit_warn ? "；cp 画像额外建议" : "");
+    }
     return 0;
 }
 
@@ -7254,16 +17396,56 @@ static int fix_pwquality_config(struct txn *t)
      * 只写 conf 被 PAM 覆盖不收敛（A-P1-2/A-P1-3）。credit/maxrepeat
      * 在 cp 画像只 WARN，fix 不写超出 AK 的策略面。 */
     int queued = 0;
-    if (passwd_current_minlen() < tlen || !minlen_profile_ok(tlen)) {
-        queue_minlen_fix(t, tlen);
-        queued = 1;
-    } else if (queue_enforcing_fix(t)) {
-        queued = 1;
+    /* deep13：EV require_module 且模块缺失时排队安装（apt 平台；
+     * 安装触发 pam-auth-update 再生 common-*，minlen 已落
+     * pwquality.conf + profile 同步，再生后仍生效；nullok 由
+     * 依赖序在其后的 pam_unix_hardening 剥除）。非 apt 平台
+     * 不装包、明示跳过原因，不再笼统“前置条件不适用”。 */
+    if ((pwquality_require_module() && !pwquality_module_present()) ||
+        (pwquality_line_present() &&
+         !pam_module_so_present("pam_pwquality.so") &&
+         !ccs_audit_root())) {
+        if (eng_probe()->pkg == PKG_APT) {
+            const char *pkgs[] = {"libpam-pwquality"};
+            const char *ldd = cfg_get("core", "local_deb_dir");
+            ccs_queue_pkg_install_guarded(t, pkgs, 1, (ldd && *ldd) ? ldd : NULL, 0, 1);
+            queued = 1;
+        } else {
+            ccs_fix_skip_reason_set("pwquality_config：libpam-pwquality 未安装且当前非 apt 平台，"
+                                    "无法自动安装，请人工安装 pam_pwquality 模块后重跑");
+        }
+    }
+    /* deep14：先挂载/补参（.so 在而行缺失或参数不齐时整文件重写），
+     * 再走 minlen conf/profile 收敛；两路同排 FS_WRITE 时后排者
+     * 基于原文件内容、会覆盖先排重写——故挂载已排队时跳过
+     * queue_minlen_fix 的 PAM 行重写面，只补 conf minlen。 */
+    {
+        long want_len = tlen < 12 ? 12 : tlen;
+        int mounted = queue_pwquality_mount(t, want_len);
+        if (mounted) queued = 1;
+        if (passwd_current_minlen() < tlen || !minlen_profile_ok(tlen)) {
+            if (mounted) {
+                if (eng_is_regular_file(RP("/etc/security/pwquality.conf")))
+                    txn_queue_fs_comment(t, RP("/etc/security/pwquality.conf"),
+                                         "^[[:space:]]*minlen([[:space:]=]|$)");
+                char *line = str_fmt("minlen = %ld", want_len);
+                txn_queue_fs_set(t, RP("/etc/security/pwquality.conf"),
+                                 "minlen", line);
+                free(line);
+            } else {
+                queue_minlen_fix(t, tlen);
+            }
+            queued = 1;
+        } else if (!mounted && queue_enforcing_fix(t)) {
+            queued = 1;
+        }
     }
     if (!credit_warn) {
         struct { const char *key; long val; int is_min; } set[] = {
             {"dcredit", -1, 0}, {"ucredit", -1, 0},
-            {"lcredit", -1, 0}, {"ocredit", -1, 0}, {"maxrepeat", 3, 2}, {NULL, 0, 0}
+            {"lcredit", -1, 0}, {"ocredit", -1, 0}, {"maxrepeat", 3, 2},
+            {"difok", 2, 1}, {"maxsequence", 4, 2}, {"dictcheck", 1, 1},
+            {NULL, 0, 0}
         };
         char *content = NULL;
         int have_content = v2_read("/etc/security/pwquality.conf", &content) == 0;
@@ -7273,9 +17455,11 @@ static int fix_pwquality_config(struct txn *t)
             if (have_content) {
                 char *v = pwquality_value(content, set[i].key, NULL, NULL);
                 if (v) {
-                    long x = strtol(v, NULL, 10);
-                    int ok = set[i].is_min == 2 ? (x >= 1 && x <= set[i].val)
-                                                : (x <= set[i].val);
+                    long x = 0;
+                    int ok = parse_long_strict(v, &x) &&
+                             (set[i].is_min == 2 ? (x >= 1 && x <= set[i].val)
+                             : set[i].is_min == 1 ? (x >= set[i].val)
+                                                  : (x <= set[i].val));
                     if (ok) need = 0;
                     free(v);
                 }
@@ -7292,6 +17476,26 @@ static int fix_pwquality_config(struct txn *t)
             queued = 1;
         }
         free(content);
+        /* deep14 F：enforce_for_root 补齐（幂等：已有不重复追加） */
+        {
+            char *c2 = NULL;
+            int has = 0;
+            if (v2_read("/etc/security/pwquality.conf", &c2) == 0 && c2) {
+                int n2 = 0;
+                char **lines = split_lines(c2, &n2);
+                for (int i = 0; i < n2; i++)
+                    if (line_is_data(lines[i]) &&
+                        ccs_pwquality_key_present(lines[i], "enforce_for_root"))
+                        has = 1;
+                free_lines(lines, n2);
+                free(c2);
+            }
+            if (!has) {
+                txn_queue_fs_append(t, RP("/etc/security/pwquality.conf"),
+                                    "enforce_for_root");
+                queued = 1;
+            }
+        }
     }
     return queued ? 0 : 2;
 }
@@ -7336,17 +17540,63 @@ static int fix_default_umask(struct txn *t)
 
 /* ================= v2-11. world_writable_files 全局可写文件 =================
  * 来源：CIS Ubuntu 22.04 Benchmark 6.1.11（world writable files） */
+/* deep14 C 速度：world_writable_files/dirs_sticky/unowned 三项共用
+ * 同一遍历——扫描 epoch 内只走一次（计数 ccs_walk_count_inc），
+ * epoch 外直走不读陈旧。 */
+static struct v2_hits g_ww_cache = {0};
+static char *g_ww_cache_key = NULL;
+static void v2_hits_copy(struct v2_hits *dst, const struct v2_hits *src)
+{
+    dst->truncated = src->truncated;
+    for (int i = 0; i < src->n; i++) {
+        if (dst->n == dst->cap) {
+            dst->cap = dst->cap ? dst->cap * 2 : 64;
+            dst->v = xrealloc(dst->v, (size_t)dst->cap * sizeof(struct v2_hit));
+        }
+        dst->v[dst->n] = src->v[i];
+        dst->v[dst->n].orig = xstrdup(src->v[i].orig);
+        dst->n++;
+    }
+}
 static void v2_collect_ww(struct v2_hits *hits)
 {
     int n = 0;
     char **cfg = cfg_get_list("linux.files", "world_writable_scan_dirs", &n);
-    if (cfg && n > 0) {
-        for (int i = 0; i < n; i++) v2_walk(cfg[i], 0, hits);
+    struct sbuf kb; sb_init(&kb);
+    const char *root = ccs_audit_root();
+    sb_addf(&kb, "%s|%ld|", root ? root : "", ccs_walk_epoch_gen());
+    if (cfg && n > 0)
+        for (int i = 0; i < n; i++) { sb_add(&kb, cfg[i]); sb_add(&kb, ","); }
+    else
+        for (int i = 0; V2_WW_DIRS[i]; i++) { sb_add(&kb, V2_WW_DIRS[i]); sb_add(&kb, ","); }
+    char *key = kb.buf ? kb.buf : xstrdup("");
+    if (ccs_walk_cache_active() && g_ww_cache_key &&
+        strcmp(g_ww_cache_key, key) == 0) {
+        v2_hits_copy(hits, &g_ww_cache);
+        free(key);
         cfg_free_list(cfg, n);
         return;
     }
+    ccs_walk_count_inc();
+    if (cfg && n > 0) {
+        for (int i = 0; i < n; i++) v2_walk(cfg[i], 0, hits);
+    } else {
+        for (int i = 0; V2_WW_DIRS[i]; i++) v2_walk(V2_WW_DIRS[i], 0, hits);
+    }
     cfg_free_list(cfg, n);
-    for (int i = 0; V2_WW_DIRS[i]; i++) v2_walk(V2_WW_DIRS[i], 0, hits);
+    if (ccs_walk_cache_active()) {
+        v2_hits_free(&g_ww_cache);
+        memset(&g_ww_cache, 0, sizeof(g_ww_cache));
+        v2_hits_copy(&g_ww_cache, hits);
+        free(g_ww_cache_key);
+        g_ww_cache_key = key;
+    } else {
+        free(key);
+        free(g_ww_cache_key);
+        g_ww_cache_key = NULL;
+        v2_hits_free(&g_ww_cache);
+        memset(&g_ww_cache, 0, sizeof(g_ww_cache));
+    }
 }
 
 static int scan_world_writable_files(struct findings *out)
@@ -7361,7 +17611,11 @@ static int scan_world_writable_files(struct findings *out)
             bad++;
         }
     }
-    if (bad == 0) findings_add(out, F_PASS, "扫描目录内未发现全局可写文件");
+    if (bad == 0 && hits.truncated)
+        findings_add(out, F_WARN, "全局可写扫描已截断（20000 条目上限），结果可能不完整，不得计通过");
+    else if (bad == 0) findings_add(out, F_PASS, "扫描目录内未发现全局可写文件");
+    if (bad > 0 && hits.truncated)
+        findings_add(out, F_WARN, "全局可写扫描已截断（20000 条目上限），实际可能更多");
     else if (bad > 20) findings_add(out, F_FAIL, "全局可写文件共 %d 个（仅列前 20，fix 单次上限 64，修复后请复扫）", bad);
     v2_hits_free(&hits);
     return 0;
@@ -7401,7 +17655,9 @@ static int scan_world_writable_dirs_sticky(struct findings *out)
             bad++;
         }
     }
-    if (bad == 0) findings_add(out, F_PASS, "全局可写目录均已设置粘滞位");
+    if (bad == 0 && hits.truncated)
+        findings_add(out, F_WARN, "全局可写目录扫描已截断（20000 条目上限），结果可能不完整，不得计通过");
+    else if (bad == 0) findings_add(out, F_PASS, "全局可写目录均已设置粘滞位");
     v2_hits_free(&hits);
     return 0;
 }
@@ -7446,7 +17702,9 @@ static int scan_unowned_files(struct findings *out)
             bad++;
         }
     }
-    if (bad == 0) findings_add(out, F_PASS, "扫描目录内文件均有属主账户");
+    if (bad == 0 && hits.truncated)
+        findings_add(out, F_WARN, "无属主扫描已截断（20000 条目上限），结果可能不完整，不得计通过");
+    else if (bad == 0) findings_add(out, F_PASS, "扫描目录内文件均有属主账户");
     v2_hits_free(&hits);
     pw_free(&pw);
     return 0;
@@ -7471,7 +17729,11 @@ static int scan_empty_password_fields(struct findings *out)
     int bad = 0;
     for (int i = 0; i < sh.n; i++)
         if (sh.v[i].pw && sh.v[i].pw[0] == '\0') {
-            findings_add(out, F_FAIL, "空口令账户：%s（shadow 第二字段为空）", sh.v[i].name);
+            findings_add(out, F_FAIL, "空口令账户：%s（shadow 第二字段为空；手动：%s，fix 会锁定该账户）",
+                             sh.v[i].name,
+                             strcmp(sh.v[i].name, "root") == 0
+                                 ? "sudo passwd -l root"
+                                 : "sudo passwd 该用户 设置强口令或 sudo usermod -L 该用户");
             bad++;
         }
     if (bad == 0) findings_add(out, F_PASS, "无空口令账户");
@@ -7501,6 +17763,12 @@ static int fix_empty_password_fields(struct txn *t)
     int queued = 0;
     for (int i = 0; i < sh.n; i++) {
         if (!(sh.v[i].pw && sh.v[i].pw[0] == '\0')) continue;
+        if (empty_lock_guard_skip(sh.v[i].name) || !empty_lock_batch_safe(&sh)) {
+            ccs_fix_skip_reason_set(
+                "空密码账户为操作用户或唯一可用管理员路径，未自动锁定（防组合锁死）："
+                "MANUAL 先 sudo passwd 设置强口令或新增第二管理员后重跑");
+            continue;
+        }
         /* D4-P2-17：用户名是数据，置 "--" 之后（数组扩一位）。 */
         const char **av = xmalloc(5 * sizeof(char *));
         av[0] = "usermod"; av[1] = "-L"; av[2] = "--"; av[3] = xstrdup(sh.v[i].name); av[4] = NULL;
@@ -7779,7 +18047,7 @@ static int fix_rhosts_absent(struct txn *t)
     int n = v2_rhosts_paths(&files);
     for (size_t i = 0; i < files.n; i++) {
         char *rp = rp_alloc(files.v[i]);
-        txn_queue_quarantine(t, rp);
+        txn_queue_quarantine_independent(t, rp);
         free(rp);
     }
     sv_free(&files);
@@ -7850,12 +18118,12 @@ static int fix_ssh_host_key_perms(struct txn *t)
             unsigned cur = (unsigned)(st.st_mode & 07777);
             if (is_priv && (cur & 0077)) {
                 char *rp = rp_alloc(full);
-                v2_queue_chmod_octal(t, rp, 0600);
+                v2_queue_chmod_octal(t, rp, cur & 0600u);
                 free(rp);
                 queued = 1;
             } else if (is_pub && (cur & 0133)) {
                 char *rp = rp_alloc(full);
-                v2_queue_chmod_octal(t, rp, 0644);
+                v2_queue_chmod_octal(t, rp, cur & 0644u);
                 free(rp);
                 queued = 1;
             }
@@ -7900,11 +18168,47 @@ static int v2_banner_check(struct findings *out, const char *abs, int required_f
     return bad;
 }
 
+static int banner_has_authorized(const char *content)
+{
+    if (!content) return 0;
+    for (const char *p = content; *p; p++)
+        if (strncasecmp(p, "authorized", 10) == 0) return 1;
+    return 0;
+}
 static int scan_login_banners(struct findings *out)
 {
     v2_banner_check(out, "/etc/issue", 1);
     v2_banner_check(out, "/etc/issue.net", 1);
-    v2_banner_check(out, "/etc/motd", 0);
+    /* deep14 C：/etc/motd 同口径——缺失/无授权文案 WARN（motd 可含
+     * 场景信息不整文件覆写，fix 追加文案保留原文）；转义仍 FAIL。 */
+    char *motd = NULL;
+    if (v2_read("/etc/motd", &motd) != 0 || !motd || !motd[0])
+        findings_add(out, F_WARN, "/etc/motd 缺失或为空，登录后横幅未设置");
+    else if (!banner_has_authorized(motd))
+        findings_add(out, F_WARN, "/etc/motd 未包含授权警告横幅文本（fix 追加，保留原文）");
+    else
+        v2_banner_check(out, "/etc/motd", 0);
+    free(motd);
+    /* deep14 F CIS Debian 1.6.4/1.6.9：pam_motd 须挂载且其文件
+     * （/etc/motd）权限合规（权限面由 permissions 覆盖）。
+     * 只审计 WARN 不自动改 PAM session 栈（pam-auth-update
+     * profile 同步面复杂，误改影响登录会话）。 */
+    {
+        char *c = NULL;
+        int has = 0;
+        if (v2_read("/etc/pam.d/common-session", &c) == 0 && c) {
+            int n = 0;
+            char **lines = split_lines(c, &n);
+            for (int i = 0; i < n; i++)
+                if (line_is_data(lines[i]) && strstr(lines[i], "pam_motd.so"))
+                    has = 1;
+            free_lines(lines, n);
+            free(c);
+        }
+        if (has) findings_add(out, F_PASS, "pam_motd 已挂载 common-session");
+        else if (v2_exists("/etc/pam.d/common-session"))
+            findings_add(out, F_WARN, "pam_motd 未挂载 common-session（CIS 1.6.4；fix 追加 session optional pam_motd.so）");
+    }
     return 0;
 }
 
@@ -7924,7 +18228,22 @@ static int fix_login_banners(struct txn *t)
         }
     }
     char *motd = NULL;
-    if (v2_read("/etc/motd", &motd) == 0 && motd) {
+    if (v2_read("/etc/motd", &motd) != 0 || !motd || !motd[0]) {
+        txn_queue_fs_write(t, RP("/etc/motd"), V2_BANNER_TEXT);
+        queued = 1;
+    } else if (!banner_has_authorized(motd) &&
+               !strstr(motd, "\\m") && !strstr(motd, "\\r") &&
+               !strstr(motd, "\\s") && !strstr(motd, "\\v")) {
+        struct sbuf sb; sb_init(&sb);
+        sb_add(&sb, motd);
+        if (sb.buf && sb.buf[0] && sb.buf[strlen(sb.buf) - 1] != '\n')
+            sb_add(&sb, "\n");
+        sb_add(&sb, V2_BANNER_TEXT);
+        txn_queue_fs_write(t, RP("/etc/motd"), sb.buf ? sb.buf : "");
+        sb_free(&sb);
+        queued = 1;
+    }
+    if (motd && motd[0]) {
         if (strstr(motd, "\\m") || strstr(motd, "\\r") ||
             strstr(motd, "\\s") || strstr(motd, "\\v")) {
             struct sbuf sb; sb_init(&sb);
@@ -7935,11 +18254,45 @@ static int fix_login_banners(struct txn *t)
                 }
                 sb_addn(&sb, p, 1);
             }
+            if (!banner_has_authorized(sb.buf ? sb.buf : "")) {
+                if (sb.buf && sb.buf[0] && sb.buf[strlen(sb.buf) - 1] != '\n')
+                    sb_add(&sb, "\n");
+                sb_add(&sb, V2_BANNER_TEXT);
+            }
             txn_queue_fs_write(t, RP("/etc/motd"), sb.buf ? sb.buf : "");
             sb_free(&sb);
             queued = 1;
         }
         free(motd);
+    }
+    /* deep16 B audit-only 自动修：pam_motd optional 追加。
+     * optional 控制下模块缺失不阻断登录；但真机 .so 缺失时先
+     * 装 libpam-modules，避免 scan 假 PASS。沙箱夹具可预置 .so。 */
+    {
+        char *c = NULL;
+        int has = 0;
+        if (v2_read("/etc/pam.d/common-session", &c) == 0 && c) {
+            int n = 0;
+            char **lines = split_lines(c, &n);
+            for (int i = 0; i < n; i++)
+                if (line_is_data(lines[i]) && strstr(lines[i], "pam_motd.so"))
+                    has = 1;
+            free_lines(lines, n);
+            free(c);
+        }
+        if (!has && v2_exists("/etc/pam.d/common-session")) {
+            if (!ccs_audit_root() &&
+                !pam_module_so_present("pam_motd.so") &&
+                eng_probe()->pkg == PKG_APT) {
+                const char *pkgs[] = {"libpam-modules"};
+                const char *ldd = cfg_get("core", "local_deb_dir");
+                ccs_queue_pkg_install_guarded(t, pkgs, 1,
+                                      (ldd && *ldd) ? ldd : NULL, 1, 1);
+            }
+            txn_queue_fs_append(t, RP("/etc/pam.d/common-session"),
+                                "session optional pam_motd.so");
+            queued = 1;
+        }
     }
     return queued ? 0 : 2;
 }
@@ -7955,7 +18308,45 @@ static int v2_truthy(const char *v)
     return v && ccs_parse_bool(v, &b) && b == 1; /* V2：共享取值集 */
 }
 
+/* deep17 P2-3：段感知取值（v2_kv 段盲首命中：[xdmcp] 段的
+ * Enable 类键/注释段会误判）。 */
+static char *v2_ini_kv(const char *abs, const char *section, const char *key)
+{
+    char *c = NULL;
+    if (v2_read(abs, &c) != 0) return NULL;
+    char v[512];
+    char *r = ccs_ini_get(c, section, key, v, sizeof(v)) ? xstrdup(v) : NULL;
+    free(c);
+    return r;
+}
+static char *v2_lightdm_kv(const char *abs, const char *key)
+{
+    /* SeatDefaults < Seat:* < Seat:seat0（具体 seat 最后胜） */
+    /* 无节头残留行也判（fail-closed，scorer grep 口径）；节内值优先 */
+    static const char *const secs[] = {"", "SeatDefaults", "Seat:*", "Seat:seat0", NULL};
+    char *r = NULL;
+    for (int i = 0; secs[i]; i++) {
+        char *v = v2_ini_kv(abs, secs[i], key);
+        if (v) { free(r); r = v; }
+    }
+    return r;
+}
+
 /* 检查一个 LightDM 风格文件的来宾键；命中返回 1 并产出 FAIL */
+/* deep29 A-P2-8：与 lightdm_slick_security 同 EV 豁免口径 */
+static int desktop_guest_exempt(void)
+{
+    /* deep36 B-P2：scenario 可信声明覆盖 EV（空/false
+     * 不回落），同 Mint lightdm_exemptions 口径 */
+    if (ccs_scenario_key_present_trusted("allow_guest")) {
+        const char *v = cfg_get("scenario", "allow_guest");
+        int gb;
+        return v && ccs_parse_bool(v, &gb) && gb;
+    }
+    const char *ev = profile_expected_value("lightdm_slick_security",
+                                            "allow_guest");
+    return v2_truthy(ev);
+}
 static int v2_lightdm_guest_check(struct findings *out, const char *path)
 {
     static const char *const gkeys[] = {
@@ -7963,13 +18354,29 @@ static int v2_lightdm_guest_check(struct findings *out, const char *path)
     };
     int bad = 0;
     for (int i = 0; gkeys[i]; i++) {
-        char *v = v2_kv(path, gkeys[i]);
+        char *v = v2_lightdm_kv(path, gkeys[i]);
+        if (v2_truthy(v) && desktop_guest_exempt() &&
+            strcmp(gkeys[i], "allow-guest") == 0) {
+            findings_add(out, F_PASS,
+                         "LightDM guest 登录为场景要求（EV allow_guest=true），保留（%s）",
+                         path);
+            free(v);
+            continue;
+        }
         if (v2_truthy(v)) {
             findings_add(out, F_FAIL, "LightDM 已启用来宾登录（%s：%s=true）", path, gkeys[i]);
             bad = 1;
         }
         free(v);
     }
+    /* deep14 同类：greeter-hide-users=false 暴露用户列表 */
+    char *hv = v2_lightdm_kv(path, "greeter-hide-users");
+    if (hv && *hv && !v2_truthy(hv)) {
+        findings_add(out, F_FAIL,
+                     "LightDM greeter-hide-users 未开启（%s：%s）", path, hv);
+        bad = 1;
+    }
+    free(hv);
     return bad;
 }
 
@@ -7977,7 +18384,7 @@ static int v2_lightdm_guest_check(struct findings *out, const char *path)
 static int v2_lightdm_autologin_check(struct findings *out, const char *path,
                                       char **allow, int nallow, int *found_any)
 {
-    char *usr = v2_kv(path, "autologin-user");
+    char *usr = v2_lightdm_kv(path, "autologin-user");
     int bad = 0;
     if (usr && *usr) {
         *found_any = 1;
@@ -7996,14 +18403,7 @@ static int v2_lightdm_autologin_check(struct findings *out, const char *path,
  *（man gdm3），Ubuntu/上游只读 /etc/gdm3/custom.conf；读错文件会误报
  * FAIL（读了不生效文件）或漏报（没读生效文件）。判定取 os-release 的
  * ID（facts 系统，假根可测；生产上与 eng_probe 的 distro 一致）。 */
-static int gdm_is_debian(void)
-{
-    struct fact_set *fs = facts_collect();
-    const char *id = fs ? fact_get(fs, "os_release.id") : NULL;
-    int d = id && strcasecmp(id, "debian") == 0;
-    facts_free(fs);
-    return d;
-}
+static int gdm_is_debian(void) { return ccs_distro_kind() == 2; }
 static const char *gdm_effective_conf(void)
 {
     return gdm_is_debian() ? "/etc/gdm3/daemon.conf" : "/etc/gdm3/custom.conf";
@@ -8013,88 +18413,351 @@ static const char *gdm_ignored_conf(void)
     return gdm_is_debian() ? "/etc/gdm3/custom.conf" : "/etc/gdm3/daemon.conf";
 }
 
+static char **desktop_allow_list(int *n_out)
+{
+    /* deep36 B-P2：scenario allow_autologin_user 可信
+     * 声明覆盖 cfg/EV（空声明 = 无允许用户不回落） */
+    if (ccs_scenario_key_present_trusted("allow_autologin_user")) {
+        const char *v = cfg_get("scenario", "allow_autologin_user");
+        char **allow = NULL;
+        int n = 0;
+        if (v && *v) {
+            char tmp[128];
+            snprintf(tmp, sizeof(tmp), "%s", v);
+            char *t = trim(tmp);
+            char *sp = t;
+            while (*sp && *sp != ' ' && *sp != '\t' && *sp != ',')
+                sp++;
+            *sp = '\0';
+            if (*t) {
+                allow = xmalloc(sizeof(char *));
+                allow[n++] = xstrdup(t);
+            }
+        }
+        *n_out = n;
+        return allow;
+    }
+    int n = 0;
+    char **allow = cfg_get_list("linux.accounts",
+                                "desktop_autologin_users", &n);
+    const char *ev = profile_expected_value("lightdm_slick_security",
+                                            "allow_autologin_user");
+    if (ev && *ev && !(allow && cfg_list_has(allow, n, ev))) {
+        allow = xrealloc(allow, (size_t)(n + 1) * sizeof(char *));
+        allow[n++] = xstrdup(ev);
+    }
+    *n_out = n;
+    return allow;
+}
+/* deep44 B-P1-4: console/other-DM autologin scan.
+ * Returns count of bad findings added. */
+/* deep49 B-P2-3: collect ALL autologin users,
+ * line-based, comment lines skipped; greetd user=
+ * anchored inside [initial_session] only. Returns
+ * count found; users[] filled up to maxu. */
+static int autologin_collect(const char *content,
+                             char users[][128], int maxu)
+{
+    int found = 0;
+    int in_initial = 0;
+    const char *p = content;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+        char line[1024];
+        if (ll >= sizeof(line)) ll = sizeof(line) - 1;
+        memcpy(line, p, ll);
+        line[ll] = '\0';
+        p = eol ? eol + 1 : p + strlen(p);
+        char *q = line;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q == '#' || *q == ';' || !*q) continue;
+        if (*q == '[') {
+            in_initial =
+                strncmp(q, "[initial_session]", 17) == 0;
+            continue;
+        }
+        /* agetty forms, every hit on the line */
+        const char *cur = q;
+        for (;;) {
+            const char *hit = strstr(cur, "--autologin");
+            const char *hit_a = strstr(cur, "agetty -a");
+            const char *use = NULL;
+            if (hit && (!hit_a || hit < hit_a))
+                use = hit + strlen("--autologin");
+            else if (hit_a)
+                use = hit_a + strlen("agetty -a");
+            if (!use) break;
+            if (*use == '=') use++;
+            while (*use == ' ' || *use == '\t') use++;
+            size_t n = strcspn(use, " \t\r\n\"';");
+            if (n && n < 128) {
+                if (found < maxu) {
+                    memcpy(users[found], use, n);
+                    users[found][n] = '\0';
+                }
+                found++;
+            } else if (n >= 128) {
+                found++; /* unmodelled user: counts bad */
+                if (found <= maxu)
+                    snprintf(users[found - 1], 128, "%s",
+                             "\x01overlong");
+            }
+            cur = use + (n ? n : 1);
+        }
+        if (in_initial && strncmp(q, "user", 4) == 0) {
+            const char *r = q + 4;
+            while (*r == ' ' || *r == '\t') r++;
+            if (*r == '=') {
+                r++;
+                while (*r == ' ' || *r == '\t' ||
+                       *r == '"' || *r == '\'')
+                    r++;
+                size_t n = strcspn(r, " \t\r\n\"';");
+                if (n && n < 128) {
+                    if (found < maxu) {
+                        memcpy(users[found], r, n);
+                        users[found][n] = '\0';
+                    }
+                    found++;
+                }
+            }
+        }
+    }
+    return found;
+}
+static int autologin_content_has(const char *content)
+{
+    if (!content) return 0;
+    char users[16][128];
+    return autologin_collect(content, users, 16) > 0;
+}
+static int autologin_user_allowed(char **allow, int nallow,
+                                  const char *content)
+{
+    if (!allow || !content) return 0;
+    char users[64][128];
+    int found = autologin_collect(content, users, 64);
+    if (found == 0 || found > 64) return 0;
+    for (int u = 0; u < found; u++) {
+        int ok = 0;
+        for (int i = 0; i < nallow; i++)
+            if (allow[i] && strcmp(allow[i], users[u]) == 0)
+                ok = 1;
+        if (!ok) return 0; /* every user must be allowed */
+    }
+    return 1;
+}
+static int scan_extra_autologin(struct findings *out, char **allow,
+                                int nallow, int *found_any)
+{
+    int bad = 0;
+    /* getty/serial-getty drop-ins */
+    static const char *const roots[] = {
+        "/etc/systemd/system", "/run/systemd/system", NULL
+    };
+    for (int r = 0; roots[r]; r++) {
+        char **names = NULL; size_t nn = 0;
+        if (eng_listdir(RP(roots[r]), &names, &nn) != 0) continue;
+        for (size_t i = 0; i < nn; i++) {
+            if (!strstr(names[i], "getty@") ||
+                !ends_with(names[i], ".service.d"))
+                continue;
+            char *dir = str_fmt("%s/%s", roots[r], names[i]);
+            char **fn = NULL; size_t nf = 0;
+            if (eng_listdir(RP(dir), &fn, &nf) == 0) {
+                for (size_t k = 0; k < nf; k++) {
+                    if (!ends_with(fn[k], ".conf")) continue;
+                    char *p = str_fmt("%s/%s", dir, fn[k]);
+                    char *c = NULL;
+                    if (v2_read(p, &c) == 0 && c &&
+                        autologin_content_has(c)) {
+                        *found_any = 1;
+                        if (autologin_user_allowed(allow, nallow, c))
+                            findings_add(out, F_PASS,
+                                "getty 自动登录用户在允许清单内（%s）", p);
+                        else {
+                            findings_add(out, F_FAIL,
+                                "console getty 自动登录已启用（%s）", p);
+                            bad = 1;
+                        }
+                    }
+                    free(c); free(p);
+                }
+                eng_listdir_free(fn, nf);
+            }
+            free(dir);
+        }
+        eng_listdir_free(names, nn);
+    }
+    /* inittab respawn autologin */
+    {
+        char *c = NULL;
+        if (v2_read("/etc/inittab", &c) == 0 && c &&
+            autologin_content_has(c)) {
+            *found_any = 1;
+            if (!autologin_user_allowed(allow, nallow, c)) {
+                findings_add(out, F_FAIL,
+                    "inittab 含 getty 自动登录（/etc/inittab）");
+                bad = 1;
+            }
+        }
+        free(c);
+    }
+    /* lxdm / slim / nodm / greetd */
+    {
+        char *v = v2_kv("/etc/lxdm/lxdm.conf", "autologin");
+        if (v && *v) {
+            *found_any = 1;
+            if (allow && cfg_list_has(allow, nallow, v))
+                findings_add(out, F_PASS,
+                    "LXDM 自动登录用户 %s 在允许清单内", v);
+            else {
+                findings_add(out, F_FAIL,
+                    "LXDM 已启用自动登录：%s", v);
+                bad = 1;
+            }
+        }
+        free(v);
+        char *c = NULL;
+        if (v2_read("/etc/slim.conf", &c) == 0 && c) {
+            char *al = v2_kv("/etc/slim.conf", "auto_login");
+            char *du = v2_kv("/etc/slim.conf", "default_user");
+            if (v2_truthy(al) && du && *du) {
+                *found_any = 1;
+                if (!(allow && cfg_list_has(allow, nallow, du))) {
+                    findings_add(out, F_FAIL,
+                        "SLiM 已启用自动登录：%s", du);
+                    bad = 1;
+                }
+            }
+            free(al); free(du);
+        }
+        free(c); c = NULL;
+        if (v2_read("/etc/default/nodm", &c) == 0 && c) {
+            char *en = v2_kv("/etc/default/nodm", "NODM_ENABLED");
+            char *nu = v2_kv("/etc/default/nodm", "NODM_USER");
+            if (v2_truthy(en)) {
+                *found_any = 1;
+                if (!(nu && allow &&
+                      cfg_list_has(allow, nallow, nu))) {
+                    findings_add(out, F_FAIL,
+                        "nodm 已启用自动登录：%s",
+                        nu && *nu ? nu : "(未指定用户)");
+                    bad = 1;
+                }
+            }
+            free(en); free(nu);
+        }
+        free(c); c = NULL;
+        if (v2_read("/etc/greetd/config.toml", &c) == 0 && c &&
+            autologin_content_has(c)) {
+            *found_any = 1;
+            if (!autologin_user_allowed(allow, nallow, c)) {
+                findings_add(out, F_FAIL,
+                    "greetd initial_session 自动登录已配置"
+                    "（/etc/greetd/config.toml）");
+                bad = 1;
+            }
+        }
+        free(c);
+    }
+    return bad;
+}
 static int scan_desktop_autologin(struct findings *out)
 {
     int nallow = 0;
-    char **allow = cfg_get_list("linux.accounts", "desktop_autologin_users", &nallow);
+    char **allow = desktop_allow_list(&nallow);
     int bad = 0, found_any = 0;
     /* GDM 生效文件按发行版取（审查 P1）：Debian 的 gdm3 只读 daemon.conf
      *（man gdm3），Ubuntu/上游只读 custom.conf；另一文件的值不生效，
      * 只作“死配置”WARN，不判 FAIL、不修。 */
     const char *eff = gdm_effective_conf();
     const char *ign = gdm_ignored_conf();
-    char *en = v2_kv(eff, "AutomaticLoginEnable");
-    char *usr = v2_kv(eff, "AutomaticLogin");
-    if (v2_truthy(en) && usr && *usr) {
+    /* deep14：AllowRoot = true（带空格）容忍空格解析；AutomaticLogin/
+     * TimedLogin 残留行即使 Enable=false 也判（scorer 查残留行，
+     * 且 Enable 被改回即复活）。保留 GDM 本身只清配置。 */
+    {
+        char *ar = v2_ini_kv(eff, "security", "AllowRoot");
+        if (v2_truthy(ar)) {
+            findings_add(out, F_FAIL,
+                         "GDM AllowRoot=true（%s，允许 root 图形登录）", eff);
+            bad = 1; found_any = 1;
+        }
+        free(ar);
+        ar = v2_ini_kv(ign, "security", "AllowRoot");
+        if (v2_truthy(ar))
+            findings_add(out, F_WARN,
+                         "GDM AllowRoot=true 写在 %s，但本发行版 GDM 不读该文件（不生效）", ign);
+        free(ar);
+    }
+    char *en = v2_ini_kv(eff, "daemon", "AutomaticLoginEnable");
+    char *usr = v2_ini_kv(eff, "daemon", "AutomaticLogin");
+    if (usr && *usr) {
         found_any = 1;
         if (allow && cfg_list_has(allow, nallow, usr))
             findings_add(out, F_PASS, "GDM 自动登录用户 %s 在允许清单内", usr);
-        else {
+        else if (v2_truthy(en)) {
             findings_add(out, F_FAIL, "GDM 已启用自动登录：%s（不在 desktop_autologin_users 清单）", usr);
+            bad = 1;
+        } else {
+            findings_add(out, F_FAIL,
+                         "GDM AutomaticLogin 残留行：%s（Enable 已关但残留行须清理）", usr);
             bad = 1;
         }
     }
     free(en); free(usr);
-    en = v2_kv(ign, "AutomaticLoginEnable");
-    usr = v2_kv(ign, "AutomaticLogin");
+    en = v2_ini_kv(eff, "daemon", "TimedLoginEnable");
+    usr = v2_ini_kv(eff, "daemon", "TimedLogin");
+    if (usr && *usr && !(allow && cfg_list_has(allow, nallow, usr))) {
+        found_any = 1;
+        findings_add(out, F_FAIL, "GDM TimedLogin %s行：%s",
+                     v2_truthy(en) ? "已启用" : "残留", usr);
+        bad = 1;
+    }
+    free(en); free(usr);
+    en = v2_ini_kv(ign, "daemon", "AutomaticLoginEnable");
+    usr = v2_ini_kv(ign, "daemon", "AutomaticLogin");
     if (v2_truthy(en) && usr && *usr)
         findings_add(out, F_WARN, "GDM 自动登录 %s 写在 %s，但本发行版 GDM 不读该文件（不生效）", usr, ign);
     free(en); free(usr);
-    /* LightDM 主文件 + conf.d（v1 差集：含来宾键） */
-    if (v2_lightdm_autologin_check(out, "/etc/lightdm/lightdm.conf", allow, nallow, &found_any))
-        bad = 1;
-    if (v2_lightdm_guest_check(out, "/etc/lightdm/lightdm.conf")) bad = 1;
+    /* LightDM 全清单（deep41 B-P2 共用 ccs_lightdm_
+     * conf_files：usr/share + xdg + etc conf.d + 主文件） */
     {
-        char **names = NULL; size_t nn = 0;
-        if (eng_listdir(RP("/etc/lightdm/lightdm.conf.d"), &names, &nn) == 0) {
-            for (size_t i = 0; i < nn; i++) {
-                if (!ends_with(names[i], ".conf")) continue;
-                char *p = str_fmt("/etc/lightdm/lightdm.conf.d/%s", names[i]);
-                if (v2_lightdm_autologin_check(out, p, allow, nallow, &found_any)) bad = 1;
-                if (v2_lightdm_guest_check(out, p)) bad = 1;
-                free(p);
-            }
-            eng_listdir_free(names, nn);
-        }
-    }
-    /* SDDM 主文件 + conf.d（v1 差集） */
-    if (v2_contains("/etc/sddm.conf", "[Autologin]") == 1) {
-        usr = v2_kv("/etc/sddm.conf", "User");
-        if (usr && *usr) {
-            found_any = 1;
-            if (allow && cfg_list_has(allow, nallow, usr))
-                findings_add(out, F_PASS, "SDDM 自动登录用户 %s 在允许清单内", usr);
-            else {
-                findings_add(out, F_FAIL, "SDDM 已启用自动登录：%s", usr);
+        struct strvec lfiles = {0};
+        ccs_lightdm_conf_files(&lfiles);
+        for (size_t i = 0; i < lfiles.n; i++) {
+            if (v2_lightdm_autologin_check(out, lfiles.v[i],
+                                           allow, nallow,
+                                           &found_any))
                 bad = 1;
-            }
+            if (v2_lightdm_guest_check(out, lfiles.v[i]))
+                bad = 1;
         }
-        free(usr);
+        sv_free(&lfiles);
     }
+    /* deep48 B-P2: SDDM shared ordered list incl
+     * /usr/lib/sddm/sddm.conf.d (scan/usable/fix) */
     {
-        char **names = NULL; size_t nn = 0;
-        if (eng_listdir(RP("/etc/sddm.conf.d"), &names, &nn) == 0) {
-            for (size_t i = 0; i < nn; i++) {
-                if (!ends_with(names[i], ".conf")) continue;
-                char *p = str_fmt("/etc/sddm.conf.d/%s", names[i]);
-                if (v2_contains(p, "[Autologin]") == 1) {
-                    char *u2 = v2_kv(p, "User");
-                    if (u2 && *u2) {
-                        found_any = 1;
-                        if (allow && cfg_list_has(allow, nallow, u2))
-                            findings_add(out, F_PASS, "SDDM 自动登录用户 %s 在允许清单内（%s）", u2, p);
-                        else {
-                            findings_add(out, F_FAIL, "SDDM 已启用自动登录：%s（%s）", u2, p);
-                            bad = 1;
-                        }
-                    }
-                    free(u2);
+        struct strvec sfiles = {0};
+        sddm_conf_files(&sfiles);
+        for (size_t i = 0; i < sfiles.n; i++) {
+            char *u2 = v2_ini_kv(sfiles.v[i], "Autologin", "User");
+            if (u2 && *u2) {
+                found_any = 1;
+                if (allow && cfg_list_has(allow, nallow, u2))
+                    findings_add(out, F_PASS, "SDDM 自动登录用户 %s 在允许清单内（%s）", u2, sfiles.v[i]);
+                else {
+                    findings_add(out, F_FAIL, "SDDM 已启用自动登录：%s（%s）", u2, sfiles.v[i]);
+                    bad = 1;
                 }
-                free(p);
             }
-            eng_listdir_free(names, nn);
+            free(u2);
         }
+        sv_free(&sfiles);
     }
+    if (scan_extra_autologin(out, allow, nallow, &found_any))
+        bad = 1;
     if (!found_any && !bad) findings_add(out, F_PASS, "未发现桌面显示管理器自动登录配置");
     cfg_free_list(allow, nallow);
     (void)bad;
@@ -8152,32 +18815,147 @@ static char *ini_section_set(const char *content, const char *section,
     sb_free(&sb);
     return res;
 }
+/* deep44 B-P2-6: comment User= only inside [Autologin],
+ * tolerating leading whitespace. NULL if unchanged. */
+static char *sddm_comment_autologin_user(const char *content)
+{
+    int n = 0, in_auto = 0, changed = 0;
+    char **lines = split_lines(content, &n);
+    struct sbuf sb; sb_init(&sb);
+    for (int i = 0; i < n; i++) {
+        const char *q = lines[i];
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q == '[') {
+            in_auto = strncasecmp(q, "[Autologin]", 11) == 0;
+        } else if (in_auto && strncasecmp(q, "User", 4) == 0) {
+            const char *p = q + 4;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '=') {
+                sb_add(&sb, "#");
+                changed = 1;
+            }
+        }
+        sb_add(&sb, lines[i]);
+        sb_add(&sb, "\n");
+    }
+    free_lines(lines, n);
+    if (!changed) { sb_free(&sb); return NULL; }
+    char *res = xstrdup(sb.buf ? sb.buf : "");
+    sb_free(&sb);
+    return res;
+}
+/* deep44 B-P1-4: strip agetty --autologin <user> / -a
+ * <user> from a getty override, keeping ExecStart. */
+static char *strip_agetty_autologin(const char *content)
+{
+    /* deep49 B-P2-3: per-line, comment lines preserved
+     * verbatim, every hit on a data line stripped */
+    struct sbuf sb;
+    sb_init(&sb);
+    int changed = 0;
+    const char *p = content;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+        char *line = xstrndup(p, ll);
+        p = eol ? eol + 1 : p + strlen(p);
+        char *q = line;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q != '#' && *q != ';') {
+            for (;;) {
+                char *hit = strstr(line, "--autologin");
+                char *hit_a = strstr(line, "agetty -a ");
+                char *use = NULL;
+                int alen = 0;
+                if (hit && (!hit_a || hit < hit_a)) {
+                    use = hit;
+                    alen = 11;
+                } else if (hit_a) {
+                    use = hit_a + 7;
+                    alen = 2;
+                }
+                if (!use) break;
+                char *e = use + alen;
+                while (*e == ' ' || *e == '\t') e++;
+                if (*e == '=') e++;
+                while (*e && *e != ' ' && *e != '\t')
+                    e++;
+                memmove(use, e, strlen(e) + 1);
+                changed = 1;
+            }
+        }
+        sb_add(&sb, line);
+        if (eol) sb_add(&sb, "\n");
+        free(line);
+    }
+    if (!changed) { sb_free(&sb); return NULL; }
+    char *res = xstrdup(sb.buf ? sb.buf : "");
+    sb_free(&sb);
+    return res;
+}
 static int fix_desktop_autologin(struct txn *t)
 {
     int queued = 0;
     int nallow = 0;
-    char **allow = cfg_get_list("linux.accounts", "desktop_autologin_users", &nallow);
+    char **allow = desktop_allow_list(&nallow);
     const char *eff = gdm_effective_conf();
     char *content = NULL;
+    /* deep14 P0：关 autologin 前模拟——无口令型管理员路径时
+     * autologin 会话可能是唯一登录路径，跳过关闭改 MANUAL
+     * （AllowRoot/guest 等不依赖会话的项照修）。 */
+    int close_autologin_ok = ccs_usable_admin_path(NULL, 1);
+    if (!close_autologin_ok)
+        ccs_fix_skip_reason_set(
+            "无口令型可用管理员路径，未关闭桌面自动登录（防组合锁死）："
+            "MANUAL 先给管理员设置强口令后重跑");
     if (v2_read(eff, &content) == 0 && content) {
-        char *usr = v2_kv(eff, "AutomaticLogin");
+        char *usr = v2_ini_kv(eff, "daemon", "AutomaticLogin");
         int allowed = usr && allow && cfg_list_has(allow, nallow, usr);
         free(usr);
-        if (!allowed) {
-            char *c1 = ini_section_set(content, "daemon", "AutomaticLoginEnable", "false");
+        char *cur = xstrdup(content);
+        if (!allowed && close_autologin_ok) {
+            /* 注释 AutomaticLogin/TimedLogin 残留行（容忍行首空格），
+             * 保留 GDM 文件与服务本身 */
+            int n = 0;
+            char **lines = split_lines(cur, &n);
+            struct sbuf sb; sb_init(&sb);
+            for (int i = 0; i < n; i++) {
+                const char *q = lines[i];
+                while (*q == ' ' || *q == '\t') q++;
+                if ((strncmp(q, "AutomaticLogin", 14) == 0 &&
+                     q[14] != 'E') ||
+                    (strncmp(q, "TimedLogin", 10) == 0 && q[10] != 'E'))
+                    sb_add(&sb, "#");
+                sb_add(&sb, lines[i]);
+                sb_add(&sb, "\n");
+            }
+            free_lines(lines, n);
+            free(cur);
+            cur = xstrdup(sb.buf ? sb.buf : "");
+            sb_free(&sb);
+            char *c1 = ini_section_set(cur, "daemon", "AutomaticLoginEnable", "false");
             char *c2 = ini_section_set(c1, "daemon", "TimedLoginEnable", "false");
-            txn_queue_fs_write(t, RP(eff), c2);
-            free(c1); free(c2);
+            free(cur); free(c1);
+            cur = c2;
+        }
+        char *c3 = ini_section_set(cur, "security", "AllowRoot", "false");
+        free(cur);
+        if (strcmp(c3, content) != 0) {
+            txn_queue_fs_write(t, RP(eff), c3);
             queued = 1;
         }
+        free(c3);
         free(content); content = NULL;
     }
-    if (v2_read("/etc/lightdm/lightdm.conf", &content) == 0 && content) {
-        char *usr = v2_kv("/etc/lightdm/lightdm.conf", "autologin-user");
+    /* deep14 B：Mint 上 lightdm.conf 单一写入方=lightdm_slick_security，
+     * desktop_autologin 不再双写同一文件（顺序/覆盖竞态）。 */
+    if (ccs_distro_kind() != 1 &&
+        v2_read("/etc/lightdm/lightdm.conf", &content) == 0 && content) {
+        char *usr = v2_lightdm_kv("/etc/lightdm/lightdm.conf", "autologin-user");
         int allowed = usr && *usr && allow && cfg_list_has(allow, nallow, usr);
         free(usr);
         char *cur = content;
-        if (!allowed) {
+        if (!allowed && close_autologin_ok) {
             /* 注释 autologin-user 行（保留原文可恢复），其余段不动 */
             int n = 0;
             char **lines = split_lines(cur, &n);
@@ -8192,50 +18970,185 @@ static int fix_desktop_autologin(struct txn *t)
             free_lines(lines, n);
             cur = xstrdup(sb.buf ? sb.buf : "");
             sb_free(&sb);
-            free(content);
         }
-        char *c1 = ini_section_set(cur, "Seat:*", "allow-guest", "false");
+        char *c1 = desktop_guest_exempt()
+            ? xstrdup(cur)
+            : ini_section_set(cur, "Seat:*", "allow-guest", "false");
         char *c2 = ini_section_set(c1, "Seat:*", "greeter-allow-guest", "false");
         char *c3 = ini_section_set(c2, "Seat:*", "autologin-guest", "false");
-        txn_queue_fs_write(t, RP("/etc/lightdm/lightdm.conf"), c3);
-        free(c1); free(c2); free(c3);
-        free(cur);
+        char *c4 = ini_section_set(c3, "Seat:*", "greeter-hide-users", "true");
+        char *c5 = ini_section_set(c4, "Seat:*", "greeter-show-manual-login", "true");
+        if (strcmp(c5, content) != 0) {
+            txn_queue_fs_write(t, RP("/etc/lightdm/lightdm.conf"), c5);
+            queued = 1;
+        }
+        free(c1); free(c2); free(c3); free(c4); free(c5);
+        if (cur != content) free(cur);
+        free(content);
         content = NULL;
-        queued = 1;
     }
     {
-        char **names = NULL; size_t nn = 0;
-        if (eng_listdir(RP("/etc/lightdm/lightdm.conf.d"), &names, &nn) == 0) {
+        /* deep17 P2-3 + deep44 B-P1-5: fix covers the
+         * full scan list (usr/share + xdg + etc conf.d);
+         * main file handled above (Mint: slick writer),
+         * skipped here to avoid double-write. */
+        struct strvec lfiles = {0};
+        ccs_lightdm_conf_files(&lfiles);
+        {
+            for (size_t i = 0; i < lfiles.n; i++) {
+                char *orig = xstrdup(lfiles.v[i]);
+                if (strcmp(orig, "/etc/lightdm/lightdm.conf") == 0) {
+                    free(orig);
+                    continue;
+                }
+                char *usr = v2_lightdm_kv(orig, "autologin-user");
+                int allowed = usr && *usr && allow &&
+                              cfg_list_has(allow, nallow, usr);
+                free(usr);
+                char *c = NULL;
+                int bad = 0;
+                if (v2_read(orig, &c) == 0 && c) {
+                    const char *pat = desktop_guest_exempt()
+                        ? ((allowed || !close_autologin_ok)
+                            ? "^[[:space:]]*((autologin-guest|greeter-allow-guest)[[:space:]]*=[[:space:]]*(true|yes|1)|greeter-hide-users[[:space:]]*=[[:space:]]*(false|no|0))"
+                            : "^[[:space:]]*(autologin-user[[:space:]]*=[[:space:]]*[^[:space:]#]|(autologin-guest|greeter-allow-guest)[[:space:]]*=[[:space:]]*(true|yes|1)|greeter-hide-users[[:space:]]*=[[:space:]]*(false|no|0))")
+                        : ((allowed || !close_autologin_ok)
+                            ? "^[[:space:]]*((autologin-guest|allow-guest|greeter-allow-guest)[[:space:]]*=[[:space:]]*(true|yes|1)|greeter-hide-users[[:space:]]*=[[:space:]]*(false|no|0))"
+                            : "^[[:space:]]*(autologin-user[[:space:]]*=[[:space:]]*[^[:space:]#]|(autologin-guest|allow-guest|greeter-allow-guest)[[:space:]]*=[[:space:]]*(true|yes|1)|greeter-hide-users[[:space:]]*=[[:space:]]*(false|no|0))");
+                    int n = 0;
+                    char **lines = split_lines(c, &n);
+                    for (int j = 0; j < n; j++)
+                        if (line_is_data(lines[j]) && ere_match(pat, lines[j], 1))
+                            bad = 1;
+                    free_lines(lines, n);
+                    if (bad) {
+                        char *rp = rp_alloc(orig);
+                        txn_queue_fs_comment(t, rp, pat);
+                        free(rp);
+                        queued = 1;
+                    }
+                }
+                free(c);
+                free(orig);
+            }
+        }
+        sv_free(&lfiles);
+    }
+    {
+        /* deep48 B-P2: fix same shared SDDM list */
+        struct strvec sfiles = {0};
+        sddm_conf_files(&sfiles);
+        for (size_t i = 0; i < sfiles.n; i++) {
+            const char *orig = sfiles.v[i];
+            if (v2_contains(orig, "[Autologin]") != 1) continue;
+            char *usr = v2_ini_kv(orig, "Autologin", "User");
+            int allowed = usr && *usr && allow &&
+                          cfg_list_has(allow, nallow, usr);
+            free(usr);
+            if (!allowed && close_autologin_ok) {
+                char *c = NULL;
+                if (v2_read(orig, &c) == 0 && c) {
+                    char *nc = sddm_comment_autologin_user(c);
+                    if (nc) {
+                        char *rp = rp_alloc(orig);
+                        txn_queue_fs_write(t, rp, nc);
+                        free(rp); free(nc);
+                        queued = 1;
+                    }
+                }
+                free(c);
+            }
+        }
+        sv_free(&sfiles);
+    }
+    /* deep44 B-P1-4: getty/lxdm/slim/nodm fix;
+     * greetd MANUAL (initial_session semantics). */
+    if (close_autologin_ok) {
+        static const char *const roots[] = {
+            "/etc/systemd/system", "/run/systemd/system", NULL
+        };
+        for (int r = 0; roots[r]; r++) {
+            char **names = NULL; size_t nn = 0;
+            if (eng_listdir(RP(roots[r]), &names, &nn) != 0)
+                continue;
             for (size_t i = 0; i < nn; i++) {
-                if (!ends_with(names[i], ".conf")) continue;
-                char *p = str_fmt("%s/%s", RP("/etc/lightdm/lightdm.conf.d"), names[i]);
-                txn_queue_fs_comment(t, p,
-                    "^(autologin-user|autologin-guest|allow-guest|greeter-allow-guest)");
-                free(p);
-                queued = 1;
+                if (!strstr(names[i], "getty@") ||
+                    !ends_with(names[i], ".service.d"))
+                    continue;
+                char *dir = str_fmt("%s/%s", roots[r], names[i]);
+                char **fn = NULL; size_t nf = 0;
+                if (eng_listdir(RP(dir), &fn, &nf) == 0) {
+                    for (size_t k = 0; k < nf; k++) {
+                        if (!ends_with(fn[k], ".conf")) continue;
+                        char *p = str_fmt("%s/%s", dir, fn[k]);
+                        char *c = NULL;
+                        if (v2_read(p, &c) == 0 && c &&
+                            !autologin_user_allowed(allow, nallow, c)) {
+                            char *nc = strip_agetty_autologin(c);
+                            if (nc) {
+                                char *rp = rp_alloc(p);
+                                txn_queue_fs_write(t, rp, nc);
+                                free(rp); free(nc);
+                                queued = 1;
+                            }
+                        }
+                        free(c); free(p);
+                    }
+                    eng_listdir_free(fn, nf);
+                }
+                free(dir);
             }
             eng_listdir_free(names, nn);
         }
-    }
-    if (v2_exists("/etc/sddm.conf") && v2_contains("/etc/sddm.conf", "[Autologin]") == 1) {
-        txn_queue_fs_comment(t, RP("/etc/sddm.conf"), "^User[[:space:]]*=");
-        queued = 1;
-    }
-    {
-        char **names = NULL; size_t nn = 0;
-        if (eng_listdir(RP("/etc/sddm.conf.d"), &names, &nn) == 0) {
-            for (size_t i = 0; i < nn; i++) {
-                if (!ends_with(names[i], ".conf")) continue;
-                char *orig = str_fmt("/etc/sddm.conf.d/%s", names[i]);
-                if (v2_contains(orig, "[Autologin]") == 1) {
-                    char *p = rp_alloc(orig);
-                    txn_queue_fs_comment(t, p, "^User[[:space:]]*=");
-                    free(p);
+        {
+            char *v = v2_kv("/etc/lxdm/lxdm.conf", "autologin");
+            if (v && *v &&
+                !(allow && cfg_list_has(allow, nallow, v))) {
+                txn_queue_fs_comment(
+                    t, RP("/etc/lxdm/lxdm.conf"),
+                    "^[[:space:]]*autologin[[:space:]]*=");
+                queued = 1;
+            }
+            free(v);
+            char *al = v2_kv("/etc/slim.conf", "auto_login");
+            char *du = v2_kv("/etc/slim.conf", "default_user");
+            if (v2_truthy(al) &&
+                !(du && allow && cfg_list_has(allow, nallow, du))) {
+                txn_queue_fs_comment(
+                    t, RP("/etc/slim.conf"),
+                    "^[[:space:]]*auto_login");
+                queued = 1;
+            }
+            free(al); free(du);
+            char *en = v2_kv("/etc/default/nodm", "NODM_ENABLED");
+            char *nu = v2_kv("/etc/default/nodm", "NODM_USER");
+            if (v2_truthy(en) &&
+                !(nu && allow && cfg_list_has(allow, nallow, nu))) {
+                txn_queue_fs_set(t, RP("/etc/default/nodm"),
+                                 "NODM_ENABLED",
+                                 "NODM_ENABLED=false");
+                queued = 1;
+            }
+            free(en); free(nu);
+            char *c = NULL;
+            if (v2_read("/etc/greetd/config.toml", &c) == 0 && c &&
+                autologin_content_has(c) &&
+                !autologin_user_allowed(allow, nallow, c))
+                ccs_fix_skip_reason_set(
+                    "greetd initial_session 自动登录：MANUAL "
+                    "移除 [initial_session] 段后重跑");
+            free(c);
+            c = NULL;
+            if (v2_read("/etc/inittab", &c) == 0 && c &&
+                !autologin_user_allowed(allow, nallow, c)) {
+                char *nc = strip_agetty_autologin(c);
+                if (nc) {
+                    txn_queue_fs_write(t, RP("/etc/inittab"), nc);
+                    free(nc);
                     queued = 1;
                 }
-                free(orig);
             }
-            eng_listdir_free(names, nn);
+            free(c);
         }
     }
     cfg_free_list(allow, nallow);
@@ -8264,10 +19177,15 @@ static int fix_malware_scanner_present(struct txn *t)
 {
     const struct eng_platform *p = eng_probe();
     if (p->pkg != PKG_APT) return 2;
+    /* deep19 A P1-1：已有任一扫描器（scan PASS 口径）不重装
+     * clamav 双包——旧无条件 install 是顺带升级+重启通道 */
+    for (int i = 0; V2_SCANNER_PATHS[i]; i++)
+        if (v2_exec_exists(V2_SCANNER_PATHS[i])) return 2;
     const char *pkgs[] = {"clamav", "clamav-daemon"};
     const char *ldd = cfg_get("core", "local_deb_dir");
-    txn_queue_pkg_install(t, pkgs, 2, (ldd && *ldd) ? ldd : NULL);
-    return 0;
+    return ccs_queue_pkg_install_guarded(t, pkgs, 2,
+                                         (ldd && *ldd) ? ldd : NULL,
+                                         1, 0) > 0 ? 0 : 2;
 }
 
 /* ================= v2-23. bootloader_password 引导器口令 =================
@@ -8389,7 +19307,10 @@ static int scan_journald_persistent(struct findings *out)
         return 0;
     }
     struct { const char *key, *want; } req[] = {
-        {"Storage", "persistent"}, {"Compress", "yes"}, {"ForwardToSyslog", "yes"}, {NULL, NULL}
+        {"Storage", "persistent"}, {"Compress", "yes"},
+        /* deep14 F：ForwardToSyslog 平台分叉——Debian CIS 6.1.1.3
+         * journald 转 rsyslog=yes；Mint CIS 6.1.2.2 禁用=no。不串台。 */
+        {"ForwardToSyslog", is_mint_distro() ? "no" : "yes"}, {NULL, NULL}
     };
     for (int i = 0; req[i].key; i++) {
         char *v = v2_kv("/etc/systemd/journald.conf", req[i].key);
@@ -8406,12 +19327,17 @@ static int fix_journald_persistent(struct txn *t)
 {
     if (!v2_exists("/etc/systemd/journald.conf")) {
         txn_queue_fs_write(t, RP("/etc/systemd/journald.conf"),
-                           "[Journal]\nStorage=persistent\nCompress=yes\nForwardToSyslog=yes\n");
+                           is_mint_distro()
+                               ? "[Journal]\nStorage=persistent\nCompress=yes\nForwardToSyslog=no\n"
+                               : "[Journal]\nStorage=persistent\nCompress=yes\nForwardToSyslog=yes\n");
         return 0;
     }
     txn_queue_fs_set(t, RP("/etc/systemd/journald.conf"), "Storage", "Storage=persistent");
     txn_queue_fs_set(t, RP("/etc/systemd/journald.conf"), "Compress", "Compress=yes");
-    txn_queue_fs_set(t, RP("/etc/systemd/journald.conf"), "ForwardToSyslog", "ForwardToSyslog=yes");
+    /* deep14 F：与 scan 同口径平台分叉（Debian yes / Mint no）；
+     * 只写配置不重启 journald（下次启动/服务重启生效）。 */
+    txn_queue_fs_set(t, RP("/etc/systemd/journald.conf"), "ForwardToSyslog",
+                     is_mint_distro() ? "ForwardToSyslog=no" : "ForwardToSyslog=yes");
     return 0;
 }
 
@@ -8468,14 +19394,40 @@ static int scan_rsyslog_enabled(struct findings *out)
     char *v = v2_kv("/etc/rsyslog.conf", "$FileCreateMode");
     if (!v) findings_add(out, F_WARN, "rsyslog $FileCreateMode 未设置（默认 0644，建议 0640）");
     else {
-        long m = strtol(v, NULL, 8);
-        if (m & 0137) findings_add(out, F_FAIL, "rsyslog $FileCreateMode=%s 过宽（目标 ≤0640）", v);
+        char *mend = NULL;
+        errno = 0;
+        long m = strtol(v, &mend, 8);
+        if (errno == ERANGE || mend == v || *mend != '\0' ||
+            (m & 0137)) findings_add(out, F_FAIL, "rsyslog $FileCreateMode=%s 过宽（目标 ≤0640）", v);
         else findings_add(out, F_PASS, "rsyslog $FileCreateMode=%s 符合目标", v);
         free(v);
     }
     int en = v2_svc_enabled("rsyslog");
     if (en == 1) findings_add(out, F_PASS, "rsyslog 服务已启用");
     else findings_add(out, F_WARN, "rsyslog 服务未启用或状态无法判定（enabled=%d）", en);
+    /* deep14 F CIS Debian 6.1.2.6：rsyslog 不得接收远程日志
+     * （imtcp/imudp 输入模块）。远程转发/gtls（6.1.2.5/6.1.2.8-
+     * 6.1.2.10）需远程日志主机，CP 无此设施，对照表标不适用。 */
+    {
+        char *c = NULL;
+        if (v2_read("/etc/rsyslog.conf", &c) == 0 && c) {
+            int recv = 0, n = 0;
+            char **lines = split_lines(c, &n);
+            for (int i = 0; i < n; i++) {
+                if (!line_is_data(lines[i])) continue;
+                if (strstr(lines[i], "imtcp") || strstr(lines[i], "imudp") ||
+                    strstr(lines[i], "$ModLoad imtcp") ||
+                    strstr(lines[i], "$ModLoad imudp"))
+                    recv = 1;
+            }
+            free_lines(lines, n);
+            if (recv)
+                findings_add(out, F_FAIL, "rsyslog 配置了 imtcp/imudp 远程接收（CIS 要求不接收远程日志，fix 将注释）");
+            else
+                findings_add(out, F_PASS, "rsyslog 未配置远程日志接收（无 imtcp/imudp）");
+            free(c);
+        }
+    }
     return 0;
 }
 
@@ -8483,6 +19435,9 @@ static int fix_rsyslog_enabled(struct txn *t)
 {
     if (!v2_exists("/etc/rsyslog.conf")) return 2;
     txn_queue_fs_set(t, RP("/etc/rsyslog.conf"), "$FileCreateMode", "$FileCreateMode 0640");
+    /* deep14 F：注释远程接收行（只写配置不重启 rsyslog） */
+    txn_queue_fs_comment(t, RP("/etc/rsyslog.conf"),
+                         "imtcp|imudp");
     v2_queue_svc_enable(t, "rsyslog");
     return 0;
 }
@@ -8563,11 +19518,26 @@ static int scan_time_synchronization(struct findings *out)
         findings_add(out, F_PASS, "时间同步已配置时间源（chrony pool/server 或 timesyncd NTP）");
     else
         findings_add(out, F_FAIL, "未配置时间同步源（chrony.conf 无 pool/server 且 timesyncd 无 NTP）");
-    int en = v2_svc_enabled("chrony");
-    if (en != 1) en = v2_svc_enabled("chronyd");
-    if (en != 1) en = v2_svc_enabled("systemd-timesyncd");
+    int en_chrony = v2_svc_enabled("chrony");
+    if (en_chrony != 1) en_chrony = v2_svc_enabled("chronyd");
+    int en_ts = v2_svc_enabled("systemd-timesyncd");
+    int en = (en_chrony == 1 || en_ts == 1) ? 1 : -1;
     if (en == 1) findings_add(out, F_PASS, "时间同步服务已启用");
     else findings_add(out, F_WARN, "时间同步服务未启用或状态无法判定");
+    /* deep14 F CIS 2.3.1.1：单一时间同步守护进程。双开只审计
+     * WARN 不自动停任一（停错会跳时钟/断同步，人工择一）。
+     * chrony 运行用户（Debian CIS 2.3.3.2 _chrony）同只审计：
+     * 改 user 指令需重启 chrony 且属主迁移，人工处理。 */
+    if (en_chrony == 1 && en_ts == 1)
+        findings_add(out, F_WARN,
+                     "chrony 与 systemd-timesyncd 同时启用（CIS 要求单一时间同步守护进程；只审计不自动停，人工择一）");
+    if (en_chrony == 1) {
+        char *u = v2_kv("/etc/chrony/chrony.conf", "user");
+        if (!u) u = v2_kv("/etc/chrony.conf", "user");
+        if (u && strcmp(u, "_chrony") != 0)
+            findings_add(out, F_WARN, "chrony user=%s（CIS 目标 _chrony；改用户需重启与属主迁移，只审计）", u);
+        free(u);
+    }
     return 0;
 }
 
@@ -8575,9 +19545,31 @@ static int fix_time_synchronization(struct txn *t)
 {
     const struct eng_platform *p = eng_probe();
     if (p->pkg != PKG_APT) return 2;
+    /* deep19 A P1-1：chrony 与 systemd-timesyncd/ntp 互斥，
+     * install chrony 会连带删 timesyncd。已有任一时间源
+     * 配置时只 enable 对应服务，不装 chrony 制造互斥删除。 */
+    int chrony_cfg =
+        v2_data_line_contains("/etc/chrony/chrony.conf", "pool") == 1 ||
+        v2_data_line_contains("/etc/chrony/chrony.conf", "server") == 1 ||
+        v2_data_line_contains("/etc/chrony.conf", "pool") == 1 ||
+        v2_data_line_contains("/etc/chrony.conf", "server") == 1;
+    if (chrony_cfg) {
+        v2_queue_svc_enable(t, "chrony");
+        return 0;
+    }
+    {
+        char *v = v2_kv("/etc/systemd/timesyncd.conf", "NTP");
+        int ts_cfg = v && *v;
+        free(v);
+        if (ts_cfg) {
+            v2_queue_svc_enable(t, "systemd-timesyncd");
+            return 0;
+        }
+    }
     const char *pkgs[] = {"chrony"};
     const char *ldd = cfg_get("core", "local_deb_dir");
-    txn_queue_pkg_install(t, pkgs, 1, (ldd && *ldd) ? ldd : NULL);
+    ccs_queue_pkg_install_guarded(t, pkgs, 1, (ldd && *ldd) ? ldd : NULL,
+                                  1, 0);
     if (!v2_exists("/etc/chrony/chrony.conf") && !v2_exists("/etc/chrony.conf"))
         txn_queue_fs_write(t, RP("/etc/chrony/chrony.conf"),
                            "pool pool.ntp.org iburst\nmakestep 1.0 3\nrtcsync\n");
@@ -8604,6 +19596,17 @@ static int scan_aide_integrity(struct findings *out)
         findings_add(out, F_PASS, "AIDE 基线数据库已初始化");
     else
         findings_add(out, F_WARN, "AIDE 基线数据库未初始化（需 aideinit）");
+    /* deep14 F CIS 6.3.2：文件系统完整性须定期检查（cron 或
+     * systemd timer）。只审计 WARN：自动排 aide --check 的
+     * 周期/告警通道属站点策略，CP 轮次内长扫描亦不合时宜。
+     * 6.3.3 审计工具加密保护同为 MANUAL（对照表标注）。 */
+    if (v2_exists("/etc/cron.daily/aide") || v2_exists("/etc/cron.d/aide") ||
+        v2_exists("/etc/systemd/system/aidecheck.timer") ||
+        v2_exists("/lib/systemd/system/aidecheck.timer") ||
+        v2_exists("/usr/lib/systemd/system/aidecheck.timer"))
+        findings_add(out, F_PASS, "AIDE 定期检查已配置（cron/timer）");
+    else
+        findings_add(out, F_WARN, "AIDE 未配置定期检查（无 cron.daily/aide 与 aidecheck.timer；CIS 6.3.2，fix 写 aidecheck systemd timer 并启用）");
     return 0;
 }
 
@@ -8611,11 +19614,49 @@ static int fix_aide_integrity(struct txn *t)
 {
     const struct eng_platform *p = eng_probe();
     if (p->pkg != PKG_APT) return 2;
-    if (v2_exec_exists("/usr/bin/aide") || v2_exec_exists("/usr/sbin/aide")) return 2; /* 已装但缺库：aideinit 需人工确认 */
-    const char *pkgs[] = {"aide", "aide-common"};
-    const char *ldd = cfg_get("core", "local_deb_dir");
-    txn_queue_pkg_install(t, pkgs, 2, (ldd && *ldd) ? ldd : NULL);
-    return 0;
+    int queued = 0;
+    if (v2_exec_exists("/usr/bin/aide") || v2_exec_exists("/usr/sbin/aide")) {
+        if (!v2_exists("/var/lib/aide/aide.db") &&
+            !v2_exists("/var/lib/aide/aide.db.new")) {
+            const char *av[] = {"aideinit", "-y", "-f", NULL};
+            struct txn_step st; memset(&st, 0, sizeof(st));
+            st.argv = av; st.onfail = ONFAIL_CONTINUE;
+            txn_queue_run_steps(t, &st, 1, 0);
+            queued = 1;
+        }
+    } else {
+        const char *pkgs[] = {"aide", "aide-common"};
+        const char *ldd = cfg_get("core", "local_deb_dir");
+        ccs_queue_pkg_install_guarded(t, pkgs, 2,
+                                       (ldd && *ldd) ? ldd : NULL, 1, 0);
+        queued = 1;
+    }
+    /* deep16 B audit-only 自动修：aidecheck systemd timer。
+     * DB 已存在也不再直接 return 2——定期检查缺失照常补。 */
+    if (!v2_exists("/etc/cron.daily/aide") &&
+        !v2_exists("/etc/cron.d/aide") &&
+        !v2_exists("/etc/systemd/system/aidecheck.timer") &&
+        !v2_exists("/lib/systemd/system/aidecheck.timer") &&
+        !v2_exists("/usr/lib/systemd/system/aidecheck.timer")) {
+        txn_queue_fs_write(t, RP("/etc/systemd/system/aidecheck.service"),
+            "[Unit]\n"
+            "Description=AIDE file integrity check\n"
+            "After=network.target\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            "ExecStart=/usr/bin/aide --check\n");
+        txn_queue_fs_write(t, RP("/etc/systemd/system/aidecheck.timer"),
+            "[Unit]\n"
+            "Description=Daily AIDE file integrity check\n\n"
+            "[Timer]\n"
+            "OnCalendar=daily\n"
+            "Persistent=true\n\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n");
+        v2_queue_svc_enable(t, "aidecheck.timer");
+        queued = 1;
+    }
+    return queued ? 0 : 2;
 }
 
 /* ================= v2-32. account_inactivity_lock 账户不活动锁定 =================
@@ -8628,8 +19669,12 @@ static int scan_account_inactivity_lock(struct findings *out)
         findings_add(out, F_FAIL, "/etc/default/useradd INACTIVE 未设置（新账户永不因不活动禁用）");
         return 0;
     }
-    long x = strtol(v, NULL, 10);
+    long x = 0;
+    int valid = parse_long_strict(v, &x);
+    if (!valid)
+        findings_add(out, F_FAIL, "INACTIVE=%s 为非法值（须 0..%ld 整数）", v, want);
     free(v);
+    if (!valid) return 0;
     if (x < 0) findings_add(out, F_FAIL, "INACTIVE=%ld（负数=永不禁用，目标 0..%ld）", x, want);
     else if (x > want) findings_add(out, F_FAIL, "INACTIVE=%ld（目标 ≤%ld）", x, want);
     else findings_add(out, F_PASS, "INACTIVE=%ld 符合目标 ≤%ld", x, want);
@@ -8658,7 +19703,44 @@ static int v2_tmout_value(const char *content, long *out_val, int *out_readonly)
         if (strstr(lines[i], "readonly TMOUT") || strstr(lines[i], "readonly  TMOUT")) *out_readonly = 1;
         char *hit = strstr(lines[i], "TMOUT=");
         if (hit && (hit == lines[i] || hit[-1] == ' ' || hit[-1] == '\t')) {
-            *out_val = strtol(hit + strlen("TMOUT="), NULL, 10);
+            char tok[64];
+            size_t li = 0;
+            const char *s = hit + strlen("TMOUT=");
+            /* deep51 B-P2-8: shell assignment lexing -
+             * quoted '900'/"900" is the value; unquoted
+             * 900#x keeps the # (not a comment) and
+             * fails strict parse; 900 # comment is 900 */
+            int tmout_bad = 0;
+            if (*s == '\'' || *s == '"') {
+                char qc = *s++;
+                while (s[li] && s[li] != qc &&
+                       li < sizeof(tok) - 1) {
+                    tok[li] = s[li]; li++;
+                }
+                if (s[li] != qc) li = 0;
+                else {
+                    /* deep52 B-P2-6: '900'x shell value is
+                     * 900x (non-numeric, inert) - tail after
+                     * closing quote must be blank/;/comment */
+                    const char *tail = s + li + 1;
+                    while (*tail == ' ' || *tail == '\t')
+                        tail++;
+                    if (*tail && *tail != ';' && *tail != '#')
+                        tmout_bad = 1;
+                }
+            } else {
+                while (s[li] && !strchr(" \t;\"", s[li]) &&
+                       li < sizeof(tok) - 1) {
+                    tok[li] = s[li]; li++;
+                }
+                /* truncation: token continues past buffer */
+                if (s[li] && !strchr(" \t;\"", s[li]))
+                    tmout_bad = 1;
+            }
+            if (tmout_bad) li = 0;
+            tok[li] = '\0';
+            long tv = -1;
+            *out_val = parse_long_strict(tok, &tv) ? tv : -1;
             found = 1;
         }
     }
@@ -8742,7 +19824,7 @@ static int group_real_members(const char *group)
             char *copy = xstrdup(lines[i]);
             int nf = ccs_split_colon(copy, f, 4);
             if (nf == 4 && strcmp(f[0], group) == 0) {
-                gid = strtol(f[2], NULL, 10);
+                if (!parse_long_strict(f[2], &gid)) gid = -1;
                 char *save = NULL;
                 for (char *m = strtok_r(f[3], ",", &save); m;
                      m = strtok_r(NULL, ",", &save))
@@ -8962,10 +20044,21 @@ static int fix_su_wheel_restriction(struct txn *t)
 struct sudo_state {
     int pty;              /* 1=生效，0=未设置/被否定 */
     int logfile;
+    int authenticate;     /* deep14：全局 authenticate 生效值（缺省 1） */
+    long timestamp_timeout; /* -2 未设置（sudo 缺省 15），-1=永不过期 */
+    long passwd_tries;    /* -2 未设置（sudo 缺省 3） */
+    int scoped_noauth;    /* 作用域 Defaults !authenticate 条数 */
     int scoped;           /* 作用域 Defaults 条数 */
     char scoped_example[160];
     int saw_include;      /* 主文件是否含任何 include 指令 */
 };
+static void sudo_state_init(struct sudo_state *st)
+{
+    memset(st, 0, sizeof(*st));
+    st->authenticate = 1;
+    st->timestamp_timeout = -2;
+    st->passwd_tries = -2;
+}
 
 static char *sudo_strip_comment(char *line)
 {
@@ -8999,6 +20092,26 @@ static void sudo_apply_defaults_opts(struct sudo_state *st, char *opts)
         name[nl] = '\0';
         if (strcmp(name, "use_pty") == 0) st->pty = neg ? 0 : 1;
         else if (strcmp(name, "logfile") == 0) st->logfile = neg ? 0 : 1;
+        else if (strcmp(name, "authenticate") == 0) {
+            /* !authenticate / authenticate=false 均免密（deep14） */
+            const char *eq = strchr(opt, '=');
+            int val = neg ? 0 : 1;
+            if (eq) {
+                char *vv = trim((char *)eq + 1);
+                int b;
+                if (ccs_parse_bool(vv, &b)) val = neg ? !b : b;
+            }
+            st->authenticate = val;
+        } else if (strcmp(name, "timestamp_timeout") == 0 ||
+                   strcmp(name, "passwd_tries") == 0) {
+            const char *eq = strchr(opt, '=');
+            long v;
+            if (eq && parse_long_strict(trim((char *)eq + 1), &v)) {
+                if (name[0] == 't') st->timestamp_timeout = v;
+                else st->passwd_tries = v;
+            } else if (name[0] == 't') st->timestamp_timeout = -3;
+            else st->passwd_tries = -3;
+        }
         *p = saved;
         if (*p == ',') p++;
     }
@@ -9075,6 +20188,20 @@ static void sudo_process_file(const char *vpath, struct sudo_state *st, int dept
             if (nx == ':' || nx == '@' || nx == '!' || nx == '>') {
                 st->scoped++;
                 if (!st->scoped_example[0]) snprintf(st->scoped_example, sizeof(st->scoped_example), "%s", ln);
+                /* deep14：作用域 !authenticate 同样免密，单独计数判 FAIL。
+                 * 作用域规格到首个空白为止，其后为选项串。 */
+                {
+                    const char *sp = ln + 8;
+                    while (*sp && *sp != ' ' && *sp != '\t') sp++;
+                    if (*sp) {
+                        struct sudo_state tmp;
+                        sudo_state_init(&tmp);
+                        char *opts = xstrdup(sp);
+                        sudo_apply_defaults_opts(&tmp, opts);
+                        free(opts);
+                        if (!tmp.authenticate) st->scoped_noauth++;
+                    }
+                }
             } else if (nx == ' ' || nx == '\t') {
                 char *opts = xstrdup(ln + 8);
                 sudo_apply_defaults_opts(st, opts);
@@ -9096,8 +20223,38 @@ static int scan_sudoers_hardening(struct findings *out)
     }
     free(probe);
     struct sudo_state st;
-    memset(&st, 0, sizeof(st));
+    sudo_state_init(&st);
     sudo_process_file("/etc/sudoers", &st, 0, 1);
+    if (!st.authenticate)
+        findings_add(out, F_FAIL, "sudoers 全局 Defaults !authenticate（sudo 免密，fix 将删除并恢复认证）");
+    else if (st.scoped_noauth > 0)
+        findings_add(out, F_FAIL, "sudoers 存在 %d 条作用域 Defaults !authenticate（特定用户/主机/命令免密，fix 将删除）",
+                     st.scoped_noauth);
+    else
+        findings_add(out, F_PASS, "sudo 需认证（无全局/作用域 !authenticate）");
+    if (st.timestamp_timeout == -2)
+        findings_add(out, F_FAIL, "sudoers 未设置 Defaults timestamp_timeout（目标显式 <=15 分钟，fix 将补 15）");
+    else if (st.timestamp_timeout < 0 || st.timestamp_timeout > 15)
+        findings_add(out, F_FAIL, "sudoers Defaults timestamp_timeout=%ld（目标 0..15，-1 为永不过期）",
+                     st.timestamp_timeout);
+    else
+        findings_add(out, F_PASS, "sudoers Defaults timestamp_timeout=%ld 符合目标 <=15",
+                     st.timestamp_timeout);
+    if (st.passwd_tries != 3)
+        findings_add(out, F_FAIL, "sudoers Defaults passwd_tries=%s（目标显式 =3，fix 将补齐）",
+                     st.passwd_tries == -2 ? "未设置" : "非 3");
+    else
+        findings_add(out, F_PASS, "sudoers Defaults passwd_tries=3");
+    {
+        struct stat dst;
+        if (lstat(RP("/etc/sudoers.d"), &dst) == 0 && S_ISDIR(dst.st_mode)) {
+            unsigned cur = (unsigned)(dst.st_mode & 07777);
+            if (cur != 0750)
+                findings_add(out, F_FAIL, "/etc/sudoers.d 权限 %04o（目标 0750）", cur);
+            else
+                findings_add(out, F_PASS, "/etc/sudoers.d 权限 0750");
+        }
+    }
     if (st.pty) findings_add(out, F_PASS, "sudoers 已设置 Defaults use_pty");
     else findings_add(out, F_FAIL, "sudoers 未设置 Defaults use_pty");
     if (st.logfile) findings_add(out, F_PASS, "sudoers 已设置 Defaults logfile");
@@ -9124,12 +20281,53 @@ static int scan_sudoers_hardening(struct findings *out)
 static int fix_sudoers_hardening(struct txn *t)
 {
     struct sudo_state st;
-    memset(&st, 0, sizeof(st));
+    sudo_state_init(&st);
     sudo_process_file("/etc/sudoers", &st, 0, 1);
-    if (st.pty && st.logfile) return 2;   /* 已生效：不重复追加 */
-    /* 追加到主文件末尾：按 sudo 载入顺序，后出现者覆盖先出现者（含被否定的情形） */
+    struct stat dst;
+    unsigned dir_cur = lstat(RP("/etc/sudoers.d"), &dst) == 0 &&
+                  S_ISDIR(dst.st_mode)
+                  ? (unsigned)(dst.st_mode & 07777) : 0;
+    int dir_bad = dir_cur && (dir_cur & ~0750u);
+    int need_auth = !st.authenticate || st.scoped_noauth > 0;
+    int need_ts = st.timestamp_timeout == -2 ||
+                  st.timestamp_timeout < 0 || st.timestamp_timeout > 15;
+    int need_tries = st.passwd_tries != 3;
+    if (st.pty && st.logfile && !need_auth && !need_ts && !need_tries &&
+        !dir_bad)
+        return 2;   /* 已生效：不重复追加 */
+    /* deep26 A-P0-6/P2-2：need_auth 先过与 nopasswd 相同的防锁死
+     * 门（无口令型可用管理员时追加 authenticate 会覆盖唯一免密
+     * 提权路径）；修复改源行删除（作用域 !authenticate 计数才
+     * 收敛、重复 fix 不再反复追加），删不到源行才追加补齐。 */
+    if (need_auth && !ccs_usable_admin_path(NULL, 1)) {
+        ccs_fix_skip_reason_set(
+            "无口令型可用管理员路径，未恢复 sudo authenticate（防组合锁死提权）："
+            "MANUAL 先给 sudo 管理员设置强口令后重跑");
+        need_auth = 0;
+    }
+    if (need_auth) {
+        struct strvec files = {0};
+        collect_sudo_files(&files);
+        int stripped = 0;
+        for (size_t i = 0; i < files.n; i++)
+            if (sudo_file_strip_noauth_ex(t, files.v[i], 0)) stripped = 1;
+        sv_free(&files);
+        if (!stripped)
+            txn_queue_fs_append(t, RP("/etc/sudoers"),
+                                "Defaults authenticate");
+    }
+    if (need_ts)
+        txn_queue_fs_append(t, RP("/etc/sudoers"),
+                            "Defaults timestamp_timeout=15");
+    if (need_tries)
+        txn_queue_fs_append(t, RP("/etc/sudoers"), "Defaults passwd_tries=3");
     if (!st.pty) txn_queue_fs_append(t, RP("/etc/sudoers"), "Defaults use_pty");
     if (!st.logfile) txn_queue_fs_append(t, RP("/etc/sudoers"), "Defaults logfile=\"/var/log/sudo.log\"");
+    if (dir_bad) {
+        char *rp = rp_alloc("/etc/sudoers.d");
+        v2_queue_chmod_octal(t, rp, dir_cur & 0750u);
+        free(rp);
+    }
     if (eng_is_executable_file("/usr/sbin/visudo")) {
         char *sp = rp_alloc("/etc/sudoers");
         const char **av = xmalloc(4 * sizeof(char *));
@@ -9196,7 +20394,7 @@ static int fix_apparmor_status(struct txn *t)
     if (!v2_exec_exists("/usr/sbin/aa-status")) {
         const char *pkgs[] = {"apparmor", "apparmor-utils"};
         const char *ldd = cfg_get("core", "local_deb_dir");
-        txn_queue_pkg_install(t, pkgs, 2, (ldd && *ldd) ? ldd : NULL);
+        ccs_queue_pkg_install_guarded(t, pkgs, 2, (ldd && *ldd) ? ldd : NULL, 1, 0);
     }
     v2_queue_svc_enable(t, "apparmor");
     return 0;
@@ -9246,20 +20444,270 @@ static const char *const SCENARIO_BASELINE_KEYS[] = {
 static int scan_scenario_baseline(struct findings *out)
 {
     int declared = 0;
+    /* deep29 A-P2-10：已有 scenario 声明时，可选键未声明的 TIP
+     * 降 F_MANUAL（信息提示），不使退出码恒 3；全无声明时
+     * 仍 WARN（真缺输入）。 */
+    int any_scenario = 0;
+    for (size_t i = 0; i < SCENARIO_BASELINE_NKEYS; i++) {
+        int nn = 0;
+        char **ll = cfg_get_list("scenario", SCENARIO_BASELINE_KEYS[i], &nn);
+        if ((ll && nn > 0) ||
+            ccs_scenario_key_present_trusted(
+                SCENARIO_BASELINE_KEYS[i]))
+            any_scenario = 1;
+        cfg_free_list(ll, nn);
+    }
     for (size_t i = 0; i < SCENARIO_BASELINE_NKEYS; i++) {
         int n = 0;
         char **list = cfg_get_list("scenario", SCENARIO_BASELINE_KEYS[i], &n);
-        if (list && n > 0) {
-            findings_add(out, F_PASS, "已声明：%s（%d 项）", SCENARIO_BASELINE_KEYS[i], n);
+        if (list && n > 0 &&
+            strcmp(SCENARIO_BASELINE_KEYS[i], "remote_access") == 0) {
+            /* deep21 P1-2：remote_access 在 Linux 无消费方
+             * （sshd/firewall 不读任意字符串声明），旧口径报
+             * PASS「已声明」等于没声明还误以为已覆盖。改 WARN
+             * 明示不生效、不计入已声明数。 */
+            findings_add(out, F_WARN,
+                         "已声明 remote_access（%d 项）但 Linux 本平台无消费方，"
+                         "此声明在 Debian/Mint 不生效——远程访问限制须靠 "
+                         "sshd/firewall 检查面与 required_services 核对，"
+                         "请勿据此以为已覆盖", n);
+        } else if (list && n > 0 &&
+                   strcmp(SCENARIO_BASELINE_KEYS[i], "prohibited_items") == 0) {
+            /* deep21 P1-2：prohibited_items 已并入 Linux
+             * prohibited_software 按包名精确匹配消费（见
+             * checks_v1.c prohib_collect），PASS 带口径明示。 */
+            findings_add(out, F_PASS,
+                         "已声明：prohibited_items（%d 项，Linux 按包名精确匹配"
+                         "并入 prohibited_software；非包名条目不生效，"
+                         "请核对条目为 dpkg 包名）", n);
             declared++;
-        } else {
-            findings_add(out, F_WARN, "TIP：未声明 %s，场景相关基线无法判定——请在 [scenario] 中声明或人工确认",
+        } else if (list && n > 0 &&
+                   (strcmp(SCENARIO_BASELINE_KEYS[i], "authorized_users") == 0 ||
+                    strcmp(SCENARIO_BASELINE_KEYS[i], "admins") == 0) &&
+                   !ccs_scenario_declared_trusted(SCENARIO_BASELINE_KEYS[i])) {
+            /* deep22 P1-3：非法标识符/占位名单不得报 PASS——
+             * 删除/摘组门不开，明示按未声明处理。来源不可信
+             * （ambient）同此口径。 */
+            findings_add(out, F_WARN,
+                         "已声明 %s（%d 项）但含非法标识符/占位或来源不可信，"
+                         "按未声明处理：删除/摘组门不开，请对照 ReadMe 写真实"
+                         "账户名", SCENARIO_BASELINE_KEYS[i], n);
+        } else if (list && n > 0) {
+            /* deep28 A-P2-3：报名字不只报计数（写错但合法的
+             * 名字靠计数看不出，确认屏须逐字核对） */
+            struct sbuf nb; sb_init(&nb);
+            for (int j = 0; j < n; j++) {
+                if (j) sb_add(&nb, ",");
+                sb_add(&nb, list[j]);
+            }
+            findings_add(out, F_PASS, "已声明：%s（%d 项）：%s",
+                         SCENARIO_BASELINE_KEYS[i], n,
+                         nb.buf ? nb.buf : "");
+            sb_free(&nb);
+            declared++;
+        } else if (ccs_scenario_key_present_trusted(
+                       SCENARIO_BASELINE_KEYS[i])) {
+            /* deep50 A-P2-1: explicit empty is declared */
+            findings_add(out, F_PASS,
+                         "已声明：%s（显式空声明，0 项零基线）",
                          SCENARIO_BASELINE_KEYS[i]);
+            declared++;
+        } else if (strcmp(SCENARIO_BASELINE_KEYS[i], "authorized_users") == 0) {
+            /* 实测反馈：baked 无场景时未授权用户无人报。TIP 附当前
+             * 普通用户清单，操作员对照 ReadMe 快速注入 [scenario]。 */
+            struct pw_list pw = {0};
+            struct strvec users = {0};
+            if (pw_load(&pw) == 0) {
+                for (int j = 0; j < pw.n; j++)
+                    if (pw.v[j].uid >= 1000 && pw.v[j].uid < 65534)
+                        sv_push_dup(&users, pw.v[j].name);
+                pw_free(&pw);
+            }
+            struct sbuf jb; sb_init(&jb);
+            for (size_t j2 = 0; j2 < users.n && j2 < 40; j2++) {
+                if (j2) sb_add(&jb, " ");
+                sb_add(&jb, users.v[j2]);
+            }
+            char *j = jb.buf ? jb.buf : xstrdup("");
+            findings_add(out, F_WARN,
+                         "TIP：未声明 authorized_users，场景相关基线无法判定——当前普通用户：%s；请对照 ReadMe 写 scenario 文件后以 --scenario 注入，例如：[scenario] authorized_users = <授权用户> / admins = <管理员> / required_group_members = <user:group> / required_groups = <组> / weak_password_users = <弱密码用户>，再跑 scan/fix --scenario <文件>（声明后未授权用户删除、非管理员摘 sudo、建组加成员才可执行，高危项仍逐项确认）",
+                         users.n ? j : "（无）");
+            free(j);
+            sv_free(&users);
+        } else {
+            int optional = strcmp(SCENARIO_BASELINE_KEYS[i], "required_software") == 0 ||
+                           strcmp(SCENARIO_BASELINE_KEYS[i], "prohibited_items") == 0 ||
+                           strcmp(SCENARIO_BASELINE_KEYS[i], "remote_access") == 0;
+            findings_add(out, (any_scenario && optional) ? F_MANUAL : F_WARN,
+                         "TIP：未声明 %s，场景相关基线无法判定——请在 [scenario] 中声明或人工确认%s",
+                         SCENARIO_BASELINE_KEYS[i],
+                         (any_scenario && optional)
+                             ? "（可选键，显式声明空值/确认无此要求后可忽略）" : "");
         }
         cfg_free_list(list, n);
     }
+    /* deep21 P1-2 同类全扫：SCENARIO_KEYS 中 Windows/Server
+     * 专用键在 Linux 无消费方，声明了静默无效。逐键 WARN
+     * 明示（required/allowed_shares 已并入 samba_shares、
+     * allowed_hosts/expected_default_browser/mail 三键/
+     * allowed_paths/media_exempt_paths Linux 有消费，
+     * 不在此列；deep22 P1-2 交叉核对 checks_v1 豁免表）。 */
+    {
+        static const char *const win_only_keys[] = {
+            "rdp_requirement", "required_roles", "prohibited_roles",
+            "required_features", "prohibited_features",
+            "required_apps", "prohibited_apps", "allowed_services",
+            "prohibited_services", "allowed_listeners",
+            "allowed_everyone_paths", "repair_paths", "allowed_rules",
+            "prohibited_rules", "allowed_extensions",
+            "prohibited_extensions", "expected_remote_desktop_users",
+            "expected_backup_operators", "expected_power_users",
+            "exempt_holders", "expected_block_rules", "exempt_rules",
+            "exempt_volumes", "exempt_listeners", "allowed_debuggers",
+            "allowed_appinit_dlls", "allowed_proxies",
+            "allowed_dns_servers",
+            "allowed_app_pools", "allowed_iis_sites", NULL
+        };
+        for (int i = 0; win_only_keys[i]; i++) {
+            int n = 0;
+            char **list = cfg_get_list("scenario", win_only_keys[i], &n);
+            if (list && n > 0)
+                findings_add(out, F_WARN,
+                             "已声明 %s（%d 项）但 Linux 本平台无消费方，"
+                             "此声明在 Debian/Mint 不生效（Windows/Server 键），"
+                             "请勿据此以为已覆盖", win_only_keys[i], n);
+            cfg_free_list(list, n);
+        }
+    }
+    /* deep22 P1-2：allowed_paths/media_exempt_paths 在 Linux
+     * 有真实消费方（checks_v1 media_path_never_touch 媒体永不
+     * 处置豁免前缀），deep21 误列 win_only 报无消费会诱导
+     * 操作员删掉保护性声明。移出 win_only 并 PASS 明示。 */
+    {
+        static const char *const media_keys[] = {
+            "allowed_paths", "media_exempt_paths", NULL
+        };
+        for (int i = 0; media_keys[i]; i++) {
+            int n = 0;
+            char **list = cfg_get_list("scenario", media_keys[i], &n);
+            if (list && n > 0)
+                findings_add(out, F_PASS,
+                             "已声明：%s（%d 项，Linux 媒体豁免前缀，"
+                             "命中路径永不进媒体处置集，请保留此声明）",
+                             media_keys[i], n);
+            cfg_free_list(list, n);
+        }
+    }
     if (declared == 0)
         findings_add(out, F_WARN, "TIP：未提供任何场景输入，本次仅执行通用安全基线");
+    /* deep13 A：账户组任务声明汇总 + 手动清单（只在已声明/确有
+     * 手动项时出现，不改变六键齐备性计数口径）。 */
+    {
+        static const char *const extra_keys[] = {
+            "required_group_members", "required_groups", NULL
+        };
+        for (int i = 0; extra_keys[i]; i++) {
+            int n = 0;
+            char **list = cfg_get_list("scenario", extra_keys[i], &n);
+            if (list && n > 0) {
+                struct sbuf nb; sb_init(&nb);
+                for (int j = 0; j < n; j++) {
+                    if (j) sb_add(&nb, ",");
+                    sb_add(&nb, list[j]);
+                }
+                findings_add(out, F_PASS, "已声明：%s（%d 项）：%s",
+                             extra_keys[i], n, nb.buf ? nb.buf : "");
+                sb_free(&nb);
+            }
+            cfg_free_list(list, n);
+        }
+        int nweak = 0;
+        char **weak = ccs_scenario_weak_password_users(&nweak);
+        for (int i = 0; i < nweak; i++)
+            findings_add(out, F_MANUAL, "MANUAL 清单：弱密码用户 %s 须人工改密（sudo passwd %s），改完从 weak_password_users 移除后复扫；详见 passwd_policy",
+                         weak[i], weak[i]);
+        /* deep24：未声明弱密码入口明示（scenario 已有声明时） */
+        int raw_declared = declared;
+        if (raw_declared == 0) {
+            static const char *const rk[] = {
+                "authorized_users", "admins", "required_services", NULL};
+            for (int i = 0; rk[i] && raw_declared == 0; i++) {
+                int rn = 0;
+                char **rl = cfg_get_list("scenario", rk[i], &rn);
+                if (rl && rn > 0) raw_declared = 1;
+                cfg_free_list(rl, rn);
+            }
+        }
+        if (nweak == 0 && raw_declared > 0)
+            findings_add(out, F_MANUAL,
+                         "TIP：未声明 weak_password_users，哈希无法判定口令长度——"
+                         "ReadMe 若提到弱/短口令用户，请在 [scenario] 声明 "
+                         "weak_password_users = <用户>（fix 不自动重置未声明"
+                         "用户密码，声明后进 MANUAL 改密清单，改完移除声明复扫）");
+        cfg_free_list(weak, nweak);
+        struct sh_list sh = {0};
+        if (sh_load(&sh) == 0) {
+            int nknown = 0;
+            char **known = cfg_get_list("linux.accounts",
+                                        "known_passwords", &nknown);
+            for (int i = 0; i < sh.n; i++) {
+                if (sh.v[i].pw && sh.v[i].pw[0] == '\0') {
+                    if (strcmp(sh.v[i].name, "root") == 0)
+                        findings_add(out, F_MANUAL, "MANUAL 清单：root 空密码须锁定（sudo passwd -l root；root_lock/empty_password_fields fix 亦会锁定）");
+                    else
+                        findings_add(out, F_MANUAL, "MANUAL 清单：空密码用户 %s 须人工改密或锁定（sudo passwd %s / sudo usermod -L %s）",
+                                     sh.v[i].name, sh.v[i].name, sh.v[i].name);
+                } else if (known && nknown > 0 &&
+                           shadow_pw_is_known(sh.v[i].pw, known, nknown)) {
+                    findings_add(out, F_MANUAL, "MANUAL 清单：已知弱密码用户 %s（命中 known_passwords）须人工改密（sudo passwd %s）",
+                                 sh.v[i].name, sh.v[i].name);
+                }
+            }
+            cfg_free_list(known, nknown);
+            sh_free(&sh);
+        }
+    }
+    /* deep28 A-P1-4：baked 保护性豁免靠「省略」关不掉——
+     * scenario 已注入但未明示 prohibited 时，EV 豁免仍生效
+     * （wireshark 不 purge、apache2 不停+防火墙开洞、sshd
+     * 端口开洞）。逐项 WARN 明示当前生效豁免，要求对照
+     * ReadMe：禁用须写 prohibited_items 破豁免。 */
+    if (declared > 0) {
+        int npro = 0, nreq = 0;
+        char **pro = cfg_get_list("scenario", "prohibited_items", &npro);
+        char **req = cfg_get_list("scenario", "required_services", &nreq);
+        const char *allow_pkg = profile_expected_value(
+            "prohibited_software", "allowed_packages");
+        if (allow_pkg && *allow_pkg &&
+            !(pro && cfg_list_has(pro, npro, allow_pkg)))
+            findings_add(out, F_MANUAL,
+                "baked 豁免生效中：allowed_packages=%s 豁免 prohibited purge"
+                "（scenario 省略不关豁免）；ReadMe 若禁用 %s，须写 "
+                "prohibited_items=%s 破豁免，否则保留不 purge",
+                allow_pkg, allow_pkg, allow_pkg);
+        const char *ev_req = profile_expected_value(
+            "required_services", "required_services");
+        if (ev_req && strstr(ev_req, "apache2") &&
+            !(req && cfg_list_has(req, nreq, "apache2")) &&
+            !(pro && cfg_list_has(pro, npro, "apache2")))
+            findings_add(out, F_MANUAL,
+                "baked 豁免生效中：画像预声明 apache2（scenario 未声明 "
+                "required_services 含 apache2、也未 prohibited）：Apache "
+                "不停用且防火墙补 80/443；ReadMe 若禁用 Apache 须写 "
+                "prohibited_items=apache2，必需则写进 required_services");
+        if (eng_exists(RP("/etc/ssh/sshd_config")) &&
+            !(req && (cfg_list_has(req, nreq, "ssh") ||
+                      cfg_list_has(req, nreq, "sshd"))) &&
+            !(pro && (cfg_list_has(pro, npro, "ssh") ||
+                      cfg_list_has(pro, npro, "openssh-server"))))
+            findings_add(out, F_MANUAL,
+                "防火墙 SSH 开洞提示：scenario 未声明 required_services "
+                "含 ssh/sshd、也未 prohibited ssh，sshd_config 存在时 "
+                "firewall fix 仍补 SSH 端口放行；ReadMe 若禁用 SSH，"
+                "请核对防火墙规则并写 prohibited_items=openssh-server");
+        cfg_free_list(pro, npro);
+        cfg_free_list(req, nreq);
+    }
     return 0;
 }
 

@@ -59,16 +59,29 @@ int win_wevtutil_count_events(const char *text, long event_id,
  * "Logon/Logoff"）永不命中子类别 "Logon"/"Logoff"。 */
 int win_auditpol_subcat_setting(const char *text, const char *subcat);
 
+/* deep14：同上逐行精确匹配，但要求 Success and Failure 双开：
+ * 返回 1=双开，0=已找到子类别但未双开（Success/Failure/No
+ * Auditing），-1=未找到/无法解析。Server 高级审计口径用。 */
+int win_auditpol_subcat_both(const char *text, const char *subcat);
+/* deep14 G：Setting 原始枚举 0/1/2/3（-1 未找到），CIS mask 判定。 */
+int win_auditpol_subcat_mask(const char *text, const char *subcat);
+
 /* reg.exe query 输出的键路径行是否为 parent 的子键（D-08）：
  * parent 可用 HKLM\/HKCU\ 简写，输出行是 HKEY_LOCAL_MACHINE\ 全称，
  * 内部归一后比较；行恰等于 parent（父键本身）返回 0，
  * parent + '\' + 子键名返回 1，其余返回 0。大小写不敏感。 */
+/* deep14 G：netsh profile Firewall Policy/InboundUserNotification 解析。 */
+int win_netsh_fw_policy(const char *text, int *inbound_block,
+                        int *notif_disabled);
 int win_reg_output_key_is_child(const char *line, const char *parent);
 
 /* reg.exe query 值行解析（D-22）：真实格式
  * "    <值名>    REG_SZ    <数据>"，值名可含单个空格，列分隔为
  * 2 个以上空白 + REG_<类型> + 空白。成功返回 0 并填 name/type/data
  * （任一输出可为 NULL）；键路径行/空行/无类型列返回 -1。 */
+/* deep33 B-P2-3：REG_DWORD 数据严格解析单实现（尾随垃圾/
+ * 超 DWORD 范围/空数据均失败），七处复制收敛于此。0=成功。 */
+int win_parse_dword_data(const char *data, long *out);
 int win_parse_reg_value_line(const char *line,
                              char *name, size_t nsz,
                              char *type, size_t tsz,
@@ -93,6 +106,8 @@ int win_sc_error_is(const char *text, int code);
  * 行首锚定 "PasswordComplexity = <数字>"；返回该值（0/1），
  * 未找到返回 -1。 */
 int win_secedit_password_complexity(const char *text);
+/* deep14 G：secedit INF 通用数值（key = 数字），未找到 -1。 */
+int win_secedit_value(const char *text, const char *key);
 
 /* SID 串的 RID 是否为内置账户（500 Administrator / 501 Guest /
  * 503 DefaultAccount / 504 WDAGUtilityAccount，D-36）：

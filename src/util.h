@@ -124,10 +124,13 @@ void ccs_enable_test_root_hooks(void);
 void ccs_set_test_root_hooks(int on);        /* 自检用：临时开/关闸门（验证生产行为） */
 int ccs_test_root_hooks_enabled(void);       /* 当前是否处于 selftest 模式 */
 const char *ccs_audit_root(void);
-/* P2-17：fix 返回 2（跳过）时的原因通道。fix 在 return 2 前调用
- * ccs_fix_skip_reason_set 说明门控（如 destructive 未开启）；main 在
- * 调用 fix 前 clear、返回 2 后读取并写入计划/汇总。单线程 CLI 语义，
- * 原因串为静态字面量（不拷贝）。未设置时 getter 返回 NULL。 */
+/* P2-17：fix 返回 2（跳过）/partial 时的原因通道。fix 调用
+ * ccs_fix_skip_reason_set 说明门控（如 destructive 未开启）或
+ * partial 剩余；main 在调用 fix 前 clear、返回后读取并写入
+ * 计划/汇总。deep17：多原因累积去重（不再单槽覆盖），调用方可
+ * 传栈上拼的串（内部拷贝）。「已达标/无需修复」不得走此通道
+ * （会被 main 计 partial），无动作直接 return 2 不设原因。
+ * 未设置时 getter 返回 NULL。 */
 void ccs_fix_skip_reason_clear(void);
 void ccs_fix_skip_reason_set(const char *reason);
 const char *ccs_fix_skip_reason(void);

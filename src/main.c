@@ -3,6 +3,7 @@
  *（ff/recent/listen/who/user/pkgs）全部实装。
  * 全程序不调用 setlocale（§3 locale 锁定）。 */
 #include <stdio.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -32,17 +33,24 @@
 #include "ops.h"
 #include "diff.h"
 #include "core/registry.h"
+#include "checks_win_a.h" /* deep29 reg 采集失败记录 */
 #include "core/txn.h"
 #include "core/profile.h"
 #include "core/fix_tier.h"
 #include "core/facts.h"
+#include "vendor/linux/checks.h" /* deep14 C 遍历缓存 epoch */
 #include "core/schema.h"
 #include "core/forensics.h"
 #include "core/guesser.h"
 #include "engine/engine.h"
+#ifndef CCS_NO_SELFTEST
 #include "../tests/selftest.h"
 #include "../tests/selftest_linux2.h"
 #include "../tests/selftest_win.h"
+#else
+#define CCS_ST_MODE_RUNTIME 1
+#define CCS_ST_MODE_SOURCE 2
+#endif
 
 /* schema_validate_profiles_only（src/core/schema.c，M6-C）：链上父模板
  * profiles-only 强制校验。原型只在此处 extern 声明，不改 schema.h，
@@ -58,6 +66,9 @@ extern void txn_undo_set_allow_unregistered(int v);
 extern void txn_undo_set_dry_run(int v); /* P2-36：undo 预览 */
 
 #define CCS_VERSION "1.0.0"
+#ifndef CCS_BUILD_ID
+#define CCS_BUILD_ID "unknown"
+#endif
 
 /* 选项出现位图（P1-2/P2-1/P2-2 deep9）：通用解析接受全部选项，
  * 分派前按子命令校验“给了但本子命令不用”的选项并报用法错误，
@@ -69,7 +80,7 @@ enum opt_bit {
     OB_DRY_RUN, OB_ALL_SAFE, OB_ALL, OB_ONLY, OB_SKIP, OB_OVERRIDE,
     OB_EXCLUDE, OB_DISABLE, OB_UNDISMISS, OB_CUSTOM_CHECKS, OB_PLATFORM,
     OB_PACK_OUT, OB_VALIDATE_ONLY, OB_BAKE_MARKER, OB_ALLOW_INCOMPLETE,
-    OB_UNDO_ALLOW_UNREGISTERED, OB_COUNT
+    OB_UNDO_ALLOW_UNREGISTERED, OB_SCENARIO, OB_COUNT
 };
 #define OB(bit) (1u << (bit))
 
@@ -89,6 +100,7 @@ struct options {
     char **disable; int ndisable;       /* --disable id,id：--skip 的别名（不扫描，checklist 计数） */
     char **undismiss; int nundismiss;   /* --undismiss id,id：本次运行内解除 dismissed 显示态 */
     const char *custom_checks; /* --custom-checks <file> */
+    const char *scenario_path; /* --scenario <file>：只含 [scenario] 段的场景声明 */
     const char *platform;      /* list-checks --platform */
     const char *pack_out;      /* pack -o */
     int pack_validate_only;    /* pack --validate-only：只做 schema 校验，不产出 artifact */
@@ -117,12 +129,14 @@ static void usage(FILE *out)
         "  auto          全量扫描 → 对 FAIL 项按依赖序自动修复 → 终扫并打印差异汇总\n"
         "  list-checks [--platform <linux|windows|bsd|all>]  列出检查项\n"
         "  init-config [路径]  生成带注释的默认配置（默认 ./ccs-audit.conf）\n"
+#ifndef CCS_NO_SELFTEST
         "  selftest      运行内置自检（全部在临时沙箱内）\n"
         "  selftest-runtime  只跑不依赖源码树的自检组（artifact 内可用；\n"
         "                依赖源码树的组逐组打印 SKIP-GROUP 跳过）\n"
         "  selftest-source   只跑依赖完整源码树的自检组（其余组逐组打印\n"
         "                SKIP-GROUP 跳过；源码树缺失或 baked artifact 内\n"
         "                source 组亦整组跳过）\n"
+#endif
         "  undo <备份目录> [绝对路径...]  按备份快照还原（支持 /quarantine/ 前缀）；\n"
         "                备份目录与 manifest 须可信（属主/模式/摘要校验），敏感目标\n"
         "                （/etc/passwd、/etc/shadow、系统二进制路径等）须 --yes，\n"
@@ -157,6 +171,13 @@ static void usage(FILE *out)
     fprintf(out,
         "选项：\n"
         "  --config <路径>  --json  --quiet  --no-color\n"
+        "  --scenario <路径>  场景声明文件（只允许 [scenario] 段：authorized_users/\n"
+        "                admins/required_group_members/required_groups/\n"
+        "                weak_password_users 等，对照 ReadMe 填写）；声明后未授权\n"
+        "                用户删除、非管理员摘 sudo、建组加成员才可执行（高危项\n"
+        "                仍逐项确认/须 --yes），无声明绝不盲删。scan/fix/auto/\n"
+        "                show-config/零参数分诊可用，可与 --config 同给\n");
+    fprintf(out,
         "  --profile <名>  显式选择 profile，跳过 detect；不存在的名字报错退出 1\n"
         "  --show-config  scan/fix/auto：先打印 show-config 再执行（scan --json 时走 stderr，保 stdout 纯净）\n"
         "  --only id,id  --skip id,id  --custom-checks <文件>\n"
@@ -189,13 +210,24 @@ static void usage(FILE *out)
         "时作为 only 集（显式 --only 优先）。fix/auto 跳过 fix_enabled=0 的项\n"
         "（audit-only 永不修复；档位未开放的项注明所属档位）。\n");
     fprintf(out,
-        "退出码：0 完成且无未处理 FAIL；1 执行/写失败（配置加载失败、输出写失败、\n"
-        "  权限/锁拒绝等）；2 用法错误（未知子命令/选项、缺值、空值、不适用选项、\n"
-        "  多余参数）或未完成（scan 有 FAIL/UNSUPPORTED、fix/auto 有 FAIL 被跳过/\n"
-        "  失败/终扫仍 FAIL、undo 有条目还原失败）。例外：diff-scan 差异退出 1、\n"
+        "退出码：0 完成且无未处理 FAIL/WARN/MANUAL；1 执行/写失败（配置加载失败、\n"
+        "  输出写失败、权限/锁拒绝等）；2 用法错误（未知子命令/选项、缺值、空值、\n"
+        "  不适用选项、多余参数）或未完成（scan 有 FAIL/UNSUPPORTED、fix/auto 有\n"
+        "  FAIL 被跳过/失败/终扫仍 FAIL/UNSUPPORTED、undo 有条目还原失败）；3 完成但仍有\n"
+        "  WARN/partial/MANUAL 剩余（deep17：WARN 不再冒充复扫通过，汇总列剩余 id）。\n"
+        "  dry-run 同口径（0 动作 FAIL/UNSUPPORTED 计未完成 2、WARN/MANUAL 被跳过计 3）；\n"
+        "  fix/auto 被中断（Ctrl-C/SIGTERM）汇总单列中断、退出 2，finally 保活仍跑；\n"
+        "  fix/auto 日志写失败退出至少 1（已有 2/3 时保留更具体码并明示）；\n"
+        "  scan 报告写失败优先级 FAIL/UNSUPPORTED(2) > 写失败(1) > WARN/MANUAL(3)\n"
+        "  （只有 WARN 且报告写失败时退出 1，写失败比警告更具体）。\n"
+        "  例外：diff-scan 差异退出 1、\n"
         "  一致 0、用法错误 2（与 diff 同惯例）；forensics/guesser/ff/recent/who 是\n"
         "  候选/查询工具，完成即 0（发现多少不影响）、执行失败 1、用法错误 2；\n"
-        "  pkgs 模式无匹配退出 1、空模式退出 2；selftest 返回失败断言数。\n");
+        "  pkgs 模式无匹配退出 1、空模式退出 2"
+#ifndef CCS_NO_SELFTEST
+        "；selftest 返回失败断言数（封顶 100，防 256 回绕为 0）"
+#endif
+        "。\n");
     fprintf(out,
         "bake-in 优先级（设计 §4.3 第 2 条）：出厂模板 < ambient（exe 目录//etc，仅当 baked\n"
         "config 显式写 [core] allow_ambient_config=true 时参与，否则 baked 加载时清除）\n"
@@ -236,7 +268,10 @@ static int cmp_fix_order(const void *a, const void *b)
 {
     const struct check_item *ia = *(const struct check_item *const *)a;
     const struct check_item *ib = *(const struct check_item *const *)b;
-    return registry_fix_order_index(ia->id) - registry_fix_order_index(ib->id);
+    int d = registry_fix_order_index(ia->id) -
+            registry_fix_order_index(ib->id);
+    /* deep50 unrated: deterministic tie-breaker */
+    return d ? d : strcmp(ia->id, ib->id);
 }
 
 static int g_all_flag = 0; /* --all：全选，绕过 only/skip/disabled 过滤 */
@@ -408,9 +443,15 @@ int ccs_cli_fix_skip(const char *check_id, int findings_status, char *reason, si
              * Q21 在 generic 下曾报“所属档位 base 未开放”，提档也
              * 无用，易误导用户以为提档即可修复）。 */
             snprintf(reason, reason_n, "audit-only：无任何档位启用，只审计");
+        } else if (!cur) {
+            /* deep29 B-P2-8：fix_tier 未设置缺省即 base，base 项
+             * 未启用语义为 audit-only，不误导提档 */
+            snprintf(reason, reason_n,
+                     "audit-only：fix_tier 未设置（缺省 base），所属档位 %s 未开放",
+                     fix_tier_name(tier));
         } else {
             snprintf(reason, reason_n, "所属档位 %s 未开放（当前 fix_tier=%s）",
-                     fix_tier_name(tier), cur ? cur : "(none)");
+                     fix_tier_name(tier), cur);
         }
     } else {
         snprintf(reason, reason_n, "fix_enabled=0（档位未知）");
@@ -599,11 +640,98 @@ int ccs_cli_load_config(const char *config_path, const char *profile,
 
 static int load_config_or_die(const struct options *opt)
 {
-    return ccs_cli_load_config(opt->config_path, opt->profile,
+    int rc = ccs_cli_load_config(opt->config_path, opt->profile,
         opt->only, opt->nonly, opt->skip, opt->nskip,
         opt->overridden, opt->noverridden, opt->excluded, opt->nexcluded,
         opt->disable, opt->ndisable, opt->undismiss, opt->nundismiss,
         opt->custom_checks, opt->quiet, opt->json);
+    if (rc != 0 || !opt->scenario_path) return rc;
+    /* deep13 A：--scenario 在 baked/explicit 配置之后加载（explicit
+     * 来源，覆盖同名 scenario 键）；文件只允许 [scenario] 段。
+     * deep22 P2-2：加载前快照已有 [scenario] 键，覆盖已有非空
+     * 声明时逐键警告（旧口径空值覆盖把基线静默截断成未声明、
+     * 换名单时旧名单静默消失）。 */
+    struct scen_snap { char *key; char *value; int n; };
+    struct scen_snap *snap = NULL;
+    int nsnap = 0, capsnap = 0;
+    for (int i = 0; i < cfg_entry_count(); i++) {
+        if (strcmp(cfg_entry_section(i), "scenario") != 0) continue;
+        if (nsnap == capsnap) {
+            capsnap = capsnap ? capsnap * 2 : 16;
+            snap = xrealloc(snap, (size_t)capsnap * sizeof(*snap));
+        }
+        int nn = 0;
+        char **ll = cfg_get_list("scenario", cfg_entry_key(i), &nn);
+        cfg_free_list(ll, nn);
+        snap[nsnap].key = xstrdup(cfg_entry_key(i));
+        snap[nsnap].value = xstrdup(cfg_entry_value(i));
+        snap[nsnap].n = nn;
+        nsnap++;
+    }
+    int errs_before = schema_last_errors();
+    int warns_before = schema_last_warnings();
+    if (cfg_load_scenario_file(opt->scenario_path) != 0) {
+        for (int i = 0; i < nsnap; i++) { free(snap[i].key); free(snap[i].value); }
+        free(snap);
+        return -1;
+    }
+    for (int i = 0; i < nsnap; i++) {
+        const char *now = cfg_get("scenario", snap[i].key);
+        if (snap[i].n > 0 && (!now || strcmp(now, snap[i].value) != 0)) {
+            int nn = 0;
+            char **ll = cfg_get_list("scenario", snap[i].key, &nn);
+            cfg_free_list(ll, nn);
+            fprintf_term_line(stderr,
+                "警告：--scenario 覆盖已有声明 [scenario] %s"
+                "（旧 %d 项 -> 新 %d 项%s），旧名单不再生效，"
+                "请确认不是误覆盖/空值截断\n",
+                snap[i].key, snap[i].n, nn,
+                nn == 0 ? "，基线变未声明" : "");
+        }
+        free(snap[i].key);
+        free(snap[i].value);
+    }
+    free(snap);
+    {
+        /* deep22 P2-2：复验尊重 schema_validation=warn（与
+         * profile.c 同判定：explicit/baked 来源 + 非 baked
+         * artifact）；先静默计数避免同一批错误重复打印，
+         * strict 拒绝时再 loud 重跑打印明细。 */
+        int nerr = 0, nent = 0;
+        int vrc = schema_validate_runtime_ex(opt->scenario_path,
+                                             &nerr, &nent, 1);
+        /* 新增警告/错误须打印明细（纯逗号占位警告等）；无新增
+         * 时静默，避免同一批问题重复两遍。 */
+        if (schema_last_warnings() > warns_before ||
+            (vrc != 0 && nerr > errs_before))
+            schema_validate_runtime(opt->scenario_path, &nerr, &nent);
+        if (vrc != 0) {
+            const char *sv = cfg_get("core", "schema_validation");
+            int sv_src = cfg_source_of("core", "schema_validation");
+            int warn_mode = sv && strcmp(sv, "warn") == 0 &&
+                            (sv_src == CFG_SRC_EXPLICIT ||
+                             sv_src == CFG_SRC_BAKED) &&
+                            !eng_exists("/zip/ccs-audit.conf");
+            if (warn_mode) {
+                fprintf_term_line(stderr,
+                    "schema: 警告：合并校验发现 %d 个错误"
+                    "（加载 --scenario 前 %d 个），schema_validation=warn"
+                    "（开发模式）仅告警不拒绝；strict 模式下将被拒绝\n",
+                    nerr, errs_before);
+            } else {
+                if (nerr <= errs_before &&
+                    schema_last_warnings() <= warns_before)
+                    schema_validate_runtime(opt->scenario_path, &nerr, &nent);
+                fprintf_term(stderr,
+                    "scenario 文件 schema 校验失败（%d 个错误），拒绝加载\n",
+                    nerr);
+                return -1;
+            }
+        }
+    }
+    if (!opt->quiet && !opt->json)
+        fprintf_term_line(stderr, "scenario: 已加载场景声明 %s\n", opt->scenario_path);
+    return 0;
 }
 
 /* 收集被选中的检查项（注册顺序），返回个数 */
@@ -671,7 +799,7 @@ static int report_only_skip_contradiction(const struct options *opt,
                                              all[i].id))
             continue;
         struct findings f = {0};
-        all[i].scan(&f);
+        ccs_scan_item(&all[i], &f); /* deep30 B-P2 中央包装 */
         int st = findings_status(&f);
         findings_free(&f);
         if (st == F_FAIL || st == F_UNSUPPORTED) {
@@ -702,7 +830,8 @@ static int na_scope_all(const struct options *opt, int na)
 /* fix/auto 中断收口：handler 只置 engine 旗标；txn/engine 在动作边界与
  * 子进程 poll 循环消费，滚回当前项并保留整轮快照供 undo。 */
 static void fix_on_signal(int sig) { (void)sig; eng_interrupt_raise(); }
-static int fix_signals_install(struct sigaction *old_int, struct sigaction *old_term)
+static int fix_signals_install(struct sigaction *old_int, struct sigaction *old_term,
+                               struct sigaction *old_hup)
 {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -713,12 +842,22 @@ static int fix_signals_install(struct sigaction *old_int, struct sigaction *old_
         sigaction(SIGINT, old_int, NULL);
         return 0;
     }
+    /* deep19 A P1-6：SIGHUP 同收口（终端关闭时 apt 子进程
+     * 自成进程组不受 SIGHUP，主进程默认动作直接死、dpkg
+     * half-configured 无人收口） */
+    if (sigaction(SIGHUP, &sa, old_hup) != 0) {
+        sigaction(SIGINT, old_int, NULL);
+        sigaction(SIGTERM, old_term, NULL);
+        return 0;
+    }
     return 1;
 }
-static void fix_signals_restore(struct sigaction *old_int, struct sigaction *old_term)
+static void fix_signals_restore(struct sigaction *old_int, struct sigaction *old_term,
+                                struct sigaction *old_hup)
 {
     sigaction(SIGINT, old_int, NULL);
     sigaction(SIGTERM, old_term, NULL);
+    sigaction(SIGHUP, old_hup, NULL);
 }
 #endif
 
@@ -866,22 +1005,34 @@ static int cmd_scan(const struct options *opt)
     /* scan --show-config：先打印 show-config 再扫描。--json 时走 stderr，
      * 保持 stdout 只有一个 JSON 文档。 */
     if (opt->show_config) profile_show_config(opt->json ? stderr : stdout);
-    if (ensure_out_dir() != 0) return 1;
+    /* deep27 B-P2-5：--json 时输出目录不可写只警告，判定结果
+     * 照常输出 stdout（旧口径退出 1、JSON 全丢） */
+    int out_dir_failed = ensure_out_dir() != 0;
+    if (out_dir_failed && !opt->json) return 1;
+    if (out_dir_failed)
+        fprintf_term_line(stderr, "警告：输出目录不可写，文本报告将跳过，JSON 照常输出\n");
     if (!opt->json) ui_tip_scan();
     const struct check_item **sel = NULL;
     struct check_item *na_items = NULL; /* A6：不适用合成条目，report_free 后释放 */
     int n = collect_selected(&sel);
     struct report *rep = report_new();
-    int any_fail = 0;
+    int any_fail = 0, any_warn = 0; /* deep17 P1-3：WARN/MANUAL 退出 3 */
+    ccs_walk_cache_begin(); /* deep14 C：初扫共享遍历缓存 */
     for (int i = 0; i < n; i++) {
         struct findings f = {0};
-        sel[i]->scan(&f);
+        ccs_scan_item(sel[i], &f);
+        /* deep27 B-P2-7：scan 无产出不得静默 PASS */
+        if (f.n == 0)
+            findings_add(&f, F_UNSUPPORTED,
+                         "scan 无产出（检查项未给出任何判定），不得计通过");
         report_add(rep, sel[i], &f);
         if (!opt->json) ui_print_findings(sel[i], &f);
         int st = findings_status(&f);
         if (st == F_FAIL || st == F_UNSUPPORTED) any_fail = 1;
+        else if (st == F_WARN || st == F_MANUAL) any_warn = 1;
         findings_free(&f);
     }
+    ccs_walk_cache_end();
     /* disabled 的项不参与扫描，但要在 checklist 中计数与列明细：此处为其
      * 补一条“已禁用，未扫描”的报告条目（状态 F_DISABLED：文本汇总与 JSON
      * 均单列 DISABLED，不计入 PASS；checklist 计入 disabled）。
@@ -910,7 +1061,7 @@ static int cmd_scan(const struct options *opt)
                                                 opt->disable, opt->ndisable,
                                                 all[i].id)) {
                 struct findings cf = {0};
-                all[i].scan(&cf);
+                ccs_scan_item(&all[i], &cf);
                 int cst = findings_status(&cf);
                 findings_free(&cf);
                 if (cst == F_FAIL || cst == F_UNSUPPORTED) any_fail = 1;
@@ -962,10 +1113,11 @@ static int cmd_scan(const struct options *opt)
     /* 文本报告恒落盘；--json 时报告路径走 stderr，保持 stdout 纯净 */
     char ts[64];
     timestamp(ts, sizeof(ts));
-    if (ensure_out_dir() != 0) return 1;
+    if (ensure_out_dir() != 0) out_dir_failed = 1;
+    if (out_dir_failed && !opt->json) return 1;
     char *rpath = str_fmt("%s/report-%s.txt", report_output_dir(), ts);
-    int report_failed = 0;
-    if (report_write_text(rep, rpath) == 0) {
+    int report_failed = out_dir_failed;
+    if (!out_dir_failed && report_write_text(rep, rpath) == 0) {
         if (opt->json) fprintf_term_line(stderr, "报告：%s\n", rpath);
         else if (!opt->quiet) fprintf_term_line(stdout, "报告：%s\n", rpath);
     } else {
@@ -982,7 +1134,8 @@ static int cmd_scan(const struct options *opt)
     free(sel);
     facts_cached_release(); /* M6-B B4：生产扫描结束释放 facts 缓存 */
     if (any_fail) return 2;
-    return report_failed ? 1 : 0;
+    if (report_failed) return 1;
+    return any_warn ? 3 : 0;
 }
 
 /* forensics 子命令族：与 scan 相同的单实例锁（先取锁再执行）；
@@ -1075,7 +1228,7 @@ static const char *const k_scenario_verify_ids[] = {
     NULL
 };
 
-static void triage_post_fix_verify(const struct options *opt)
+static int triage_post_fix_verify(const struct options *opt)
 {
     int n_ok = 0, n_bad = 0, n_skip = 0;
     printf("修复后场景验证（关键服务/必需账户/网络/共享/远程访问仍满足场景）：\n");
@@ -1086,7 +1239,7 @@ static void triage_post_fix_verify(const struct options *opt)
         if (!it) { n_skip++; continue; }
         if (id_in_disabled_union(opt, it->id)) { n_skip++; continue; }
         memset(&f, 0, sizeof(f));
-        it->scan(&f);
+        ccs_scan_item(it, &f);
         st = findings_status(&f);
         fprintf_term_line(stdout, "  %-22s %s\n", it->id, st == F_PASS ? "PASS" : status_name(st));
         if (st == F_PASS) n_ok++;
@@ -1099,6 +1252,9 @@ static void triage_post_fix_verify(const struct options *opt)
         printf("注意：有 %d 项关键场景检查未通过，请先处理再离场（勿把场景必需服务/账户/共享留在损坏状态）。\n",
                n_bad);
     facts_cached_release();
+    /* deep21 P2-2：验证未通过数进退出码（旧口径只打印、
+     * fix rc=0 时整进程仍 0，「勿离场」只有文字） */
+    return n_bad;
 }
 
 /* 零参数安全分诊：扫描 + 简洁 checklist + forensics/README 风险提示 +
@@ -1108,6 +1264,9 @@ static int cmd_triage(const struct options *opt)
 {
     int rc = cmd_scan(opt);
     if (opt->json) return rc; /* --json 配零参数：只做 JSON 扫描，不提示 */
+    /* deep34 A-P1-1：平台不支持时 scan 已 fail-closed，分诊
+     * 不得继续提示交互修复（答 y 会进 cmd_fix 假成功面）。 */
+    if (!registry_platform_supported()) return rc ? rc : 1;
     if (baked_marker_present())
         printf("安全分诊标记 ccs-audit.cp 已确认：零参数只做扫描 + checklist，绝不自动修复；\n"
                "一键修复须由 baked config 显式授权（[core] auto_fix_authorized=true），且仍受\n"
@@ -1127,7 +1286,10 @@ static int cmd_triage(const struct options *opt)
     {
         int fix_rc = cmd_fix(opt);
         /* 修复后场景验证：仅当本轮确实提交了修复时做（用户取消/无可修项不做）。 */
-        if (g_fix_committed > 0) triage_post_fix_verify(opt);
+        if (g_fix_committed > 0) {
+            int n_bad = triage_post_fix_verify(opt);
+            if (fix_rc == 0 && n_bad > 0) return 2;
+        }
         return fix_rc;
     }
 }
@@ -1193,8 +1355,280 @@ static void skipped_fail_print_free(struct skipped_fail *arr, int n)
     free(arr);
 }
 
+/* deep17 P1-3：WARN/partial/MANUAL 剩余清单（与 skip_fails 分开：
+ * 前者退出 3，后者退出 2）。 */
+static void remain_print_free(struct skipped_fail *arr, int n)
+{
+    if (n > 0) {
+        printf("注意：以下 %d 项完成但仍有 WARN/partial/MANUAL 剩余（本轮退出 3，"
+               "不等于全 PASS；看 scan 明细决定是否再跑一轮/人工处理）：\n", n);
+        for (int i = 0; i < n; i++)
+            fprintf_term_line(stdout, "  [%s] %s\n", arr[i].id, arr[i].reason);
+    }
+    for (int i = 0; i < n; i++) { free(arr[i].id); free(arr[i].reason); }
+    free(arr);
+}
+static int reason_is_noop(const char *r)
+{
+    return r && (strstr(r, "无需修复") || strstr(r, "无需动作") ||
+                 strstr(r, "已达标"));
+}
+
+/* deep20 P2-4：commit 后采纳 guard 拦截原因。skip_reason 缓冲
+ * 是追加式（排队期原因 + commit 期 guard 原因都在全量串里），
+ * 旧口径只在无 partial 时采纳，排队期已有 partial 时 guard
+ * 原因被吞。现一律重读全量替换（noop 串不采纳）。 */
+static void adopt_commit_skip_reason(char **partial_reason)
+{
+    const char *pr = ccs_fix_skip_reason();
+    if (!pr || !*pr) return;
+    if (!*partial_reason && reason_is_noop(pr)) return;
+    if (*partial_reason && strcmp(*partial_reason, pr) == 0) return;
+    free(*partial_reason);
+    *partial_reason = xstrdup(pr);
+}
+/* deep20 P1-1：保活失败（crc=5）原因并入 partial（已有原因
+ * 拼接不覆盖），复扫 PASS 也计 partial、FAIL 计 failed。 */
+/* deep29 B-P2-9/B-P2-12：排队被拒/reg 采集失败并入 partial，
+ * fix 返回 0 也不假装全修。 */
+static void merge_queue_reg_reasons(struct txn *t, char **partial_reason)
+{
+    const char *qmsg = NULL;
+    int qf = txn_queue_failures(t, &qmsg);
+    char rbuf[1200];
+    int rf = win_reg_error_take(rbuf, sizeof(rbuf));
+    if (!qf && !rf) return;
+    char *msg = str_fmt("%s%s%s%s",
+        qf ? (qmsg ? qmsg : "排队被中央防线拒绝") : "",
+        qf && rf ? "；" : "",
+        rf ? "注册表采集失败（ACL/超时/截断/类型不符）：" : "",
+        rf ? rbuf : "");
+    if (!*partial_reason) { *partial_reason = msg; return; }
+    if (strstr(*partial_reason, "排队被中央防线") ||
+        strstr(*partial_reason, "注册表采集失败")) { free(msg); return; }
+    char *merged = str_fmt("%s；%s", *partial_reason, msg);
+    free(*partial_reason); free(msg);
+    *partial_reason = merged;
+}
+static void merge_deferred_reason(char **partial_reason)
+{
+    const char *msg = "已提交，保活失败，未回滚，见复扫";
+    if (!*partial_reason) { *partial_reason = xstrdup(msg); return; }
+    if (strstr(*partial_reason, msg)) return;
+    char *merged = str_fmt("%s；%s", *partial_reason, msg);
+    free(*partial_reason);
+    *partial_reason = merged;
+}
+
+/* deep18 B P1-4 补轮 + 整轮 deadline。
+ * 初扫候选制无第二轮：修复副作用打坏初扫 PASS 项（admins 摘组
+ * 后 group_members、新建用户后 user_password_age chage 同步、
+ * apt full-upgrade 后 PAM 回退、updates 后 required 服务被停）
+ * 旧流程终扫才发现、无人补修。主轮后全量复扫一遍，资格见
+ * ccs_second_round_eligible，只补一轮防 ping-pong 无限循环；
+ * 门禁与主轮同口径（cli skip/all-safe/高危 --yes/交互未选
+ * 不自动修并上报）。dry-run 不补（无副作用、无回归）。 */
+struct round2_result {
+    int done, failed, skipped, partial, warned, rollback_incomplete;
+    int interrupted; /* deep21 P1-4 */
+    struct skipped_fail *remain; int nremain, capremain;
+    struct skipped_fail *skip_fails; int nskip_fails, capskip_fails;
+};
+static long g_round_deadline_end = 0; /* epoch 秒，0=关 */
+static void round_deadline_arm(void)
+{
+    long dl = cfg_get_int("core", "round_deadline_secs", 0);
+    g_round_deadline_end = dl > 0 ? (long)time(NULL) + dl : 0;
+    /* deep19 A P2-2：deadline 下发 txn 步级（apt 步超时取
+     * min(步预算, 剩余)，单步不越整轮时限） */
+    txn_set_round_deadline_end(g_round_deadline_end);
+}
+static int round_deadline_exceeded(void)
+{
+    return g_round_deadline_end > 0 &&
+           (long)time(NULL) > g_round_deadline_end;
+}
+static void second_round_repair(const struct options *opt,
+                                const struct check_item **sel, int n,
+                                const int *init_status,
+                                const int *attempted,
+                                struct txn_round *round, FILE *logf,
+                                int is_tty, int interactive,
+                                struct round2_result *res)
+{
+    if (opt->dry_run || !sel || n <= 0) return;
+    if (eng_interrupted()) { res->interrupted = 1; return; }
+    const struct check_item **cands =
+        xmalloc((size_t)n * sizeof(void *));
+    int ncand = 0;
+    ccs_walk_cache_begin();
+    for (int i = 0; i < n; i++) {
+        struct findings f = {0};
+        ccs_scan_item(sel[i], &f);
+        int st = findings_status(&f);
+        findings_free(&f);
+        if (ccs_second_round_eligible(sel[i]->id, init_status[i], st,
+                                      attempted ? attempted[i] : 0))
+            cands[ncand++] = sel[i];
+    }
+    ccs_walk_cache_end();
+    if (ncand == 0) { free(cands); return; }
+    qsort(cands, (size_t)ncand, sizeof(void *), cmp_fix_order);
+    if (!opt->quiet)
+        printf("补轮：终扫发现 %d 项初扫通过/保活类被修复副作用打坏，"
+               "补修一轮（防无限循环仅一轮）\n", ncand);
+    for (int i = 0; i < ncand; i++) {
+        const struct check_item *it = cands[i];
+        char reason[256];
+        if (ccs_cli_fix_skip(it->id, F_FAIL, reason, sizeof(reason))) {
+            skipped_fail_add(&res->skip_fails, &res->nskip_fails,
+                             &res->capskip_fails, it->id, reason);
+            res->skipped++;
+            continue;
+        }
+        if (opt->all_safe && it->risk != RISK_LOW) {
+            skipped_fail_add(&res->skip_fails, &res->nskip_fails,
+                             &res->capskip_fails, it->id,
+                             "补轮项 --all-safe 仅低风险，未修复");
+            res->skipped++;
+            continue;
+        }
+        if (it->risk == RISK_HIGH && !opt->yes) {
+            skipped_fail_add(&res->skip_fails, &res->nskip_fails,
+                             &res->capskip_fails, it->id,
+                             "补轮高危项无 --yes，未修复");
+            res->skipped++;
+            continue;
+        }
+        if (interactive) {
+            /* 交互选择模式：补轮项不在用户已选清单内，不自动
+             * 修，上报未完成由用户重跑确认 */
+            if (!opt->quiet)
+                fprintf_term_line(stdout,
+                    "[%s] 补轮项：交互模式未自动修复——出现补轮提示 = 需再跑一遍 fix（collector --fix）确认\n",
+                    it->id);
+            skipped_fail_add(&res->skip_fails, &res->nskip_fails,
+                             &res->capskip_fails, it->id,
+                             "补轮项交互模式未确认，未修复（需再跑一遍 fix/collector --fix）");
+            res->skipped++;
+            continue;
+        }
+        (void)is_tty;
+        struct txn *t = txn_new(round, it->id, 0);
+        if (!t) { res->failed++; continue; }
+        ccs_fix_skip_reason_clear();
+        ccs_walk_cache_begin();
+        win_reg_error_clear();
+        int fr = it->fix(t);
+        ccs_walk_cache_end();
+        /* deep27 A-P1-3 同类中央兜底：fix 已排动作却返回 2 时
+         * 不得整项丢弃（排动作后 continue 漏更新 queued 的
+         * 87 处同类面），按 partial 提交已排动作。 */
+        if (fr == 2 && txn_action_count(t) > 0) fr = 0;
+        const char *pr0 = ccs_fix_skip_reason();
+        char *partial_reason =
+            (fr == 0 && pr0 && !reason_is_noop(pr0)) ? xstrdup(pr0) : NULL;
+        merge_queue_reg_reasons(t, &partial_reason); /* deep30 B-P2 fr!=0 亦点名 */
+        if (fr == 2) {
+            skipped_fail_add(&res->skip_fails, &res->nskip_fails,
+                             &res->capskip_fails, it->id,
+                             partial_reason ? partial_reason
+                                            : ccs_fix_skip_reason());
+            res->skipped++;
+            free(partial_reason);
+            txn_free(t);
+            continue;
+        }
+        if (fr != 0) {
+            res->failed++;
+            free(partial_reason);
+            txn_free(t);
+            continue;
+        }
+        if (txn_action_count(t) == 0) {
+            struct findings rf0 = {0};
+            ccs_scan_item(it, &rf0);
+            int rst0 = findings_status(&rf0);
+            findings_free(&rf0);
+            if (rst0 == F_FAIL || rst0 == F_UNSUPPORTED) res->failed++;
+            else if (rst0 == F_MANUAL || partial_reason) {
+                res->partial++;
+                skipped_fail_add(&res->remain, &res->nremain,
+                                 &res->capremain, it->id,
+                                 partial_reason ? partial_reason
+                                                : "MANUAL 剩余");
+            } else if (rst0 == F_WARN) {
+                res->warned++;
+                skipped_fail_add(&res->remain, &res->nremain,
+                                 &res->capremain, it->id,
+                                 "补轮复扫仍 WARN");
+            } else res->done++;
+            free(partial_reason);
+            txn_free(t);
+            continue;
+        }
+        int crc = txn_commit(t);
+        facts_cached_release();
+        int rb_bad = txn_last_rollback_bad(t);
+        int rb_unrev = txn_last_rollback_unreversed(t);
+        txn_free(t);
+        if (crc != 0 && crc != 5) {
+            if (rb_bad > 0 || rb_unrev > 0) res->rollback_incomplete++;
+            fprintf_term_line(stderr, "[%s] 补轮修复失败\n", it->id);
+            res->failed++;
+            free(partial_reason);
+            /* deep21 P1-4：中断后不再逐项排队补轮 */
+            if (crc == 2 || crc == 4) { res->interrupted = 1; break; }
+            continue;
+        }
+        g_fix_committed++;
+        /* deep20 P2-4：guard 原因全量采纳（与排队期 partial 拼接
+         * 在 skip_reason 缓冲内，不吞）；P1-1：crc=5 已提交保活
+         * 失败未回滚，单独文案并计 partial/failed（复扫判定）。 */
+        adopt_commit_skip_reason(&partial_reason);
+        if (crc == 5) {
+            fprintf_term_line(stderr,
+                "[%s] 补轮已提交，保活失败，未回滚，见复扫\n", it->id);
+            merge_deferred_reason(&partial_reason);
+        }
+        struct findings rf = {0};
+        ccs_scan_item(it, &rf);
+        int rst = findings_status(&rf);
+        findings_free(&rf);
+        if (rst == F_FAIL || rst == F_UNSUPPORTED) {
+            fprintf_term_line(stderr, "[%s] 补轮复扫仍未通过，计失败\n",
+                              it->id);
+            res->failed++;
+        } else if (rst == F_MANUAL || partial_reason) {
+            res->partial++;
+            skipped_fail_add(&res->remain, &res->nremain,
+                             &res->capremain, it->id,
+                             partial_reason ? partial_reason
+                                            : "MANUAL 剩余");
+        } else if (rst == F_WARN) {
+            res->warned++;
+            skipped_fail_add(&res->remain, &res->nremain,
+                             &res->capremain, it->id, "补轮复扫仍 WARN");
+        } else {
+            if (!opt->quiet)
+                fprintf_term_line(stdout, "[%s] 补轮修复完成并复扫通过\n",
+                                  it->id);
+            res->done++;
+        }
+        free(partial_reason);
+    }
+    free(cands);
+    (void)logf;
+}
+
 static int cmd_fix(const struct options *opt)
 {
+    /* deep34 A-P1-1：fix 与 scan 同平台门（dry-run 同拦）。
+     * APE 在 Windows 宿主上 os=OS_OTHER、注册表空表，旧口径
+     * fix --all 可“没有需要修复的项”退出 0 假成功。 */
+    if (!registry_platform_supported())
+        return unsupported_platform_error("修复", NULL);
+    setenv("CCS_FIX_MODE", "1", 1); /* deep29 A-P2-20 画像矛盾 fix 门 */
     if (windows_fix_guard(opt) != 0) return 1;
     if (acquire_instance_lock() != 0) return 1;
     if (load_config_or_die(opt) != 0) return 1;
@@ -1230,27 +1664,38 @@ static int cmd_fix(const struct options *opt)
     }
     if (!opt->dry_run && ensure_out_dir() != 0) return 1;
     ui_tip_fix_gate();
+    round_deadline_arm(); /* deep18 B 整轮 deadline（0=关） */
     const struct check_item **sel = NULL;
     int n = collect_selected(&sel);
+    /* deep18 B P1-4：初扫状态/已尝试标记供补轮判定，sel
+     * 保留到补轮后释放 */
+    int *init_status = xmalloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+    int *attempted = xmalloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+    for (int i = 0; i < n; i++) { init_status[i] = F_PASS; attempted[i] = 0; }
     /* 先全量扫描，候选 = FAIL/WARN/UNSUPPORTED 的项（auto 只修
      * FAIL——口径差异已在 --help/dry-run 头注明，B-P2-2） */
     struct fix_candidate *cands = xmalloc((size_t)(n > 0 ? n : 1) * sizeof(struct fix_candidate));
     int ncand = 0;
+    ccs_walk_cache_begin();
     for (int i = 0; i < n; i++) {
         struct findings f = {0};
-        sel[i]->scan(&f);
+        ccs_scan_item(sel[i], &f);
+        if (f.n == 0) /* deep27 B-P2-7 同类：fix 初扫无产出 */
+            findings_add(&f, F_UNSUPPORTED,
+                         "scan 无产出（检查项未给出任何判定），不得计通过");
         ui_print_findings(sel[i], &f);
         int st = findings_status(&f);
+        init_status[i] = st;
         if (st == F_PASS) { findings_free(&f); continue; }
         cands[ncand].it = sel[i];
         cands[ncand].f = f;
         cands[ncand].status = st;
         ncand++;
     }
-    free(sel);
+    ccs_walk_cache_end();
     if (ncand == 0) {
         if (!opt->quiet) printf("没有需要修复的项。\n");
-        free(cands);
+        free(cands); free(sel); free(init_status); free(attempted);
         facts_cached_release(); /* 初扫已跑，释放在此补上 */
         return (na_scope || contra_bad) ? 2 : 0;
     }
@@ -1275,10 +1720,39 @@ static int cmd_fix(const struct options *opt)
             if (cands[i].it->risk == RISK_LOW) chosen[nchosen++] = i;
     } else if (is_tty && !opt->yes && !opt->dry_run) {
         if (!opt->quiet) {
-            printf("可修复项：\n");
-            for (int i = 0; i < ncand; i++)
-                fprintf_term_line(stdout, "  %d. %s（%s）[%s]\n", i + 1, cands[i].it->name, cands[i].it->id,
-                       status_name(cands[i].status));
+            printf("可修复项（deep28 A-P1-2：每项附风险与首条判定明细；"
+                   "包级 purge/install/服务动作全清单见 collector 的 "
+                   "21b-fix-dry-run.txt 或先跑 fix --dry-run --yes 预览）：\n");
+            for (int i = 0; i < ncand; i++) {
+                const char *det = "";
+                for (int j = 0; j < cands[i].f.n; j++)
+                    if (cands[i].f.v[j].status != F_PASS) {
+                        det = cands[i].f.v[j].detail;
+                        break;
+                    }
+                fprintf_term_line(stdout, "  %d. %s（%s）[%s/风险 %s] %s\n",
+                       i + 1, cands[i].it->name, cands[i].it->id,
+                       status_name(cands[i].status),
+                       risk_name(cands[i].it->risk), det);
+            }
+            /* deep28 A-P1-2/A-P2-3：确认屏明示 scenario 关键声明
+             * 原文与 baked 豁免，操作员对照 ReadMe 逐字核对。 */
+            {
+                static const char *const skeys[] = {
+                    "authorized_users", "admins", "required_services",
+                    "weak_password_users", "prohibited_items", NULL };
+                for (int k = 0; skeys[k]; k++) {
+                    const char *v = cfg_get("scenario", skeys[k]);
+                    if (v && *v)
+                        fprintf_term_line(stdout, "  scenario %s = %s\n",
+                                          skeys[k], v);
+                }
+                printf("  注意：baked 豁免（wireshark/apache/SSH 端口等）"
+                       "靠省略关不掉，禁用须写 prohibited_items；"
+                       "services_deny 可 purge cups/bluetooth/openvpn/"
+                       "rsync/avahi/squid/ModemManager，ReadMe 关键服务"
+                       "须已写进 required_services。\n");
+            }
         }
         int *idx = xmalloc((size_t)ncand * sizeof(int));
         int got = -2;
@@ -1291,16 +1765,19 @@ static int cmd_fix(const struct options *opt)
             free(idx);
             for (int i = 0; i < ncand; i++) findings_free(&cands[i].f);
             free(cands); free(chosen);
+            free(sel); free(init_status); free(attempted);
             facts_cached_release();
-            return (na_scope || contra_bad) ? 2 : 0;
+            /* deep27 A-P1-7：有可修候选时取消不得返回 0 冒充成功 */
+            return (na_scope || contra_bad) ? 2 : 3;
         }
         if (got <= 0) {
             free(idx);
             printf("已取消。\n");
             for (int i = 0; i < ncand; i++) findings_free(&cands[i].f);
             free(cands); free(chosen);
+            free(sel); free(init_status); free(attempted);
             facts_cached_release(); /* 初扫已跑，释放在此补上 */
-            return (na_scope || contra_bad) ? 2 : 0;
+            return (na_scope || contra_bad) ? 2 : 3; /* deep27 A-P1-7 取消≠成功 */
         }
         for (int i = 0; i < got; i++) chosen[nchosen++] = idx[i];
         free(idx);
@@ -1324,9 +1801,11 @@ static int cmd_fix(const struct options *opt)
     if (opt->dry_run && opt->quiet) quiet_sink = tmpfile();
     FILE *logf = opt->dry_run ? (quiet_sink ? quiet_sink : stdout)
                               : ccs_fopen_nofollow(logpath, 0);
+    int log_failed = 0; /* deep21 P2-11 日志写失败进退出码 */
     if (!logf) {
         fprintf_term_line(stderr, "fix：警告：无法写入修复日志 %s（已回落到 stderr）\n", logpath);
         logf = stderr;
+        log_failed = 1;
     }
     char *backup_dir = NULL;
     if (!opt->dry_run) {
@@ -1338,14 +1817,19 @@ static int cmd_fix(const struct options *opt)
     int sig_installed = !opt->dry_run ? fix_signals_install_win() : 0;
     eng_interrupt_reset();
 #else
-    struct sigaction old_int, old_term;
-    int sig_installed = !opt->dry_run ? fix_signals_install(&old_int, &old_term) : 0;
+    struct sigaction old_int, old_term, old_hup;
+    int sig_installed = !opt->dry_run ? fix_signals_install(&old_int, &old_term, &old_hup) : 0;
     eng_interrupt_reset();
 #endif
 
     int failed = 0, done = 0, skipped = 0, rollback_incomplete = 0; /* A10：回滚未完全成功的项数 */
+    int partial = 0; /* deep16 B-P1-2：自动面完成、MANUAL/skip_reason 剩余 */
+    int warned = 0; /* deep17 P1-3：复扫仍 WARN 单列，不计成功 */
+    struct skipped_fail *remain = NULL;
+    int nremain = 0, capremain = 0;
     int planned = 0; /* B-P1-3：dry-run 计划数，不称“成功” */
     int noaction = 0; /* C-P2-5：dry-run 0 动作项数 */
+    int interrupted = 0; /* deep21 P1-4 */
     struct skipped_fail *skip_fails = NULL;
     int nskip_fails = 0, capskip_fails = 0;
     /* B-P1-3：--all-safe 未选中的 FAIL/UNSUPPORTED 计被跳过
@@ -1360,6 +1844,14 @@ static int cmd_fix(const struct options *opt)
                 skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails,
                                  cands[i].it->id, "--all-safe 仅低风险项，本项未修复");
                 skipped++;
+            } else if (!picked && (cands[i].status == F_WARN ||
+                                    cands[i].status == F_MANUAL)) {
+                /* deep21 P2-1：WARN/MANUAL 被跳过统一入 remain（rc=3，
+                 * 与 scan 同状态一致；旧口径 rc=0） */
+                skipped_fail_add(&remain, &nremain, &capremain,
+                                 cands[i].it->id,
+                                 "--all-safe 仅低风险项，本项未修复（WARN/MANUAL 剩余）");
+                skipped++;
             }
         }
     }
@@ -1369,6 +1861,25 @@ static int cmd_fix(const struct options *opt)
                "不同检查项可能排队相同幂等动作，重复出现属预期）：\n");
     for (int ci = 0; ci < nchosen; ci++) {
         const struct check_item *it = cands[chosen[ci]].it;
+        /* deep21 P1-4：中断后 break 主循环，不再逐项排队 */
+        if (!opt->dry_run && eng_interrupted()) { interrupted = 1; break; }
+        /* deep18 B 整轮 deadline：超限剩余项跳过上报（保活
+         * 补轮不受限，见 second_round_repair） */
+        if (!opt->dry_run && round_deadline_exceeded()) {
+            if (cands[chosen[ci]].status == F_FAIL ||
+                cands[chosen[ci]].status == F_UNSUPPORTED)
+                skipped_fail_add(&skip_fails, &nskip_fails,
+                                 &capskip_fails, it->id,
+                                 "整轮 deadline 超限，本项未修复");
+            else if (cands[chosen[ci]].status == F_WARN ||
+                     cands[chosen[ci]].status == F_MANUAL)
+                skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                                 "整轮 deadline 超限，本项未修复（WARN/MANUAL 剩余）");
+            skipped++;
+            continue;
+        }
+        for (int si = 0; si < n; si++)
+            if (sel[si] == it) attempted[si] = 1;
         /* M1 门禁：人工裁决（overridden/excluded）与 fix_enabled=0 的项
          * 跳过修复并注明原因（audit-only 永不修复；档位未开放注明档位）。
          * 置于高危确认之前——注定跳过的项不必再问用户。 */
@@ -1379,6 +1890,9 @@ static int cmd_fix(const struct options *opt)
                 if (cands[chosen[ci]].status == F_FAIL ||
                     cands[chosen[ci]].status == F_UNSUPPORTED)
                     skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails, it->id, reason);
+                else if (cands[chosen[ci]].status == F_WARN ||
+                         cands[chosen[ci]].status == F_MANUAL)
+                    skipped_fail_add(&remain, &nremain, &capremain, it->id, reason);
                 skipped++;
                 continue;
             }
@@ -1397,6 +1911,10 @@ static int cmd_fix(const struct options *opt)
                     cands[chosen[ci]].status == F_UNSUPPORTED)
                     skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails,
                                      it->id, "高危项非 TTY 且未给 --yes");
+                else if (cands[chosen[ci]].status == F_WARN ||
+                         cands[chosen[ci]].status == F_MANUAL)
+                    skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                                     "高危项非 TTY 且未给 --yes（WARN/MANUAL 剩余）");
                 skipped++;
                 continue;
             }
@@ -1404,6 +1922,18 @@ static int cmd_fix(const struct options *opt)
                 if (!opt->quiet)
                     fprintf_term_line(stdout, "[%s] 高危项：真跑时须逐项确认（或 --yes）\n", it->id);
             } else {
+                /* deep28 A-P1-2/A-P2-1：高危确认附判定明细；
+                 * updates 明示 full-upgrade 内核钩子例外。 */
+                for (int j = 0; j < cands[chosen[ci]].f.n && j < 6; j++)
+                    if (cands[chosen[ci]].f.v[j].status != F_PASS)
+                        fprintf_term_line(stdout, "[%s] %s\n", it->id,
+                            cands[chosen[ci]].f.v[j].detail);
+                if (strcmp(it->id, "updates") == 0)
+                    printf("注意：full-upgrade 可能安装新内核，内核 "
+                           "postinst 钩子会重写 grub.cfg（工具不直发 "
+                           "update-grub、不重启、不切 DM；DM/boot 包"
+                           "本身被 hold/拦截）；新内核须人工择时重启"
+                           "才生效，不要在测试中途手动重启。\n");
                 char *q = str_fmt("高危项 %s（%s），确认修复？", it->name, it->id);
                 int ok = ui_confirm(q);
                 free(q);
@@ -1412,6 +1942,10 @@ static int cmd_fix(const struct options *opt)
                         cands[chosen[ci]].status == F_UNSUPPORTED)
                         skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails,
                                          it->id, "高危项未获确认");
+                    else if (cands[chosen[ci]].status == F_WARN ||
+                             cands[chosen[ci]].status == F_MANUAL)
+                        skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                                         "高危项未获确认（WARN/MANUAL 剩余）");
                     skipped++;
                     continue;
                 }
@@ -1433,22 +1967,40 @@ static int cmd_fix(const struct options *opt)
         }
         if (opt->dry_run) txn_set_log(t, logf);
         ccs_fix_skip_reason_clear();
+        /* deep16 速度：fix 排队期共享遍历缓存（commit 前结束，
+         * 复扫不读陈旧缓存）。 */
+        ccs_walk_cache_begin();
+        win_reg_error_clear();
         int fr = it->fix(t);
+        ccs_walk_cache_end();
+        if (fr == 2 && txn_action_count(t) > 0) fr = 0; /* deep27 A-P1-3 中央兜底 */
+        const char *preason0 = ccs_fix_skip_reason();
+        char *partial_reason = (fr == 0 && preason0 && !reason_is_noop(preason0)) ? xstrdup(preason0) : NULL;
+        merge_queue_reg_reasons(t, &partial_reason); /* deep30 B-P2 fr!=0 亦点名 */
         if (fr == 2) {
-            const char *reason = ccs_fix_skip_reason();
+            const char *reason = partial_reason ? partial_reason
+                                                : ccs_fix_skip_reason();
             if (!opt->quiet)
                 fprintf_term_line(stdout, "[%s] 跳过（%s）\n", it->id,
                        reason ? reason : "前置条件不适用");
             if (cands[chosen[ci]].status == F_FAIL ||
                 cands[chosen[ci]].status == F_UNSUPPORTED)
                 skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails, it->id, reason);
+            else if (cands[chosen[ci]].status == F_WARN ||
+                     cands[chosen[ci]].status == F_MANUAL)
+                skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                                 reason ? reason : "WARN/MANUAL 项被跳过");
             skipped++;
+            free(partial_reason);
             txn_free(t);
             continue;
         }
         if (fr != 0) {
-            fprintf_term_line(stderr, "[%s] fix 排队失败\n", it->id);
+            fprintf_term_line(stderr, "[%s] fix 排队失败%s%s\n", it->id,
+                              partial_reason ? "：" : "",
+                              partial_reason ? partial_reason : "");
             failed++;
+            free(partial_reason);
             txn_free(t);
             continue;
         }
@@ -1459,72 +2011,161 @@ static int cmd_fix(const struct options *opt)
                 noaction++;
                 if (!opt->quiet)
                     fprintf_term_line(stdout, "[%s] 无动作（fix 未排队任何动作）\n", it->id);
+                /* deep21 P2-1：dry-run 0 动作 FAIL/UNSUPPORTED 计
+                 * 未完成（rc=2）、WARN/MANUAL 入 remain（rc=3）；
+                 * 旧口径整轮 rc=0 误判计划完整 */
+                if (cands[chosen[ci]].status == F_FAIL ||
+                    cands[chosen[ci]].status == F_UNSUPPORTED)
+                    skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails,
+                                     it->id,
+                                     "dry-run 无动作（fix 未排队任何动作），FAIL/UNSUPPORTED 未完成");
+                else if (cands[chosen[ci]].status == F_WARN ||
+                         cands[chosen[ci]].status == F_MANUAL)
+                    skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                                     "dry-run 无动作（WARN/MANUAL 剩余）");
             } else {
                 struct findings rf0 = {0};
-                it->scan(&rf0);
+                ccs_scan_item(it, &rf0);
                 int rst0 = findings_status(&rf0);
                 findings_free(&rf0);
                 if (rst0 == F_FAIL || rst0 == F_UNSUPPORTED) {
                     fprintf_term_line(stderr, "[%s] fix 无动作且复扫仍未通过，计失败\n", it->id);
                     failed++;
+                } else if (rst0 == F_MANUAL || partial_reason) {
+                    if (!opt->quiet)
+                        fprintf_term_line(stdout, "[%s] 自动面无动作，剩余需人工（partial）%s%s\n",
+                               it->id, partial_reason ? "：" : "",
+                               partial_reason ? partial_reason : "");
+                    partial++;
+                    skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                                     partial_reason ? partial_reason : "MANUAL 剩余");
+                } else if (rst0 == F_WARN) {
+                    if (!opt->quiet)
+                        fprintf_term_line(stdout, "[%s] 无动作，复扫仍有警告（WARN，未计成功）\n", it->id);
+                    warned++;
+                    skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                                     "复扫仍 WARN（见 scan 明细）");
                 } else {
                     if (!opt->quiet) fprintf_term_line(stdout, "[%s] 无需动作\n", it->id);
                     done++;
                 }
             }
+            free(partial_reason);
             txn_free(t);
             continue;
         }
         int crc = txn_commit(t);
+        facts_cached_release(); /* deep14 C/P1-5：fix 后 facts 缓存失效，复扫不读 stale roles */
         /* A10：回滚结果须在 txn_free 前取回（快照路径指针归 txn 所有）。 */
         int rb_bad = txn_last_rollback_bad(t);
+        int rb_unrev = txn_last_rollback_unreversed(t);
         const char *rb_snap = txn_last_rollback_snap_dir(t);
         char *rb_snap_copy = rb_snap ? xstrdup(rb_snap) : NULL;
         txn_free(t);
-        if (opt->dry_run) { planned++; free(rb_snap_copy); continue; }
-        if (crc != 0) {
+        if (opt->dry_run) { planned++; free(rb_snap_copy); free(partial_reason); continue; }
+        if (crc != 0 && crc != 5) {
             if (rb_bad > 0) {
                 /* 回滚未完全成功：不得宣称“已按文件级快照还原本项”。 */
                 fprintf_term_line(stderr, "[%s] 修复失败，回滚未完全成功（%d 个文件还原失败），快照已保留：%s，请用 undo 手工还原\n",
                         it->id, rb_bad, rb_snap_copy ? rb_snap_copy : "(无)");
+                rollback_incomplete++;
+            } else if (rb_unrev > 0) {
+                /* deep16 B-P1-1：文件快照已还原不等于整项还原。 */
+                fprintf_term_line(stderr, "[%s] 修复失败，文件快照已还原，但 %d 个命令副作用无逆操作覆盖、未回滚\n",
+                        it->id, rb_unrev);
                 rollback_incomplete++;
             } else {
                 fprintf_term_line(stderr, "[%s] 修复失败，已按文件级快照还原本项\n", it->id);
             }
             failed++;
             free(rb_snap_copy);
+            free(partial_reason);
+            /* deep21 P1-4：crc 2/4=中断，break 主循环跳补轮 */
+            if (crc == 2 || crc == 4) { interrupted = 1; break; }
             continue;
         }
         free(rb_snap_copy);
-        g_fix_committed++; /* 真实提交成功：零参数分诊据此做修复后场景验证 */
+        g_fix_committed++; /* 真实提交（含 crc=5 保活失败）：零参数分诊据此做修复后场景验证 */
+        adopt_commit_skip_reason(&partial_reason); /* deep20 P2-4 */
+        if (crc == 5) {
+            fprintf_term_line(stderr,
+                "[%s] 已提交，保活失败，未回滚，见复扫\n", it->id);
+            merge_deferred_reason(&partial_reason);
+        }
         /* 复扫验证：复扫仍 FAIL 不算成功 */
         struct findings rf = {0};
-        it->scan(&rf);
+        ccs_scan_item(it, &rf);
         int rst = findings_status(&rf);
         findings_free(&rf);
         if (rst == F_FAIL || rst == F_UNSUPPORTED) {
             fprintf_term_line(stderr, "[%s] 复扫仍未通过，计失败\n", it->id);
             failed++;
+        } else if (rst == F_MANUAL || partial_reason) {
+            /* deep16 B-P1-2：自动面完成、MANUAL 剩余 = partial。 */
+            if (!opt->quiet)
+                fprintf_term_line(stdout, "[%s] 自动修复完成，剩余需人工（partial/MANUAL）%s%s\n",
+                       it->id, partial_reason ? "：" : "",
+                       partial_reason ? partial_reason : "");
+            partial++;
+            skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                             partial_reason ? partial_reason : "MANUAL 剩余");
+        } else if (rst == F_WARN) {
+            if (!opt->quiet)
+                fprintf_term_line(stdout, "[%s] 修复完成但复扫仍有警告（WARN，未计成功）\n", it->id);
+            warned++;
+            skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                             "复扫仍 WARN（见 scan 明细）");
         } else {
             if (!opt->quiet) fprintf_term_line(stdout, "[%s] 修复完成并复扫通过\n", it->id);
             done++;
         }
+        free(partial_reason);
     }
+    /* deep18 B P1-4 补轮（信号恢复/round 结束前，同一备份轮） */
+    {
+        struct round2_result r2 = {0};
+        r2.remain = remain; r2.nremain = nremain; r2.capremain = capremain;
+        r2.skip_fails = skip_fails; r2.nskip_fails = nskip_fails;
+        r2.capskip_fails = capskip_fails;
+        if (!interrupted)
+            second_round_repair(opt, sel, n, init_status, attempted, round,
+                                logf, is_tty,
+                                is_tty && !opt->yes && !opt->all_safe,
+                                &r2);
+        if (r2.interrupted) interrupted = 1;
+        done += r2.done; failed += r2.failed; skipped += r2.skipped;
+        partial += r2.partial; warned += r2.warned;
+        rollback_incomplete += r2.rollback_incomplete;
+        remain = r2.remain; nremain = r2.nremain; capremain = r2.capremain;
+        skip_fails = r2.skip_fails; nskip_fails = r2.nskip_fails;
+        capskip_fails = r2.capskip_fails;
+    }
+    free(sel); free(init_status); free(attempted);
 #ifdef _WIN32
     if (sig_installed) fix_signals_restore_win();
 #else
-    if (sig_installed) fix_signals_restore(&old_int, &old_term);
+    if (sig_installed) fix_signals_restore(&old_int, &old_term, &old_hup);
 #endif
     txn_round_end(round);
-    if (!opt->dry_run && logf != stderr) fclose(logf);
+    if (!opt->dry_run && logf != stderr && fclose(logf) != 0)
+        log_failed = 1; /* deep21 P2-11 */
     if (quiet_sink) fclose(quiet_sink);
     /* B-P2-12：汇总一行与被跳过清单在 --quiet 下也保留。 */
     if (opt->dry_run)
         printf("修复汇总（dry-run，未执行）：将修复 %d，无动作 %d，跳过 %d，失败 %d\n",
                planned, noaction, skipped, failed);
     else
-        printf("修复汇总：成功 %d，跳过 %d，失败 %d\n", done, skipped, failed);
+        printf("修复汇总：成功 %d，完成但有警告 %d，partial %d，跳过 %d，失败 %d\n",
+               done, warned, partial, skipped, failed);
+    if (interrupted)
+        printf("注意：本轮被中断（Ctrl-C/SIGTERM），剩余项未修复、补轮已跳过；"
+               "finally 保活已跑，required 服务状态见复扫；整轮退出 2"
+               "（中断单列，不等于普通 FAIL 剩余）。\n");
+    if (log_failed)
+        printf("注意：修复日志写失败（见上文回落/关闭失败），日志不完整；"
+               "整轮退出至少 1（已有 2/3 时保留更具体码）。\n");
     skipped_fail_print_free(skip_fails, nskip_fails);
+    remain_print_free(remain, nremain); /* deep21 P2-1 dry-run 同样列 remain */
     skip_fails = NULL;
     if (!opt->quiet) {
         if (rollback_incomplete > 0)
@@ -1541,9 +2182,14 @@ static int cmd_fix(const struct options *opt)
     free(logpath);
     free(backup_dir);
     facts_cached_release(); /* M6-B B4：生产修复结束释放 facts 缓存 */
-    /* B-P1-3：有 FAIL/UNSUPPORTED 被跳过 = 未完成，退出 2
-     *（旧行为 skipped 不参与退出码，脚本假成功）。 */
-    return (failed || na_scope || contra_bad || nskip_fails > 0) ? 2 : 0;
+    /* B-P1-3：有 FAIL/UNSUPPORTED 被跳过 = 未完成，退出 2。
+     * deep17 P1-3 + deep21 P2-1：WARN/partial/MANUAL 剩余退出 3
+     * （dry-run 同口径）；P2-11 日志写失败至少 1。 */
+    if (failed || na_scope || contra_bad || nskip_fails > 0 || interrupted)
+        return 2;
+    if (nremain > 0) return 3;
+    if (log_failed) return 1;
+    return 0;
 }
 
 
@@ -1552,6 +2198,9 @@ static int cmd_fix(const struct options *opt)
  * 非 TTY 且无 --yes 时拒绝真实 fix；高危项无 --yes 跳过并注明。 ---- */
 static int cmd_auto(const struct options *opt)
 {
+    /* deep34 A-P1-1：auto 与 scan/fix 同平台门（dry-run 同拦）。 */
+    if (!registry_platform_supported())
+        return unsupported_platform_error("自动修复", NULL);
     if (windows_fix_guard(opt) != 0) return 1;
     if (acquire_instance_lock() != 0) return 1;
     if (load_config_or_die(opt) != 0) return 1;
@@ -1600,20 +2249,37 @@ static int cmd_auto(const struct options *opt)
         return 1;
     }
     if (!opt->dry_run && ensure_out_dir() != 0) return 1;
+    round_deadline_arm();
     const struct check_item **sel = NULL;
     int n = collect_selected(&sel);
+    int *init_status = xmalloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+    int *attempted = xmalloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+    for (int i = 0; i < n; i++) { init_status[i] = F_PASS; attempted[i] = 0; }
     /* 初扫 */
     struct report *before = report_new();
     const struct check_item **fails = xmalloc((size_t)(n > 0 ? n : 1) * sizeof(void *));
     int nfail = 0;
+    /* deep22 P2-1：auto 初扫 WARN/MANUAL/UNSUPPORTED 项（候选
+     * 只含 FAIL，旧口径 dry-run 整轮 rc=0 与 scan/fix 不一致） */
+    const struct check_item **init_warn = xmalloc((size_t)(n > 0 ? n : 1) * sizeof(void *));
+    int ninit_warn = 0;
+    const struct check_item **init_unsup = xmalloc((size_t)(n > 0 ? n : 1) * sizeof(void *));
+    int ninit_unsup = 0;
+    ccs_walk_cache_begin();
     for (int i = 0; i < n; i++) {
         struct findings f = {0};
-        sel[i]->scan(&f);
+        ccs_scan_item(sel[i], &f);
         report_add(before, sel[i], &f);
         if (!opt->quiet) ui_print_findings(sel[i], &f);
-        if (findings_status(&f) == F_FAIL) fails[nfail++] = sel[i];
+        init_status[i] = findings_status(&f);
+        if (init_status[i] == F_FAIL) fails[nfail++] = sel[i];
+        else if (init_status[i] == F_WARN || init_status[i] == F_MANUAL)
+            init_warn[ninit_warn++] = sel[i];
+        else if (init_status[i] == F_UNSUPPORTED)
+            init_unsup[ninit_unsup++] = sel[i];
         findings_free(&f);
     }
+    ccs_walk_cache_end();
     if (!opt->quiet)
         printf("auto：初扫完成，共 %d 项，其中 FAIL %d 项\n", n, nfail);
     /* 依赖序 */
@@ -1627,9 +2293,11 @@ static int cmd_auto(const struct options *opt)
     if (opt->dry_run && opt->quiet) quiet_sink = tmpfile();
     FILE *logf = opt->dry_run ? (quiet_sink ? quiet_sink : stdout)
                               : ccs_fopen_nofollow(logpath, 0);
+    int log_failed = 0; /* deep21 P2-11 */
     if (!logf) {
         fprintf_term_line(stderr, "auto：警告：无法写入修复日志 %s（已回落到 stderr）\n", logpath);
         logf = stderr;
+        log_failed = 1;
     }
     char *backup_dir = NULL;
     if (!opt->dry_run)
@@ -1640,21 +2308,50 @@ static int cmd_auto(const struct options *opt)
     int sig_installed = !opt->dry_run ? fix_signals_install_win() : 0;
     eng_interrupt_reset();
 #else
-    struct sigaction old_int, old_term;
-    int sig_installed = !opt->dry_run ? fix_signals_install(&old_int, &old_term) : 0;
+    struct sigaction old_int, old_term, old_hup;
+    int sig_installed = !opt->dry_run ? fix_signals_install(&old_int, &old_term, &old_hup) : 0;
     eng_interrupt_reset();
 #endif
     int done = 0, skipped = 0, failed = 0, rollback_incomplete = 0; /* A10：回滚未完全成功的项数 */
+    int partial = 0; /* deep16 B-P1-2 */
+    int warned = 0; /* deep17 P1-3 */
+    struct skipped_fail *remain = NULL;
+    int nremain = 0, capremain = 0;
     int planned = 0; /* B-P1-3：dry-run 计划数 */
     int noaction = 0; /* C-P2-5：dry-run 0 动作项数 */
+    int interrupted = 0; /* deep21 P1-4 */
     struct skipped_fail *skip_fails = NULL;
     int nskip_fails = 0, capskip_fails = 0;
+    if (opt->dry_run) {
+        /* deep22 P2-1：dry-run 用初扫 WARN/MANUAL 计 remain
+         * （rc=3）、UNSUPPORTED 计未完成（rc=2），与 scan/fix
+         * dry-run 同口径；真跑由终扫计数，不重复计。 */
+        for (int i = 0; i < ninit_warn; i++)
+            skipped_fail_add(&remain, &nremain, &capremain,
+                             init_warn[i]->id,
+                             "auto 只修 FAIL，本项初扫 WARN/MANUAL 剩余");
+        for (int i = 0; i < ninit_unsup; i++)
+            skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails,
+                             init_unsup[i]->id,
+                             "auto 初扫 UNSUPPORTED，未完成");
+    }
+    free(init_warn);
+    free(init_unsup);
     if (opt->dry_run && !opt->quiet)
         printf("auto --dry-run：将修复项与动作清单（不改系统、不建输出目录、不更新影子指纹；"
                "auto 只修 FAIL，fix 候选另含 WARN/UNSUPPORTED；逐项以 [id] 标注归属，"
                "不同检查项可能排队相同幂等动作，重复出现属预期；dry-run 不写修复日志）：\n");
     for (int i = 0; i < nfail; i++) {
         const struct check_item *it = fails[i];
+        if (!opt->dry_run && eng_interrupted()) { interrupted = 1; break; }
+        if (!opt->dry_run && round_deadline_exceeded()) {
+            skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails,
+                             it->id, "整轮 deadline 超限，本项未修复");
+            skipped++;
+            continue;
+        }
+        for (int si = 0; si < n; si++)
+            if (sel[si] == it) attempted[si] = 1;
         /* M1 门禁：与 cmd_fix 同规则（人工裁决 / fix_enabled=0 跳过并注明）。 */
         {
             char reason[256];
@@ -1701,17 +2398,26 @@ static int cmd_auto(const struct options *opt)
         if (!t) { fprintf_term_line(stderr, "[%s] 本项快照创建失败，计失败\n", it->id); failed++; continue; }
         if (opt->dry_run) txn_set_log(t, logf);
         ccs_fix_skip_reason_clear();
+        ccs_walk_cache_begin(); /* deep16 速度：排队期缓存，commit 前结束 */
+        win_reg_error_clear();
         int fr = it->fix(t);
+        ccs_walk_cache_end();
+        if (fr == 2 && txn_action_count(t) > 0) fr = 0; /* deep27 A-P1-3 中央兜底 */
+        const char *preason0 = ccs_fix_skip_reason();
+        char *partial_reason = (fr == 0 && preason0 && !reason_is_noop(preason0)) ? xstrdup(preason0) : NULL;
+        merge_queue_reg_reasons(t, &partial_reason); /* deep30 B-P2 fr!=0 亦点名 */
         if (fr == 2) {
-            const char *reason = ccs_fix_skip_reason();
+            const char *reason = partial_reason ? partial_reason
+                                                : ccs_fix_skip_reason();
             if (!opt->quiet)
                 fprintf_term_line(stdout, "[%s] 跳过（%s）\n", it->id, reason ? reason : "前置条件不适用");
             skipped_fail_add(&skip_fails, &nskip_fails, &capskip_fails, it->id, reason);
             skipped++;
+            free(partial_reason);
             txn_free(t);
             continue;
         }
-        if (fr != 0) { fprintf_term_line(stderr, "[%s] fix 排队失败\n", it->id); failed++; txn_free(t); continue; }
+        if (fr != 0) { fprintf_term_line(stderr, "[%s] fix 排队失败%s%s\n", it->id, partial_reason ? "：" : "", partial_reason ? partial_reason : ""); failed++; free(partial_reason); txn_free(t); continue; }
         if (txn_action_count(t) == 0) {
             /* C-P2-5：0 动作不等于成功，复扫判定（dry-run 单列
              * 无动作计数，汇总明示）。 */
@@ -1719,83 +2425,166 @@ static int cmd_auto(const struct options *opt)
                 noaction++;
                 if (!opt->quiet)
                     fprintf_term_line(stdout, "[%s] 无动作（fix 未排队任何动作）\n", it->id);
+                /* deep21 P2-1：auto 候选均为 FAIL，0 动作计未完成 rc=2 */
+                skipped_fail_add(&skip_fails, &nskip_fails,
+                                 &capskip_fails, it->id,
+                                 "dry-run 无动作（fix 未排队任何动作），FAIL 未完成");
             } else {
                 struct findings rf0 = {0};
-                it->scan(&rf0);
+                ccs_scan_item(it, &rf0);
                 int rst0 = findings_status(&rf0);
                 findings_free(&rf0);
                 if (rst0 == F_FAIL || rst0 == F_UNSUPPORTED) {
                     fprintf_term_line(stderr, "[%s] fix 无动作且复扫仍未通过，计失败\n", it->id);
                     failed++;
+                } else if (rst0 == F_MANUAL || partial_reason) {
+                    if (!opt->quiet)
+                        fprintf_term_line(stdout, "[%s] 自动面无动作，剩余需人工（partial）%s%s\n",
+                               it->id, partial_reason ? "：" : "",
+                               partial_reason ? partial_reason : "");
+                    partial++;
+                    skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                                     partial_reason ? partial_reason : "MANUAL 剩余");
+                } else if (rst0 == F_WARN) {
+                    if (!opt->quiet)
+                        fprintf_term_line(stdout, "[%s] 无动作，复扫仍有警告（WARN，未计成功）\n", it->id);
+                    warned++;
+                    skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                                     "复扫仍 WARN（见 scan 明细）");
                 } else {
                     if (!opt->quiet) fprintf_term_line(stdout, "[%s] 无需动作\n", it->id);
                     done++;
                 }
             }
+            free(partial_reason);
             txn_free(t);
             continue;
         }
         int crc = txn_commit(t);
+        facts_cached_release(); /* deep14 C/P1-5：fix 后 facts 缓存失效，复扫不读 stale roles */
         /* A10：回滚结果须在 txn_free 前取回（快照路径指针归 txn 所有）。 */
         int rb_bad = txn_last_rollback_bad(t);
+        int rb_unrev = txn_last_rollback_unreversed(t);
         const char *rb_snap = txn_last_rollback_snap_dir(t);
         char *rb_snap_copy = rb_snap ? xstrdup(rb_snap) : NULL;
         txn_free(t);
-        if (opt->dry_run) { planned++; free(rb_snap_copy); continue; }
-        if (crc != 0) {
+        if (opt->dry_run) { planned++; free(rb_snap_copy); free(partial_reason); continue; }
+        if (crc != 0 && crc != 5) { /* deep20 P1-1 */
             if (rb_bad > 0) {
                 /* 回滚未完全成功：不得宣称“已按文件级快照还原本项”。 */
                 fprintf_term_line(stderr, "[%s] 修复失败，回滚未完全成功（%d 个文件还原失败），快照已保留：%s，请用 undo 手工还原\n",
                         it->id, rb_bad, rb_snap_copy ? rb_snap_copy : "(无)");
+                rollback_incomplete++;
+            } else if (rb_unrev > 0) {
+                fprintf_term_line(stderr, "[%s] 修复失败，文件快照已还原，但 %d 个命令副作用无逆操作覆盖、未回滚\n",
+                        it->id, rb_unrev);
                 rollback_incomplete++;
             } else {
                 fprintf_term_line(stderr, "[%s] 修复失败，已按文件级快照还原本项\n", it->id);
             }
             failed++;
             free(rb_snap_copy);
+            free(partial_reason);
+            if (crc == 2 || crc == 4) { interrupted = 1; break; }
             continue;
         }
         free(rb_snap_copy);
+        adopt_commit_skip_reason(&partial_reason); /* deep20 P2-4 */
+        if (crc == 5) {
+            fprintf_term_line(stderr,
+                "[%s] 已提交，保活失败，未回滚，见复扫\n", it->id);
+            merge_deferred_reason(&partial_reason);
+        }
         struct findings rf = {0};
-        it->scan(&rf);
+        ccs_scan_item(it, &rf);
         int rst = findings_status(&rf);
         findings_free(&rf);
         if (rst == F_FAIL || rst == F_UNSUPPORTED) {
             fprintf_term_line(stderr, "[%s] 复扫仍未通过，计失败\n", it->id);
             failed++;
+        } else if (rst == F_MANUAL || partial_reason) {
+            if (!opt->quiet)
+                fprintf_term_line(stdout, "[%s] 自动修复完成，剩余需人工（partial/MANUAL）%s%s\n",
+                       it->id, partial_reason ? "：" : "",
+                       partial_reason ? partial_reason : "");
+            partial++;
+            skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                             partial_reason ? partial_reason : "MANUAL 剩余");
+        } else if (rst == F_WARN) {
+            if (!opt->quiet)
+                fprintf_term_line(stdout, "[%s] 修复完成但复扫仍有警告（WARN，未计成功）\n", it->id);
+            warned++;
+            skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                             "复扫仍 WARN（见 scan 明细）");
         } else {
             if (!opt->quiet) fprintf_term_line(stdout, "[%s] 修复完成并复扫通过\n", it->id);
             done++;
         }
+        free(partial_reason);
     }
+    /* deep18 B P1-4 补轮：终扫前补修被副作用打坏项，终扫
+     * 反映补轮结果 */
+    {
+        struct round2_result r2 = {0};
+        r2.remain = remain; r2.nremain = nremain; r2.capremain = capremain;
+        r2.skip_fails = skip_fails; r2.nskip_fails = nskip_fails;
+        r2.capskip_fails = capskip_fails;
+        if (!interrupted)
+            second_round_repair(opt, sel, n, init_status, attempted, round,
+                                logf, is_tty, 0, &r2);
+        if (r2.interrupted) interrupted = 1;
+        done += r2.done; failed += r2.failed; skipped += r2.skipped;
+        partial += r2.partial; warned += r2.warned;
+        rollback_incomplete += r2.rollback_incomplete;
+        remain = r2.remain; nremain = r2.nremain; capremain = r2.capremain;
+        skip_fails = r2.skip_fails; nskip_fails = r2.nskip_fails;
+        capskip_fails = r2.capskip_fails;
+    }
+    free(init_status); free(attempted);
 #ifdef _WIN32
     if (sig_installed) fix_signals_restore_win();
 #else
-    if (sig_installed) fix_signals_restore(&old_int, &old_term);
+    if (sig_installed) fix_signals_restore(&old_int, &old_term, &old_hup);
 #endif
     txn_round_end(round);
-    if (!opt->dry_run && logf != stderr) fclose(logf);
+    if (!opt->dry_run && logf != stderr && fclose(logf) != 0)
+        log_failed = 1; /* deep21 P2-11 */
     if (quiet_sink) fclose(quiet_sink);
     /* 终扫 + 差异汇总。B-P1-3：终扫仍 FAIL 计数，
      * 参与退出码（旧行为终扫结果从不计数）。dry-run 终扫即初扫
      * 状态，不据此判未完成（计划/跳过已另行计数）。 */
     struct report *after = report_new();
-    int final_bad = 0;
+    int final_bad = 0, final_warn = 0, final_manual = 0, final_unsup = 0;
+    ccs_walk_cache_begin(); /* deep16 速度：终扫只读，共享遍历缓存 */
     for (int i = 0; i < n; i++) {
         struct findings f = {0};
-        sel[i]->scan(&f);
+        ccs_scan_item(sel[i], &f);
         report_add(after, sel[i], &f);
         int st = findings_status(&f);
-        if (st == F_FAIL) final_bad++; /* UNSUPPORTED 非 auto 候选，不计 */
+        if (st == F_FAIL) final_bad++;
+        else if (st == F_WARN) final_warn++;
+        else if (st == F_MANUAL) final_manual++;
+        else if (st == F_UNSUPPORTED) final_unsup++;
         findings_free(&f);
     }
+    ccs_walk_cache_end();
     if (opt->dry_run)
         printf("auto：修复汇总（dry-run，未执行）：将修复 %d，无动作 %d，跳过 %d，失败 %d\n",
                planned, noaction, skipped, failed);
     else
-        printf("auto：修复汇总：成功 %d，跳过 %d，失败 %d，终扫仍未通过 %d\n",
-               done, skipped, failed, final_bad);
+        printf("auto：修复汇总：成功 %d，完成但有警告 %d，partial %d，跳过 %d，失败 %d，"
+               "终扫仍 FAIL %d、WARN %d、MANUAL %d、UNSUPPORTED %d\n",
+               done, warned, partial, skipped, failed, final_bad,
+               final_warn, final_manual, final_unsup);
+    if (interrupted)
+        printf("auto：注意：本轮被中断（Ctrl-C/SIGTERM），剩余项未修复、补轮已跳过；"
+               "finally 保活已跑，required 服务状态见终扫；整轮退出 2"
+               "（中断单列，不等于普通 FAIL 剩余）。\n");
+    if (log_failed)
+        printf("auto：注意：修复日志写失败，日志不完整；整轮退出至少 1"
+               "（已有 2/3 时保留更具体码）。\n");
     skipped_fail_print_free(skip_fails, nskip_fails);
+    remain_print_free(remain, nremain);
     if (!opt->quiet) {
         if (rollback_incomplete > 0)
             printf("auto：注意：%d 项回滚未完全成功，快照已保留（见上文），须用 undo 手工还原\n", rollback_incomplete);
@@ -1810,9 +2599,16 @@ static int cmd_auto(const struct options *opt)
     free(logpath);
     free(backup_dir);
     facts_cached_release(); /* M6-B B4：生产 auto 结束释放 facts 缓存 */
-    /* B-P1-3：跳过 FAIL/失败/终扫仍 FAIL 均未完成，退出 2。 */
-    if (failed || na_scope || contra_bad || nskip_fails > 0) return 2;
-    if (!opt->dry_run && final_bad > 0) return 2;
+    /* B-P1-3：跳过 FAIL/失败/终扫仍 FAIL 均未完成，退出 2。
+     * deep17 P1-3：终扫 WARN/MANUAL 剩余退出 3。
+     * deep20 P2-1：终扫 UNSUPPORTED 与 scan/fix 同口径退出 2
+     * （旧版计入 3，脚本按“只剩 WARN/MANUAL”误判完成度）。 */
+    if (failed || na_scope || contra_bad || nskip_fails > 0 || interrupted)
+        return 2;
+    if (!opt->dry_run && (final_bad > 0 || final_unsup > 0)) return 2;
+    if (nremain > 0) return 3; /* deep21 P2-1 dry-run 同口径 */
+    if (!opt->dry_run && (final_warn > 0 || final_manual > 0)) return 3;
+    if (log_failed) return 1; /* deep21 P2-11 */
     return 0;
 }
 
@@ -2410,6 +3206,10 @@ char *ccs_zip_entry_normalize(const char *name)
 {
     if (!name) return xstrdup("");
     char *copy = xstrdup(name);
+    /* deep39 B-P2: backslash entries normalize like slash
+     * (sub\scenario.txt cannot evade unknown detection) */
+    for (char *q = copy; *q; q++)
+        if (*q == '\\') *q = '/';
     char **parts = NULL;
     int np = 0, cap = 0, escape = 0;
     char *save = NULL;
@@ -2445,7 +3245,7 @@ int count_zip_entries(const char *zip_path, const char *needle)
     if (!zip_path || !needle || !*needle) return -1;
     const char *av[] = { "zipinfo", "-1", zip_path, NULL };
     EngResult r = eng_shell_argv(av);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || r.truncated || !r.out) { eng_result_free(&r); return -1; }
     int cnt = 0;
     char *needle_n = ccs_zip_entry_normalize(needle);
     const char *p = r.out;
@@ -2473,11 +3273,116 @@ int count_zip_entries(const char *zip_path, const char *needle)
  * ccs-audit.cp、fix_tier_defaults.conf、profiles/<单名>.conf）不在
  * keep 内即 zip -d 删除。条目名含 zip 通配字符时拒绝（zip -d 按
  * 模式匹配，通配名可能误删）。非 static 供自检断言。0=成功。 */
+/* deep48 B-P1-4: single sensitive-entry table,
+ * parity-locked with tools/cp-manifest-json.py
+ * _looks_embedded, collector mixed scan and
+ * .gitignore/.dockerignore (az parity test).
+ * norm_lc is normalized lowercase entry path. */
+int ccs_pack_entry_suspicious(const char *norm_lc, int embedded)
+{
+    static const char *const EXTS[] = {
+        ".tar.gz", ".tgz", ".zip", ".inf", ".xml", ".env",
+        ".exe", ".msi", ".yaml", ".yml", ".toml", ".ini",
+        ".ps1", ".sh", ".bat", ".cmd", ".dll", ".so",
+        ".deb", ".rpm", ".7z", ".rar", ".iso", ".img",
+        ".key", ".pem", ".partial", ".bak", ".orig",
+        ".p12", ".pfx", ".kdbx", ".log", ".json", ".txt",
+        ".md", ".crt", ".der", ".htpasswd", ".jks",
+        ".keystore", ".p8", ".ovpn", ".sqlite", ".db",
+        ".sqlite3", ".gpg", ".asc", ".ppk", ".keytab",
+        ".cer", ".p7b", ".dump",
+        /* exec/config carriers (APE entries carry none
+         * of these: verified .amd64/.arm64/.cosmo/
+         * .conf/.cp/no-ext only) */
+        ".com", ".scr", ".vbs", ".js", ".wsf", ".hta",
+        ".cpl", ".ocx", ".efi",
+        ".run", ".appimage", ".pkg", ".dmg", ".cab",
+        ".bz2", ".xz", ".zst",
+        ".properties", ".reg", ".pol", ".lnk", ".jar",
+        ".vhd", ".vhdx", ".ova", ".psm1", ".psd1",
+        /* deep49 B-P2-6 carriers */
+        ".elf", ".ko", ".o", ".a", ".dylib", ".wasm",
+        ".py", ".apk", ".class", ".pyc", ".sys", ".drv",
+        ".bin", ".tar", ".gz", ".bundle",
+        /* deep50 B-P2-5 carriers */
+        ".msix", ".appx", ".appxbundle", ".nupkg", ".whl", ".msu", ".msp", ".jse", ".vbe", ".scf", ".url", ".msc", ".mof", ".sct", ".crx", ".xpi", ".vsix", ".mobileconfig", ".plist",
+        /* deep52 B-P2-3 parity carriers */
+        ".cfg", ".sql", ".service", ".timer", ".socket", ".desktop", ".rules", ".cnf", ".old", ".save", ".dpkg-old", ".ucf-old", ".rpmnew", ".swp", ".pdf", ".docx", ".xlsx", ".eml", ".pst", ".pcap", ".har", ".dmp", ".core", ".vdi", ".qcow2", ".vmdk", ".csr", ".crl", NULL
+    };
+    static const char *const BARE[] = {
+        "scenario.txt", "scenario.ini", "vm-test-collect.sh",
+        "vm-test-collect.ps1", ".env", ".netrc",
+        ".git-credentials", "authorized_keys", "secrets.txt",
+        "secrets", ".aws", ".gnupg", "shadow", "passwd",
+        "token", "secret", "api_token", "scenario", "readme",
+        ".envrc", "gshadow", "htpasswd", "private.key", NULL
+    };
+    static const char *const PREFIX[] = {
+        "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+        "credentials", ".env.", NULL
+    };
+    /* deep49 B-P2-6: NTFS ADS (x.txt:stream) and
+     * trailing dot/space aliases (scenario.txt. /
+     * shadow.) normalize before table lookup;
+     * profiles/ directory entries match manifest */
+    if (!norm_lc || strlen(norm_lc) >= 1024) return 1;
+    char norm_buf[1024];
+    snprintf(norm_buf, sizeof(norm_buf), "%s", norm_lc);
+    if (strchr(norm_buf, ':')) return 1;
+    {
+        size_t nl2 = strlen(norm_buf);
+        while (nl2 > 0 && (norm_buf[nl2 - 1] == '.' ||
+                           norm_buf[nl2 - 1] == ' '))
+            norm_buf[--nl2] = '\0';
+        /* per-component trailing dot/space */
+        for (char *q = norm_buf; *q; q++)
+            if (*q == '/' && q > norm_buf &&
+                (q[-1] == '.' || q[-1] == ' '))
+                return 1;
+    }
+    norm_lc = norm_buf;
+    if (!embedded &&
+        (strcmp(norm_lc, "profiles") == 0 ||
+         strncmp(norm_lc, "profiles/", 9) == 0 ||
+         strstr(norm_lc, "/profiles/") != NULL ||
+         (strlen(norm_lc) > 9 &&
+          strcmp(norm_lc + strlen(norm_lc) - 9,
+                 "/profiles") == 0)))
+        return 1;
+    const char *base = strrchr(norm_lc, '/');
+    base = base ? base + 1 : norm_lc;
+    size_t blen = strlen(base);
+    size_t nlen = strlen(norm_lc);
+    if (strstr(norm_lc, "vm-test-report-")) return 1;
+    if (strstr(norm_lc, "ccs-audit-out")) return 1;
+    for (int i = 0; BARE[i]; i++)
+        if (strcmp(base, BARE[i]) == 0) return 1;
+    for (int i = 0; PREFIX[i]; i++)
+        if (strncmp(base, PREFIX[i], strlen(PREFIX[i])) == 0)
+            return 1;
+    if (blen > 1 && base[blen - 1] == '~') return 1;
+    for (int i = 0; EXTS[i]; i++) {
+        size_t el = strlen(EXTS[i]);
+        if (blen >= el && strcmp(base + blen - el, EXTS[i]) == 0)
+            return 1;
+    }
+    if (strncmp(base, "manifest", 8) == 0 && blen > 5 &&
+        strcmp(base + blen - 5, ".json") == 0)
+        return 1;
+    if (!embedded &&
+        (strncmp(norm_lc, "profiles/", 9) == 0 ||
+         strstr(norm_lc, "/profiles/") != NULL ||
+         (nlen > 5 && strcmp(norm_lc + nlen - 5, ".conf") == 0) ||
+         strncmp(base, "ccs-audit.", 10) == 0 ||
+         strncmp(base, "fix_tier", 8) == 0))
+        return 1;
+    return 0;
+}
 int pack_purge_stale_entries(const char *zip_path, const char *const *keep, int nkeep)
 {
     const char *av[] = { "zipinfo", "-1", zip_path, NULL };
     EngResult r = eng_shell_argv(av);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || r.truncated || !r.out) { eng_result_free(&r); return -1; }
     char *copy = xstrdup(r.out);
     eng_result_free(&r);
     int rc = 0;
@@ -2486,17 +3391,43 @@ int pack_purge_stale_entries(const char *zip_path, const char *const *keep, int 
          line = strtok_r(NULL, "\n", &save)) {
         size_t len = strlen(line);
         if (len && line[len - 1] == '\r') line[--len] = '\0';
+        /* deep41 B-P2: control chars in entry names refuse
+         * cleanup fail-closed (zipinfo line format cannot
+         * represent newline names; tab/other controls here) */
+        for (size_t ci = 0; ci < len; ci++) {
+            unsigned char cc = (unsigned char)line[ci];
+            if (cc < 32 || cc == 127) {
+                fprintf(stderr, "pack: zip entry name contains "
+                                "control characters, refusing\n");
+                rc = -1;
+                break;
+            }
+        }
+        if (rc != 0) break;
         /* C-P2-6：别名路径（./profiles/x.conf、x/../profiles/x.conf）
          * 按归一化名判定内嵌类；删除仍用原名。 */
         char *norm = ccs_zip_entry_normalize(line);
-        size_t nlen = strlen(norm);
+        /* deep39 B-P2: unknown detection case-insensitive
+         * (SCENARIO.TXT / bundle.ZIP / PROFILES/X.CONF);
+         * embedded whitelist stays exact canonical */
+        char *norm_lc = xstrdup(norm);
+        for (char *q = norm_lc; *q; q++)
+            *q = (char)tolower((unsigned char)*q);
+        size_t nlen = strlen(norm_lc);
         int embedded = strcmp(norm, "ccs-audit.conf") == 0 ||
                        strcmp(norm, "ccs-audit.cp") == 0 ||
                        strcmp(norm, "fix_tier_defaults.conf") == 0 ||
                        (strncmp(norm, "profiles/", 9) == 0 &&
                         strchr(norm + 9, '/') == NULL &&
                         nlen > 14 && strcmp(norm + nlen - 5, ".conf") == 0);
-        if (!embedded) { free(norm); continue; }
+        /* deep38 B-P2-9：未知内嵌条目（scenario/报告包/
+         * tarball/collector/manifest/.env、profiles 深层、
+         * 根级 .conf、ccs-audit. 前缀/fix_tier 前缀非白名单）
+         * 一律删除，不因 keep 名单保留——场景与报告绝不
+         * 进 artifact。APE 运行时条目不在此列。 */
+        int suspicious = ccs_pack_entry_suspicious(norm_lc,
+                                                   embedded);
+        if (!embedded && !suspicious) { free(norm); free(norm_lc); continue; }
         int kept = 0;
         for (int i = 0; i < nkeep; i++) {
             char *kn = ccs_zip_entry_normalize(keep[i]);
@@ -2504,16 +3435,27 @@ int pack_purge_stale_entries(const char *zip_path, const char *const *keep, int 
             free(kn);
         }
         free(norm);
-        if (kept) continue;
-        if (strpbrk(line, "*?\\[") != NULL) {
+        free(norm_lc);
+        if (kept && !suspicious) continue;
+        if (strpbrk(line, "*?[") != NULL) {
             fprintf(stderr, "pack：内嵌条目名含通配字符，拒绝清理：%s\n", line);
             rc = -1;
             break;
         }
-        const char *dv[] = { "zip", "-d", zip_path, line, NULL };
+        /* zip -d pattern: backslash must be escaped to
+         * match a literal backslash entry name */
+        char *pat = xmalloc(strlen(line) * 2 + 1);
+        char *pp = pat;
+        for (const char *q = line; *q; q++) {
+            if (*q == '\\') *pp++ = '\\';
+            *pp++ = *q;
+        }
+        *pp = '\0';
+        const char *dv[] = { "zip", "-d", zip_path, pat, NULL };
         EngResult dr = eng_shell_argv(dv);
         int ok = dr.rc == 0;
         eng_result_free(&dr);
+        free(pat);
         if (!ok) {
             fprintf(stderr, "pack：删除陈旧内嵌条目 %s 失败\n", line);
             rc = -1;
@@ -2802,9 +3744,13 @@ int pack_mkdtemp(const char *prefix, char *buf, size_t cap)
             base = td;
     }
 #else
+    /* deep49: pack staging only; require absolute
+     * drive path, never a relative/planted TEMP */
     const char *td = getenv("TMPDIR");
     if (!td || !*td) td = getenv("TEMP");
-    if (td && *td) base = td;
+    if (td && isalpha((unsigned char)td[0]) && td[1] == ':' &&
+        td[2] == '\\')
+        base = td;
     else base = ".";
 #endif
     int n = snprintf(buf, cap, "%s/%s-XXXXXX", base, prefix);
@@ -3607,10 +4553,10 @@ static const char *const k_opt_names[OB_COUNT] = {
     "--only", "--skip", "--override", "--exclude", "--disable",
     "--undismiss", "--custom-checks", "--platform", "-o",
     "--validate-only", "--bake-marker", "--allow-incomplete-artifact",
-    "--undo-allow-unregistered"
+    "--undo-allow-unregistered", "--scenario"
 };
 
-#define OB_SCAN_FAMILY (OB(OB_CONFIG) | OB(OB_PROFILE) | OB(OB_CUSTOM_CHECKS) | \
+#define OB_SCAN_FAMILY (OB(OB_CONFIG) | OB(OB_PROFILE) | OB(OB_CUSTOM_CHECKS) | OB(OB_SCENARIO) | \
     OB(OB_ONLY) | OB(OB_SKIP) | OB(OB_OVERRIDE) | OB(OB_EXCLUDE) | \
     OB(OB_DISABLE) | OB(OB_UNDISMISS) | OB(OB_ALL) | OB(OB_QUIET) | \
     OB(OB_NO_COLOR) | OB(OB_YES) | OB(OB_EXP_WIN) | \
@@ -3680,6 +4626,7 @@ int ccs_cli_validate_options(const char *cmd, unsigned seen)
 static const struct { const char *name; int bit; } k_main_value_opts[] = {
     { "--config", OB_CONFIG }, { "--profile", OB_PROFILE },
     { "--custom-checks", OB_CUSTOM_CHECKS }, { "--platform", OB_PLATFORM },
+    { "--scenario", OB_SCENARIO },
     { "-o", OB_PACK_OUT }, { "--only", OB_ONLY }, { "--skip", OB_SKIP },
     { "--override", OB_OVERRIDE }, { "--exclude", OB_EXCLUDE },
     { "--disable", OB_DISABLE }, { "--undismiss", OB_UNDISMISS },
@@ -3885,6 +4832,9 @@ static int main_run(int argc, char **argv)
             case OB_CUSTOM_CHECKS:
                 if (repeat) fprintf_term(stderr, "警告：--custom-checks 重复给出，后值覆盖前值\n");
                 opt.custom_checks = value; break;
+            case OB_SCENARIO:
+                if (repeat) fprintf_term(stderr, "警告：--scenario 重复给出，后值覆盖前值\n");
+                opt.scenario_path = value; break;
             case OB_PLATFORM:
                 if (repeat) fprintf_term(stderr, "警告：--platform 重复给出，后值覆盖前值\n");
                 opt.platform = value; break;
@@ -3948,7 +4898,7 @@ static int main_run(int argc, char **argv)
         goto out;
     }
     if (help) { usage(stdout); rc = 0; goto out; }
-    if (version) { fprintf_term_line(stdout, "ccs-audit %s\n", CCS_VERSION); rc = 0; goto out; }
+    if (version) { fprintf_term_line(stdout, "ccs-audit %s (build %s)\n", CCS_VERSION, CCS_BUILD_ID); rc = 0; goto out; }
 
     if (ccs_cli_validate_options(cmd, opt.seen) != 0) { rc = 2; goto out; }
 
@@ -3968,9 +4918,18 @@ static int main_run(int argc, char **argv)
     if (strcmp(cmd, "auto") == 0) { rc = cmd_auto(&opt); goto out; }
     if (strcmp(cmd, "list-checks") == 0) { rc = cmd_list_checks(&opt); goto out; }
     if (strcmp(cmd, "init-config") == 0) { rc = cmd_init_config(init_path); goto out; }
+#ifndef CCS_NO_SELFTEST
     if (strcmp(cmd, "selftest") == 0) { ccs_enable_test_root_hooks(); rc = run_selftests(); goto out; }
     if (strcmp(cmd, "selftest-runtime") == 0) { ccs_enable_test_root_hooks(); rc = run_selftests_mode(CCS_ST_MODE_RUNTIME); goto out; }
     if (strcmp(cmd, "selftest-source") == 0) { ccs_enable_test_root_hooks(); rc = run_selftests_mode(CCS_ST_MODE_SOURCE); goto out; }
+#else
+    if (strcmp(cmd, "selftest") == 0 ||
+        strcmp(cmd, "selftest-runtime") == 0 ||
+        strcmp(cmd, "selftest-source") == 0) {
+        fprintf_term(stderr, "selftest: not included in production build\n");
+        rc = 2; goto out;
+    }
+#endif
     if (strcmp(cmd, "undo") == 0) {
         if (!undo_dir) { fprintf_term(stderr, "undo：需要备份目录参数\n"); rc = 2; goto out; }
         rc = cmd_undo(undo_dir, undo_paths, nundo, &opt);

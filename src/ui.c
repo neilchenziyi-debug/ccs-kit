@@ -1,5 +1,6 @@
 #include "ui.h"
 #include "util.h"
+#include "core/fix_tier.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,7 @@ static const char *color_of(int status)
     case F_FAIL: return "\033[31m";
     case F_UNSUPPORTED: return "\033[31m";
     case F_DISABLED: return "\033[2m";
+    case F_MANUAL: return "\033[33m"; /* deep16 B-P1-2：需人工，黄 */
     }
     return "";
 }
@@ -46,10 +48,12 @@ void ui_print_findings(const struct check_item *it, const struct findings *f)
         char *safe = sanitize_terminal_line(it->name);
         char *safe_id = sanitize_terminal_line(it->id);
         char *safe_grp = sanitize_terminal_line(it->group);
-        printf("[%s%s%s] %s（%s） [%s组 / 风险 %s]\n",
+        char ann[512]; /* deep31 B-P2-1 多门标注 */
+        printf("[%s%s%s] %s（%s） [%s组 / 风险 %s] %s\n",
                color_of(st), status_name(st), color_reset(),
                safe ? safe : "", safe_id ? safe_id : "",
-               safe_grp ? safe_grp : "", risk_name(it->risk));
+               safe_grp ? safe_grp : "", risk_name(it->risk),
+               fix_tier_annotation(it->id, ann, sizeof(ann)));
         free(safe); free(safe_id); free(safe_grp);
     }
     for (int i = 0; i < f->n; i++) {

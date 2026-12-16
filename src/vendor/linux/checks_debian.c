@@ -77,11 +77,6 @@ static const char *RP(const char *abs)
     return bufs[idx];
 }
 
-static int in_sandbox(void)
-{
-    const char *r = ccs_audit_root();
-    return r && *r;
-}
 
 /* 逐行切分；行尾 \r 一律剥离（2026-12-12m V3：CRLF 文件的空行须被
  * 识别为段分隔，值尾不得残留 \r；与 Windows 侧 split_lines 同口径）。
@@ -268,23 +263,7 @@ static const char *exp_str(const char *check_id, const char *key)
 /* 包是否已安装。沙箱下把 dpkg 管理目录指到夹具（<root>/var/lib/dpkg），避免宿主状态渗入。 */
 static int pkg_installed(const char *name)
 {
-    char *admin = NULL;
-    const char *av[6];
-    int n = 0;
-    av[n++] = "dpkg-query";
-    if (in_sandbox()) {
-        admin = str_fmt("--admindir=%s", RP("/var/lib/dpkg"));
-        av[n++] = admin;
-    }
-    av[n++] = "-W";
-    av[n++] = "--showformat=${Status}";
-    av[n++] = name;
-    av[n] = NULL;
-    EngResult r = eng_shell_argv(av);
-    int ok = r.rc == 0 && r.out && strstr(r.out, "install ok installed") != NULL;
-    eng_result_free(&r);
-    free(admin);
-    return ok;
+    return ccs_pkg_installed(name); /* deep16 速度：统一 dpkg 缓存 */
 }
 
 /* ---------- Debian 身份（通用 facts + /etc/debian_version，不写 Debian 专用事实键） ---------- */
@@ -371,7 +350,7 @@ static void debian_info_load(struct debian_info *di)
          * 宿主自己的源。fallback 只认非 Ubuntu 家族的 Debian 衍生版
          *（如 Kali：ID_LIKE=debian）：ID_LIKE 含 ubuntu 一律排除，
          * 已知 Ubuntu 家族 ID 亦排除；ID=debian 本体不受影响。 */
-        if (!di->is_debian && di->id_like[0] && strstr(di->id_like, "debian") &&
+        if (!di->is_debian && ccs_distro_kind() != 1 && di->id_like[0] && strstr(di->id_like, "debian") &&
             !strstr(di->id_like, "ubuntu") &&
             strcasecmp(di->id, "ubuntu") != 0 &&
             strcasecmp(di->id, "linuxmint") != 0 &&
@@ -941,6 +920,7 @@ static int debsrc_check_one_stanza(struct debsrc_state *st, const char *uris, co
             debsrc_note_mirror(st, u);
     }
     free(ucopy);
+    int loc_main = 0, loc_updates = 0, loc_security = 0, loc_sec_official = 0;
     char *scopy = xstrdup(suites);
     save = NULL;
     for (char *suite = strtok_r(scopy, " \t", &save); suite; suite = strtok_r(NULL, " \t", &save)) {
@@ -950,15 +930,18 @@ static int debsrc_check_one_stanza(struct debsrc_state *st, const char *uris, co
         int eligible = !insecure &&
                        (exact_path || debsrc_components_have_main(components));
         if (is_binary && eligible) {
-            if (cod && *cod && strcmp(suite_n, cod) == 0) st->have_main = 1;
+            /* deep19 A P1-13：have_* 先记本地，段最终判 bad
+             * （整段注释）时不提交——旧口径多 suite 段一个
+             * suite 正确即 have_main，整段注释后不补源 */
+            if (cod && *cod && strcmp(suite_n, cod) == 0) loc_main = 1;
             if (cod && *cod) {
                 char upd[96];
                 snprintf(upd, sizeof(upd), "%s-updates", cod);
-                if (strcmp(suite_n, upd) == 0) st->have_updates = 1;
+                if (strcmp(suite_n, upd) == 0) loc_updates = 1;
             }
             if (sec_suite && *sec_suite && strcmp(suite_n, sec_suite) == 0) {
-                st->have_security = 1;
-                if (uris_have_security_official(uris)) st->security_via_official = 1;
+                loc_security = 1;
+                if (uris_have_security_official(uris)) loc_sec_official = 1;
             }
         }
         if (!suite_is_debian_valid(suite, cod) && (is_distro || any_wrong_distro)) {
@@ -969,6 +952,12 @@ static int debsrc_check_one_stanza(struct debsrc_state *st, const char *uris, co
         }
     }
     free(scopy);
+    if (!bad) {
+        if (loc_main) st->have_main = 1;
+        if (loc_updates) st->have_updates = 1;
+        if (loc_security) st->have_security = 1;
+        if (loc_sec_official) st->security_via_official = 1;
+    }
     return bad;
 }
 
@@ -1228,38 +1217,102 @@ static int scan_debian_security_sources(struct findings *out)
     return 0;
 }
 
-/* 对 .sources 文件：把 scan 记录的坏 stanza 整段注释（deb822 段为多行，
- * 只注释 URIs/Suites 其中一行会让 apt 拒绝读取整个源文件——审查 P0）。
- * 返回 1=已排队 FS_WRITE，0=本文件无坏段或读失败。 */
-static int fix_debsrc_stanzas(struct txn *t, const char *file, const struct debsrc_state *st)
+/* deep19 A P1-5：snapshot URI 按解析变换（旧全局字符串替换
+ * 生成 deb.debian.org/debian/<时间戳>/ 不存在路径，还改注释
+ * 行与仿冒域名 snapshot.debian.org.evil.example）。
+ * 只认 host 精确 snapshot.debian.org 且路径
+ * /archive/debian[-security]/<ts>/...，剥时间戳段映射到
+ * 官方源；其余原样返回 NULL。 */
+static char *snapshot_rewrite_uri(const char *uri)
 {
-    int any = 0;
-    for (int i = 0; i < st->n_bad_stanzas; i++)
-        if (strcmp(st->bad_stanzas[i].file, file) == 0) { any = 1; break; }
-    if (!any) return 0;
-    char *c = NULL;
-    if (read_text(file, &c) != 0) return 0;
-    int n = 0;
-    char **lines = split_lines(c, &n);
-    struct sbuf sb;
-    sb_init(&sb);
-    for (int i = 0; i < n; i++) {
-        int in_bad = 0;
-        for (int j = 0; j < st->n_bad_stanzas; j++)
-            if (strcmp(st->bad_stanzas[j].file, file) == 0 &&
-                i >= st->bad_stanzas[j].start && i <= st->bad_stanzas[j].end) { in_bad = 1; break; }
-        const char *p = skip_sp(lines[i]);
-        if (in_bad && *p != '\0' && *p != '#')
-            sb_addf(&sb, "#%s\n", lines[i]);
-        else
-            sb_addf(&sb, "%s\n", lines[i]);
+    const char *scheme_end = strstr(uri, "://");
+    if (!scheme_end) return NULL;
+    const char *host = scheme_end + 3;
+    const char *slash = strchr(host, '/');
+    if (!slash) return NULL;
+    size_t hl = (size_t)(slash - host);
+    /* host 可带端口，剥端口比对 */
+    const char *colon = memchr(host, ':', hl);
+    if (colon) hl = (size_t)(colon - host);
+    if (hl != strlen("snapshot.debian.org") ||
+        strncasecmp(host, "snapshot.debian.org", hl) != 0)
+        return NULL;
+    const char *path = slash;
+    if (strncmp(path, "/archive/debian-security/", 25) == 0)
+        return xstrdup("https://security.debian.org/debian-security");
+    if (strncmp(path, "/archive/debian/", 16) == 0)
+        return xstrdup("https://deb.debian.org/debian");
+    if (strcmp(path, "/archive/debian-security") == 0)
+        return xstrdup("https://security.debian.org/debian-security");
+    if (strcmp(path, "/archive/debian") == 0)
+        return xstrdup("https://deb.debian.org/debian");
+    return NULL;
+}
+/* 改写一行源配置：.list deb 行（剥 check-valid-until 选项）
+ * 与 deb822 URIs: 行。注释行不改。返回 malloc 新行或 NULL。 */
+static char *snapshot_rewrite_line(const char *line)
+{
+    const char *p = skip_sp(line);
+    if (!*p || *p == '#') return NULL;
+    /* deb822 URIs: */
+    if (strncasecmp(p, "URIs:", 5) == 0) {
+        struct sbuf sb; sb_init(&sb);
+        sb_addn(&sb, line, (size_t)(p - line));
+        sb_add(&sb, "URIs:");
+        int changed = 0;
+        char *copy = xstrdup(p + 5);
+        char *save = NULL;
+        for (char *tk = strtok_r(copy, " \t", &save); tk;
+             tk = strtok_r(NULL, " \t", &save)) {
+            char *rw = snapshot_rewrite_uri(tk);
+            sb_addf(&sb, " %s", rw ? rw : tk);
+            if (rw) changed = 1;
+            free(rw);
+        }
+        free(copy);
+        if (!changed) { sb_free(&sb); return NULL; }
+        return sb.buf;
     }
-    free_lines(lines, n);
-    free(c);
-    if (!sb.buf) { sb_free(&sb); return 0; }
-    txn_queue_fs_write_nofollow(t, RP(file), sb.buf);
-    sb_free(&sb);
-    return 1;
+    int is_src = strncmp(p, "deb-src", 7) == 0;
+    if (!is_src && strncmp(p, "deb", 3) != 0) return NULL;
+    const char *q = p + (is_src ? 7 : 3);
+    if (*q != ' ' && *q != '\t') return NULL;
+    q = skip_sp(q);
+    char *opts = NULL;
+    if (*q == '[') {
+        const char *close = strchr(q, ']');
+        if (!close) return NULL;
+        opts = xstrndup(q + 1, (size_t)(close - (q + 1)));
+        q = skip_sp(close + 1);
+    }
+    const char *uri_beg = q;
+    while (*q && *q != ' ' && *q != '\t') q++;
+    if (q == uri_beg) { free(opts); return NULL; }
+    char *uri = xstrndup(uri_beg, (size_t)(q - uri_beg));
+    char *rw = snapshot_rewrite_uri(uri);
+    free(uri);
+    if (!rw) { free(opts); return NULL; }
+    /* 剥 check-valid-until=no/false 选项（snapshot 冻结源
+     * 配套选项，换官方源后留着会关 Valid-Until 校验） */
+    struct sbuf ob; sb_init(&ob);
+    if (opts) {
+        char *save = NULL;
+        for (char *tk = strtok_r(opts, " \t", &save); tk;
+             tk = strtok_r(NULL, " \t", &save)) {
+            if (strncasecmp(tk, "check-valid-until=", 18) == 0) continue;
+            if (ob.len) sb_add(&ob, " ");
+            sb_add(&ob, tk);
+        }
+    }
+    free(opts);
+    struct sbuf sb; sb_init(&sb);
+    sb_addn(&sb, line, (size_t)(p - line));
+    sb_add(&sb, is_src ? "deb-src" : "deb");
+    if (ob.len) sb_addf(&sb, " [%s]", ob.buf);
+    sb_free(&ob);
+    sb_addf(&sb, " %s%s", rw, q);
+    free(rw);
+    return sb.buf;
 }
 
 static int fix_debian_security_sources(struct txn *t)
@@ -1270,22 +1323,82 @@ static int fix_debian_security_sources(struct txn *t)
     struct debsrc_state st;
     debsrc_collect(&st, &di);
     int queued = 0;
-    /* U1：坏行/坏段在解析时已按 (文件,行号范围) 记录，fix 只注释
-     * 这些精确行（整文件 FS_WRITE nofollow），绝不把不可信 suite
-     * 或 host token 当 ERE 模式。供应商/未归类条目从未记入坏范围，
-     * 永不进修复队列（A3）。 */
-    struct strvec done = {0};
-    for (int i = 0; i < st.n_bad_stanzas; i++) {
-        const char *f = st.bad_stanzas[i].file;
-        if (debsrc_strvec_contains(&done, f)) continue;
-        if (fix_debsrc_stanzas(t, f, &st)) {
-            sv_push_dup(&done, f);
-            queued = 1;
+    /* deep19 A P1-5：坏段注释 + snapshot 变换同文件单趟
+     * 合并一次整写（旧先注释 FS_WRITE、后 snapshot 基于
+     * 原文 FS_WRITE 覆盖，坏段注释被撤销）。 */
+    {
+        struct strvec files = {0};
+        if (eng_is_regular_file(RP("/etc/apt/sources.list")))
+            sv_push_dup(&files, "/etc/apt/sources.list");
+        char **names = NULL; size_t nn = 0;
+        if (eng_listdir(RP("/etc/apt/sources.list.d"), &names, &nn) == 0) {
+            for (size_t i = 0; i < nn; i++)
+                if (ends_with(names[i], ".list") || ends_with(names[i], ".sources"))
+                    sv_push(&files, str_fmt("/etc/apt/sources.list.d/%s", names[i]));
+            eng_listdir_free(names, nn);
         }
+        for (int i = 0; i < st.n_bad_stanzas; i++)
+            if (!debsrc_strvec_contains(&files, st.bad_stanzas[i].file))
+                sv_push_dup(&files, st.bad_stanzas[i].file);
+        for (size_t fi = 0; fi < files.n; fi++) {
+            const char *f = files.v[fi];
+            char *c = NULL;
+            if (read_text(f, &c) != 0 || !c) { free(c); continue; }
+            int n = 0, changed = 0, snap_changed = 0;
+            char **lines = split_lines(c, &n);
+            struct sbuf sb; sb_init(&sb);
+            for (int i = 0; i < n; i++) {
+                int in_bad = 0;
+                for (int j = 0; j < st.n_bad_stanzas; j++)
+                    if (strcmp(st.bad_stanzas[j].file, f) == 0 &&
+                        i >= st.bad_stanzas[j].start &&
+                        i <= st.bad_stanzas[j].end) { in_bad = 1; break; }
+                const char *p = skip_sp(lines[i]);
+                if (in_bad && *p != '\0' && *p != '#') {
+                    sb_addf(&sb, "#%s\n", lines[i]);
+                    changed = 1;
+                    continue;
+                }
+                char *rw = in_bad ? NULL : snapshot_rewrite_line(lines[i]);
+                if (rw) {
+                    sb_addf(&sb, "%s\n", rw);
+                    free(rw);
+                    changed = 1;
+                    snap_changed = 1;
+                } else {
+                    sb_addf(&sb, "%s\n", lines[i]);
+                }
+            }
+            free_lines(lines, n);
+            free(c);
+            /* deb822 Check-Valid-Until: no 字段随 snapshot
+             * 变换一并注释（第二趟基于已变换内容） */
+            if (snap_changed && sb.buf &&
+                strstr(sb.buf, "Check-Valid-Until")) {
+                int n2 = 0;
+                char **l2 = split_lines(sb.buf, &n2);
+                struct sbuf sb2; sb_init(&sb2);
+                for (int i = 0; i < n2; i++) {
+                    const char *p = skip_sp(l2[i]);
+                    if (strncasecmp(p, "Check-Valid-Until:", 18) == 0)
+                        sb_addf(&sb2, "#%s\n", l2[i]);
+                    else
+                        sb_addf(&sb2, "%s\n", l2[i]);
+                }
+                free_lines(l2, n2);
+                sb_free(&sb);
+                sb = sb2;
+            }
+            if (changed && sb.buf) {
+                txn_queue_fs_write_nofollow(t, RP(f), sb.buf);
+                queued = 1;
+            }
+            sb_free(&sb);
+        }
+        sv_free(&files);
     }
-    sv_free(&done);
-    /* A-P1-5：缺源时补官方行（旧 fix 只注释坏行，缺 main/
-     * updates/security 永不收敛）。代号未知时不猜、不补。 */
+    /* 缺源补官方行：have_* 已按终态口径（坏段不提交，
+     * P1-13），注释坏段后缺的源在此补齐 */
     {
         char cbuf[64], sbuf[96];
         const char *cod = expected_debian_codename(&di, cbuf, sizeof(cbuf));
@@ -1337,6 +1450,8 @@ struct gdm3_state {
     int disallow_tcp_off;  /* [security] DisallowTCP=false */
     int custom_timed;      /* custom.conf 置了 TimedLoginEnable=true（不生效，见下） */
     int custom_tcp_off;    /* custom.conf 置了 DisallowTCP=false（不生效） */
+    int allow_root;        /* [security] AllowRoot=true（deep14，容忍空格） */
+    int custom_allow_root; /* custom.conf AllowRoot=true（不生效） */
 };
 
 static void gdm3_collect(struct gdm3_state *st)
@@ -1369,6 +1484,10 @@ static void gdm3_collect(struct gdm3_state *st)
             int b;
             if (ccs_parse_bool(v, &b) && b == 0) st->disallow_tcp_off = 1;
         }
+        if (ini_get(c, "security", "AllowRoot", v, sizeof(v))) {
+            int b;
+            if (ccs_parse_bool(v, &b) && b == 1) st->allow_root = 1;
+        }
         free(c);
     }
     char *cc = NULL;
@@ -1381,6 +1500,10 @@ static void gdm3_collect(struct gdm3_state *st)
         if (ini_get(cc, "security", "DisallowTCP", v, sizeof(v))) {
             int b;
             if (ccs_parse_bool(v, &b) && b == 0) st->custom_tcp_off = 1;
+        }
+        if (ini_get(cc, "security", "AllowRoot", v, sizeof(v))) {
+            int b;
+            if (ccs_parse_bool(v, &b) && b == 1) st->custom_allow_root = 1;
         }
         free(cc);
     }
@@ -1409,7 +1532,7 @@ static int scan_gdm3_security(struct findings *out)
     else if (st.timed_enable == 0)
         findings_add(out, F_PASS, "GDM3 定时自动登录已关闭");
     else if (st.timed_user[0])
-        findings_add(out, F_PASS, "GDM3 定时登录用户已配置（%s）但未启用定时登录（TimedLoginEnable 未设为 true）",
+        findings_add(out, F_FAIL, "GDM3 TimedLogin 残留行：%s（未启用但残留行须清理，保留 GDM 本身）",
                      st.timed_user);
     else
         findings_add(out, F_PASS, "GDM3 未配置定时自动登录（使用发行版默认：关闭）");
@@ -1419,6 +1542,10 @@ static int scan_gdm3_security(struct findings *out)
         findings_add(out, F_WARN, "GDM3 默认会话为 Xorg 会话（DefaultSession=%s）", st.default_session);
     else if (st.default_session[0])
         findings_add(out, F_PASS, "GDM3 默认会话为 %s", st.default_session);
+    if (st.allow_root)
+        findings_add(out, F_FAIL, "GDM3 AllowRoot=true（允许 root 图形登录，[security]）");
+    else
+        findings_add(out, F_PASS, "GDM3 AllowRoot 未开启（root 图形登录已禁）");
     if (st.disallow_tcp_off)
         findings_add(out, F_FAIL, "GDM3 允许 X TCP 连接（[security] DisallowTCP=false）");
     else
@@ -1428,6 +1555,8 @@ static int scan_gdm3_security(struct findings *out)
         findings_add(out, F_WARN, "custom.conf 含 TimedLoginEnable=true，但 Debian GDM3 只读 daemon.conf，该设置不生效");
     if (st.custom_tcp_off)
         findings_add(out, F_WARN, "custom.conf 含 DisallowTCP=false，但 Debian GDM3 只读 daemon.conf，该设置不生效");
+    if (st.custom_allow_root)
+        findings_add(out, F_WARN, "custom.conf 含 AllowRoot=true，但 Debian GDM3 只读 daemon.conf，该设置不生效");
     return 0;
 }
 
@@ -1443,16 +1572,45 @@ static int fix_gdm3_security(struct txn *t)
      *（Debian 唯一生效文件；custom.conf 不修）。AutomaticLoginEnable
      * 由 desktop_autologin 修，WaylandEnable/DefaultSession 改动可能影响
      * NVIDIA 等 Xorg 依赖场景，只报告不修。 */
-    if (st.timed_enable != 1 && !st.disallow_tcp_off) return 2;
+    int timed_bad = st.timed_enable == 1 || st.timed_user[0];
+    if (!timed_bad && !st.disallow_tcp_off && !st.allow_root) return 2;
+    /* deep14 P0：关 timed autologin 前模拟管理员路径 */
+    int close_ok = ccs_usable_admin_path(NULL, 1);
+    if (timed_bad && !close_ok && !st.disallow_tcp_off && !st.allow_root) {
+        ccs_fix_skip_reason_set("无口令型可用管理员路径，未关闭 GDM 定时自动登录（防组合锁死）");
+        return 2;
+    }
     char *c = NULL;
     if (read_text("/etc/gdm3/daemon.conf", &c) != 0) return 2;
     char *edited = c;
-    if (st.timed_enable == 1) {
+    if (timed_bad && close_ok && st.timed_user[0]) {
+        /* 注释 TimedLogin 残留行（容忍行首空格），保留 GDM 本身 */
+        int n = 0;
+        char **lines = split_lines(edited, &n);
+        struct sbuf sb; sb_init(&sb);
+        for (int i = 0; i < n; i++) {
+            const char *q = lines[i];
+            while (*q == ' ' || *q == '\t') q++;
+            if (strncmp(q, "TimedLogin", 10) == 0 && q[10] != 'E')
+                sb_add(&sb, "#");
+            sb_add(&sb, lines[i]);
+            sb_add(&sb, "\n");
+        }
+        free_lines(lines, n);
+        free(edited);
+        edited = xstrdup(sb.buf ? sb.buf : "");
+        sb_free(&sb);
+    }
+    if (timed_bad && close_ok) {
         char *n2 = ini_set(edited, "daemon", "TimedLoginEnable", "false");
         free(edited); edited = n2;
     }
     if (st.disallow_tcp_off) {
         char *n2 = ini_set(edited, "security", "DisallowTCP", "true");
+        free(edited); edited = n2;
+    }
+    if (st.allow_root) {
+        char *n2 = ini_set(edited, "security", "AllowRoot", "false");
         free(edited); edited = n2;
     }
     txn_queue_fs_write(t, RP("/etc/gdm3/daemon.conf"), edited);
