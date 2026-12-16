@@ -202,6 +202,7 @@ static const struct cp_cat_entry g_map[] = {
     { "pam_unix_hardening", CAT_PASSWD },
     { "separate_partitions", CAT_MISC },          /* 同 partitions */
     { "duplicate_ids", CAT_USER },                /* 重复 UID/账户 */
+    { "cis_file_access", CAT_SHARE },             /* CIS 文件访问面权限 */
 
     /* ---- Windows 41 项（设计 §3.6；一个 id 多类别时取表中列的主类别） ---- */
     /* User Policy */
@@ -280,6 +281,24 @@ static const struct cp_cat_entry g_map[] = {
     { "win_server_role_baseline", CAT_MISC },     /* 设计 §3.8 / 任务书：Miscellaneous */
     { "win_server_role_services", CAT_INSEC },    /* 任务书：Insecure services（/ Miscellaneous） */
     { "win_server_role_hardening", CAT_MALWARE }, /* deep 面核心为 WMI/服务链持久化 */
+    /* deep14 Server 专属 10 项 */
+    { "win_server_dc_policy", CAT_PASSWD },
+    { "win_server_ldap_hardening", CAT_ACCESS },
+    { "win_server_sysvol_guard", CAT_SHARE },
+    { "win_server_priv_groups", CAT_USER },
+    { "win_server_fw_default_inbound", CAT_FW },
+    { "win_server_audit_advanced", CAT_ACCESS },
+    { "win_server_prohibited_apps", CAT_POLICY },
+    { "win_server_service_hardening", CAT_INSEC },
+    { "win_server_domain_users", CAT_USER },
+    { "win_server_dns_dhcp", CAT_INSEC },
+    /* deep14 E CIS Server 2022 覆盖补齐 6 项 */
+    { "win_server_cis_security_options", CAT_ACCESS },
+    { "win_server_cis_network_policy", CAT_ACCESS },
+    { "win_server_cis_system_policy", CAT_ACCESS },
+    { "win_server_cis_components_policy", CAT_POLICY },
+    { "win_server_cis_audit_full", CAT_ACCESS },
+    { "win_server_cis_user_rights", CAT_ACCESS },
 
     /* ---- M4-A Windows 宽度批 A 8 项（设计 §3.7；一个 id 多类别时取表中列的主类别） ---- */
     { "win_forensics_files", CAT_FOREN },         /* 设计 §3.7：Forensics Questions */
@@ -319,6 +338,7 @@ static const struct cp_cat_entry g_map[] = {
     /* ---- 全补新立 2 项（新增立项） ---- */
     { "win_wmi_persistence", CAT_MALWARE },       /* WMI 事件订阅持久化 */
     { "win_ifeo_hijack", CAT_MALWARE },           /* IFEO 调试器劫持 / AppInit 注入 */
+    { "win_cis_baseline", CAT_ACCESS },          /* CIS 注册表策略基线 */
 
     /* ---- BSD 10 项（设计文档无 BSD 映射表；按 id 语义就近映射） ----
      * accounts 类进 User Policy/Password Policy，服务类进 Insecure services，

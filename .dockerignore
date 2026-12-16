@@ -1,12 +1,171 @@
 # 容器构建上下文排除项（P1-5，2026-12-06）
 # 只把源码与配置拷进容器，不拷构建产物与本地工具链。
 .git
-dist/
-ccs-audit
-ccs-audit.com
-ccs-audit.com.dbg
-ccs-audit.aarch64.elf
-ccs-audit.bsd
-ccs-audit-out/
-verify-logs/
-*.o
+/dist/
+/ccs-audit
+/ccs-audit.com
+/ccs-audit.com.dbg
+/ccs-audit.aarch64.elf
+/ccs-audit.bsd
+/ccs-audit-prod
+/ccs-audit-out/
+/verify-logs/
+# deep38 B-P2-9：collector 场景/报告包不进构建上下文；
+# scenario 收窄到 scenario.txt/ini（不误伤 scenario
+# 相关源码），补 APE/PE 产物全层级排除
+**/scenario.txt
+**/scenario.ini
+**/vm-test-report-*
+**/*.tar.gz
+**/*.o
+**/*.com
+**/*.dbg
+**/*.exe
+**/*.elf
+# deep35 B-P2-8：锚定排除工具链本体，保留版本/清单文件；
+# 裸 VERSION/installed-manifest.sha256 会误伤任意层同名
+# 文件且与否定豁免冲突，已删。勿误伤 ccs-kit/tools/ 其余文件。
+/tools/cosmocc/*
+!/tools/cosmocc/VERSION
+!/tools/cosmocc/installed-manifest.sha256
+
+# deep39 B-P2: zip/tgz/env bundles excluded all levels;
+# /dist/ above stays root-anchored (no bare dist pattern)
+**/*.zip
+**/*.tgz
+**/.env
+**/.env.*
+
+# deep40 B-P2: anchored/all-level byproducts
+**/*.partial
+**/*.bak
+**/*.orig
+**/*~
+**/vm-test-report-*.zip
+/ccs-audit-out/
+
+# deep42 B-P2-9: key/credential material never bundled
+**/*.key
+**/*.pem
+**/id_rsa*
+**/id_ed25519*
+**/*.bundle
+**/credentials
+**/credentials.*
+**/.git-credentials
+
+# deep43 B-P2-6 unified key table
+**/id_ecdsa*
+**/id_dsa*
+**/*.p12
+**/*.pfx
+**/*.kdbx
+**/.netrc
+**/credentials*
+**/__pycache__/
+# deep46 B-P2-8: sync with .gitignore sensitive table
+**/*.jks
+**/*.keystore
+**/*.p8
+**/*.ovpn
+**/*.sqlite
+**/.aws/
+**/.gnupg/
+
+# deep48 B-P1-4: sensitive table parity (pack/manifest/collector)
+**/shadow
+**/passwd
+**/gshadow
+**/authorized_keys
+**/token
+**/secret
+**/.envrc
+**/htpasswd
+**/.htpasswd
+**/*.p12
+**/*.pfx
+**/*.kdbx
+**/*.ppk
+**/*.keytab
+**/*.cer
+**/*.p7b
+**/*.crt
+**/*.der
+**/*.gpg
+**/*.asc
+**/*.db
+**/*.sqlite3
+**/*.dump
+**/*.scr
+**/*.vbs
+**/*.wsf
+**/*.hta
+**/*.cpl
+**/*.ocx
+**/*.efi
+**/*.appimage
+**/*.reg
+**/*.pol
+
+# deep49 B-P2-6 carrier parity (pack/manifest/collector)
+**/*.elf
+**/*.ko
+**/*.dylib
+**/*.wasm
+**/*.apk
+**/*.class
+**/*.pyc
+**/*.sys
+**/*.drv
+**/*.bundle
+
+# deep50 B-P2-5 carrier parity + case variants
+**/*.msix
+**/*.appx
+**/*.appxbundle
+**/*.nupkg
+**/*.whl
+**/*.msu
+**/*.msp
+**/*.jse
+**/*.vbe
+**/*.scf
+**/*.url
+**/*.msc
+**/*.mof
+**/*.sct
+**/*.crx
+**/*.xpi
+**/*.vsix
+**/*.mobileconfig
+**/*.plist
+**/*.a
+**/*.bin
+**/*.tar
+**/*.gz
+**/*.PEM
+**/*.KEY
+**/*.P12
+**/*.PFX
+**/*.ENV
+**/SHADOW
+**/Shadow
+**/PASSWD
+**/GSHADOW
+**/Scenario.txt
+**/SCENARIO.TXT
+**/scenario.TXT
+/README
+**/ReadMe.txt
+**/.ENV
+**/ID_RSA*
+**/CREDENTIALS*
+**/AUTHORIZED_KEYS
+**/*.ZIP
+**/*.EXE
+**/*.MSI
+**/*.PS1
+**/*.BAT
+**/*.CMD
+/.ccs-cflags
+/.ccs-build-id

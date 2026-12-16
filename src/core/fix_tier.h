@@ -29,6 +29,7 @@
  */
 #ifndef CCS_FIX_TIER_H
 #define CCS_FIX_TIER_H
+#include <stddef.h>
 
 /* 档位序：数值越大包含越多。 */
 #define FIX_TIER_BASE 0
@@ -93,5 +94,9 @@ int fix_tier_check_enabled(const char *check_id);
  * 其余返回 0..3；未求值、id 为 NULL 或未知 id 时返回 -1。
  * 未在任何档位默认表/override 声明的项归属 base（0）。 */
 int fix_tier_check_tier(const char *check_id);
+/* deep28 B-P1-3：scan 报告项头标注（[audit-only] /
+ * [fix档位 X] / [fix档位 X 未开放]），写入 buf 返回 buf；
+ * 未知 id 返回空串。 */
+const char *fix_tier_annotation(const char *check_id, char *buf, size_t n);
 
 #endif /* CCS_FIX_TIER_H */

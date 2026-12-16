@@ -13,7 +13,11 @@
 # 注意：本容器只做原生 gcc 构建 + selftest（P1-5 要求的可重复构建证明）。
 # APE 产物（make cosmo / make cp-artifact）需要锁定版 cosmocc 工具链，
 # 容器内须另行按 tools/cosmocc/VERSION 安装（见 docs/container-build.md）。
-FROM debian:bookworm-slim
+# deep47 B-P2-9: base pinned by digest (queried from
+# Docker Hub registry 2026-12-16); apt packages remain
+# unpinned - bookworm archive drops superseded
+# versions, pinning would break rebuilds (residual).
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 # 构建依赖：与 .github/workflows/ci.yml linux job 的 apt 列表同口径
 # （gcc make zip unzip libcrypt-dev），另加 git（仅供核对源码版本，

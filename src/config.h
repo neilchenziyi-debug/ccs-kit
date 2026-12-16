@@ -21,6 +21,14 @@ int cfg_load(const char *path);
  * [core] allow_ambient_config = true，则清除全部 ambient 层
  * （CFG_SRC_CONFIG）条目并计数（见 cfg_ambient_suppressed_count）。 */
 int cfg_load_layered(const char *path, int source);
+/* --scenario <file>：只允许 [scenario] 段的场景声明文件（授权用户/
+ * 管理员/组任务/弱密码用户等，见 README）。以 CFG_SRC_EXPLICIT 加载
+ * （操作员显式意图，可覆盖 baked 的同名 scenario 键，但文件内出现
+ * [core] 等其他段一律拒绝——那是 --config 的事，防止 scenario 文件
+ * 夹带 destructive/auto_fix_authorized 等钉值覆写）。空文件/无键
+ * 同样拒绝（操作员多半指错了文件，静默无-op 会让账户项继续不判定）。
+ * 0=成功，-1=解析/段限制失败（已打印原因，本次条目不合并）。 */
+int cfg_load_scenario_file(const char *path);
 /* M6-B B2 审计状态（一次 profile_load_all 分层加载会话）：baked 层
  * 是否已加载、baked 是否显式允许 ambient、被清除的 ambient 条目数。
  * cfg_reset() 不清零它们（(d) 步重放时也要复位 store）；会话开始时

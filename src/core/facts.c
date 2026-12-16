@@ -283,7 +283,7 @@ static const char *win_installation_type_map(const char *raw, char *buf,
  * 键缺席。Get-WindowsFeature 在客户端 SKU 上不存在（命令失败）→
  * 两键均缺席。成功返回 0。 */
 static int win_roles_features(char *roles_out, size_t rsz, char *feats_out,
-                              size_t fsz)
+                              size_t fsz, int *truncated_out)
 {
     static const char script[] =
         "$f = Get-WindowsFeature | Where-Object { $_.Installed }; "
@@ -307,6 +307,7 @@ static int win_roles_features(char *roles_out, size_t rsz, char *feats_out,
         return -1;
     }
     int got = 0;
+    if (truncated_out) *truncated_out = r.truncated;
     char *copy = xstrdup(r.out);
     char *save = NULL;
     for (char *line = strtok_r(copy, "\n", &save); line;
@@ -314,10 +315,16 @@ static int win_roles_features(char *roles_out, size_t rsz, char *feats_out,
         win_trim_tail(line);
         const char *p = line;
         while (*p == ' ' || *p == '\t') p++;
-        if (strncmp(p, "ROLES=", 6) == 0 && p[6]) {
+        /* deep27 B-P2-6：空值行也算采集成功（零角色与采集
+         * 失败区分）；超缓冲置截断标记不静默截断 */
+        if (strncmp(p, "ROLES=", 6) == 0) {
+            if (strlen(p + 6) >= rsz && truncated_out)
+                *truncated_out = 1;
             snprintf(roles_out, rsz, "%s", p + 6);
             got = 1;
-        } else if (strncmp(p, "FEATURES=", 9) == 0 && p[9]) {
+        } else if (strncmp(p, "FEATURES=", 9) == 0) {
+            if (strlen(p + 9) >= fsz && truncated_out)
+                *truncated_out = 1;
             snprintf(feats_out, fsz, "%s", p + 9);
             got = 1;
         }
@@ -342,6 +349,15 @@ static void collect_windows_facts(struct fact_set *fs)
             "ProductType", data, sizeof(data)) == 0) {
         facts_put(fs, "windows.product_type",
                   win_product_type_map(data, mapped, sizeof(mapped)));
+        /* deep14：保留 ProductType 原值与 DC 身份（LanmanNT=DC）。
+         * 旧归一化把 LanmanNT 并入 Server，DC 与成员服务器不可分，
+         * 本地账户 API 在 DC 上的差异守卫无从判定。 */
+        facts_put(fs, "windows.product_type_raw", data);
+        if (strcasecmp(data, "LanmanNT") == 0)
+            facts_put(fs, "windows.is_dc", "1");
+        else if (strcasecmp(data, "ServerNT") == 0 ||
+                 strcasecmp(data, "WinNT") == 0)
+            facts_put(fs, "windows.is_dc", "0");
     }
     if (win_reg_query_value(cv_key, "CurrentBuildNumber", data,
                             sizeof(data)) == 0) {
@@ -355,14 +371,21 @@ static void collect_windows_facts(struct fact_set *fs)
         facts_put(fs, "windows.installation_type",
                   win_installation_type_map(data, mapped, sizeof(mapped)));
     }
-    char roles[4096];
-    char feats[4096];
+    /* deep27 B-P2-6：64KiB 堆缓冲（旧 4096 静默截断尾部角色） */
+    char *roles = xmalloc(65536);
+    char *feats = xmalloc(65536);
     roles[0] = '\0';
     feats[0] = '\0';
-    if (win_roles_features(roles, sizeof(roles), feats, sizeof(feats)) == 0) {
-        if (roles[0]) facts_put(fs, "windows.roles", roles);
-        if (feats[0]) facts_put(fs, "windows.features", feats);
+    int roles_truncated = 0;
+    if (win_roles_features(roles, 65536, feats, 65536,
+                           &roles_truncated) == 0) {
+        facts_put(fs, "windows.roles", roles);
+        facts_put(fs, "windows.features", feats);
+        if (roles_truncated)
+            facts_put(fs, "windows.roles_truncated", "1");
     }
+    free(roles);
+    free(feats);
 }
 
 struct fact_set *facts_collect(void)

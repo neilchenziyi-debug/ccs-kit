@@ -85,3 +85,10 @@ GitHub Actions 上实际运行过；仓库也没有 remote。**不要声称 CI
   与 3.11/3.12 无关）；缺失时该组会 FAIL，不是 SKIP——无 python3 的宿主上不要认领该组通过。
 - umask：`make selftest` 已强制 umask 022；直接跑 `./ccs-audit selftest` 时也请用 umask 022
   （0007 下 test_config 信任路径已知段错误）。
+
+## 2026-12-12 同步（外部审查 P1-7）
+GitHub 已接通（公开仓库 neilchenziyi-debug/ccs-kit），首轮 CI 已运行：
+6 个 job 无一全过（Windows MinGW 编译、Linux selftest、macOS runner
+标签、脚本权限等问题）。上文“从未运行/无 remote”为 2026-12-07
+口径，已过时；当前口径：**CI 已跑过但未跑通**，不作质量证据。
+ci.yml 须用户网页端手动同步（App 无 workflows 权限）。

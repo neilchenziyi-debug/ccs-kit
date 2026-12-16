@@ -41,7 +41,7 @@
 # Linux utmp 结构均不兼容，见 docs/macos-build.md）；L1（2026-12-06）：
 # Darwin fail-fast 已前移到 Makefile 解析期（见下 _NATIVE_GOALS 检查，
 # 目标含 all/gcc/selftest/selftest-asan/selftest-ubsan/selftest-sanitizers/
-# fuzz/fuzz-run/cp-artifact/cp-artifact-win 且 uname 为 Darwin 时 $(error)，
+# fuzz/fuzz-run/cp-artifact/cp-artifact-win/cp-artifact-mint 且 uname 为 Darwin 时 $(error)，
 # 在任何编译开始前退出）；$(BIN) 规则内仍保留运行时检查作后备。
 # cosmo 交叉构建目标不受影响。注意：本检查未在 macOS 真机验证过。
 ifeq ($(filter 4.% 5.%,$(MAKE_VERSION)),)
@@ -49,11 +49,18 @@ $(error ccs-audit 需要 GNU Make >= 4.x（当前 '$(MAKE_VERSION)'）：macOS �
 endif
 
 CC      ?= gcc
+# deep28 A-P2-2：构建标识注入（git 短提交 + dirty 标记），
+# --version/show-config 可见，collector 确认屏打印核对；
+# 无 git 时 unknown，不编造。
+CCS_BUILD_ID := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)$(shell git diff --quiet 2>/dev/null && git diff --cached --quiet 2>/dev/null || echo +dirty)
 CFLAGS  ?= -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
            -Wall -Wextra -Wpedantic -O2 -g \
            -Isrc -Isrc/core -Isrc/engine -Isrc/vendor/linux \
            -Isrc/vendor/windows -Isrc/vendor/bsd
 LDFLAGS ?=
+CFLAGS += -DCCS_BUILD_ID=\"$(CCS_BUILD_ID)\"
+# deep44 B-P2-10: header deps for every object compile
+CFLAGS += -MMD -MP
 # crypt()（passwd_policy 的 known_passwords 比对）原生构建需 -lcrypt；
 # cosmo 规则不引用 LDFLAGS（cosmopolitan libc 自带 crypt），不受影响。
 # MinGW（Windows 构建）无 libcrypt：known_passwords 比对在源码侧经
@@ -72,14 +79,14 @@ MINGW := $(if $(findstring mingw,$(CC)),1,$(if $(findstring MINGW,$(UNAME_S)),1,
 # 链接规则内，对象文件会先编译、报 O_NOFOLLOW/flock 等晦涩错误后才
 # 失败，与“优雅退出并指回 docs/macos-build.md”的设计意图不符。
 # 本检查只拦需要原生 gcc 构建的目标（all/gcc/selftest/selftest-asan/
-# selftest-ubsan/selftest-sanitizers/fuzz/fuzz-run/cp-artifact/cp-artifact-win；
+# selftest-ubsan/selftest-sanitizers/fuzz/fuzz-run/cp-artifact/cp-artifact-win/cp-artifact-mint；
 # 空目标即默认 all）；cosmo/clean/check-cosmocc/bsd-native 不受影响。
 # $(BIN) 规则内的运行时检查保留作后备。注意：未在 macOS 真机验证
 # （本机无 macOS）；Darwin 判定仅依据解析期 $(shell uname -s)，
 # 可用 `make gcc UNAME_S=Darwin` 模拟触发（见 docs/macos-build.md）。
 # 跨编译例外（deep7 F6）：MINGW=1 时不触发，见上。
 _NATIVE_GOALS := $(if $(MAKECMDGOALS),$(MAKECMDGOALS),all)
-ifneq ($(filter all gcc selftest selftest-asan selftest-ubsan selftest-sanitizers fuzz fuzz-run cp-artifact cp-artifact-win,$(_NATIVE_GOALS)),)
+ifneq ($(filter all gcc selftest selftest-asan selftest-ubsan selftest-sanitizers fuzz fuzz-run cp-artifact cp-artifact-win cp-artifact-mint cp-artifact-server,$(_NATIVE_GOALS)),)
 ifeq ($(UNAME_S),Darwin)
 ifeq ($(MINGW),)
 $(error ccs-audit: macOS 原生构建不受支持（L1）：O_NOFOLLOW/flock、st_atim/st_mtim、ops.c 的 Linux utmp 结构均不兼容；macOS 只作构建 host：见 docs/macos-build.md（容器化 Linux 构建，或 Homebrew gmake + cosmocc 交叉构建 make cosmo）。本检查未在 macOS 真机验证。)
@@ -176,7 +183,56 @@ M1_TEST_SRC = tests/selftest_m1_profile.c \
       tests/selftest_fix20261212p_a.c \
       tests/selftest_fix20261212p_b.c \
       tests/selftest_fix20261212p_c.c \
-      tests/selftest_fix20261212p_d.c
+      tests/selftest_fix20261212p_d.c \
+      tests/selftest_fix20261212q_a.c \
+      tests/selftest_fix20261212q_b.c \
+      tests/selftest_fix20261212q_c.c \
+      tests/selftest_fix20261212r_a.c \
+      tests/selftest_fix20261212r_c.c \
+      tests/selftest_fix20261212r_d.c \
+      tests/selftest_fix20261212r_e.c \
+      tests/selftest_fix20261212r_f.c \
+      tests/selftest_fix20261212r_g.c \
+      tests/selftest_fix20261212s.c \
+      tests/selftest_fix20261213t.c \
+      tests/selftest_fix20261213u_a.c \
+      tests/selftest_fix20261213v_a.c \
+      tests/selftest_fix20261213v_b.c \
+      tests/selftest_fix20261213w_b.c \
+      tests/selftest_fix20261213w_a.c \
+      tests/selftest_fix20261213x_a.c \
+      tests/selftest_fix20261213y_a.c \
+      tests/selftest_fix20261213z_a.c \
+      tests/selftest_fix20261213aa_a.c \
+      tests/selftest_fix20261214ab_a.c \
+      tests/selftest_fix20261214ac_a.c \
+      tests/selftest_fix20261214ad_a.c \
+      tests/selftest_fix20261214ae_a.c \
+      tests/selftest_fix20261214af_a.c \
+      tests/selftest_fix20261214ag_a.c \
+      tests/selftest_fix20261214ah_a.c \
+      tests/selftest_fix20261214ai_a.c \
+      tests/selftest_fix20261214aj_a.c \
+      tests/selftest_fix20261214ak_a.c \
+      tests/selftest_fix20261214al_a.c \
+      tests/selftest_fix20261214am_a.c \
+      tests/selftest_fix20261215an_a.c \
+      tests/selftest_fix20261215ao_a.c \
+      tests/selftest_fix20261215ap_a.c \
+      tests/selftest_fix20261215aq_a.c \
+      tests/selftest_fix20261215ar_a.c \
+      tests/selftest_fix20261215as_a.c \
+      tests/selftest_fix20261215at_a.c \
+      tests/selftest_fix20261215au_a.c \
+      tests/selftest_fix20261215av_a.c \
+      tests/selftest_fix20261215aw_a.c \
+      tests/selftest_fix20261216ax_a.c \
+      tests/selftest_fix20261216ay_a.c \
+      tests/selftest_fix20261216az_a.c \
+      tests/selftest_fix20261216ba_a.c \
+      tests/selftest_fix20261216bb_a.c \
+      tests/selftest_fix20261216bc_a.c \
+      tests/selftest_fix20261216bd_a.c
 endif
 
 SRC = src/util.c \
@@ -247,7 +303,10 @@ BIN = ccs-audit
 COSMOCC_VERSION := 4.0.2
 # schema 版本（唯一来源：src/core/schema.h 的 CCS_SCHEMA_VERSION）。
 SCHEMA_VERSION := $(shell sed -n 's/^#define CCS_SCHEMA_VERSION "\(.*\)"/\1/p' src/core/schema.h)
-COSMOCC_HOME ?= $(HOME)/workspace/ccs-kit-v3/tools/cosmocc
+# deep37 B-P2：COSMOCC_HOME 相对树根探测（../tools/cosmocc
+# 存在用其 abspath，其次树内 tools/cosmocc，最后旧 home
+# 路径；环境变量覆盖保留 ?=）
+COSMOCC_HOME ?= $(if $(wildcard ../tools/cosmocc/bin/cosmocc),$(abspath ../tools/cosmocc),$(if $(wildcard tools/cosmocc/bin/cosmocc),$(abspath tools/cosmocc),$(HOME)/workspace/ccs-kit-v3/tools/cosmocc))
 COSMOCC_LOCKED := $(COSMOCC_HOME)/bin/cosmocc
 COSMOCC_VERSION_FILE := tools/cosmocc/VERSION
 # D4-P2-45：已安装树哈希复核清单（全部常规文件 + 全部符号链接，链接按
@@ -269,12 +328,19 @@ all: $(BIN)
 
 gcc: $(BIN)
 
+# 外部审查 P1-4: production 二进制不含 tests/selftest 注入点。
+# 一次性编译 src/ 全集（不含 tests/），selftest 子命令返回 2。
+PROD_SRC = $(filter-out tests/%,$(SRC))
+production:
+	$(CC) $(CFLAGS) -DCCS_NO_SELFTEST -o ccs-audit-prod $(PROD_SRC) $(LDFLAGS)
+	@echo "production: ccs-audit-prod（无 selftest，scan/list-checks 可用）"
+
 # L1（2026-12-06）：本规则内的 Darwin 检查现为后备——解析期检查
-# （见上 _NATIVE_GOALS）已先拦住 all/gcc/selftest/cp-artifact/cp-artifact-win；
+# （见上 _NATIVE_GOALS）已先拦住 all/gcc/selftest/cp-artifact/cp-artifact-win/cp-artifact-mint；
 # 此处保留，以防 uname 在解析后才变化或规则被其他目标直接触发。
 # 与解析期检查同策（deep7 F6）：MINGW=1（CC 含 mingw 的交叉编译）
 # 时不拦，只拦原生 macOS 构建。
-$(BIN): $(OBJ)
+$(BIN): $(OBJ) .ccs-cflags
 	@if [ "$$(uname -s)" = "Darwin" ] && [ -z "$(MINGW)" ]; then \
 	  echo "ccs-audit: macOS 原生构建不受支持（P1-3/L1）：O_NOFOLLOW/flock、st_atim/st_mtim、ops.c 的 Linux utmp 结构均不兼容；"; \
 	  echo "  macOS 只作构建 host：见 docs/macos-build.md（容器化 Linux 构建，或 Homebrew gmake + cosmocc 交叉构建）。"; \
@@ -282,8 +348,28 @@ $(BIN): $(OBJ)
 	fi
 	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDFLAGS)
 
-%.o: %.c
+# deep50 B-P2-7/deep51 B-P2-6: flags stamp - CC/CFLAGS/
+# LDFLAGS change rebuilds all objects (explicit-rule
+# objects included via $(OBJ) prerequisite) and relinks;
+# $(file) avoids shell quoting of flag values
+.ccs-cflags: FORCE
+	$(file >$@.tmp,$(CC) $(CFLAGS) $(LDFLAGS))
+	@if cmp -s $@.tmp $@ 2>/dev/null; then rm -f $@.tmp; \
+	else mv $@.tmp $@; fi
+%.o: %.c .ccs-cflags
 	$(CC) $(CFLAGS) -c -o $@ $<
+$(OBJ): .ccs-cflags
+
+# deep28 A-P2-2/deep44 B-P2-10: build_id stamp file;
+# regenerated each build, content-compared so only a
+# changed commit/dirty state rebuilds main/profile
+.PHONY: FORCE
+.ccs-build-id: FORCE
+	@printf '%s\n' '$(CCS_BUILD_ID)' > $@.tmp; \
+	if cmp -s $@.tmp $@ 2>/dev/null; then rm -f $@.tmp; \
+	else mv $@.tmp $@; fi
+src/main.o src/core/profile.o: Makefile .ccs-build-id
+-include $(OBJ:.o=.d)
 
 # selftest 构建宏：仅这两个对象带 CCS_SELFTEST_BUILD（显式规则优先于模式规则）
 tests/selftest.o: tests/selftest.c
@@ -421,13 +507,36 @@ check-cosmocc:
 	  echo "修复：tool/bootstrap-cosmocc.sh --force 按 tools/cosmocc/VERSION 重新安装锁定版工具链。"; \
 	  exit 1; \
 	}
+	@_extra=$$(cd "$(COSMOCC_HOME)" && find . \( -type f -o -type l \) | sed 's|^\./||' | LC_ALL=C sort > /tmp/.ccs-cosmo-tree.$$; grep -v '^#' "$(abspath $(COSMOCC_MANIFEST))" | awk '{print $$2}' | sed 's|^\*||' | LC_ALL=C sort > /tmp/.ccs-cosmo-manifest.$$; comm -23 /tmp/.ccs-cosmo-tree.$$ /tmp/.ccs-cosmo-manifest.$$; rm -f /tmp/.ccs-cosmo-tree.$$ /tmp/.ccs-cosmo-manifest.$$); \
+	if [ -n "$$_extra" ]; then \
+	  echo "cosmocc 哈希复核失败：已安装树含清单外文件（deep47 B-P2-9）："; \
+	  echo "$$_extra" | head -20; \
+	  exit 1; \
+	fi
 	@echo "cosmocc OK：锁定版本 $(COSMOCC_VERSION)（$(COSMOCC_LOCKED)），已安装树哈希复核通过"
 
 # cosmocc 构建（APE fat binary，x86_64+aarch64）。需要 cosmopolitan 工具链。
 cosmo: check-cosmocc
-	$(COSMOCC) -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_GNU_SOURCE -DCCS_SELFTEST_BUILD -Wall -Wextra -O2 \
+	@mkdir -p dist; \
+	{ echo "source_commit=$$(git rev-parse HEAD 2>/dev/null || echo nogit)"; \
+	  if git rev-parse --git-dir >/dev/null 2>&1 && [ -z "$$(git status --porcelain 2>/dev/null)" ]; then echo "source_dirty=clean"; elif git rev-parse --git-dir >/dev/null 2>&1; then echo "source_dirty=dirty"; else echo "source_dirty=unknown"; fi; \
+	  echo "source_tree_sha256=$$(python3 tools/build-input-hash.py source)"; \
+	  echo "full_build_input_sha256=$$(python3 tools/build-input-hash.py full)"; \
+	} > dist/.build-provenance.env.tmp.$$$$ && \
+	$(COSMOCC) -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_GNU_SOURCE -DCCS_SELFTEST_BUILD -DCCS_BUILD_ID=\"$(CCS_BUILD_ID)\" -Wall -Wextra -O2 \
 	    -Isrc -Isrc/core -Isrc/engine -Isrc/vendor/linux -Isrc/vendor/windows -Isrc/vendor/bsd \
-	    -o ccs-audit.com $(SRC) && echo "APE built: ccs-audit.com"
+	    -o ccs-audit.com $(SRC) && mv dist/.build-provenance.env.tmp.$$$$ dist/.build-provenance.env && echo "APE built: ccs-audit.com"
+
+# deep16 B-P1-5: production APE variant prepared, dist NOT switched
+# this round (field selftest use pending user confirmation).
+# PROD_SRC excludes tests/, CCS_NO_SELFTEST gates injection points,
+# no CCS_SELFTEST_BUILD. Future switch: cp-artifact pack/bake/smoke
+# use this, selftest summary from independent native test binary,
+# smoke asserts selftest returns 2 in prod artifact.
+cosmo-prod: check-cosmocc
+	$(COSMOCC) -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_GNU_SOURCE -DCCS_NO_SELFTEST -DCCS_BUILD_ID=\"$(CCS_BUILD_ID)\" -Wall -Wextra -O2 \
+	    -Isrc -Isrc/core -Isrc/engine -Isrc/vendor/linux -Isrc/vendor/windows -Isrc/vendor/bsd \
+	    -o ccs-audit-prod.com $(PROD_SRC) && echo "APE built: ccs-audit-prod.com (production, no selftest)"
 
 # cp-artifact（M6-A，设计 §4.3 第 7 条）：selftest 门禁 → APE build →
 # schema validate → pack/bake → 隔离空目录回读/show-config smoke →
@@ -481,6 +590,9 @@ CP_MANIFEST ?= dist/manifest.json
 # 可覆盖变量：BIN（自检二进制）、CP_ARTIFACT、CP_CONFIG、CP_MANIFEST、
 # CP_LABEL（日志前缀，默认 cp-artifact）。
 CP_LABEL ?= cp-artifact
+# deep52 B-P2-9: artifact/manifest paths confined to
+# dist/ unless CP_ALLOW_EXTERNAL_PATH=1 (gate tests)
+CP_ALLOW_EXTERNAL_PATH ?= 0
 # U6（用户审查 2026-12-11）+ P2-43（deep9）：manifest 改由
 # tools/cp-manifest-json.py 用 Python json 生成，字段经环境变量传入
 # （export 下列变量后配方只用 shell $$VAR 引用，不再把路径文本展开
@@ -497,6 +609,7 @@ CP_LABEL ?= cp-artifact
 export BIN CP_ARTIFACT CP_CONFIG CP_MANIFEST CP_LABEL
 export COSMOCC_VERSION COSMOCC_LOCKED SCHEMA_VERSION
 cp-manifest:
+	@for _p in "$$CP_ARTIFACT" "$$CP_MANIFEST"; do case "$$_p" in dist/*) case "$$_p" in *"/../"*|*"/..") echo "$$CP_LABEL: 路径含 .. 拒绝：$$_p"; exit 1;; esac;; *) if [ "$(CP_ALLOW_EXTERNAL_PATH)" != "1" ]; then echo "$$CP_LABEL: 路径不在 dist/ 内拒绝：$$_p（树外须 CP_ALLOW_EXTERNAL_PATH=1）"; exit 1; fi;; esac; done
 	@echo "$$CP_LABEL: [manifest] 最终自检复核 + 原子发布 $$CP_MANIFEST"
 	@MANIFEST_DIR=$$(dirname "$$CP_MANIFEST"); \
 	mkdir -p "$$MANIFEST_DIR" || { echo "$$CP_LABEL: 无法创建 manifest 目录 $$MANIFEST_DIR"; exit 1; }; \
@@ -518,10 +631,11 @@ cp-manifest:
 	    case "$$SELFTEST_SUMMARY" in *"SKIP-GROUP 0 组"*) ;; *) FAIL_REASON="总计行未报 SKIP-GROUP 0 组：$$SELFTEST_SUMMARY" ;; esac; \
 	  fi; \
 	fi; \
-	cp "$$SELFTEST_LOG" "$$MANIFEST_DIR/.selftest-final.log" 2>/dev/null || true; \
+	if [ -L "$$MANIFEST_DIR/.selftest-final-$$CP_LABEL.log" ]; then rm -f "$$MANIFEST_DIR/.selftest-final-$$CP_LABEL.log"; fi; \
+	cp "$$SELFTEST_LOG" "$$MANIFEST_DIR/.selftest-final-$$CP_LABEL.log" 2>/dev/null || true; \
 	rm -f "$$SELFTEST_LOG"; trap - EXIT INT TERM; \
 	if [ -n "$$FAIL_REASON" ]; then \
-	  echo "$$CP_LABEL: selftest 门禁复核失败：$$FAIL_REASON（完整日志见 $$MANIFEST_DIR/.selftest-final.log）"; \
+	  echo "$$CP_LABEL: selftest 门禁复核失败：$$FAIL_REASON（完整日志见 $$MANIFEST_DIR/.selftest-final-$$CP_LABEL.log）"; \
 	  exit 1; \
 	fi; \
 	if ! command -v python3 >/dev/null 2>&1; then \
@@ -531,26 +645,53 @@ cp-manifest:
 	CP_MF_BUILT_AT_UTC=$$(date -u +%Y-%m-%dT%H:%M:%SZ); \
 	CP_MF_SOURCE_COMMIT=$$(git rev-parse HEAD 2>/dev/null || echo nogit); \
 	if git rev-parse --git-dir >/dev/null 2>&1; then \
-	  if [ -n "$$(git status --porcelain 2>/dev/null)" ]; then CP_MF_SOURCE_DIRTY=dirty; else CP_MF_SOURCE_DIRTY=clean; fi; \
+	  GIT_STATUS_OUT=$$(git status --porcelain 2>/dev/null); GIT_STATUS_RC=$$?; \
+	  if [ "$$GIT_STATUS_RC" != "0" ]; then CP_MF_SOURCE_DIRTY=unknown; \
+	  elif [ -n "$$GIT_STATUS_OUT" ]; then CP_MF_SOURCE_DIRTY=dirty; else CP_MF_SOURCE_DIRTY=clean; fi; \
 	else CP_MF_SOURCE_DIRTY=unknown; fi; \
-	CP_MF_SOURCE_TREE_SHA256=$$({ find src configs -type f \( -name '*.c' -o -name '*.h' -o -name '*.conf' \) -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; sha256sum Makefile; } | sha256sum | cut -d' ' -f1); \
+	CP_MF_SOURCE_TREE_SHA256=$$(python3 tools/build-input-hash.py source) || { echo "$$CP_LABEL: source_tree 哈希失败（符号链接/不可读输入 fail-closed）"; exit 1; }; \
+	for f in collector/vm-test-collect.sh collector/vm-test-collect.ps1 collector/README.md tools/cosmocc/installed-manifest.sha256 .gitignore .dockerignore Makefile Containerfile; do \
+	  if [ ! -f "$$f" ]; then echo "$$CP_LABEL: full_build_input 缺失 $$f，拒绝生成 manifest"; exit 1; fi; \
+	done; \
+	CP_MF_FULL_BUILD_INPUT_SHA256=$$(python3 tools/build-input-hash.py full) || { echo "$$CP_LABEL: full_build_input 哈希失败（符号链接/不可读/tool/*.sh 纳入，fail-closed）"; exit 1; }; \
 	CP_MF_BUILD_HOST=$$(hostname 2>/dev/null || echo unknown); \
 	CP_MF_COMPILER_VERSION=$$("$$COSMOCC_LOCKED" --version 2>/dev/null | head -n 1); \
 	if [ -z "$$CP_MF_COMPILER_VERSION" ]; then CP_MF_COMPILER_VERSION=unknown; fi; \
+	if [ "$${CP_MF_REQUIRE_PROVENANCE:-0}" = "1" ]; then \
+	  _prov=dist/.build-provenance-$$CP_LABEL.env; if [ ! -f "$$_prov" ]; then _prov=dist/.build-provenance.env; fi; \
+	  if [ ! -f "$$_prov" ]; then echo "$$CP_LABEL: 构建溯源冻结文件缺失，拒绝发布（deep47 B-P2-8）"; exit 1; fi; \
+	  for _k in source_commit source_dirty source_tree_sha256 full_build_input_sha256; do \
+	    _frozen=$$(sed -n "s/^$$_k=//p" "$$_prov" | head -1); \
+	    case $$_k in \
+	      source_commit) _now="$$CP_MF_SOURCE_COMMIT" ;; \
+	      source_dirty) _now="$$CP_MF_SOURCE_DIRTY" ;; \
+	      source_tree_sha256) _now="$$CP_MF_SOURCE_TREE_SHA256" ;; \
+	      full_build_input_sha256) _now="$$CP_MF_FULL_BUILD_INPUT_SHA256" ;; \
+	    esac; \
+	    if [ "$$_frozen" != "$$_now" ]; then echo "$$CP_LABEL: 构建后源码已变（$$_k 冻结=$$_frozen 现算=$$_now），拒绝发布，须重建"; exit 1; fi; \
+	  done; \
+	fi; \
 	CP_MF_CI_RUN_ID=$${GITHUB_RUN_ID:-local}; \
 	CP_MF_SELFTEST_SUMMARY="$$SELFTEST_SUMMARY"; \
+	CP_MF_ARTIFACT_SELFTEST_RC=$$("$$CP_ARTIFACT" selftest >/dev/null 2>&1; echo $$?); \
+	export CP_MF_ARTIFACT_SELFTEST_RC; \
 	export CP_MF_BUILT_AT_UTC CP_MF_SOURCE_COMMIT CP_MF_SOURCE_DIRTY \
-	  CP_MF_SOURCE_TREE_SHA256 CP_MF_BUILD_HOST CP_MF_COMPILER_VERSION \
-	  CP_MF_CI_RUN_ID CP_MF_SELFTEST_SUMMARY; \
-	if ! python3 tools/cp-manifest-json.py > "$$CP_MANIFEST.tmp"; then \
-	  rm -f "$$CP_MANIFEST.tmp"; \
+	  CP_MF_SOURCE_TREE_SHA256 CP_MF_FULL_BUILD_INPUT_SHA256 CP_MF_BUILD_HOST CP_MF_COMPILER_VERSION \
+	  CP_MF_CI_RUN_ID CP_MF_SELFTEST_SUMMARY \
+	  CP_MF_ARTIFACT_SELFTEST_RC; \
+	if [ -L "$$CP_MANIFEST" ]; then echo "$$CP_LABEL: manifest 是符号链接，拒绝发布 $$CP_MANIFEST"; exit 1; fi; \
+	MANIFEST_TMP=$$(mktemp "$$MANIFEST_DIR/.manifest-XXXXXX.tmp") || { echo "$$CP_LABEL: mktemp manifest 临时文件失败"; exit 1; }; \
+	if ! python3 tools/cp-manifest-json.py > "$$MANIFEST_TMP"; then \
+	  rm -f "$$MANIFEST_TMP"; \
 	  echo "$$CP_LABEL: manifest 生成失败，未发布"; \
 	  exit 1; \
 	fi; \
-	mv "$$CP_MANIFEST.tmp" "$$CP_MANIFEST"
+	mv "$$MANIFEST_TMP" "$$CP_MANIFEST"
 	@echo "$$CP_LABEL: 完成：$$CP_ARTIFACT + $$CP_MANIFEST"
 	@cat "$$CP_MANIFEST"
 cp-artifact: selftest cosmo
+	@for _p in "$(CP_ARTIFACT)" "$(CP_MANIFEST)"; do case "$$_p" in dist/*) case "$$_p" in *"/../"*|*"/..") echo "路径含 .. 拒绝：$$_p（deep52 B-P2-9）"; exit 1;; esac;; *) if [ "$(CP_ALLOW_EXTERNAL_PATH)" != "1" ]; then echo "产物路径不在 dist/ 内拒绝：$$_p（树外须 CP_ALLOW_EXTERNAL_PATH=1）"; exit 1; fi;; esac; done
+	@cp dist/.build-provenance.env dist/.build-provenance-cp-artifact.env 2>/dev/null || true
 	@rm -f "$(CP_ARTIFACT)" "$(CP_MANIFEST)"
 	@mkdir -p dist
 	@echo "cp-artifact: [1/5] schema validate $(CP_CONFIG)"
@@ -565,21 +706,21 @@ cp-artifact: selftest cosmo
 	cp -p "$(CP_ARTIFACT)" "$$SMOKE_DIR/"; \
 	(cd "$$SMOKE_DIR" && env -u CCS_AUDIT_PROFILES_DIR ./$(notdir $(CP_ARTIFACT)) show-config > .show-config.smoke 2> .show-config.err && env -u CCS_AUDIT_PROFILES_DIR ./$(notdir $(CP_ARTIFACT)) show-config --profile cp-debian > .show-config.profile.smoke 2> .show-config.profile.err); \
 	SMOKE_RC=$$?; \
-	cp "$$SMOKE_DIR/.show-config.smoke" dist/.show-config.smoke; \
-	cp "$$SMOKE_DIR/.show-config.err" dist/.show-config.err; \
-	cp "$$SMOKE_DIR/.show-config.profile.smoke" dist/.show-config.profile.smoke; \
-	cp "$$SMOKE_DIR/.show-config.profile.err" dist/.show-config.profile.err; \
+	cp "$$SMOKE_DIR/.show-config.smoke" dist/.show-config-cp-artifact.smoke; \
+	cp "$$SMOKE_DIR/.show-config.err" dist/.show-config-cp-artifact.err; \
+	cp "$$SMOKE_DIR/.show-config.profile.smoke" dist/.show-config-cp-artifact.profile.smoke; \
+	cp "$$SMOKE_DIR/.show-config.profile.err" dist/.show-config-cp-artifact.profile.err; \
 	rm -rf "$$SMOKE_DIR"; \
 	if [ "$$SMOKE_RC" != "0" ]; then echo "cp-artifact: smoke 失败：隔离空目录 show-config 退出 $$SMOKE_RC"; exit 1; fi
-	@grep -Eq "^candidate: cp-debian .* source=baked( |$$)" dist/.show-config.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config 未见 baked 来源的 cp-debian 候选"; exit 1)
-	@grep -qx "selected_profile: cp-debian" dist/.show-config.profile.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config --profile cp-debian 未选中 baked profile cp-debian"; exit 1)
-	@grep -Eq "^selected_profile: (cp-debian|debian12|general-linux|generic)$$" dist/.show-config.smoke || (echo "cp-artifact: smoke 失败：自动选择 selected_profile 不在 allowed_profiles 白名单内"; exit 1)
-	@grep -Eq "^fix_tier: cp-core( \(source: baked\))?$$" dist/.show-config.profile.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config --profile cp-debian 未见 baked fix_tier cp-core"; exit 1)
-	@if grep -q "父 profile 未知" dist/.show-config.smoke dist/.show-config.err dist/.show-config.profile.smoke dist/.show-config.profile.err; then echo "cp-artifact: smoke 失败：隔离空目录出现“父 profile 未知”"; exit 1; fi
+	@grep -Eq "^candidate: cp-debian .* source=baked( |$$)" dist/.show-config-cp-artifact.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config 未见 baked 来源的 cp-debian 候选"; exit 1)
+	@grep -qx "selected_profile: cp-debian" dist/.show-config-cp-artifact.profile.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config --profile cp-debian 未选中 baked profile cp-debian"; exit 1)
+	@grep -Eq "^selected_profile: (cp-debian|debian12|general-linux|generic)$$" dist/.show-config-cp-artifact.smoke || (echo "cp-artifact: smoke 失败：自动选择 selected_profile 不在 allowed_profiles 白名单内"; exit 1)
+	@grep -Eq "^fix_tier: cp-core( \(source: baked\))?$$" dist/.show-config-cp-artifact.profile.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config --profile cp-debian 未见 baked fix_tier cp-core"; exit 1)
+	@if grep -q "父 profile 未知" dist/.show-config-cp-artifact.smoke dist/.show-config-cp-artifact.err dist/.show-config-cp-artifact.profile.smoke dist/.show-config-cp-artifact.profile.err; then echo "cp-artifact: smoke 失败：隔离空目录出现“父 profile 未知”"; exit 1; fi
 	@zipinfo -1 "$(CP_ARTIFACT)" | grep -Eq "^profiles/[^/]+\.conf$$" || (echo "cp-artifact: smoke 失败：artifact 内无 /zip/profiles/ 内嵌模板"; exit 1)
 	@zipinfo -1 "$(CP_ARTIFACT)" | grep -qx "fix_tier_defaults.conf" || (echo "cp-artifact: smoke 失败：artifact 内无 /zip/fix_tier_defaults.conf"; exit 1)
 	@zipinfo -1 "$(CP_ARTIFACT)" | grep -qx "profiles/generic.conf" || (echo "cp-artifact: smoke 失败：artifact 内无 /zip/profiles/generic.conf（零匹配回落画像，P1-1）"; exit 1)
-	@grep -Eq "^bake_marker: present( |$$)" dist/.show-config.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config 未见 bake_marker: present（默认产物须带 ccs-audit.cp 安全分诊标记）"; exit 1)
+	@grep -Eq "^bake_marker: present( |$$)" dist/.show-config-cp-artifact.smoke || (echo "cp-artifact: smoke 失败：隔离空目录 show-config 未见 bake_marker: present（默认产物须带 ccs-audit.cp 安全分诊标记）"; exit 1)
 	@zipinfo -1 "$(CP_ARTIFACT)" | grep -qx "ccs-audit.cp" || (echo "cp-artifact: smoke 失败：artifact 内无 /zip/ccs-audit.cp 安全分诊标记"; exit 1)
 	@test "$$(zipinfo -1 "$(CP_ARTIFACT)" | grep -cx "ccs-audit.conf")" = "1" || (echo "cp-artifact: smoke 失败：ccs-audit.conf 条目数不为 1"; exit 1)
 	@echo "cp-artifact: [3/5] smoke: 画像回落链（fake uname 报 Darwin + 空 debian_version，断言 selected_profile: general-linux；2026-12-12m V1 后 general-linux 走 os.name fact 不依赖外部 uname，零匹配 generic 回落由 selftest_m1_profile 单测覆盖）"
@@ -594,12 +735,12 @@ cp-artifact: selftest cosmo
 	  if (cd "$$ZMDIR" && unshare -rm sh -c 'mount --bind ./fake-uname /usr/bin/uname') 2>/dev/null; then \
 	    (cd "$$ZMDIR" && unshare -rm sh -c 'mount --bind ./fake-uname /usr/bin/uname && { [ ! -e /etc/debian_version ] || mount --bind /dev/null /etc/debian_version; } && env -u CCS_AUDIT_PROFILES_DIR ./$(notdir $(CP_ARTIFACT)) show-config > .show-config.zero 2> .show-config.zero.err'); \
 	    ZM_RC=$$?; \
-	    cp "$$ZMDIR/.show-config.zero" dist/.show-config.zero; \
-	    cp "$$ZMDIR/.show-config.zero.err" dist/.show-config.zero.err; \
+	    cp "$$ZMDIR/.show-config.zero" dist/.show-config-cp-artifact.zero; \
+	    cp "$$ZMDIR/.show-config.zero.err" dist/.show-config-cp-artifact.zero.err; \
 	    rm -rf "$$ZMDIR"; \
 	    trap - EXIT INT TERM; \
 	    if [ "$$ZM_RC" != "0" ]; then echo "cp-artifact: smoke 失败：零匹配回落检查运行失败（退出 $$ZM_RC）"; exit 1; fi; \
-	    grep -q "^selected_profile: general-linux$$" dist/.show-config.zero || (echo "cp-artifact: smoke 失败：fake uname/空 debian_version 下未回落 general-linux（见 dist/.show-config.zero）"; exit 1); \
+	    grep -q "^selected_profile: general-linux$$" dist/.show-config-cp-artifact.zero || (echo "cp-artifact: smoke 失败：fake uname/空 debian_version 下未回落 general-linux（见 dist/.show-config-cp-artifact.zero）"; exit 1); \
 	  else \
 	    rm -rf "$$ZMDIR"; \
 	    trap - EXIT INT TERM; \
@@ -621,7 +762,7 @@ cp-artifact: selftest cosmo
 	@unzip -p "$(CP_ARTIFACT)" ccs-audit.conf | grep -q "^allowed_profiles = cp-debian debian12 general-linux generic$$" || (echo "cp-artifact: smoke 失败：内嵌 baked 配置缺钉值 allowed_profiles（新发现 2 (d) 画像层白名单）"; exit 1)
 	@for k in fix_tier destructive quarantine_enabled custom_allow_cmd_empty local_deb_dir output_dir disabled_checks auto_fix_authorized allow_ambient_config allowed_profiles; do c=$$(unzip -p "$(CP_ARTIFACT)" ccs-audit.conf | awk -v k="$$k" '/^\[/{core=($$0=="[core]")} core && index($$0,k" =")==1{n++} END{print n+0}'); if [ "$$c" != "1" ]; then echo "cp-artifact: smoke 失败：钉值键 $$k 出现 $$c 次（须恰 1 次，重复覆写可绕过探针）"; exit 1; fi; done
 	@echo "cp-artifact: [4/5] gate: 已交付 APE selftest-runtime 树内与树外 CWD 均为 0 FAIL（D5-P1-9）"
-	@RT_IN_LOG=dist/.ape-selftest-runtime-in-tree.log; \
+	@RT_IN_LOG=dist/.ape-selftest-runtime-cp-artifact-in-tree.log; \
 	RT_EMPTY_DIR=dist/.ape-rt-empty; \
 	rm -rf "$$RT_EMPTY_DIR"; mkdir -p "$$RT_EMPTY_DIR"; \
 	cp -p "$(CP_ARTIFACT)" "$$RT_EMPTY_DIR/"; \
@@ -629,18 +770,18 @@ cp-artifact: selftest cosmo
 	RT_IN_RC=$$?; \
 	(cd "$$RT_EMPTY_DIR" && umask 022; env -u CCS_AUDIT_PROFILES_DIR ./$(notdir $(CP_ARTIFACT)) selftest-runtime > .ape-selftest-runtime-empty.log 2>&1); \
 	RT_OUT_RC=$$?; \
-	cp "$$RT_EMPTY_DIR/.ape-selftest-runtime-empty.log" dist/.ape-selftest-runtime-empty.log; \
+	cp "$$RT_EMPTY_DIR/.ape-selftest-runtime-empty.log" dist/.ape-selftest-runtime-cp-artifact-empty.log; \
 	rm -rf "$$RT_EMPTY_DIR"; \
 	if [ "$$RT_IN_RC" != "0" ]; then echo "cp-artifact: gate 失败：树内 selftest-runtime 退出 $$RT_IN_RC（见 $$RT_IN_LOG）"; exit 1; fi; \
-	if [ "$$RT_OUT_RC" != "0" ]; then echo "cp-artifact: gate 失败：树外空目录 selftest-runtime 退出 $$RT_OUT_RC（见 dist/.ape-selftest-runtime-empty.log）"; exit 1; fi; \
-	for _l in "$$RT_IN_LOG" dist/.ape-selftest-runtime-empty.log; do \
+	if [ "$$RT_OUT_RC" != "0" ]; then echo "cp-artifact: gate 失败：树外空目录 selftest-runtime 退出 $$RT_OUT_RC（见 dist/.ape-selftest-runtime-cp-artifact-empty.log）"; exit 1; fi; \
+	for _l in "$$RT_IN_LOG" dist/.ape-selftest-runtime-cp-artifact-empty.log; do \
 	  if grep -q "^FAIL" "$$_l"; then echo "cp-artifact: gate 失败：$$_l 含 FAIL 行"; exit 1; fi; \
 	  if ! grep -q "selftest 总计" "$$_l"; then echo "cp-artifact: gate 失败：$$_l 无总计行"; exit 1; fi; \
 	  if ! grep -q "^PASS" "$$_l"; then echo "cp-artifact: gate 失败：$$_l 无 PASS 行（空跑不算通过）"; exit 1; fi; \
 	done; \
 	echo "cp-artifact: [4/5] gate 通过：树内 rc=$$RT_IN_RC、树外空目录 rc=$$RT_OUT_RC，FAIL 均为 0（SKIP/SKIP-GROUP 不计入 PASS）"
 	@echo "cp-artifact: [5/5] sha256/manifest"
-	@$(MAKE) --no-print-directory cp-manifest
+	@$(MAKE) --no-print-directory cp-manifest CP_MF_REQUIRE_PROVENANCE=1
 
 # cp-artifact-win（D4-P2-39，2026-12-06）：Windows 变体，与 cp-artifact
 # 同结构（selftest 门禁 → APE build → schema validate → pack/bake →
@@ -663,6 +804,8 @@ CP_CONFIG_WIN ?= configs/cp-win11-baked.conf
 CP_ARTIFACT_WIN ?= dist/ccs-audit-cp-win11.com
 CP_MANIFEST_WIN ?= dist/manifest-win11.json
 cp-artifact-win: selftest cosmo
+	@for _p in "$(CP_ARTIFACT_WIN)" "$(CP_MANIFEST_WIN)"; do case "$$_p" in dist/*) case "$$_p" in *"/../"*|*"/..") echo "路径含 .. 拒绝：$$_p（deep52 B-P2-9）"; exit 1;; esac;; *) if [ "$(CP_ALLOW_EXTERNAL_PATH)" != "1" ]; then echo "产物路径不在 dist/ 内拒绝：$$_p（树外须 CP_ALLOW_EXTERNAL_PATH=1）"; exit 1; fi;; esac; done
+	@cp dist/.build-provenance.env dist/.build-provenance-cp-artifact-win.env 2>/dev/null || true
 	@rm -f "$(CP_ARTIFACT_WIN)" "$(CP_MANIFEST_WIN)"
 	@mkdir -p dist
 	@echo "cp-artifact-win: 注意：本产物是含 Windows baked 配置的 POSIX-only APE，不含原生 Windows 引擎；"
@@ -688,7 +831,7 @@ cp-artifact-win: selftest cosmo
 	if [ "$$SMOKE_RC" != "0" ]; then echo "cp-artifact-win: smoke 失败：隔离空目录 show-config 退出 $$SMOKE_RC"; exit 1; fi
 	@grep -Eq "^candidate: cp-win11 .* source=baked( |$$)" dist/.show-config-win11.smoke || (echo "cp-artifact-win: smoke 失败：隔离空目录 show-config 未见 baked 来源的 cp-win11 候选"; exit 1)
 	@grep -qx "selected_profile: cp-win11" dist/.show-config-win11.profile.smoke || (echo "cp-artifact-win: smoke 失败：隔离空目录 show-config --profile cp-win11 未选中 baked profile cp-win11"; exit 1)
-	@grep -Eq "^selected_profile: (cp-win11|win11|generic)$$" dist/.show-config-win11.smoke || (echo "cp-artifact-win: smoke 失败：自动选择 selected_profile 不在 allowed_profiles 白名单内"; exit 1)
+	@grep -Eq "^selected_profile: (cp-win11|win11)$$" dist/.show-config-win11.smoke || (echo "cp-artifact-win: smoke 失败：自动选择 selected_profile 不在 allowed_profiles 白名单内"; exit 1)
 	@grep -Eq "^fix_tier: cp-core( \(source: baked\))?$$" dist/.show-config-win11.profile.smoke || (echo "cp-artifact-win: smoke 失败：隔离空目录 show-config --profile cp-win11 未见 baked fix_tier cp-core"; exit 1)
 	@if grep -q "父 profile 未知" dist/.show-config-win11.smoke dist/.show-config-win11.err dist/.show-config-win11.profile.smoke dist/.show-config-win11.profile.err; then echo "cp-artifact-win: smoke 失败：隔离空目录出现“父 profile 未知”"; exit 1; fi
 	@zipinfo -1 "$(CP_ARTIFACT_WIN)" | grep -Eq "^profiles/[^/]+\.conf$$" || (echo "cp-artifact-win: smoke 失败：artifact 内无 /zip/profiles/ 内嵌模板"; exit 1)
@@ -707,7 +850,7 @@ cp-artifact-win: selftest cosmo
 	@unzip -p "$(CP_ARTIFACT_WIN)" ccs-audit.conf | grep -q "^disabled_checks =$$" || (echo "cp-artifact-win: smoke 失败：内嵌 baked 配置缺钉值 disabled_checks（空=全局不禁用）"; exit 1)
 	@unzip -p "$(CP_ARTIFACT_WIN)" ccs-audit.conf | grep -q "^auto_fix_authorized = false$$" || (echo "cp-artifact-win: smoke 失败：内嵌 baked 配置缺钉值 auto_fix_authorized = false"; exit 1)
 	@unzip -p "$(CP_ARTIFACT_WIN)" ccs-audit.conf | grep -q "^allow_ambient_config = false$$" || (echo "cp-artifact-win: smoke 失败：内嵌 baked 配置缺钉值 allow_ambient_config = false"; exit 1)
-	@unzip -p "$(CP_ARTIFACT_WIN)" ccs-audit.conf | grep -q "^allowed_profiles = cp-win11 win11 generic$$" || (echo "cp-artifact-win: smoke 失败：内嵌 baked 配置缺钉值 allowed_profiles"; exit 1)
+	@unzip -p "$(CP_ARTIFACT_WIN)" ccs-audit.conf | grep -q "^allowed_profiles = cp-win11 win11$$" || (echo "cp-artifact-win: smoke 失败：内嵌 baked 配置缺钉值 allowed_profiles"; exit 1)
 	@for k in fix_tier destructive quarantine_enabled custom_allow_cmd_empty local_deb_dir output_dir disabled_checks auto_fix_authorized allow_ambient_config allowed_profiles; do c=$$(unzip -p "$(CP_ARTIFACT_WIN)" ccs-audit.conf | awk -v k="$$k" '/^\[/{core=($$0=="[core]")} core && index($$0,k" =")==1{n++} END{print n+0}'); if [ "$$c" != "1" ]; then echo "cp-artifact-win: smoke 失败：钉值键 $$k 出现 $$c 次（须恰 1 次）"; exit 1; fi; done
 	@echo "cp-artifact-win: [4/5] gate: APE selftest-runtime 树外空目录 0 FAIL（deep11 A-P2-8，与 cp-artifact 同门禁；POSIX APE 在构建宿主运行，非 Windows 真机验证）"
 	@RT_EMPTY_DIR=dist/.ape-rt-win-empty; \
@@ -723,11 +866,137 @@ cp-artifact-win: selftest cosmo
 	grep -q "^PASS" dist/.ape-selftest-runtime-win.log || { echo "cp-artifact-win: gate 失败：无 PASS 行（空跑不算通过）"; exit 1; }; \
 	echo "cp-artifact-win: [4/5] gate 通过：selftest-runtime rc=$$RT_RC，FAIL 0"
 	@echo "cp-artifact-win: [5/5] sha256/manifest"
-	@$(MAKE) --no-print-directory cp-manifest CP_CONFIG="$(CP_CONFIG_WIN)" CP_ARTIFACT="$(CP_ARTIFACT_WIN)" CP_MANIFEST="$(CP_MANIFEST_WIN)" CP_LABEL="cp-artifact-win"
+	@$(MAKE) --no-print-directory cp-manifest CP_MF_REQUIRE_PROVENANCE=1 CP_CONFIG="$(CP_CONFIG_WIN)" CP_ARTIFACT="$(CP_ARTIFACT_WIN)" CP_MANIFEST="$(CP_MANIFEST_WIN)" CP_LABEL="cp-artifact-win"
 	@grep -q '"windows_runtime_engine": "none' "$(CP_MANIFEST_WIN)" || (echo "cp-artifact-win: manifest 缺 windows_runtime_engine=none 标注（A5，deep8）"; exit 1)
 	@grep -q '"windows_runnable_on_windows": false' "$(CP_MANIFEST_WIN)" || (echo "cp-artifact-win: manifest 缺 windows_runnable_on_windows=false 标注（deep9 P0-1）"; exit 1)
 	@grep -q '"windows_artifact_status": "NOT a runnable Windows artifact' "$(CP_MANIFEST_WIN)" || (echo "cp-artifact-win: manifest 缺 windows_artifact_status 无歧义标注（deep9 P0-1）"; exit 1)
 
+# cp-artifact-server（deep14 P0-3）：Windows Server 2022 专属
+# artifact，与 cp-artifact-win（Win11 工作站）分开维护不串台。
+# baked 配置 configs/cp-server2022-baked.conf，allowed_profiles
+# 只含 Server 链（cp-server2022 cp-winsrv windows-server
+# generic），Server 2022 上自动选择 cp-server2022、不落
+# generic。产物仍是 POSIX-only APE、不含原生 Windows 引擎
+# （原生构建 vs 排除路线归用户决定；CI windows job 与真机均
+# 未验证），横幅与 manifest 标注同 cp-artifact-win 口径。
+CP_CONFIG_SERVER ?= configs/cp-server2022-baked.conf
+CP_ARTIFACT_SERVER ?= dist/ccs-audit-cp-server2022.com
+CP_MANIFEST_SERVER ?= dist/manifest-server2022.json
+cp-artifact-server: selftest cosmo
+	@for _p in "$(CP_ARTIFACT_SERVER)" "$(CP_MANIFEST_SERVER)"; do case "$$_p" in dist/*) case "$$_p" in *"/../"*|*"/..") echo "路径含 .. 拒绝：$$_p（deep52 B-P2-9）"; exit 1;; esac;; *) if [ "$(CP_ALLOW_EXTERNAL_PATH)" != "1" ]; then echo "产物路径不在 dist/ 内拒绝：$$_p（树外须 CP_ALLOW_EXTERNAL_PATH=1）"; exit 1; fi;; esac; done
+	@cp dist/.build-provenance.env dist/.build-provenance-cp-artifact-server.env 2>/dev/null || true
+	@rm -f "$(CP_ARTIFACT_SERVER)" "$(CP_MANIFEST_SERVER)"
+	@mkdir -p dist
+	@echo "cp-artifact-server: 注意：本产物是含 Server 2022 baked 配置的 POSIX-only APE，不含原生 Windows 引擎；"
+	@echo "cp-artifact-server: 警告：它不能在 Windows 上执行 Windows 检查（会明确拒绝），不得作为可运行 Windows 构建交付（deep9 P0-1，路线待用户决定）。"
+	@echo "cp-artifact-server: [1/5] schema validate $(CP_CONFIG_SERVER)"
+	./$(BIN) pack --validate-only "$(CP_CONFIG_SERVER)"
+	@echo "cp-artifact-server: [2/5] pack/bake $(CP_CONFIG_SERVER) -> $(CP_ARTIFACT_SERVER)"
+	./ccs-audit.com pack "$(CP_CONFIG_SERVER)" -o "$(CP_ARTIFACT_SERVER)" --bake-marker
+	@echo "cp-artifact-server: [3/5] smoke: 隔离空目录回读/show-config"
+	@SMOKE_DIR=$$(mktemp -d "$${TMPDIR:-/tmp}/ccs-smoke-server-XXXXXX"); \
+	trap 'rm -rf "$$SMOKE_DIR"' EXIT; \
+	trap 'rm -rf "$$SMOKE_DIR"; exit 130' INT; \
+	trap 'rm -rf "$$SMOKE_DIR"; exit 143' TERM; \
+	cp -p "$(CP_ARTIFACT_SERVER)" "$$SMOKE_DIR/"; \
+	(cd "$$SMOKE_DIR" && env -u CCS_AUDIT_PROFILES_DIR ./$(notdir $(CP_ARTIFACT_SERVER)) show-config > .show-config.smoke 2> .show-config.err && env -u CCS_AUDIT_PROFILES_DIR ./$(notdir $(CP_ARTIFACT_SERVER)) show-config --profile cp-server2022 > .show-config.profile.smoke 2> .show-config.profile.err); \
+	SMOKE_RC=$$?; \
+	cp "$$SMOKE_DIR/.show-config.smoke" dist/.show-config-server.smoke; \
+	cp "$$SMOKE_DIR/.show-config.err" dist/.show-config-server.err; \
+	cp "$$SMOKE_DIR/.show-config.profile.smoke" dist/.show-config-server.profile.smoke; \
+	cp "$$SMOKE_DIR/.show-config.profile.err" dist/.show-config-server.profile.err; \
+	rm -rf "$$SMOKE_DIR"; \
+	if [ "$$SMOKE_RC" != "0" ]; then echo "cp-artifact-server: smoke 失败：隔离空目录 show-config 退出 $$SMOKE_RC"; exit 1; fi
+	@grep -Eq "^candidate: cp-server2022 .* source=baked( |$$)" dist/.show-config-server.smoke || (echo "cp-artifact-server: smoke 失败：未见 baked 来源的 cp-server2022 候选"; exit 1)
+	@grep -qx "selected_profile: cp-server2022" dist/.show-config-server.profile.smoke || (echo "cp-artifact-server: smoke 失败：--profile cp-server2022 未选中 baked 画像"; exit 1)
+	@grep -Eq "^selected_profile: (cp-server2022|cp-winsrv|windows-server)$$" dist/.show-config-server.smoke || (echo "cp-artifact-server: smoke 失败：自动选择不在 Server 白名单内（串台）"; exit 1)
+	@if grep -q "父 profile 未知" dist/.show-config-server.smoke dist/.show-config-server.err dist/.show-config-server.profile.smoke dist/.show-config-server.profile.err; then echo "cp-artifact-server: smoke 失败：出现父 profile 未知"; exit 1; fi
+	@unzip -p "$(CP_ARTIFACT_SERVER)" ccs-audit.conf | grep -qx "\[profiles.cp-server2022\]" || (echo "cp-artifact-server: smoke 失败：内嵌 baked 配置无 [profiles.cp-server2022] 段"; exit 1)
+	@zipinfo -1 "$(CP_ARTIFACT_SERVER)" | grep -qx "profiles/cp-winsrv.conf" || (echo "cp-artifact-server: smoke 失败：artifact 内无 profiles/cp-winsrv.conf"; exit 1)
+	@unzip -p "$(CP_ARTIFACT_SERVER)" ccs-audit.conf | grep -q "^allowed_profiles = cp-server2022 cp-winsrv windows-server$$" || (echo "cp-artifact-server: smoke 失败：内嵌 baked 配置缺 Server 白名单钉值"; exit 1)
+	@unzip -p "$(CP_ARTIFACT_SERVER)" ccs-audit.conf | grep -q "^destructive = false$$" || (echo "cp-artifact-server: smoke 失败：内嵌 baked 配置缺 destructive 钉值"; exit 1)
+	@echo "cp-artifact-server: [4/5] gate: APE selftest-runtime 树外空目录 0 FAIL（deep37 补门与 win/mint 同口径；POSIX APE 在构建宿主运行，非 Windows 真机验证）"
+	@RT_EMPTY_DIR=dist/.ape-rt-server-empty; \
+	rm -rf "$$RT_EMPTY_DIR"; mkdir -p "$$RT_EMPTY_DIR"; \
+	cp -p "$(CP_ARTIFACT_SERVER)" "$$RT_EMPTY_DIR/"; \
+	(cd "$$RT_EMPTY_DIR" && umask 022; env -u CCS_AUDIT_PROFILES_DIR ./$(notdir $(CP_ARTIFACT_SERVER)) selftest-runtime > .ape-selftest-runtime-server.log 2>&1); \
+	RT_RC=$$?; \
+	cp "$$RT_EMPTY_DIR/.ape-selftest-runtime-server.log" dist/.ape-selftest-runtime-server.log; \
+	rm -rf "$$RT_EMPTY_DIR"; \
+	if [ "$$RT_RC" != "0" ]; then echo "cp-artifact-server: gate 失败：selftest-runtime 退出 $$RT_RC（见 dist/.ape-selftest-runtime-server.log）"; exit 1; fi; \
+	if grep -q "^FAIL" dist/.ape-selftest-runtime-server.log; then echo "cp-artifact-server: gate 失败：日志含 FAIL 行"; exit 1; fi; \
+	grep -q "selftest 总计" dist/.ape-selftest-runtime-server.log || { echo "cp-artifact-server: gate 失败：无总计行"; exit 1; }; \
+	grep -q "^PASS" dist/.ape-selftest-runtime-server.log || { echo "cp-artifact-server: gate 失败：无 PASS 行（空跑不算通过）"; exit 1; }; \
+	echo "cp-artifact-server: [4/5] gate 通过：selftest-runtime rc=$$RT_RC，FAIL 0"
+	@echo "cp-artifact-server: [5/5] sha256/manifest"
+	@$(MAKE) --no-print-directory cp-manifest CP_MF_REQUIRE_PROVENANCE=1 CP_CONFIG="$(CP_CONFIG_SERVER)" CP_ARTIFACT="$(CP_ARTIFACT_SERVER)" CP_MANIFEST="$(CP_MANIFEST_SERVER)" CP_LABEL="cp-artifact-server"
+	@grep -q '"windows_runtime_engine": "none' "$(CP_MANIFEST_SERVER)" || (echo "cp-artifact-server: manifest 缺 windows_runtime_engine=none 标注"; exit 1)
+	@grep -q '"windows_runnable_on_windows": false' "$(CP_MANIFEST_SERVER)" || (echo "cp-artifact-server: manifest 缺 windows_runnable_on_windows=false 标注"; exit 1)
+
+CP_CONFIG_MINT ?= configs/cp-mint-baked.conf
+CP_ARTIFACT_MINT ?= dist/ccs-audit-cp-mint.com
+CP_MANIFEST_MINT ?= dist/manifest-mint.json
+cp-artifact-mint: selftest cosmo
+	@for _p in "$(CP_ARTIFACT_MINT)" "$(CP_MANIFEST_MINT)"; do case "$$_p" in dist/*) case "$$_p" in *"/../"*|*"/..") echo "路径含 .. 拒绝：$$_p（deep52 B-P2-9）"; exit 1;; esac;; *) if [ "$(CP_ALLOW_EXTERNAL_PATH)" != "1" ]; then echo "产物路径不在 dist/ 内拒绝：$$_p（树外须 CP_ALLOW_EXTERNAL_PATH=1）"; exit 1; fi;; esac; done
+	@cp dist/.build-provenance.env dist/.build-provenance-cp-artifact-mint.env 2>/dev/null || true
+	@rm -f "$(CP_ARTIFACT_MINT)" "$(CP_MANIFEST_MINT)"
+	@mkdir -p dist
+	@echo "cp-artifact-mint: [1/5] schema validate $(CP_CONFIG_MINT)"
+	./$(BIN) pack --validate-only "$(CP_CONFIG_MINT)"
+	@echo "cp-artifact-mint: [2/5] pack/bake $(CP_CONFIG_MINT) -> $(CP_ARTIFACT_MINT)"
+	./ccs-audit.com pack "$(CP_CONFIG_MINT)" -o "$(CP_ARTIFACT_MINT)" --bake-marker
+	@echo "cp-artifact-mint: [3/5] smoke: 隔离空目录回读/show-config（baked 值可见且来源标注 baked）"
+	@SMOKE_DIR=$$(mktemp -d "$${TMPDIR:-/tmp}/ccs-smoke-mint-XXXXXX"); \
+	trap 'rm -rf "$$SMOKE_DIR"' EXIT; \
+	trap 'rm -rf "$$SMOKE_DIR"; exit 130' INT; \
+	trap 'rm -rf "$$SMOKE_DIR"; exit 143' TERM; \
+	cp -p "$(CP_ARTIFACT_MINT)" "$$SMOKE_DIR/"; \
+	(cd "$$SMOKE_DIR" && env -u CCS_AUDIT_PROFILES_DIR ./$(notdir $(CP_ARTIFACT_MINT)) show-config > .show-config.smoke 2> .show-config.err && env -u CCS_AUDIT_PROFILES_DIR ./$(notdir $(CP_ARTIFACT_MINT)) show-config --profile cp-mint > .show-config.profile.smoke 2> .show-config.profile.err); \
+	SMOKE_RC=$$?; \
+	cp "$$SMOKE_DIR/.show-config.smoke" dist/.show-config-mint.smoke; \
+	cp "$$SMOKE_DIR/.show-config.err" dist/.show-config-mint.err; \
+	cp "$$SMOKE_DIR/.show-config.profile.smoke" dist/.show-config-mint.profile.smoke; \
+	cp "$$SMOKE_DIR/.show-config.profile.err" dist/.show-config-mint.profile.err; \
+	rm -rf "$$SMOKE_DIR"; \
+	if [ "$$SMOKE_RC" != "0" ]; then echo "cp-artifact-mint: smoke 失败：隔离空目录 show-config 退出 $$SMOKE_RC"; exit 1; fi
+	@grep -Eq "^candidate: cp-mint .* source=baked( |$$)" dist/.show-config-mint.smoke || (echo "cp-artifact-mint: smoke 失败：隔离空目录 show-config 未见 baked 来源的 cp-mint 候选"; exit 1)
+	@grep -qx "selected_profile: cp-mint" dist/.show-config-mint.profile.smoke || (echo "cp-artifact-mint: smoke 失败：隔离空目录 show-config --profile cp-mint 未选中 baked profile cp-mint"; exit 1)
+	@grep -Eq "^selected_profile: (cp-mint|mint21|debian12|general-linux|generic)$$" dist/.show-config-mint.smoke || (echo "cp-artifact-mint: smoke 失败：自动选择 selected_profile 不在 allowed_profiles 白名单内"; exit 1)
+	@grep -Eq "^fix_tier: cp-core( \(source: baked\))?$$" dist/.show-config-mint.profile.smoke || (echo "cp-artifact-mint: smoke 失败：隔离空目录 show-config --profile cp-mint 未见 baked fix_tier cp-core"; exit 1)
+	@if grep -q "父 profile 未知" dist/.show-config-mint.smoke dist/.show-config-mint.err dist/.show-config-mint.profile.smoke dist/.show-config-mint.profile.err; then echo "cp-artifact-mint: smoke 失败：隔离空目录出现“父 profile 未知”"; exit 1; fi
+	@zipinfo -1 "$(CP_ARTIFACT_MINT)" | grep -Eq "^profiles/[^/]+\.conf$$" || (echo "cp-artifact-mint: smoke 失败：artifact 内无 /zip/profiles/ 内嵌模板"; exit 1)
+	@zipinfo -1 "$(CP_ARTIFACT_MINT)" | grep -qx "fix_tier_defaults.conf" || (echo "cp-artifact-mint: smoke 失败：artifact 内无 /zip/fix_tier_defaults.conf"; exit 1)
+	@zipinfo -1 "$(CP_ARTIFACT_MINT)" | grep -qx "profiles/generic.conf" || (echo "cp-artifact-mint: smoke 失败：artifact 内无 /zip/profiles/generic.conf（零匹配回落画像，P1-1）"; exit 1)
+	@grep -Eq "^bake_marker: present( |$$)" dist/.show-config-mint.smoke || (echo "cp-artifact-mint: smoke 失败：隔离空目录 show-config 未见 bake_marker: present（默认产物须带 ccs-audit.cp 安全分诊标记）"; exit 1)
+	@zipinfo -1 "$(CP_ARTIFACT_MINT)" | grep -qx "ccs-audit.cp" || (echo "cp-artifact-mint: smoke 失败：artifact 内无 /zip/ccs-audit.cp 安全分诊标记"; exit 1)
+	@test "$$(zipinfo -1 "$(CP_ARTIFACT_MINT)" | grep -cx "ccs-audit.conf")" = "1" || (echo "cp-artifact-mint: smoke 失败：ccs-audit.conf 条目数不为 1"; exit 1)
+	@echo "cp-artifact-mint: [3/5] smoke: 内嵌 baked 配置含全部 [core] 安全钉值（Critical-1 (d)）"
+	@unzip -p "$(CP_ARTIFACT_MINT)" ccs-audit.conf | grep -q "^fix_tier = cp-core$$" || (echo "cp-artifact-mint: smoke 失败：内嵌 baked 配置缺钉值 fix_tier = cp-core"; exit 1)
+	@unzip -p "$(CP_ARTIFACT_MINT)" ccs-audit.conf | grep -q "^destructive = false$$" || (echo "cp-artifact-mint: smoke 失败：内嵌 baked 配置缺钉值 destructive = false"; exit 1)
+	@unzip -p "$(CP_ARTIFACT_MINT)" ccs-audit.conf | grep -q "^quarantine_enabled = true$$" || (echo "cp-artifact-mint: smoke 失败：内嵌 baked 配置缺钉值 quarantine_enabled = true"; exit 1)
+	@unzip -p "$(CP_ARTIFACT_MINT)" ccs-audit.conf | grep -q "^custom_allow_cmd_empty = false$$" || (echo "cp-artifact-mint: smoke 失败：内嵌 baked 配置缺钉值 custom_allow_cmd_empty = false"; exit 1)
+	@unzip -p "$(CP_ARTIFACT_MINT)" ccs-audit.conf | grep -q "^local_deb_dir =$$" || (echo "cp-artifact-mint: smoke 失败：内嵌 baked 配置缺钉值 local_deb_dir（空=禁用离线 apt 源）"; exit 1)
+	@unzip -p "$(CP_ARTIFACT_MINT)" ccs-audit.conf | grep -q "^output_dir = ./ccs-audit-out$$" || (echo "cp-artifact-mint: smoke 失败：内嵌 baked 配置缺钉值 output_dir = ./ccs-audit-out"; exit 1)
+	@unzip -p "$(CP_ARTIFACT_MINT)" ccs-audit.conf | grep -q "^disabled_checks =$$" || (echo "cp-artifact-mint: smoke 失败：内嵌 baked 配置缺钉值 disabled_checks（空=全局不禁用）"; exit 1)
+	@unzip -p "$(CP_ARTIFACT_MINT)" ccs-audit.conf | grep -q "^auto_fix_authorized = false$$" || (echo "cp-artifact-mint: smoke 失败：内嵌 baked 配置缺钉值 auto_fix_authorized = false"; exit 1)
+	@unzip -p "$(CP_ARTIFACT_MINT)" ccs-audit.conf | grep -q "^allow_ambient_config = false$$" || (echo "cp-artifact-mint: smoke 失败：内嵌 baked 配置缺钉值 allow_ambient_config = false"; exit 1)
+	@unzip -p "$(CP_ARTIFACT_MINT)" ccs-audit.conf | grep -q "^allowed_profiles = cp-mint mint21 debian12 general-linux generic$$" || (echo "cp-artifact-mint: smoke 失败：内嵌 baked 配置缺钉值 allowed_profiles"; exit 1)
+	@for k in fix_tier destructive quarantine_enabled custom_allow_cmd_empty local_deb_dir output_dir disabled_checks auto_fix_authorized allow_ambient_config allowed_profiles; do c=$$(unzip -p "$(CP_ARTIFACT_MINT)" ccs-audit.conf | awk -v k="$$k" '/^\[/{core=($$0=="[core]")} core && index($$0,k" =")==1{n++} END{print n+0}'); if [ "$$c" != "1" ]; then echo "cp-artifact-mint: smoke 失败：钉值键 $$k 出现 $$c 次（须恰 1 次）"; exit 1; fi; done
+	@echo "cp-artifact-mint: [4/5] gate: APE selftest-runtime 树外空目录 0 FAIL（deep37 日志名 mint 化不覆 win）"
+	@RT_EMPTY_DIR=dist/.ape-rt-mint-empty; \
+	rm -rf "$$RT_EMPTY_DIR"; mkdir -p "$$RT_EMPTY_DIR"; \
+	cp -p "$(CP_ARTIFACT_MINT)" "$$RT_EMPTY_DIR/"; \
+	(cd "$$RT_EMPTY_DIR" && umask 022; env -u CCS_AUDIT_PROFILES_DIR ./$(notdir $(CP_ARTIFACT_MINT)) selftest-runtime > .ape-selftest-runtime-mint.log 2>&1); \
+	RT_RC=$$?; \
+	cp "$$RT_EMPTY_DIR/.ape-selftest-runtime-mint.log" dist/.ape-selftest-runtime-mint.log; \
+	rm -rf "$$RT_EMPTY_DIR"; \
+	if [ "$$RT_RC" != "0" ]; then echo "cp-artifact-mint: gate 失败：selftest-runtime 退出 $$RT_RC（见 dist/.ape-selftest-runtime-mint.log）"; exit 1; fi; \
+	if grep -q "^FAIL" dist/.ape-selftest-runtime-mint.log; then echo "cp-artifact-mint: gate 失败：日志含 FAIL 行"; exit 1; fi; \
+	grep -q "selftest 总计" dist/.ape-selftest-runtime-mint.log || { echo "cp-artifact-mint: gate 失败：无总计行"; exit 1; }; \
+	grep -q "^PASS" dist/.ape-selftest-runtime-mint.log || { echo "cp-artifact-mint: gate 失败：无 PASS 行（空跑不算通过）"; exit 1; }; \
+	echo "cp-artifact-mint: [4/5] gate 通过：selftest-runtime rc=$$RT_RC，FAIL 0"
+	@echo "cp-artifact-mint: [5/5] sha256/manifest"
+	@$(MAKE) --no-print-directory cp-manifest CP_MF_REQUIRE_PROVENANCE=1 CP_CONFIG="$(CP_CONFIG_MINT)" CP_ARTIFACT="$(CP_ARTIFACT_MINT)" CP_MANIFEST="$(CP_MANIFEST_MINT)" CP_LABEL="cp-artifact-mint"
 # BSD 原生构建（设计文档 §8：OpenBSD 主路径）。全量 SRC + clang 静态编译。
 bsd-native:
 	@if command -v clang >/dev/null 2>&1; then \
@@ -856,8 +1125,13 @@ fuzz-corpus:
 win32-syntax-check:
 	sh tests/win32-syntax-check.sh
 
+# deep44 B-P2-11: clean never touches dist (delivered
+# artifacts); distclean is the explicit dist removal
 clean:
-	rm -f $(OBJ) $(BIN) ccs-audit.com ccs-audit.bsd
-	rm -rf dist tests/fuzz/bin tests/fuzz/obj
+	rm -f $(OBJ) $(OBJ:.o=.d) $(BIN) ccs-audit.com ccs-audit.bsd ccs-audit.com.dbg ccs-audit.aarch64.elf ccs-audit-prod ccs-audit-prod.com ccs-audit.d ccs-audit-prod.d .ccs-build-id .ccs-build-id.tmp
+	rm -rf tests/fuzz/bin tests/fuzz/obj tests/fuzz/work
 
-.PHONY: all gcc cosmo check-cosmocc cp-artifact cp-artifact-win cp-manifest bsd-native selftest selftest-asan selftest-ubsan selftest-sanitizers fuzz fuzz-run fuzz-corpus win32-syntax-check clean
+distclean: clean
+	rm -rf dist
+
+.PHONY: all gcc cosmo production cosmo-prod check-cosmocc cp-artifact cp-artifact-win cp-artifact-mint cp-artifact-server cp-manifest bsd-native selftest selftest-asan selftest-ubsan selftest-sanitizers fuzz fuzz-run fuzz-corpus win32-syntax-check clean distclean

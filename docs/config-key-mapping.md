@@ -56,12 +56,15 @@ root 且非组/其他可写**的文件，不满足则拒绝加载并报错；请
 | 段 | 键 | 消费项 |
 |---|---|---|
 | linux.accounts | expected_admins / admin_groups / powerful_groups / powerful_groups_members / remove_unexpected_admins | admins |
-| linux.accounts | required_group_members | group_members |
+| linux.accounts | required_group_members / required_groups | group_members（scenario 同名键声明时覆盖本键，未声明才回落；deep23） |
+| scenario | authorized_users / admins | users / admins（scenario 声明覆盖 linux.accounts expected_users/expected_admins，不取并集，deep23 真机 P0；可信声明即删除/摘组授权，高危确认不变；--scenario 文件只允许本段） |
+| scenario | required_group_members / required_groups | group_members（user:group 条目 / 只建组） |
+| scenario | weak_password_users | passwd_policy 手动清单（scenario 声明覆盖 force_password_reset_users；root/锁定账户不自动重置） |
 | linux.accounts | hidden_users_whitelist | hidden_users |
 | linux.accounts | warn_weak_hashes | empty_password_fields（empty_passwd 差集） |
 | linux.accounts | require_root_locked / force_password_reset_users | root_lock（force_password_reset_users 亦为 users 共用） |
 | linux.system | dangerous_modules | kernel_modules |
-| linux.system | kernel_cmdline / kernel_cmdline_danger / enable_fix_grub / enable_grub_add_params | grub |
+| linux.system | kernel_cmdline / kernel_cmdline_danger / enable_fix_grub / enable_grub_add_params（后两键兼容解析，deep23 起 grub audit-only 只查不改，不授权自动修改/update-grub） | grub |
 | linux.system | enable_fix_fstab / mount_hard_points / mount_nodev_points | mounts |
 | linux.system | statoverride_whitelist_re | system_hardening |
 | linux.system | enable_dpkg_verify | pkg_tamper |

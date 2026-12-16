@@ -76,9 +76,9 @@ stdin_data 喂本步 stdin（步骤间无管道）；sensitive 步在 dry-run/�
 
 | 平台 | ENGSVC_RELOAD 实现 |
 |---|---|
-| systemd（Linux） | `systemctl reload-or-restart`（支持 reload 的单元走 reload，不支持自动 restart） |
-| FreeBSD | `service <unit> reload`，失败回退 `restart`，再回退 `onerestart` |
-| OpenBSD | `rcctl reload`，失败回退 `restart` |
+| systemd（Linux） | 先 `is-active`：未运行无操作成功（不拉起）；运行中 `systemctl reload`（不支持 reload 返回失败，不静默 restart） |
+| FreeBSD | 先 `service <unit> status`：未运行无操作成功；运行中 `service <unit> reload`（不回退 restart） |
+| OpenBSD | 先 `rcctl check`：未运行无操作成功；运行中 `rcctl reload`（不回退 restart） |
 | Windows | 无 reload 概念：降级为 `sc stop` + `sc start`，并在 diag 注明降级 |
 
 svc_config 在 sshd/apache 配置变更动作后排 SVC RELOAD（服务名 sshd/apache2；
@@ -132,7 +132,7 @@ SVC 动词的 ENGSVC_MASK 在各平台的含义在此定死，各平台 engine �
 |---|---|---|
 | ENGSVC_MASK | 原生 `systemctl mask`（链接到 /dev/null，禁用+防拉起） | 无 mask 概念 → 降级为禁用+停止（Set-Service Disabled + sc stop）；逆向 UNMASK 降级为启用（Automatic，不拉起；原始启动类型未记录）。dry-run 明细标注降级（txn.c action_desc），成功时 diag 也注明 |
 | ENGSVC_KILL | 杀进程（组） | 无服务进程 kill 语义 → 降级为 `sc stop`（未强制终止进程；1062=已停止视为达成）。dry-run 明细与成功 diag 均标注降级 |
-| ENGSVC_RELOAD | `systemctl reload-or-restart` | 无 reload 概念 → 降级为 `sc stop + sc start`。dry-run 明细与成功 diag 均标注降级 |
+| ENGSVC_RELOAD | 未运行无操作；运行中 `systemctl reload` | 无 reload 概念 → 降级为 `sc stop + sc start`。dry-run 明细与成功 diag 均标注降级 |
 | ENGSVC_ENABLE / START / UNMASK | 原生语义 | 仅供失败后逆向恢复：ENABLE/UNMASK → Automatic（原始启动类型未记录，可能是 Manual）；START → sc start（1056=已运行视为达成） |
 | eng_fw_rule | 按探测到的防火墙分派（ufw/firewalld/nft） | 恒 -1（不支持；Windows 防火墙由 vendor 直调 netsh advfirewall argv，不走本函数） |
 | eng_pkg_install | 按包管理器安装 | 恒 -1（无统一包管理器；winget/Chocolatey 非系统必备，不实现） |

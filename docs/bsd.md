@@ -160,3 +160,18 @@ APE 在 FreeBSD/OpenBSD 的加载与 BSD 工具实际输出仍未真机验证；
   MaxAuthTries=0 语义、pam_passwdqc 下 minpasswordlen 实效、
   APE 在 BSD 加载、bsd-native 在 BSD 编译。这些结论不得在 VM
   验收前宣称已通过。
+
+## 10. deep14 G CIS FreeBSD 14 覆盖扩展（2026-12-12）
+
+逐条对照见 `docs/cis-coverage-freebsd14.md`（148 条）。不新增
+check id，扩展既有 10 项：sshd 补 HostbasedAuthentication/
+IgnoreRhosts/PermitUserEnvironment/UsePAM、数值基线
+（LoginGraceTime/MaxSessions/ClientAlive/MaxStartups）、
+LogLevel VERBOSE、Banner、算法弱项审计（audit-only）；
+sysctl 补转发/bmcastecho/syncookies/accept_rtadv/coredump，
+ASLR 只审计；rc 补 autofs/yp/snmpd deny、时间同步、sendmail
+本地化、syslogd 启用与 -ss、auditd/双防火墙/监听审计；
+login.conf 补 umask 027、warnpasswordtime、PAM nullok 剥离；
+core_perms 补可选文件权限表与 fstab 分区审计；accounts 补
+root 主组/系统账户 shell/组表完整性/shells nologin/家目录与
+sudo 审计；pkg 补仓库签名审计；cron 补 allow 名单审计。

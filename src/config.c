@@ -419,7 +419,8 @@ int cfg_privileged_fd_trust_ok(int fd, const char *path)
  * P2-24：先解析到临时表，完整成功才合并进全局 store；语法错误返回
  * -1 且本次解析的全部条目回滚（不污染已加载层、不让 pack 合并校验
  * 拿到截断配置）。只有完整成功才更新 g_source。 */
-static int cfg_parse_stream(FILE *f, const char *path, int source)
+static int cfg_parse_stream(FILE *f, const char *path, int source,
+                            const char *only_section)
 {
     char *line = NULL;
     size_t lcap = 0;
@@ -508,6 +509,12 @@ static int cfg_parse_stream(FILE *f, const char *path, int source)
                 rc = -1; break;
             }
             snprintf(section, sizeof(section), "%s", sname);
+            if (only_section && strcmp(section, only_section) != 0) {
+                fprintf(stderr, "config: %s:%d: --scenario 文件只允许 [%s] 段，"
+                                "出现 [%s] 段拒绝加载（其他段请用 --config）\n",
+                        path, lineno, only_section, section);
+                rc = -1; break;
+            }
             if (section[0] == '\0') {
                 fprintf(stderr, "config: %s:%d: 空段名\n", path, lineno);
                 rc = -1; break;
@@ -526,11 +533,66 @@ static int cfg_parse_stream(FILE *f, const char *path, int source)
         *eq = '\0';
         char *key = trim(t);
         char *val = trim(eq + 1);
-        /* 去掉值两侧的引号 */
+        /* deep16 A-P1-5：[scenario] 行内注释剥离。操作员照 ReadMe
+         * 手写 "authorized_users = root # 清单" 时，旧解析把 # 与
+         * 注释词当用户名（生成 #/x 期望用户、删除门基线被污染）。
+         * 只剥 scenario 段（其他段值可含合法 #/;，如口令策略串）；
+         * 注释须以空白+#/; 起（值内无空白的 # 不剥）；引号包裹的
+         * 值不剥（引号内 # 是数据）。 */
+        if (strcmp(section, "scenario") == 0) {
+            /* deep48 A-P1-4: quote-aware inline comment
+             * scan (ps1 Strip-InlineComment same table):
+             * #/; inside quotes is data even when the
+             * value does not start with a quote
+             * (alice, "Smith # Jr"); apostrophe inside
+             * a word (O'Brien) does not open a quote -
+             * single quote opens only at start or after
+             * comma/space and closes only before
+             * comma/space/end. */
+            if (val[0] == '#' || val[0] == ';') val[0] = '\0';
+            int in_s = 0, in_d = 0;
+            for (char *p = val; *p; p++) {
+                if (*p == '"' && !in_s) { in_d = !in_d; continue; }
+                if (*p == '\'' && !in_d) {
+                    if (in_s) {
+                        if (p[1] == '\0' || p[1] == ',' ||
+                            p[1] == ' ' || p[1] == '\t')
+                            in_s = 0;
+                    } else if (p == val || p[-1] == ',' ||
+                               p[-1] == ' ' || p[-1] == '\t') {
+                        in_s = 1;
+                    }
+                    continue;
+                }
+                if (!in_s && !in_d && p > val &&
+                    (p[-1] == ' ' || p[-1] == '\t') &&
+                    (*p == '#' || *p == ';')) {
+                    p[-1] = '\0';
+                    break;
+                }
+            }
+            val = trim(val);
+        }
+        /* 去掉值两侧的引号。deep48 A-P1-3: a quoted
+         * value containing a comma is ONE list item
+         * ("Smith, John"); stripping the outer quotes
+         * would split it into two names downstream,
+         * so keep the quotes for cfg_get_list /
+         * csv_tokens to honour. Scalar consumers see
+         * the quoted form only for comma values. */
         size_t vl = strlen(val);
         if (vl >= 2 && ((val[0] == '"' && val[vl - 1] == '"') || (val[0] == '\'' && val[vl - 1] == '\''))) {
-            val[vl - 1] = '\0';
-            val++;
+            int inner_comma = 0, inner_other = 0;
+            for (size_t k = 1; k + 1 < vl; k++) {
+                if (val[k] == ',') inner_comma = 1;
+                else if (val[k] != ' ' && val[k] != '\t')
+                    inner_other = 1;
+            }
+            if (!inner_other) inner_comma = 0;
+            if (!inner_comma) {
+                val[vl - 1] = '\0';
+                val++;
+            }
         }
         if (*key == '\0') {
             fprintf(stderr, "config: %s:%d: 空键名\n", path, lineno);
@@ -562,6 +624,18 @@ static int cfg_parse_stream(FILE *f, const char *path, int source)
                             path, lineno, key);
                     rc = -1; break;
                 }
+                /* deep20 P1-3：[scenario] 同键重复拒绝加载。
+                 * 操作员把长名单拆两行写（直觉并集）时旧口径
+                 * 后写覆盖，第一行用户落到基线外会被删除门当
+                 * 未授权用户。选拒绝而非并集：标量键
+                 * （remote_access 等）并集无语义，且并集会
+                 * 静默复活本想覆盖掉的旧名单；拒绝迫使合并
+                 * 成一行人工核对。跨文件分层覆盖不受影响。 */
+                if (strcmp(section, "scenario") == 0) {
+                    fprintf(stderr, "config: %s:%d: [scenario] %s 在同一文件内重复，拒绝加载（请合并为一行，重复行后写覆盖会截断名单）\n",
+                            path, lineno, key);
+                    rc = -1; break;
+                }
                 fprintf(stderr, "config: 警告：%s:%d: [%s] %s 在同一文件内重复，后写值生效\n",
                         path, lineno, section, key);
             }
@@ -584,6 +658,11 @@ static int cfg_parse_stream(FILE *f, const char *path, int source)
     }
     free(line);
     fclose(f);
+    if (rc == 0 && only_section && ntmp == 0) {
+        fprintf(stderr, "config: %s: --scenario 文件未声明任何 [%s] 键，拒绝加载\n",
+                path, only_section);
+        rc = -1;
+    }
     if (rc == 0) {
         for (size_t i = 0; i < ntmp; i++)
             cfg_add_sourced(tmp[i].section, tmp[i].key, tmp[i].value, tmp[i].source);
@@ -607,7 +686,8 @@ static int cfg_parse_stream(FILE *f, const char *path, int source)
  * fstat 信任判定 + 同一 fd 解析；enforce_trust=0（显式/模板/baked）：
  * 普通打开（允许符号链接），但同样解析自同一 fd，不二次打开；打开后
  * 同一 fd 上 fstat 校验 S_ISREG（复审新发现 3-2），非普通文件拒绝。 */
-static int cfg_parse_file_mode(const char *path, int source, int enforce_trust)
+static int cfg_parse_file_mode(const char *path, int source, int enforce_trust,
+                               const char *only_section)
 {
 #ifdef _WIN32
     /* P1-6：Windows 侧经句柄可信打开（见 cfg_win_fopen_trusted）：
@@ -615,7 +695,7 @@ static int cfg_parse_file_mode(const char *path, int source, int enforce_trust)
      * 二次打开；enforce_trust=1（ambient 层）不跟随重解析点。 */
     FILE *f = cfg_win_fopen_trusted(path, enforce_trust);
     if (!f) return -1;
-    return cfg_parse_stream(f, path, source);
+    return cfg_parse_stream(f, path, source, only_section);
 #else
     int fd;
     if (enforce_trust) {
@@ -651,18 +731,23 @@ static int cfg_parse_file_mode(const char *path, int source, int enforce_trust)
         fprintf(stderr, "config: 无法打开 %s\n", path);
         return -1;
     }
-    return cfg_parse_stream(f, path, source);
+    return cfg_parse_stream(f, path, source, only_section);
 #endif
 }
 
 static int cfg_parse_file(const char *path, int source)
 {
-    return cfg_parse_file_mode(path, source, 0);
+    return cfg_parse_file_mode(path, source, 0, NULL);
 }
 
 int cfg_load(const char *path)
 {
     return cfg_parse_file(path, CFG_SRC_CONFIG);
+}
+
+int cfg_load_scenario_file(const char *path)
+{
+    return cfg_parse_file_mode(path, CFG_SRC_EXPLICIT, 0, "scenario");
 }
 
 int cfg_load_layered(const char *path, int source)
@@ -671,7 +756,7 @@ int cfg_load_layered(const char *path, int source)
      * exe 目录//etc/PROGRAMDATA 加载），是特权信任边界：同一 fd 上
      * nofollow 打开 + fstat 判定 + 解析。其它来源（模板/baked/显式）
      * 不经特权策略（见 cfg_parse_file_mode）。 */
-    int rc = cfg_parse_file_mode(path, source, source == CFG_SRC_CONFIG);
+    int rc = cfg_parse_file_mode(path, source, source == CFG_SRC_CONFIG, NULL);
     if (rc == 0 && source == CFG_SRC_BAKED) {
         /* M6-B B2：baked 层加载成功后，ambient（来源 CFG_SRC_CONFIG）
          * 只有在 baked config 自身显式允许时才能参与最终生效配置。
@@ -758,6 +843,17 @@ int cfg_load_fix_tier_defaults(const char *profiles_dir)
     if (eng_exists("/zip/fix_tier_defaults.conf"))
         return cfg_load_layered("/zip/fix_tier_defaults.conf",
                                 CFG_SRC_BUILTIN_TEMPLATE);
+    /* deep17 P2-12：默认表缺失不得静默——fail-closed 仍成立
+     *（整批 fix 不可达），但须明示原因，每进程只报一次。 */
+    {
+        static int warned_missing = 0;
+        if (!warned_missing) {
+            warned_missing = 1;
+            fprintf(stderr, "config: 警告：未找到 fix_tier_defaults.conf"
+                            "（profiles 平级/exe 旁//zip 均无），fix 档位按 "
+                            "fail-closed 求值，未声明项 fix_enabled=0\n");
+        }
+    }
     return 0;
 }
 
@@ -775,7 +871,7 @@ static int load_and_log(const char *path)
  * 的两步。显式 --config 与 /zip 不走此路（见 cfg_parse_file_mode）。 */
 static int load_and_log_trusted(const char *path)
 {
-    if (cfg_parse_file_mode(path, CFG_SRC_CONFIG, 1) != 0) return -1;
+    if (cfg_parse_file_mode(path, CFG_SRC_CONFIG, 1, NULL) != 0) return -1;
     fprintf(stderr, "config: 已加载配置文件 %s\n", path);
     return 0;
 }
@@ -1082,28 +1178,28 @@ const char *cfg_get(const char *section, const char *key)
     return i >= 0 ? g_entries[i].value : NULL;
 }
 
+/* deep17 P2-12：非法值告警去重表动态扩容（旧固定 16 键后
+ * 静默吞后续非法值）。每 (section,key,value, kind) 只报一次。 */
+static int cfg_warn_once(const char *kind, const char *section,
+                         const char *key, const char *v)
+{
+    static struct strvec warned = {0};
+    char *tag = str_fmt("%s\x1f%s\x1f%s\x1f%s", kind, section, key, v);
+    for (size_t i = 0; i < warned.n; i++)
+        if (strcmp(warned.v[i], tag) == 0) { free(tag); return 0; }
+    sv_push(&warned, tag);
+    return 1;
+}
+
 int cfg_get_bool(const char *section, const char *key, int def)
 {
     const char *v = cfg_get(section, key);
     if (!v) return def;
     { int b; if (ccs_parse_bool(v, &b)) return b; } /* V2：共享取值集 */
-    /* P2-25：无法识别的值不得静默回落——告警（每键每值只报一次，
-     * 防 scan 多次调用刷屏）并回落默认值。 */
-    {
-        static char warned[16][192];
-        static int nwarned = 0;
-        char tag[192];
-        snprintf(tag, sizeof(tag), "%s.%s=%s", section, key, v);
-        int seen = 0;
-        for (int i = 0; i < nwarned; i++)
-            if (strcmp(warned[i], tag) == 0) seen = 1;
-        if (!seen) {
-            fprintf(stderr, "config: [%s] %s = %s 不是合法布尔值"
-                            "（true/false/yes/no/on/off/1/0/with/without/enable/disable），使用默认值 %s\n",
-                    section, key, v, def ? "true" : "false");
-            if (nwarned < 16) snprintf(warned[nwarned++], sizeof(warned[0]), "%s", tag);
-        }
-    }
+    if (cfg_warn_once("bool", section, key, v))
+        fprintf(stderr, "config: [%s] %s = %s 不是合法布尔值"
+                        "（true/false/yes/no/on/off/1/0/with/without/enable/disable），使用默认值 %s\n",
+                section, key, v, def ? "true" : "false");
     return def;
 }
 
@@ -1119,7 +1215,13 @@ long cfg_get_int(const char *section, const char *key, long def)
                 section, key, v, def);
         return def;
     }
-    if (end == v) return def;
+    if (end == v) {
+        /* deep17 P2-12：纯非数字不得静默回落默认。 */
+        if (*v && cfg_warn_once("int", section, key, v))
+            fprintf(stderr, "config: [%s] %s = %s 不是合法整数，使用默认值 %ld\n",
+                    section, key, v, def);
+        return def;
+    }
     while (*end == ' ' || *end == '\t') end++;
     if (*end) {
         /* "90abc" 不再被悄悄当成 90：配置错误要明确报警，并回落默认值 */
@@ -1140,6 +1242,23 @@ char **cfg_get_list(const char *section, const char *key, int *n)
     while (*p) {
         while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
         if (!*p) break;
+        /* deep40 A-P1-4: quoted item keeps spaces (service
+         * DisplayName "Windows Remote Management") */
+        if (*p == '"' || *p == '\'') {
+            /* deep44 A-11 unified grammar: closing quote
+             * followed by comma/space/end; junk to comma
+             * discarded */
+            char q = *p++;
+            char *start = p;
+            while (*p && !(*p == q &&
+                   (q == '"' || p[1] == '\0' || p[1] == ',' ||
+                    isspace((unsigned char)p[1]))))
+                p++;
+            if (*p) *p++ = '\0';
+            if (*start) sv_push_dup(&sv, start);
+            while (*p && *p != ',') p++;
+            continue;
+        }
         char *start = p;
         while (*p && !isspace((unsigned char)*p) && *p != ',') p++;
         if (*p) *p++ = '\0';
@@ -1218,13 +1337,17 @@ static const char DEFAULT_CONFIG[] =
 "# 空密码账户的初始密码（走 chpasswd stdin 通道，不落命令行）；空 = 不设置\n"
 "default_new_password =\n"
 "\n"
+;
+/* deep19 收尾：DEFAULT_CONFIG 超 4095 字节上限（-Woverlength-strings），
+ * 按 DEFAULT_CONFIG2..5 既有模式拆段，输出顺序不变。 */
+static const char DEFAULT_CONFIG1B[] =
 "[linux.services]\n"
 "# 危险服务禁用清单；空 = 平台默认（见 services_deny）\n"
 "deny_services =\n"
 "# 业务白名单：永不禁用的服务（压过 deny 清单与严格模式）\n"
 "business_allowlist =\n"
 "# 严格模式允许保留的服务清单（services_strict）\n"
-"allowlist_services = ssh sshd cron rsyslog systemd-journald systemd-logind dbus network-manager systemd-udevd\n"
+"allowlist_services = ssh sshd cron rsyslog systemd-journald systemd-logind dbus NetworkManager network-manager systemd-udevd lightdm gdm gdm3 sddm accounts-daemon polkit udisks2 upower wpa_supplicant systemd-resolved systemd-networkd systemd-timesyncd thermald power-profiles-daemon\n"
 "\n"
 "[linux.ssh]\n"
 "# authorized_keys 白名单：条目为完整 key blob 或 MD5 指纹（可带 MD5: 前缀），注释不参与判定；空 = 不判定\n"
@@ -1386,11 +1509,11 @@ static const char DEFAULT_CONFIG3[] =
 "[linux.system]\n"
 "# 危险内核模块清单（kernel_modules）\n"
 "#dangerous_modules = cramfs freevxfs jffs2 hfs hfsplus udf squashfs tipc rds sctp dccp usb-storage\n"
-"# GRUB 加固/危险启动参数（grub）\n"
+"# GRUB 加固/危险启动参数（grub，只查不改/audit-only）\n"
 "#kernel_cmdline = audit=1 slab_nomerge init_on_alloc=1 init_on_free=1 page_poison=1 vsyscall=none\n"
 "#kernel_cmdline_danger = apparmor=0 audit=0 noaudit pti=off nosmep nokaslr\n"
-"#enable_fix_grub = true\n"
-"#enable_grub_add_params = false\n"
+"#enable_fix_grub = false（兼容键，deep23 起不再授权自动改 grub）\n"
+"#enable_grub_add_params = false（兼容键，不自动追加）\n"
 "# fstab 修复与挂载点基线（mounts）\n"
 "#enable_fix_fstab = true\n"
 "#mount_hard_points = /tmp /var/tmp /dev/shm\n"
@@ -1528,11 +1651,26 @@ static const char DEFAULT_CONFIG5[] =
 "# separate_partitions 要求为独立分区的挂载点（空格或逗号分隔）；空 = /home /var /var/tmp /var/log\n"
 "# （存在 /var/log/audit 时再加）。仅报告，分区在装机时决定，运行期不可修。\n"
 "#required =\n"
-"\n";
+"\n"
+"[scenario]\n"
+"# 场景声明（对照 ReadMe 填写；也可单独写文件用 --scenario 注入，\n"
+"# 该文件只允许本段）。声明后未授权用户删除、非管理员摘 sudo、\n"
+"# 建组加成员才可执行（高危确认不变）；无声明绝不盲删。\n"
+"#authorized_users =\n"
+"#admins =\n"
+"#required_group_members =\n"
+"#required_groups =\n"
+"# ReadMe 提到弱/短口令用户时声明（哈希看不出长度）；fix 不自动\n"
+"# 重置未声明用户密码，声明用户进 MANUAL 改密清单，改完移除复扫\n"
+"#weak_password_users =\n"
+"#required_services =\n"
+"#required_software =\n"
+;
 
 void cfg_write_default(FILE *out)
 {
     fputs(DEFAULT_CONFIG, out);
+    fputs(DEFAULT_CONFIG1B, out);
     fputs(DEFAULT_CONFIG2, out);
     fputs(DEFAULT_CONFIG3, out);
     fputs(DEFAULT_CONFIG4, out);

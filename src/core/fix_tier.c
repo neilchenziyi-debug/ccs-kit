@@ -41,6 +41,7 @@
 #include "fix_tier.h"
 
 #include "config.h"
+#include "profile.h"
 #include "registry.h"
 #include "util.h"
 
@@ -393,6 +394,25 @@ int fix_tier_evaluate(void)
 
     /* ---- 7. 逐项求值（只算不写）---- */
     for (i = 0; i < nids; i++) {
+        /* deep23 收尾残余 6：grub/bootloader_password 硬锁
+         * audit-only。显式 config 的 fix_tier_override=base/
+         * full 或 defaults 高档 fix_enabled=1 均不得重开
+         * （grub 只查不改是铁律，不是档位偏好）；来源记
+         * override 声明层或 builtin-template。 */
+        if (strcmp(ids[i], "grub") == 0 ||
+            strcmp(ids[i], "bootloader_password") == 0) {
+            char secname[256];
+            snprintf(secname, sizeof(secname), "checks.%s", ids[i]);
+            const char *src = cfg_get(secname, "fix_tier_override")
+                ? source_name(cfg_source_of(secname,
+                                            "fix_tier_override"))
+                : "builtin-template";
+            if (!src) src = "builtin-template";
+            results[i].enabled = 0;
+            results[i].tier = "audit-only";
+            results[i].source = src;
+            continue;
+        }
         if (override_kind[i] == 1) {
             const char *src;
             char secname[256];
@@ -534,4 +554,221 @@ int fix_tier_check_tier(const char *check_id)
     if (!v) return -1;
     if (strcmp(v, "audit-only") == 0) return FIX_TIER_AUDIT_ONLY;
     return fix_tier_parse(v);
+}
+/* deep29 B-P1-8 + deep30 B-P1-2：代码级门控注册表。标注层
+ * 统一从此表取门控状态与实际门控语义一致，不逐项手写文案。
+ * kind: 0=确认键+destructive 双开（strict，cp_destructive
+ *       旁路不替代）；1=确认键+(destructive 或画像 EV
+ *       cp_destructive)（win_cp_gate）；2=仅确认键（cfg 或
+ *       同名 EV）；3=仅 destructive/cp_destructive；
+ *       4=仅 EV 确认键（section=check id 的 expected_values）；
+ *       5=代码恒 audit-only（fix 恒 MANUAL，开门也不修）。 */
+enum { GATE_STRICT, GATE_CP, GATE_CONFIRM, GATE_DESTRUCTIVE,
+       GATE_EV_CONFIRM, GATE_CODE_AUDIT,
+       /* 部分面门控：门关时其余面仍修、门控面 MANUAL */
+       GATE_PARTIAL_STRICT, GATE_PARTIAL_CP, GATE_PARTIAL_EV };
+struct gate_entry { const char *id, *section, *key; int kind; };
+static const struct gate_entry k_gate_registry[] = {
+    { "smb_signing", "windows.smb", "require_signing", GATE_STRICT },
+    { "lsass_ppl", "windows.lsa", "enable_ppl", GATE_STRICT },
+    { "vbs_credguard", "windows.deviceguard", "enable_credguard", GATE_STRICT },
+    { "asr_rules", "windows.defender", "enforce_asr_rules", GATE_STRICT },
+    { "winrm_hardening", "windows.winrm", "harden", GATE_STRICT },
+    { "defender_hardening", "windows.defender", "harden_defender", GATE_STRICT },
+    { "win_installed_apps", "windows.apps", "uninstall_apps", GATE_STRICT },
+    { "win_service_baseline", "windows.services", "disable_services", GATE_CP },
+    { "win_file_acl", "windows.acl", "repair_acl", GATE_STRICT },
+    { "win_firewall_rules", "windows.firewall", "disable_rules", GATE_CP },
+    { "win_group_membership", "windows.groups", "manage_membership", GATE_CP },
+    { "win_optional_features", "windows.features", "disable_features", GATE_CP },
+    { "win_guest_admin_accounts", "windows.accounts", "remove_unexpected_admins", GATE_PARTIAL_CP },
+    { "win_account_baseline", "windows.accounts", "remove_unexpected_users", GATE_PARTIAL_CP },
+    /* deep31 B-P2-1：同 id 第二门（创建面），标注逐个显示 */
+    { "win_account_baseline", "windows.accounts", "create_expected_users", GATE_PARTIAL_CP },
+    { "win_defender_exclusions", "windows.defender", "confirm_remove_exclusions", GATE_CONFIRM },
+    { "user_rights", "windows.userrights", "revoke_rights", GATE_PARTIAL_STRICT },
+    { "win_server_cis_user_rights", "windows.userrights", "revoke_rights", GATE_PARTIAL_STRICT },
+    { "win_server_ldap_hardening", "win_server_ldap_hardening", "confirm_ldap_fix", GATE_PARTIAL_EV },
+    { "win_server_dc_policy", NULL, NULL, GATE_CODE_AUDIT },
+    { "win_server_priv_groups", NULL, NULL, GATE_CODE_AUDIT },
+    { "win_server_domain_users", NULL, NULL, GATE_CODE_AUDIT },
+    { "win_media_files", NULL, NULL, GATE_DESTRUCTIVE },
+    { "win_ifeo_hijack", NULL, NULL, GATE_DESTRUCTIVE },
+    { "win_schedtasks_persistence", NULL, NULL, GATE_DESTRUCTIVE },
+    { "win_runkeys_persistence", NULL, NULL, GATE_DESTRUCTIVE },
+    { "win_shares", NULL, NULL, GATE_DESTRUCTIVE },
+    { "win_startup_folder", "windows.persistence", "quarantine_startup", GATE_CONFIRM },
+    /* deep33 B-P2-2 注：grub/bootloader_password 硬锁
+     * audit-only（上方 override 不可重开）；其余 boot 相关
+     * id（linux_update_reboot 等）靠 txn 中央防线兜底，
+     * 无同级硬锁，属有意分层。 */
+    { "win_forensics_files", NULL, NULL, GATE_CODE_AUDIT },
+    { "win_scenario_baseline", NULL, NULL, GATE_CODE_AUDIT },
+    { "win_server_role_baseline", NULL, NULL, GATE_CODE_AUDIT },
+    { "win_server_role_hardening", NULL, NULL, GATE_CODE_AUDIT },
+    { "win_server_dns_dhcp", NULL, NULL, GATE_CODE_AUDIT },
+    { "win_server_prohibited_apps", NULL, NULL, GATE_CODE_AUDIT },
+    { "win_server_sysvol_guard", NULL, NULL, GATE_CODE_AUDIT },
+    { NULL, NULL, NULL, 0 }
+};
+static int gate_ev_bool(const char *check_id, const char *key)
+{
+    const char *ev = profile_expected_value(check_id, key);
+    if (!ev) return 0;
+    return strcasecmp(ev, "1") == 0 || strcasecmp(ev, "true") == 0 ||
+           strcasecmp(ev, "yes") == 0 || strcasecmp(ev, "on") == 0;
+}
+static int gate_cp_destructive(void)
+{
+    return gate_ev_bool("win_scenario_baseline", "cp_destructive");
+}
+/* deep28 B-P1-3 + deep29 B-P1-8/B-P2-8 + deep30 B-P1-2：
+ * scan 报告标注。fe==-1（求值异常）不当启用；门控关时点名
+ * 缺失键与实际语义（cp_destructive 可替代 destructive 的
+ * 项明示）；audit-only 且有门控的项明示开确认键+destructive
+ * 仍不修、须改 fix_tier_override；fix_tier 未设置（缺省
+ * base）时 base 禁用项标 audit-only。 */
+const char *fix_tier_annotation(const char *check_id, char *buf, size_t n)
+{
+    if (!buf || n == 0) return "";
+    buf[0] = '\0';
+    int tier = fix_tier_check_tier(check_id);
+    if (tier == -1) return buf;
+    const struct gate_entry *gate = NULL;
+    for (int i = 0; k_gate_registry[i].id; i++)
+        if (strcmp(k_gate_registry[i].id, check_id) == 0)
+            gate = &k_gate_registry[i];
+    if (gate && gate->kind == GATE_CODE_AUDIT) {
+        snprintf(buf, n, "[audit-only：代码恒 MANUAL，开确认键/destructive 也不修]");
+        return buf;
+    }
+    if (tier == FIX_TIER_AUDIT_ONLY) {
+        if (gate && gate->key) {
+            /* deep33 B-P2-2：同 id 多门 audit-only 时逐个
+             * 点名全部门键（旧口径只显示末个）。 */
+            size_t off = (size_t)snprintf(buf, n, "[audit-only：开 ");
+            int first = 1;
+            for (int i = 0; k_gate_registry[i].id && off + 1 < n; i++) {
+                const struct gate_entry *g = &k_gate_registry[i];
+                if (strcmp(g->id, check_id) != 0 || !g->key) continue;
+                off += (size_t)snprintf(buf + off, n - off,
+                    "%s[%s] %s", first ? "" : "、",
+                    g->section ? g->section : "", g->key);
+                first = 0;
+            }
+            if (off + 1 < n)
+                snprintf(buf + off, n - off,
+                         " 与 destructive 仍不修，须改 fix_tier_override]");
+        } else
+            snprintf(buf, n, "[audit-only]");
+        return buf;
+    }
+    int fe = fix_tier_check_enabled(check_id);
+    if (fe == -1) {
+        snprintf(buf, n, "[fix档位 %s，求值异常未启用]", fix_tier_name(tier));
+        return buf;
+    }
+    if (fe == 1) {
+        if (!gate) {
+            snprintf(buf, n, "[fix档位 %s]", fix_tier_name(tier));
+            return buf;
+        }
+        /* deep31 B-P2-1：同 id 多门逐个显示开/关 */
+        {
+            int ngates = 0;
+            for (int i = 0; k_gate_registry[i].id; i++)
+                if (strcmp(k_gate_registry[i].id, check_id) == 0)
+                    ngates++;
+            if (ngates > 1) {
+                int destructive = cfg_get_bool("core", "destructive", 0);
+                int cp_dest = gate_cp_destructive();
+                size_t off = (size_t)snprintf(buf, n,
+                    "[fix档位 %s，门控：", fix_tier_name(tier));
+                int first = 1;
+                for (int i = 0; k_gate_registry[i].id && off + 1 < n; i++) {
+                    const struct gate_entry *g = &k_gate_registry[i];
+                    if (strcmp(g->id, check_id) != 0) continue;
+                    int confirm = g->section && g->key
+                        ? cfg_get_bool(g->section, g->key, 0) : 0;
+                    int open = confirm && (destructive || cp_dest);
+                    off += (size_t)snprintf(buf + off, n - off,
+                        "%s[%s] %s=%s(%s)", first ? "" : "、",
+                        g->section ? g->section : "",
+                        g->key ? g->key : "",
+                        confirm ? "true" : "false",
+                        open ? "开" : "关，门控面 MANUAL");
+                    first = 0;
+                }
+                if (off + 1 < n)
+                    snprintf(buf + off, n - off, "，其余面仍修]");
+                return buf;
+            }
+        }
+        int destructive = cfg_get_bool("core", "destructive", 0);
+        int cp_dest = gate_cp_destructive();
+        int confirm = 0;
+        if (gate->kind == GATE_EV_CONFIRM || gate->kind == GATE_PARTIAL_EV)
+            confirm = gate_ev_bool(gate->section, gate->key);
+        else if (gate->section && gate->key)
+            confirm = cfg_get_bool(gate->section, gate->key, 0) ||
+                      (gate->kind == GATE_CONFIRM &&
+                       gate_ev_bool(check_id, gate->key));
+        int open = 0;
+        switch (gate->kind) {
+        case GATE_STRICT:
+        case GATE_PARTIAL_STRICT: open = confirm && destructive; break;
+        case GATE_CP:
+        case GATE_PARTIAL_CP: open = confirm && (destructive || cp_dest); break;
+        case GATE_PARTIAL_EV: open = confirm; break;
+        case GATE_CONFIRM:
+        case GATE_EV_CONFIRM: open = confirm; break;
+        case GATE_DESTRUCTIVE: open = destructive || cp_dest; break;
+        default: open = 0; break;
+        }
+        if (open)
+            snprintf(buf, n, "[fix档位 %s，门控开%s]", fix_tier_name(tier),
+                     (!destructive && cp_dest &&
+                      (gate->kind == GATE_CP ||
+                       gate->kind == GATE_PARTIAL_CP ||
+                       gate->kind == GATE_DESTRUCTIVE))
+                         ? "（cp_destructive 替代 destructive）" : "");
+        else if (gate->kind == GATE_DESTRUCTIVE)
+            snprintf(buf, n,
+                     "[fix档位 %s，门控关：destructive=%s、cp_destructive=%s，fix 不执行]",
+                     fix_tier_name(tier),
+                     destructive ? "true" : "false",
+                     cp_dest ? "true" : "false");
+        else if (gate->kind == GATE_CONFIRM || gate->kind == GATE_EV_CONFIRM ||
+                 gate->kind == GATE_PARTIAL_EV)
+            snprintf(buf, n,
+                     "[fix档位 %s，门控关：[%s] %s=%s，%s]",
+                     fix_tier_name(tier), gate->section, gate->key,
+                     confirm ? "true" : "false",
+                     gate->kind == GATE_PARTIAL_EV
+                         ? "门控面 MANUAL、其余面仍修" : "fix 不执行");
+        else
+            snprintf(buf, n,
+                     "[fix档位 %s，门控关：destructive=%s%s、[%s] %s=%s，%s]",
+                     fix_tier_name(tier),
+                     destructive ? "true" : "false",
+                     (gate->kind == GATE_CP || gate->kind == GATE_PARTIAL_CP)
+                         ? (cp_dest ? "、cp_destructive=true"
+                                    : "、cp_destructive=false")
+                         : "",
+                     gate->section, gate->key,
+                     confirm ? "true" : "false",
+                     (gate->kind == GATE_PARTIAL_STRICT ||
+                      gate->kind == GATE_PARTIAL_CP)
+                         ? "门控面 MANUAL、其余面仍修" : "fix 不执行");
+        return buf;
+    }
+    const char *cur = cfg_get("core", "fix_tier");
+    int cur_tier = fix_tier_parse(cur ? cur : "");
+    if (!cur)
+        snprintf(buf, n, "[audit-only：fix_tier 未设置（缺省 base）]");
+    else if (cur_tier >= 0 && cur_tier >= tier)
+        snprintf(buf, n, "[audit-only]");
+    else
+        snprintf(buf, n, "[fix档位 %s 未开放]", fix_tier_name(tier));
+    return buf;
 }

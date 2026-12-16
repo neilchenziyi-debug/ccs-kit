@@ -24,6 +24,15 @@ static const struct diff_entry g_diff[] = {
     /* M3S-B §3.8：Server 角色加固审计为 deep（§5.5 默认 audit-only）；
      * role_baseline / role_services 为 base（缺省，不列出）。 */
     { "win_server_role_hardening", DIFF_DEEP },
+    /* deep14：域策略/特权组/SYSVOL/禁用软件为 deep（误报面与
+     * blast radius 大，fix 均有确认门或 audit-only） */
+    { "win_server_dc_policy", DIFF_DEEP },
+    { "win_server_priv_groups", DIFF_DEEP },
+    { "win_server_sysvol_guard", DIFF_DEEP },
+    { "win_server_prohibited_apps", DIFF_DEEP },
+    { "win_server_domain_users", DIFF_DEEP },
+    { "win_server_ldap_hardening", DIFF_MID },
+    { "win_server_dns_dhcp", DIFF_MID },
     /* M4-A §3.7：宽度批 A 8 项全部 BASE（缺省，不列出），无 deep 项：
      * win_forensics_files、win_media_files、win_group_membership、
      * win_account_password_state、win_required_services、
@@ -71,6 +80,8 @@ static const struct diff_entry g_diff[] = {
      * AppInit 注入，见 checks_win_f.c）。 */
     { "win_wmi_persistence", DIFF_DEEP },
     { "win_ifeo_hijack", DIFF_MID },
+    /* deep14 G：CIS 注册表策略基线表驱动（audit 子集分档） */
+    { "win_cis_baseline", DIFF_MID },
 };
 
 int check_difficulty(const char *id)

@@ -9,6 +9,10 @@
  *   os.version / default_shell / pkg_manager / service_manager /
  *   firewall_backend（均取 eng_probe()）。
  *   windows.product_type（Server/Client；见下）
+ *   windows.product_type_raw（WinNT/ServerNT/LanmanNT 原值；deep14：
+ *     LanmanNT=域控制器，归一化为 Server 后 DC 身份丢失，故保留原值）
+ *   windows.is_dc（1=LanmanNT 域控制器，0=WinNT/ServerNT 非 DC；
+ *     ProductType 读不到时缺席=unknown，不猜测）
  *   windows.build（CurrentBuildNumber 原值，如 17763=2019、20348=2022）
  *   windows.caption（ProductName 原值，如 "Windows Server 2022 Datacenter"）
  *   windows.installation_type（Server Core / Desktop Experience；见下）
@@ -23,7 +27,7 @@
  *   ServerNT→Server、LanmanNT→Server（域控制器亦为 Server 安装）；
  *   InstallationType "Server"→Desktop Experience、"Server Core"保持；
  *   其余原值原样收录。任一通道失败只缺失对应键，不影响其余键。
- * unknown 语义：非 Windows 宿主上不尝试采集，六个 windows.* 键一律
+ * unknown 语义：非 Windows 宿主上不尝试采集，windows.* 键一律
  *   缺席（fact_get 返回 NULL）；Windows 上采集失败同样缺席。缺席的键
  *   在 detect 求值里是未命中（0），不是错误；角色检查据此判不适用。 */
 #ifndef CCS_CORE_FACTS_H
@@ -45,7 +49,7 @@ struct fact_set {
  * 不存在时只填平台事实。每次调用重新探测，不缓存（调用方决定缓存）。
  * 失败只返回空/部分事实集，不返回 NULL（内存耗尽除外：xmalloc 行为）。
  * Windows 事实只在 eng_probe() 判 Windows 时采集；非 Windows 宿主上
- * 六个 windows.* 键一律缺席（unknown），不伪造。 */
+ * windows.* 键一律缺席（unknown），不伪造。 */
 struct fact_set *facts_collect(void);
 
 /* 按扫描缓存的事实集（M3S-B，设计 §3.8：一次 Get-WindowsFeature 约
