@@ -155,7 +155,7 @@ static void q_argv(struct txn *t, const char *const *argv, int required, int onf
 /* 排队 reg.exe add 写 DWORD（键/值名/数据均为独立 argv 元素） */
 static void q_reg_dword(struct txn *t, const char *key, const char *name, long data)
 {
-    char *dstr = str_fmt("%ld", data);
+    char *dstr = str_fmt("%lu", (unsigned long)data); /* DWORD 无符号写回 */
     const char *av[11];
     av[0] = "reg.exe"; av[1] = "add"; av[2] = key; av[3] = "/v"; av[4] = name;
     av[5] = "/t"; av[6] = "REG_DWORD"; av[7] = "/d"; av[8] = dstr;
@@ -507,7 +507,8 @@ int win_d_eventlog_eval(long maxsize_bytes, int has_max,
                         long min_maxsize_kb, long min_retention_secs)
 {
     if (!has_max || !has_ret) return 2;
-    if (maxsize_bytes < min_maxsize_kb * 1024L) return 1;
+    /* LLP64：MaxSize>=2GiB 经 (long) 变负，负值即超大，满足下限 */
+    if (maxsize_bytes >= 0 && (long long)maxsize_bytes < (long long)min_maxsize_kb * 1024LL) return 1;
     /* deep10 D-29：Retention=0 是"随满覆盖"（Windows 默认、CIS 推荐
      * 配合足够 MaxSize），不是缺陷；0xffffffff 永不覆盖会使日志写满
      * 后停记，判 FAIL。LLP64 下 0xffffffff 经 (long) 转换可能为 -1，
@@ -1322,7 +1323,7 @@ static int scan_eventlog_retention(struct findings *out)
                          WIN_D_EVENT_LOGS[i], maxsize / 1024,
                          retention == 0 ? "随满覆盖" : "满足下限");
         else if (r == 1) {
-            if (has_max && maxsize < min_kb * 1024L)
+            if (has_max && maxsize >= 0 && (long long)maxsize < (long long)min_kb * 1024LL)
                 findings_add(out, F_FAIL,
                              "%s 日志 MaxSize=%ld KB 小于期望 %ld KB（证据易轮转丢失）",
                              WIN_D_EVENT_LOGS[i], maxsize / 1024, min_kb);
@@ -1368,8 +1369,9 @@ static int fix_eventlog_retention(struct txn *t)
         }
         if (win_d_eventlog_eval(maxsize, has_max, retention, has_ret,
                                 min_kb, min_secs) != 0) {
-            if (maxsize < min_kb * 1024L) {
-                q_reg_dword(t, key, "MaxSize", min_kb * 1024L);
+            if (maxsize >= 0 && (long long)maxsize < (long long)min_kb * 1024LL) {
+                long want = min_kb > 2097151L ? 2147482624L : min_kb * 1024L;
+                q_reg_dword(t, key, "MaxSize", want);
                 queued = 1;
             }
             /* 写有限保留秒数，绝不写 0xffffffff 永不覆盖（D-29） */
@@ -1710,6 +1712,9 @@ int win_cis_reg_verdict(const struct win_cis_reg *e, int has, long cur)
 {
     if (!e) return 2;
     if (!has) return e->audit ? 2 : 1;
+    /* LLP64：REG_DWORD 高位值经 (long) 变负，真实值 >LONG_MAX，
+     * 对小 want 的 <=/==/区间判定必 FAIL，>= 判定必 PASS。 */
+    if (cur < 0) return e->cmp == 1 ? 0 : 1;
     switch (e->cmp) {
     case 1: return cur >= e->want ? 0 : 1;
     case 2: return cur <= e->want ? 0 : 1;
@@ -1933,8 +1938,8 @@ static void q_reg_backup_d(struct txn *t, const char *const *keys)
     sb_add(&sb, "'REG_BACKUP='+$d");
     char *full = str_fmt(
         "$OutputEncoding=[Console]::OutputEncoding="
-        "[System.Text.Encoding]::UTF8;" WIN_PS_PIPE_ESCAPE_FN "%s",
-        sb.buf ? sb.buf : "");
+        "[System.Text.Encoding]::UTF8;%s%s",
+        WIN_PS_PIPE_ESCAPE_FN, sb.buf ? sb.buf : "");
     char *enc = win_ps_encoded_command(full);
     free(full);
     sb_free(&sb);

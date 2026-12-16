@@ -85,7 +85,8 @@ struct win_f_ifeo {
     char *image;    /* 被劫持的目标映像名，如 notepad.exe；未知时为 "unknown" */
     char *debugger; /* Debugger 值（命令）；可含参数；SilentProcessExit 条目为 MonitorProcess */
     int wow64;      /* 1=来自 WOW6432Node 32 位面（deep10 D-17） */
-    long global_flag; /* IFEO GlobalFlag 值；-1=未读到（0x200=静默退出监控） */
+    unsigned long global_flag; /* DWORD；have_global_flag 区分未读到 */
+    int have_global_flag; /* IFEO GlobalFlag 值；-1=未读到（0x200=静默退出监控） */
 };
 int win_f_parse_ifeo(const char *text, struct win_f_ifeo **out, int *n_out);
 void win_f_free_ifeo(struct win_f_ifeo *v, int n);

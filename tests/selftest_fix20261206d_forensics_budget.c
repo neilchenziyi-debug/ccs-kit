@@ -188,8 +188,11 @@ static void test_resolver(void)
     CHECK(forensics_effective_budget_ms(&o) == FORENSICS_TIME_BUDGET_DEFAULT_MS);
     set_budget_env("  ");
     CHECK(forensics_effective_budget_ms(&o) == FORENSICS_TIME_BUDGET_DEFAULT_MS);
+    /* LLP64：sec*1000 超 32 位 long 的预算拒绝，走默认 */
     set_budget_env("1000000000");
-    CHECK(forensics_effective_budget_ms(&o) == 1000000000000L);
+    CHECK(forensics_effective_budget_ms(&o) == FORENSICS_TIME_BUDGET_DEFAULT_MS);
+    set_budget_env("2147483");
+    CHECK(forensics_effective_budget_ms(&o) == 2147483000L);
     /* 结构体字段优先于 env */
     o.time_budget_ms = 5000;
     set_budget_env("0.001");

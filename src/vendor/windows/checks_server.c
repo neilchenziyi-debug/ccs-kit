@@ -209,7 +209,8 @@ static EngResult run_ps_static(const char *script)
     char *full = str_fmt(
         "$ErrorActionPreference='Stop';"
         "$OutputEncoding=[Console]::OutputEncoding="
-        "[System.Text.Encoding]::UTF8;" WIN_PS_PIPE_ESCAPE_FN "%s", script);
+        "[System.Text.Encoding]::UTF8;%s%s",
+        WIN_PS_PIPE_ESCAPE_FN, script);
     char *enc = win_ps_encoded_command(full);
     free(full);
     if (!enc) {
@@ -1361,7 +1362,8 @@ static void q_ps_s(struct txn *t, const char *script, int required)
     char *full = str_fmt(
         "$ErrorActionPreference='Stop';"
         "$OutputEncoding=[Console]::OutputEncoding="
-        "[System.Text.Encoding]::UTF8;" WIN_PS_PIPE_ESCAPE_FN "%s", script);
+        "[System.Text.Encoding]::UTF8;%s%s",
+        WIN_PS_PIPE_ESCAPE_FN, script);
     char *enc = win_ps_encoded_command(full);
     free(full);
     if (!enc) return;
@@ -1387,7 +1389,7 @@ static char *ps_sq_escape_s(const char *s)
 static void q_reg_dword_s(struct txn *t, const char *key, const char *name,
                           long data)
 {
-    char *dstr = str_fmt("%ld", data);
+    char *dstr = str_fmt("%lu", (unsigned long)data); /* DWORD 无符号写回 */
     const char *av[11];
     av[0] = "reg.exe"; av[1] = "add"; av[2] = key; av[3] = "/v";
     av[4] = name; av[5] = "/t"; av[6] = "REG_DWORD"; av[7] = "/d";
@@ -4050,6 +4052,8 @@ int win_server_cis_row_verdict(int mode, long target, long target2,
 {
     if (mode == CIS_ABSENT) return present ? 1 : 0;
     if (!present) return 1;
+    /* LLP64：DWORD 高位值经 (long) 变负，真实值 >LONG_MAX */
+    if (value < 0) return mode == CIS_GE ? 0 : 1;
     switch (mode) {
     case CIS_EQ: return value == target ? 0 : 1;
     case CIS_GE: return value >= target ? 0 : 1;

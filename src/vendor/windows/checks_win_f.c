@@ -615,14 +615,16 @@ int win_f_parse_ifeo(const char *text, struct win_f_ifeo **out, int *n_out)
             reg = strstr(t, "REG_EXPAND_SZ");
             reg_len = 13;
         }
-        long gf = -1;
+        unsigned long gf = 0;
+        int have_gf = 0;
         const char *val = "";
         if (is_gf) {
             const char *rd = strstr(t, "REG_DWORD");
             if (!rd) continue;
             char *end = NULL;
-            gf = strtol(trim((char *)rd + 9), &end, 0);
+            gf = strtoul(trim((char *)rd + 9), &end, 0);
             if (end == trim((char *)rd + 9)) continue;
+            have_gf = 1;
         } else {
             if (!reg) continue;
             val = trim((char *)reg + reg_len);
@@ -655,10 +657,11 @@ int win_f_parse_ifeo(const char *text, struct win_f_ifeo **out, int *n_out)
             arr[idx].image = xstrdup(image);
             arr[idx].debugger = xstrdup("");
             arr[idx].wow64 = wow;
-            arr[idx].global_flag = -1;
+            arr[idx].have_global_flag = 0;
         }
         if (is_gf) {
             arr[idx].global_flag = gf;
+            arr[idx].have_global_flag = have_gf;
         } else if (!arr[idx].debugger[0]) {
             free(arr[idx].debugger);
             arr[idx].debugger = xstrdup(val);
@@ -715,7 +718,8 @@ int win_f_parse_silent_exit(const char *text, struct win_f_ifeo **out,
         arr[n].image = xstrdup(cur_image[0] ? cur_image : "unknown");
         arr[n].debugger = xstrdup(val);
         arr[n].wow64 = 0;
-        arr[n].global_flag = -1;
+        arr[n].global_flag = 0;
+        arr[n].have_global_flag = 0;
         n++;
     }
     free_lines(lines, nl);
@@ -1254,8 +1258,8 @@ static int scan_win_ifeo_hijack(struct findings *out)
                                      ents[i].image, ents[i].debugger);
                     }
                 }
-                if (ents[i].global_flag >= 0 &&
-                    (ents[i].global_flag & 0x200)) {
+                if (ents[i].have_global_flag &&
+                    (ents[i].global_flag & 0x200UL)) {
                     findings_add(out, F_WARN,
                                  "IFEO GlobalFlag 含静默退出监控位（0x200）%s：%s "
                                  "GlobalFlag=0x%lx（进程静默退出时将触发 MonitorProcess，"

@@ -12,6 +12,8 @@
  * 其余直接编译 SRC 的构建（cosmo / bsd-native）本组打印 SKIP。 */
 #include "selftest_compat.h"
 
+#include <inttypes.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -465,6 +467,31 @@ int run_compat_selftests(void)
         else { g_fail++; printf("FAIL compat-strcasestr NULL\n"); }
     }
 #endif
+    /* LLP64（CI run #13：guesser.c seed 常量 ul 在 Windows
+     * unsigned long 32 位溢出）：64 位哈希常量/移位/格式必须走
+     * uint64_t + ULL + PRIu64，不依赖 long 宽度。 */
+    {
+        uint64_t h = 1469598103934665603ull;
+        h = (h ^ 0x61ull) * 1099511628211ull;
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33;
+        if (sizeof(uint64_t) == 8 &&
+            0x9e3779b97f4a7c15ull > 0xffffffffull &&
+            (0x9e3779b97f4a7c15ull >> 32) == 0x9e3779b9ull &&
+            h == 0x6cd53dd3a3028c95ull)
+            g_pass++;
+        else { g_fail++; printf("FAIL compat-llp64 hash\n"); }
+        char buf[32];
+        int nw = snprintf(buf, sizeof(buf), "%" PRIu64,
+                          (uint64_t)0x9e3779b97f4a7c15ull);
+        if (nw == 20 && strcmp(buf, "11400714819323198485") == 0)
+            g_pass++;
+        else { g_fail++; printf("FAIL compat-llp64 PRIu64 %s\n", buf); }
+        if (((uint64_t)0xdeadbeefull << 32) == 0xdeadbeef00000000ull)
+            g_pass++;
+        else { g_fail++; printf("FAIL compat-llp64 shift\n"); }
+    }
     printf("compat selftest: %d/%d PASS", g_pass, g_pass + g_fail);
     if (g_fail) printf("，%d FAIL", g_fail);
     printf("\n");

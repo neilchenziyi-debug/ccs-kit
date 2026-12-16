@@ -220,7 +220,7 @@ static void scatter_rec(const char *dir)
 static void test_record_gaps(void)
 {
     struct forensics_record_gap gaps[8];
-    long r1[] = { 100, 101, 105, 106, 107 };
+    long long r1[] = { 100, 101, 105, 106, 107 };
     int n = forensics_record_gaps(r1, 5, gaps, 8);
     CHECK(n == 1);
     if (n == 1) {
@@ -229,15 +229,15 @@ static void test_record_gaps(void)
         CHECK(gaps[0].missing == 3);
     }
     /* 倒序/重复不计缺口。 */
-    long r2[] = { 105, 103, 104, 104, 105 };
+    long long r2[] = { 105, 103, 104, 104, 105 };
     CHECK(forensics_record_gaps(r2, 5, gaps, 8) == 0);
     /* 连续记录无缺口；单条记录无缺口。 */
-    long r3[] = { 500, 501, 502 };
+    long long r3[] = { 500, 501, 502 };
     CHECK(forensics_record_gaps(r3, 3, gaps, 8) == 0);
-    long r4[] = { 7 };
+    long long r4[] = { 7 };
     CHECK(forensics_record_gaps(r4, 1, gaps, 8) == 0);
     /* 两处缺口。 */
-    long r5[] = { 10, 12, 20, 21 };
+    long long r5[] = { 10, 12, 20, 21 };
     n = forensics_record_gaps(r5, 4, gaps, 8);
     CHECK(n == 2);
     if (n == 2) {
@@ -245,6 +245,11 @@ static void test_record_gaps(void)
         CHECK(gaps[1].start_record == 13 && gaps[1].end_record == 19 &&
               gaps[1].missing == 7);
     }
+    /* LLP64：RecordID 超 2^31 不饱和/不变负。 */
+    long long r6[] = { 3000000000LL, 3000000002LL };
+    n = forensics_record_gaps(r6, 2, gaps, 8);
+    CHECK(n == 1 && gaps[0].start_record == 3000000001LL &&
+          gaps[0].missing == 1);
     /* 空输入不崩溃。 */
     CHECK(forensics_record_gaps(NULL, 0, gaps, 8) == 0);
 }
