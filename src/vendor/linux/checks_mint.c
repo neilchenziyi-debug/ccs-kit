@@ -121,6 +121,25 @@ static int read_text(const char *abs, char **out)
 {
     return eng_read(RP(abs), out, NULL);
 }
+/* deep41 B-P2: returns truncated (cap*16, max 4096,
+ * same as checks_v1 collect_dir_files) */
+static int collect_dir_files_mint(const char *dir, const char *suffix,
+                                  struct strvec *out, int cap)
+{
+    char **names = NULL;
+    size_t nn = 0;
+    if (eng_listdir(RP(dir), &names, &nn) != 0) return 0;
+    int eff = cap * 16;
+    if (eff > 4096) eff = 4096;
+    int truncated = 0;
+    for (size_t i = 0; i < nn; i++) {
+        if (suffix && !ends_with(names[i], suffix)) continue;
+        if ((int)out->n >= eff) { truncated = 1; break; }
+        sv_push(out, str_fmt("%s/%s", dir, names[i]));
+    }
+    eng_listdir_free(names, nn);
+    return truncated;
+}
 
 /* 去一对匹配的外层引号（单/双均可），返回 malloc'd；无引号返回原样副本。 */
 static char *unquote_dup(const char *v)
@@ -285,6 +304,7 @@ struct mint_info {
     char version_id[32];      /* os_release.version_id */
     char version_codename[64];/* os_release.version_codename */
     char ubuntu_codename[64]; /* os_release.ubuntu_codename，如 jammy */
+    char id_like[128];        /* os_release.id_like（deep31 LMDE 第二信号） */
 };
 
 static void mint_info_load(struct mint_info *mi)
@@ -295,15 +315,16 @@ static void mint_info_load(struct mint_info *mi)
     const char *vid = fact_get(fs, "os_release.version_id");
     const char *vcod = fact_get(fs, "os_release.version_codename");
     const char *ucod = fact_get(fs, "os_release.ubuntu_codename");
-    if (id && strcasecmp(id, "linuxmint") == 0) mi->is_mint = 1;
+    const char *idl = fact_get(fs, "os_release.id_like");
+    (void)id; mi->is_mint = ccs_distro_kind() == 1; /* deep14 B 身份 oracle */
     if (vid) snprintf(mi->version_id, sizeof(mi->version_id), "%s", vid);
     if (vcod) snprintf(mi->version_codename, sizeof(mi->version_codename), "%s", vcod);
     if (ucod) snprintf(mi->ubuntu_codename, sizeof(mi->ubuntu_codename), "%s", ucod);
+    if (idl) snprintf(mi->id_like, sizeof(mi->id_like), "%s", idl);
     facts_free(fs);
     char *c = NULL;
     if (read_text("/etc/linuxmint/info", &c) == 0) {
-        mi->is_mint = 1;
-        mi->have_info_file = 1;
+        mi->have_info_file = 1; /* info 只供版本字段，身份以 ID 为准 */
         text_kv(c, "RELEASE", mi->release, sizeof(mi->release));
         text_kv(c, "CODENAME", mi->codename, sizeof(mi->codename));
         text_kv(c, "EDITION", mi->edition, sizeof(mi->edition));
@@ -330,6 +351,40 @@ static const char *mint_codename_to_ubuntu(const char *codename)
     return NULL;
 }
 
+static void major_of(const char *ver, char *out, size_t osz);
+/* deep31 A-P2-8：LMDE 判定双信号——info description 含
+ * Debian Edition/LMDE，或（无 UBUNTU_CODENAME 且代号不在
+ * Ubuntu 映射表且（ID_LIKE 含 debian 不含 ubuntu，或版本
+ * 主号 1-6 且代号为 LMDE 代号类））。info 缺失不再漏检。 */
+static int mint_is_lmde2(const struct mint_info *mi)
+{
+    if (!mi->is_mint) return 0;
+    if (strcasestr(mi->description, "Debian Edition") ||
+        strcasestr(mi->description, "LMDE")) return 1;
+    if (mi->ubuntu_codename[0]) return 0;
+    const char *code = mi->codename[0] ? mi->codename : mi->version_codename;
+    if (code[0] && mint_codename_to_ubuntu(code)) return 0;
+    /* ID_LIKE 词边界判定 */
+    {
+        char buf[160];
+        snprintf(buf, sizeof(buf), " %s ", mi->id_like);
+        int has_debian = strstr(buf, " debian ") != NULL;
+        int has_ubuntu = strstr(buf, " ubuntu ") != NULL;
+        if (has_debian && !has_ubuntu) return 1;
+    }
+    static const char *const lmde_codes[] = {
+        "faye", "gigi", "elsie", "debbie", "cindy", "betsy", NULL
+    };
+    char major[32] = "";
+    major_of(mi->release[0] ? mi->release : mi->version_id,
+             major, sizeof(major));
+    long mv = strtol(major, NULL, 10);
+    if (mv >= 1 && mv <= 6 && code[0])
+        for (int i = 0; lmde_codes[i]; i++)
+            if (strcasecmp(code, lmde_codes[i]) == 0) return 1;
+    return 0;
+}
+
 /* 期望的 Ubuntu base 代号（P2-20/疑似9 事实优先，与 Debian 同款）：
  * os-release 事实 > 代号映射 > profile 期望值（仅事实缺失时补位）。 */
 static const char *expected_ubuntu_codename(const struct mint_info *mi, char *buf, size_t bsz)
@@ -353,23 +408,7 @@ static void major_of(const char *ver, char *out, size_t osz)
 /* 包是否已安装。沙箱下把 dpkg 管理目录指到夹具（<root>/var/lib/dpkg），避免宿主状态渗入。 */
 static int pkg_installed(const char *name)
 {
-    char *admin = NULL;
-    const char *av[6];
-    int n = 0;
-    av[n++] = "dpkg-query";
-    if (in_sandbox()) {
-        admin = str_fmt("--admindir=%s", RP("/var/lib/dpkg"));
-        av[n++] = admin;
-    }
-    av[n++] = "-W";
-    av[n++] = "--showformat=${Status}";
-    av[n++] = name;
-    av[n] = NULL;
-    EngResult r = eng_shell_argv(av);
-    int ok = r.rc == 0 && r.out && strstr(r.out, "install ok installed") != NULL;
-    eng_result_free(&r);
-    free(admin);
-    return ok;
+    return ccs_pkg_installed(name); /* deep16 速度：统一 dpkg 缓存 */
 }
 
 /* 文件年龄（天，-1=无法判定）：stat 失败返回 -1。 */
@@ -386,29 +425,216 @@ static long file_age_days(const char *abs)
  * 那是 greeter 专属）。回调对每个文件调用 fn(path, ctx)。 */
 typedef void (*dconf_file_fn)(const char *abs_path, void *ctx);
 
+/* deep29 A-P2-1：dconf 生效优先级由 /etc/dconf/profile/user 的
+ * system-db 顺序决定（靠前者优先级高、压过靠后者；user-db 最高）。
+ * walk 按优先级低→高遍历（后读覆盖），与真实 dconf 一致；无
+ * profile 时退回目录名字母序（夹具/旧系统）。profile 未列的 db
+ * 真实 dconf 不读，但为兼容夹具仍在已列 db 之前（低优先级）遍历，
+ * 不让未列 db 压过已列 db。 */
+static int dconf_profile_order(struct strvec *names_out)
+{
+    char *prof = NULL;
+    if (read_text("/etc/dconf/profile/user", &prof) != 0 || !prof) {
+        free(prof);
+        return 0;
+    }
+    int n = 0;
+    char **lines = split_lines(prof, &n);
+    for (int i = 0; i < n; i++) {
+        const char *q = skip_sp(lines[i]);
+        if (strncmp(q, "system-db:", 10) != 0) continue;
+        q += 10;
+        char name[128];
+        size_t k = 0;
+        while (q[k] && q[k] != ' ' && q[k] != '\t' && q[k] != '\r' &&
+               k + 1 < sizeof(name)) { name[k] = q[k]; k++; }
+        name[k] = '\0';
+        if (!name[0] || strchr(name, '/')) continue;
+        int dup = 0;
+        for (size_t j = 0; j < names_out->n; j++)
+            if (strcmp(names_out->v[j], name) == 0) dup = 1;
+        if (!dup) sv_push_dup(names_out, name);
+    }
+    free_lines(lines, n);
+    free(prof);
+    return names_out->n > 0;
+}
+/* 优先级高于 local 的非 local system db 名（profile 中排在
+ * system-db:local 之前者）；无则 NULL。调用方 free。 */
+static char *dconf_higher_than_local(void)
+{
+    struct strvec order = {0};
+    char *hit = NULL;
+    if (dconf_profile_order(&order)) {
+        for (size_t i = 0; i < order.n; i++) {
+            if (strcmp(order.v[i], "local") == 0) break;
+            if (strcmp(order.v[i], "gdm") == 0) continue;
+            char *dir = str_fmt("/etc/dconf/db/%s.d", order.v[i]);
+            if (eng_is_directory(RP(dir))) hit = xstrdup(order.v[i]);
+            free(dir);
+            if (hit) break;
+        }
+    }
+    sv_free(&order);
+    return hit;
+}
+static void walk_one_dconf_dir(const char *dirname, dconf_file_fn fn, void *ctx)
+{
+    char *dir = str_fmt("/etc/dconf/db/%s", dirname);
+    char **names = NULL;
+    size_t nn = 0;
+    if (eng_listdir(RP(dir), &names, &nn) == 0) {
+        qsort(names, nn, sizeof(char *), name_cmp);
+        for (size_t j = 0; j < nn; j++) {
+            if (strcmp(names[j], "locks") == 0) continue;
+            char *fp = str_fmt("%s/%s", dir, names[j]);
+            fn(fp, ctx);
+            free(fp);
+        }
+        eng_listdir_free(names, nn);
+    }
+    free(dir);
+}
 static void walk_dconf_defaults(dconf_file_fn fn, void *ctx)
 {
     char **dirs = NULL;
     size_t nd = 0;
     if (eng_listdir(RP("/etc/dconf/db"), &dirs, &nd) != 0) return;
+    struct strvec order = {0};
+    int have_profile = dconf_profile_order(&order);
+    /* 先遍历 profile 未列目录（字母序，低优先级），再按 profile
+     * 逆序（低→高）遍历已列 db，后读覆盖 = 高优先级生效。 */
     for (size_t i = 0; i < nd; i++) {
         if (!ends_with(dirs[i], ".d")) continue;
         if (strcmp(dirs[i], "gdm.d") == 0) continue;
-        char *dir = str_fmt("/etc/dconf/db/%s", dirs[i]);
+        char base[256];
+        snprintf(base, sizeof(base), "%s", dirs[i]);
+        base[strlen(base) - 2] = '\0';
+        int listed = 0;
+        for (size_t j = 0; j < order.n; j++)
+            if (strcmp(order.v[j], base) == 0) listed = 1;
+        if (have_profile && listed) continue;
+        walk_one_dconf_dir(dirs[i], fn, ctx);
+    }
+    if (have_profile) {
+        for (size_t i = order.n; i-- > 0;) {
+            if (strcmp(order.v[i], "gdm") == 0) continue;
+            char *dirname = str_fmt("%s.d", order.v[i]);
+            walk_one_dconf_dir(dirname, fn, ctx);
+            free(dirname);
+        }
+    }
+    sv_free(&order);
+    eng_listdir_free(dirs, nd);
+}
+
+/* deep29 A-P1-4 同类通用：用户级 dconf 覆盖检测 + locks 判定
+ * （cinnamon 原实现提升为通用，mintupdate 同口径）。 */
+static int dconf_buf_contains(const char *buf, size_t len, const char *needle)
+{
+    size_t nl = strlen(needle);
+    if (nl == 0 || len < nl) return 0;
+    for (size_t i = 0; i + nl <= len; i++)
+        if (memcmp(buf + i, needle, nl) == 0) return 1;
+    return 0;
+}
+static int dconf_key_locked(const char *keypath)
+{
+    char **dirs = NULL;
+    size_t nd = 0;
+    int locked = 0;
+    /* deep31 A-P2-2：locks 只认 profile 已列 db（真实 dconf
+     * 不读未列 db 的 locks，旧口径未列 db 的 lock 假报已锁）；
+     * 无 profile 时全扫兼容夹具。 */
+    struct strvec order = {0};
+    int have_profile = dconf_profile_order(&order);
+    if (eng_listdir(RP("/etc/dconf/db"), &dirs, &nd) != 0) {
+        sv_free(&order);
+        return 0;
+    }
+    for (size_t i = 0; i < nd && !locked; i++) {
+        if (!ends_with(dirs[i], ".d")) continue;
+        if (have_profile) {
+            char base[256];
+            snprintf(base, sizeof(base), "%s", dirs[i]);
+            base[strlen(base) - 2] = '\0';
+            int listed = 0;
+            for (size_t j = 0; j < order.n; j++)
+                if (strcmp(order.v[j], base) == 0) listed = 1;
+            if (!listed) continue;
+        }
+        char *ldir = str_fmt("/etc/dconf/db/%s/locks", dirs[i]);
         char **names = NULL;
         size_t nn = 0;
-        if (eng_listdir(RP(dir), &names, &nn) == 0) {
-            qsort(names, nn, sizeof(char *), name_cmp);
-            for (size_t j = 0; j < nn; j++) {
-                char *p = str_fmt("%s/%s", dir, names[j]);
-                fn(p, ctx);
-                free(p);
+        if (eng_listdir(RP(ldir), &names, &nn) == 0) {
+            for (size_t j = 0; j < nn && !locked; j++) {
+                char *lp = str_fmt("%s/%s", ldir, names[j]);
+                char *c = NULL;
+                if (read_text(lp, &c) == 0) {
+                    int ln = 0;
+                    char **lines = split_lines(c, &ln);
+                    for (int k = 0; k < ln; k++)
+                        if (strcmp(trim(lines[k]), keypath) == 0) locked = 1;
+                    free_lines(lines, ln);
+                    free(c);
+                }
+                free(lp);
             }
             eng_listdir_free(names, nn);
         }
-        free(dir);
+        free(ldir);
     }
     eng_listdir_free(dirs, nd);
+    sv_free(&order);
+    return locked;
+}
+struct dconf_key_spec { const char *name; const char *path; };
+static void dconf_user_overrides(struct strvec *out,
+                                 const struct dconf_key_spec *keys)
+{
+    char *pw = NULL;
+    if (read_text("/etc/passwd", &pw) != 0) return;
+    int n = 0;
+    char **lines = split_lines(pw, &n);
+    for (int i = 0; i < n; i++) {
+        if (!line_is_data(lines[i])) continue;
+        char *copy = xstrdup(lines[i]);
+        char *f[7];
+        int nf = 0;
+        f[nf++] = copy;
+        for (char *q = copy; *q && nf < 7; q++)
+            if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
+        if (nf == 7) {
+            long uid = strtol(f[2], NULL, 10);
+            const char *shell = f[6];
+            int login = shell && !strstr(shell, "nologin") &&
+                        strcmp(shell, "/bin/false") != 0;
+            if (uid >= 1000 && uid != 65534 && login && f[5][0] == '/') {
+                char *db = str_fmt("%s/.config/dconf/user", f[5]);
+                if (eng_is_regular_file(RP(db))) {
+                    char *buf = NULL;
+                    size_t blen = 0;
+                    if (eng_read(RP(db), &buf, &blen) == 0 && buf) {
+                        for (int k = 0; keys[k].name; k++) {
+                            if (dconf_buf_contains(buf, blen, keys[k].name) &&
+                                !dconf_key_locked(keys[k].path)) {
+                                char *rec = str_fmt("%s:%s", f[0], keys[k].name);
+                                int dup = 0;
+                                for (size_t j = 0; j < out->n; j++)
+                                    if (strcmp(out->v[j], rec) == 0) dup = 1;
+                                if (!dup) sv_push(out, rec); else free(rec);
+                            }
+                        }
+                        free(buf);
+                    }
+                }
+                free(db);
+            }
+        }
+        free(copy);
+    }
+    free_lines(lines, n);
+    free(pw);
 }
 
 /* ================= 1. mint_release_identity Mint 版本识别（只读） =================
@@ -421,6 +647,17 @@ static int scan_mint_release_identity(struct findings *out)
     if (!mi.is_mint) {
         findings_add(out, F_UNSUPPORTED,
                      "非 Linux Mint 环境（os-release ID 非 linuxmint 且无 /etc/linuxmint/info），本项不适用");
+        return 0;
+    }
+    /* deep30 A-P2-2 + deep31 A-P2-8：LMDE 双信号判定在
+     * info 缺失 return 之前（旧口径 info 缺失即漏检 LMDE）。 */
+    if (mint_is_lmde2(&mi)) {
+        findings_add(out, F_FAIL,
+                     "当前为 LMDE（%s，RELEASE %s），非 Mint 21 Ubuntu 系："
+                     "cp-mint 画像不适用，fix 不应执行（collector 强拦截），"
+                     "请确认镜像是否为 Mint 21",
+                     mi.description[0] ? mi.description : "LMDE（os-release 第二信号）",
+                     mi.release[0] ? mi.release : mi.version_id);
         return 0;
     }
     if (!mi.have_info_file) {
@@ -487,6 +724,11 @@ struct mintupdate_state {
     int autorefresh_set;   /* 是否显式设置过任一 autorefresh 分量 */
     long refresh_min;      /* -1 未设置（用 schema 默认 10） */
     int refresh_set;
+    /* deep31 A-P2-2：分量逐键合并（-1 未设），缺失分量用
+     * schema 默认（autorefresh 0d/2h/0m，refresh 0/0/10），
+     * 不再整组覆盖把缺失分量按 0 算假 PASS。 */
+    long ar_d, ar_h, ar_m, rf_d, rf_h, rf_m;
+    struct strvec user_overrides; /* deep29 A-P1-4 用户级覆盖 */
     int auto_upgrade;      /* 自动升级配置存在 */
     int auto_security_only;
     long stale_days;       /* -1 无法判定 */
@@ -524,22 +766,13 @@ static void mintupdate_dconf_file(const char *abs_path, void *ctx)
         int b;
         if (ccs_parse_bool(v, &b)) st->l3_safe = b;
     }
-    long d = -1, h = -1, m = -1;
-    if (ini_get(c, "com/linuxmint/updates", "autorefresh-days", v, sizeof(v))) { any = 1; parse_uint_val(v, &d); }
-    if (ini_get(c, "com/linuxmint/updates", "autorefresh-hours", v, sizeof(v))) { any = 1; parse_uint_val(v, &h); }
-    if (ini_get(c, "com/linuxmint/updates", "autorefresh-minutes", v, sizeof(v))) { any = 1; parse_uint_val(v, &m); }
-    if (d >= 0 || h >= 0 || m >= 0) {
-        st->autorefresh_set = 1;
-        st->autorefresh_min = (d < 0 ? 0 : d) * 1440 + (h < 0 ? 0 : h) * 60 + (m < 0 ? 0 : m);
-    }
-    d = h = m = -1;
-    if (ini_get(c, "com/linuxmint/updates", "refresh-days", v, sizeof(v))) { any = 1; parse_uint_val(v, &d); }
-    if (ini_get(c, "com/linuxmint/updates", "refresh-hours", v, sizeof(v))) { any = 1; parse_uint_val(v, &h); }
-    if (ini_get(c, "com/linuxmint/updates", "refresh-minutes", v, sizeof(v))) { any = 1; parse_uint_val(v, &m); }
-    if (d >= 0 || h >= 0 || m >= 0) {
-        st->refresh_set = 1;
-        st->refresh_min = (d < 0 ? 0 : d) * 1440 + (h < 0 ? 0 : h) * 60 + (m < 0 ? 0 : m);
-    }
+    long tmp;
+    if (ini_get(c, "com/linuxmint/updates", "autorefresh-days", v, sizeof(v))) { any = 1; if (parse_uint_val(v, &tmp)) st->ar_d = tmp; }
+    if (ini_get(c, "com/linuxmint/updates", "autorefresh-hours", v, sizeof(v))) { any = 1; if (parse_uint_val(v, &tmp)) st->ar_h = tmp; }
+    if (ini_get(c, "com/linuxmint/updates", "autorefresh-minutes", v, sizeof(v))) { any = 1; if (parse_uint_val(v, &tmp)) st->ar_m = tmp; }
+    if (ini_get(c, "com/linuxmint/updates", "refresh-days", v, sizeof(v))) { any = 1; if (parse_uint_val(v, &tmp)) st->rf_d = tmp; }
+    if (ini_get(c, "com/linuxmint/updates", "refresh-hours", v, sizeof(v))) { any = 1; if (parse_uint_val(v, &tmp)) st->rf_h = tmp; }
+    if (ini_get(c, "com/linuxmint/updates", "refresh-minutes", v, sizeof(v))) { any = 1; if (parse_uint_val(v, &tmp)) st->rf_m = tmp; }
     if (any) st->have_dconf = 1;
     free(c);
 }
@@ -550,6 +783,8 @@ static void mintupdate_collect(struct mintupdate_state *st)
     st->sec_visible = st->sec_safe = -1;
     st->l1_safe = st->l2_safe = st->l3_safe = -1;
     st->autorefresh_min = st->refresh_min = -1;
+    st->ar_d = st->ar_h = st->ar_m = -1;
+    st->rf_d = st->rf_h = st->rf_m = -1;
     st->stale_days = -1;
     if (eng_is_executable_file(RP("/usr/bin/mintupdate")) || eng_is_directory(RP("/usr/share/mintupdate")))
         st->have_mintupdate = 1;
@@ -565,29 +800,44 @@ static void mintupdate_collect(struct mintupdate_state *st)
         if (ini_get(legacy, "levels", "level1_safe", v, sizeof(v)) && ccs_parse_bool(v, &b)) st->l1_safe = b;
         if (ini_get(legacy, "levels", "level2_safe", v, sizeof(v)) && ccs_parse_bool(v, &b)) st->l2_safe = b;
         if (ini_get(legacy, "levels", "level3_safe", v, sizeof(v)) && ccs_parse_bool(v, &b)) st->l3_safe = b;
-        long d = -1, h = -1, m = -1, tmp;
-        if (ini_get(legacy, "refresh", "autorefresh_days", v, sizeof(v)) && parse_uint_val(v, &tmp)) d = tmp;
-        if (ini_get(legacy, "refresh", "autorefresh_hours", v, sizeof(v)) && parse_uint_val(v, &tmp)) h = tmp;
-        if (ini_get(legacy, "refresh", "autorefresh_minutes", v, sizeof(v)) && parse_uint_val(v, &tmp)) m = tmp;
-        if (d >= 0 || h >= 0 || m >= 0) {
-            st->autorefresh_set = 1;
-            st->autorefresh_min = (d < 0 ? 0 : d) * 1440 + (h < 0 ? 0 : h) * 60 + (m < 0 ? 0 : m);
-        }
-        d = h = m = -1;
-        if (ini_get(legacy, "refresh", "refresh_days", v, sizeof(v)) && parse_uint_val(v, &tmp)) d = tmp;
-        else if (ini_get(legacy, "refresh", "timer_days", v, sizeof(v)) && parse_uint_val(v, &tmp)) d = tmp;
-        if (ini_get(legacy, "refresh", "refresh_hours", v, sizeof(v)) && parse_uint_val(v, &tmp)) h = tmp;
-        else if (ini_get(legacy, "refresh", "timer_hours", v, sizeof(v)) && parse_uint_val(v, &tmp)) h = tmp;
-        if (ini_get(legacy, "refresh", "refresh_minutes", v, sizeof(v)) && parse_uint_val(v, &tmp)) m = tmp;
-        else if (ini_get(legacy, "refresh", "timer_minutes", v, sizeof(v)) && parse_uint_val(v, &tmp)) m = tmp;
-        if (d >= 0 || h >= 0 || m >= 0) {
-            st->refresh_set = 1;
-            st->refresh_min = (d < 0 ? 0 : d) * 1440 + (h < 0 ? 0 : h) * 60 + (m < 0 ? 0 : m);
-        }
+        long tmp;
+        if (ini_get(legacy, "refresh", "autorefresh_days", v, sizeof(v)) && parse_uint_val(v, &tmp)) st->ar_d = tmp;
+        if (ini_get(legacy, "refresh", "autorefresh_hours", v, sizeof(v)) && parse_uint_val(v, &tmp)) st->ar_h = tmp;
+        if (ini_get(legacy, "refresh", "autorefresh_minutes", v, sizeof(v)) && parse_uint_val(v, &tmp)) st->ar_m = tmp;
+        if (ini_get(legacy, "refresh", "refresh_days", v, sizeof(v)) && parse_uint_val(v, &tmp)) st->rf_d = tmp;
+        else if (ini_get(legacy, "refresh", "timer_days", v, sizeof(v)) && parse_uint_val(v, &tmp)) st->rf_d = tmp;
+        if (ini_get(legacy, "refresh", "refresh_hours", v, sizeof(v)) && parse_uint_val(v, &tmp)) st->rf_h = tmp;
+        else if (ini_get(legacy, "refresh", "timer_hours", v, sizeof(v)) && parse_uint_val(v, &tmp)) st->rf_h = tmp;
+        if (ini_get(legacy, "refresh", "refresh_minutes", v, sizeof(v)) && parse_uint_val(v, &tmp)) st->rf_m = tmp;
+        else if (ini_get(legacy, "refresh", "timer_minutes", v, sizeof(v)) && parse_uint_val(v, &tmp)) st->rf_m = tmp;
         free(legacy);
     }
     walk_dconf_defaults(mintupdate_dconf_file, st);
     if (st->have_dconf) st->have_mintupdate = 1;
+    /* deep31 A-P2-2：分量合并后算总间隔，缺失分量 schema 默认 */
+    if (st->ar_d >= 0 || st->ar_h >= 0 || st->ar_m >= 0) {
+        st->autorefresh_set = 1;
+        st->autorefresh_min = (st->ar_d < 0 ? 0 : st->ar_d) * 1440 +
+                              (st->ar_h < 0 ? 2 : st->ar_h) * 60 +
+                              (st->ar_m < 0 ? 0 : st->ar_m);
+    }
+    if (st->rf_d >= 0 || st->rf_h >= 0 || st->rf_m >= 0) {
+        st->refresh_set = 1;
+        st->refresh_min = (st->rf_d < 0 ? 0 : st->rf_d) * 1440 +
+                          (st->rf_h < 0 ? 0 : st->rf_h) * 60 +
+                          (st->rf_m < 0 ? 10 : st->rf_m);
+    }
+    {
+        static const struct dconf_key_spec mkeys[] = {
+            {"security-updates-are-visible", "/com/linuxmint/updates/security-updates-are-visible"},
+            {"security-updates-are-safe", "/com/linuxmint/updates/security-updates-are-safe"},
+            {"level1-is-safe", "/com/linuxmint/updates/level1-is-safe"},
+            {"level2-is-safe", "/com/linuxmint/updates/level2-is-safe"},
+            {"level3-is-safe", "/com/linuxmint/updates/level3-is-safe"},
+            {NULL, NULL}
+        };
+        dconf_user_overrides(&st->user_overrides, mkeys);
+    }
     char *auto_c = NULL;
     if (read_text("/etc/mintupdate-automatic-upgrades.conf", &auto_c) == 0) {
         st->have_mintupdate = 1;
@@ -595,8 +845,14 @@ static void mintupdate_collect(struct mintupdate_state *st)
         if (strstr(auto_c, "--only-security")) st->auto_security_only = 1;
         free(auto_c);
     }
-    st->stale_days = file_age_days("/var/log/mintupdate.log");
-    if (st->stale_days < 0) st->stale_days = file_age_days("/var/lib/apt/lists");
+    /* deep27 A-P2-4：新鲜度取 mintupdate 日志与 apt lists
+     * 两者最新（旧口径日志陈旧时 apt 已刷新仍 FAIL 无收敛） */
+    {
+        long a = file_age_days("/var/log/mintupdate.log");
+        long b = file_age_days("/var/lib/apt/lists");
+        st->stale_days = (a >= 0 && b >= 0) ? (a < b ? a : b)
+                                            : (a >= 0 ? a : b);
+    }
 }
 
 /* mintupdate 策略是否在配置上违规（fix 只修这一类；仅 stale/缺失不修）。 */
@@ -625,6 +881,7 @@ static int scan_mintupdate_policy(struct findings *out)
         findings_add(out, F_WARN,
                      "未发现 mintupdate（未安装或未配置），Mint 更新策略无法核查；"
                      "通用 updates/unattended_upgrades 项仍覆盖 apt 更新面");
+        sv_free(&st.user_overrides);
         return 0;
     }
     long max_auto_h = exp_long("mintupdate_policy", "max_autorefresh_hours", 48);
@@ -669,9 +926,39 @@ static int scan_mintupdate_policy(struct findings *out)
         findings_add(out, F_FAIL, "长期未刷新：上次刷新在 %ld 天前（超过 %ld 天）", st.stale_days, max_stale);
     else
         findings_add(out, F_PASS, "上次刷新在 %ld 天前", st.stale_days);
-    if (st.auto_upgrade)
-        findings_add(out, F_PASS, "已启用 mintupdate 每日自动升级%s",
-                     st.auto_security_only ? "（仅安全更新）" : "");
+    if (st.auto_upgrade && st.auto_security_only)
+        findings_add(out, F_PASS, "已启用 mintupdate 每日自动升级（仅安全更新）");
+    else if (st.auto_upgrade)
+        /* deep19 A P1-10：非仅安全更新的每日自动升级在比赛
+         * 期间可占 apt 锁/重启服务/删包，降 WARN 不 PASS */
+        findings_add(out, F_WARN,
+                     "已启用 mintupdate 每日自动升级（非仅安全更新："
+                     "比赛期间可能占 apt 锁/重启关键服务，建议改 "
+                     "--only-security 或比赛期间停用，MANUAL）");
+    if (st.user_overrides.n) {
+        struct sbuf sb; sb_init(&sb);
+        for (size_t i = 0; i < st.user_overrides.n && i < 8; i++) {
+            if (i) sb_add(&sb, " ");
+            sb_add(&sb, st.user_overrides.v[i]);
+        }
+        findings_add(out, F_WARN,
+                     "用户级 dconf 覆盖 mintupdate 键且未被系统 locks 锁定（%s）："
+                     "系统默认值可能被用户值压过（安全更新或被隐藏），"
+                     "请以该用户身份 dconf read 复核或运行 fix 写 locks",
+                     sb.buf ? sb.buf : "");
+        sb_free(&sb);
+    }
+    {
+        char *hi = dconf_higher_than_local();
+        if (hi) {
+            findings_add(out, F_WARN,
+                         "dconf profile 中 system-db:%s 优先级高于 local，"
+                         "其 mintupdate 值压过 local.d 修复文件，fix 将注释其中坏键",
+                         hi);
+            free(hi);
+        }
+    }
+    sv_free(&st.user_overrides);
     return 0;
 }
 
@@ -695,6 +982,21 @@ static const char *MINTUPDATE_DCONF_DEFAULTS =
     "kernel-updates-are-visible=true\n"
     "kernel-updates-are-safe=true\n";
 
+/* deep29 A-P2-1：优先级高于 local 的非 local db 中坏键全注释
+ * （our_name="" 命中全部文件），否则 local.d 修复被压过假收敛。 */
+static void comment_higher_dconf_bad(struct txn *t, const char *bad_ere)
+{
+    struct strvec order = {0};
+    if (!dconf_profile_order(&order)) { sv_free(&order); return; }
+    for (size_t i = 0; i < order.n; i++) {
+        if (strcmp(order.v[i], "local") == 0) break;
+        if (strcmp(order.v[i], "gdm") == 0) continue;
+        char *dir = str_fmt("/etc/dconf/db/%s.d", order.v[i]);
+        ccs_comment_later_dropins(t, dir, "", NULL, bad_ere);
+        free(dir);
+    }
+    sv_free(&order);
+}
 static int fix_mintupdate_policy(struct txn *t)
 {
     struct mint_info mi;
@@ -702,17 +1004,54 @@ static int fix_mintupdate_policy(struct txn *t)
     if (!mi.is_mint) return 2;
     struct mintupdate_state st;
     mintupdate_collect(&st);
-    if (!st.have_mintupdate) return 2; /* 无 mintupdate 可写：提示用户打开更新管理器，不自动装包 */
+    if (!st.have_mintupdate) { sv_free(&st.user_overrides); return 2; }
     long max_auto_h = exp_long("mintupdate_policy", "max_autorefresh_hours", 48);
     long max_ref_h = exp_long("mintupdate_policy", "max_refresh_hours", 24);
-    if (!mintupdate_config_bad(&st, max_auto_h, max_ref_h)) return 2; /* 仅 stale：无配置可修，提示人工刷新 */
-    txn_queue_fs_write(t, RP("/etc/dconf/db/local.d/00-mint-audit-mintupdate"), MINTUPDATE_DCONF_DEFAULTS);
+    if (!mintupdate_config_bad(&st, max_auto_h, max_ref_h) &&
+        st.user_overrides.n == 0) {
+        /* deep27 A-P2-4：stale-only 明示 MANUAL，不静默跳过 */
+        long max_stale = exp_long("mintupdate_policy", "max_refresh_age_days", 7);
+        if (st.stale_days > max_stale)
+            ccs_fix_skip_reason_set(
+                "mintupdate_policy MANUAL：配置无违规但刷新已过期，"
+                "请打开更新管理器刷新或跑 updates 项 apt update 后复扫");
+        sv_free(&st.user_overrides);
+        return 2;
+    }
+    txn_queue_fs_write(t, RP("/etc/dconf/db/local.d/99-zzz-ccs-audit-mintupdate"), MINTUPDATE_DCONF_DEFAULTS);
+    /* deep29 A-P1-4：写 locks 使系统默认值不可被用户级覆盖绕过 */
+    txn_queue_fs_write(t, RP("/etc/dconf/db/local.d/locks/99-zzz-ccs-audit-mintupdate"),
+                       "/com/linuxmint/updates/security-updates-are-visible\n"
+                       "/com/linuxmint/updates/security-updates-are-safe\n"
+                       "/com/linuxmint/updates/level1-is-visible\n"
+                       "/com/linuxmint/updates/level1-is-safe\n"
+                       "/com/linuxmint/updates/level2-is-visible\n"
+                       "/com/linuxmint/updates/level2-is-safe\n"
+                       "/com/linuxmint/updates/level3-is-visible\n"
+                       "/com/linuxmint/updates/level3-is-safe\n"
+                       "/com/linuxmint/updates/kernel-updates-are-visible\n"
+                       "/com/linuxmint/updates/kernel-updates-are-safe\n"
+                       "/com/linuxmint/updates/autorefresh-days\n"
+                       "/com/linuxmint/updates/autorefresh-hours\n"
+                       "/com/linuxmint/updates/autorefresh-minutes\n"
+                       "/com/linuxmint/updates/refresh-days\n"
+                       "/com/linuxmint/updates/refresh-hours\n"
+                       "/com/linuxmint/updates/refresh-minutes\n");
+    sv_free(&st.user_overrides);
+    ccs_comment_later_dropins(t, "/etc/dconf/db/local.d",
+        "99-zzz-ccs-audit-mintupdate", NULL,
+        /* deep27 A-P2-8：注释模式覆盖默认值声称要设的全部键
+         * （level*-is-safe/visible=false、刷新间隔任意坏值），
+         * 防排序靠后 drop-in 坏键压过 99-zzz 默认值 */
+        "^[[:space:]]*((security-updates-are-visible|security-updates-are-safe|kernel-updates-are-visible|kernel-updates-are-safe|level[123]-is-visible|level[123]-is-safe)[[:space:]]*=[[:space:]]*false|(autorefresh|refresh)-(days|hours|minutes)[[:space:]]*=)");
+    comment_higher_dconf_bad(t,
+        "^[[:space:]]*((security-updates-are-visible|security-updates-are-safe|kernel-updates-are-visible|kernel-updates-are-safe|level[123]-is-visible|level[123]-is-safe)[[:space:]]*=[[:space:]]*false|(autorefresh|refresh)-(days|hours|minutes)[[:space:]]*=)");
     if (!in_sandbox() && eng_is_executable_file("/usr/bin/dconf")) {
         static const char *upd[] = {"dconf", "update", NULL};
         struct txn_step step;
         memset(&step, 0, sizeof(step));
         step.argv = upd;
-        step.onfail = ONFAIL_CONTINUE; /* 配置已落盘；dconf 库重建失败可容忍 */
+        step.onfail = ONFAIL_ABORT; /* deep29 A-P2-2：dconf update 失败整项回滚明示，不假 PASS */
         txn_queue_run_steps(t, &step, 1, 0);
     }
     return 0;
@@ -735,6 +1074,7 @@ struct mintsrc_state {
     int have_mint_repo;
     int have_ubuntu_security;
     int have_ubuntu_updates;
+    int have_ubuntu_base;
     int mint_missing_upstream;
     struct strvec bad_cdrom_files;
     struct strvec bad_codename_files;
@@ -742,6 +1082,7 @@ struct mintsrc_state {
     struct strvec disabled_official_files;
     struct strvec bad_enabled_files;    /* Enabled 值无法识别（V2：fail-closed 按停用 + WARN） */
     struct strvec lookalike_uris;       /* 后缀仿冒官方域名的 URI（V5：只 WARN，不修） */
+    struct strvec mirror_uris;          /* deep31 A-P2-7 非官方 host 镜像源（计存在性，WARN 参考） */
     struct mintsrc_bad_range *bad_ranges; /* 坏行/坏段行范围（U1/P1-6 精确修复） */
     int n_bad_ranges, cap_bad_ranges;
 };
@@ -860,11 +1201,47 @@ static int suite_is_ubuntu_base(const char *suite, const char *ucod)
 /* 单个 (host 类, suite) 判定；返回 1=明确错误（记坏代号）。 */
 static int mintsrc_check_suite(struct mintsrc_state *st, enum mint_host_class hc,
                                const char *suite, const char *comps, int is_binary,
-                               const char *file, const char *mint_codename, const char *ucod)
+                               const char *file, const char *mint_codename, const char *ucod,
+                               const char *uri)
 {
+    if (hc == MHC_OTHER && uri && is_binary) {
+        /* deep31 A-P2-7：镜像源（非官方 host）按 suite+component
+         * +URI 路径判定存在性，不再误判缺失后补官方源双源。
+         * Mint 镜像：suite=当前代号且含 main+upstream；
+         * Ubuntu 镜像：suite 为 base/updates/security、含 main
+         * 且 URI 路径含 ubuntu 段（防 PPA 同 suite 误计）。 */
+        if (mint_codename && *mint_codename &&
+            strcmp(suite, mint_codename) == 0 &&
+            token_list_has(comps, "main") &&
+            token_list_has(comps, "upstream")) {
+            st->have_mint_repo = 1;
+            mintsrc_note_file(&st->mirror_uris, uri);
+        } else if (ucod && *ucod && token_list_has(comps, "main") &&
+                   (strstr(uri, "/ubuntu/") || strstr(uri, "/ubuntu"))) {
+            char want[96];
+            int hit = 0;
+            if (strcmp(suite, ucod) == 0) { st->have_ubuntu_base = 1; hit = 1; }
+            snprintf(want, sizeof(want), "%s-updates", ucod);
+            if (strcmp(suite, want) == 0) { st->have_ubuntu_updates = 1; hit = 1; }
+            snprintf(want, sizeof(want), "%s-security", ucod);
+            if (strcmp(suite, want) == 0) { st->have_ubuntu_security = 1; hit = 1; }
+            if (hit) mintsrc_note_file(&st->mirror_uris, uri);
+        }
+        return 0;
+    }
     if (hc == MHC_MINT) {
-        if (is_binary) st->have_mint_repo = 1;
-        if (!token_list_has(comps, "upstream")) st->mint_missing_upstream = 1;
+        /* deep19 A P1-13：错代号 Mint 源行将被注释，不计
+         * have_mint_repo（旧 is_binary 即置位，注释坏行后
+         * 不补官方源、updates 无候选永不收敛） */
+        if (is_binary && (!mint_codename || !*mint_codename ||
+                          strcmp(suite, mint_codename) == 0))
+            st->have_mint_repo = 1;
+        /* deep31 A-P2-7：missing_upstream 只对 binary 且代号
+         * 正确的 Mint 行置位（deb-src/错代号行不触发补组件） */
+        if (is_binary && mint_codename && *mint_codename &&
+            strcmp(suite, mint_codename) == 0 &&
+            !token_list_has(comps, "upstream"))
+            st->mint_missing_upstream = 1;
         if (mint_codename && *mint_codename && strcmp(suite, mint_codename) != 0) {
             mintsrc_note_bad(&st->bad_codename_files, &st->bad_codename_suites, file, suite);
             return 1;
@@ -885,6 +1262,7 @@ static int mintsrc_check_suite(struct mintsrc_state *st, enum mint_host_class hc
             char want[96];
             snprintf(want, sizeof(want), "%s-updates", ucod);
             if (strcmp(suite, want) == 0) st->have_ubuntu_updates = 1;
+            if (strcmp(suite, ucod) == 0) st->have_ubuntu_base = 1;
         }
         if (!suite_is_ubuntu_base(suite, ucod)) {
             mintsrc_note_bad(&st->bad_codename_files, &st->bad_codename_suites, file, suite);
@@ -926,7 +1304,7 @@ static void mintsrc_check_deb_line(struct mintsrc_state *st, const char *line, c
     mintsrc_note_lookalike(st, uri);
     /* P2-11：deb-src 不计入仓库存在性（is_binary=0），错代号仍判。 */
     if (mintsrc_check_suite(st, mint_classify_uri(uri), suite, p, !is_src,
-                            file, mint_codename, ucod))
+                            file, mint_codename, ucod, uri))
         mintsrc_note_range(st, file, line_no, line_no);
     free(uri);
     free(suite);
@@ -986,12 +1364,34 @@ static int mintsrc_check_one_stanza(struct mintsrc_state *st, const char *uris, 
                               has_sec ? MHC_UBUNTU_SECURITY :
                               has_ubuntu ? MHC_UBUNTU : MHC_OTHER;
     int bad = 0;
+    /* P1-13：多 suite 段 have_* 快照，段判 bad（整段注释）
+     * 时回滚，fix 据终态补官方源 */
+    int sv_mint = st->have_mint_repo, sv_sec = st->have_ubuntu_security,
+        sv_upd = st->have_ubuntu_updates,
+        sv_base = st->have_ubuntu_base,            /* deep27 A-P2-5 */
+        sv_upstream = st->mint_missing_upstream;
     char *scopy = xstrdup(suites);
     char *save = NULL;
-    for (char *suite = strtok_r(scopy, " \t", &save); suite; suite = strtok_r(NULL, " \t", &save))
-        if (mintsrc_check_suite(st, hc, suite, comps, is_binary, file, mint_codename, ucod))
+    for (char *suite = strtok_r(scopy, " \t", &save); suite; suite = strtok_r(NULL, " \t", &save)) {
+        if (hc == MHC_OTHER) {
+            /* deep31 A-P2-7：OTHER host 逐 URI 判定镜像存在性 */
+            char *ucopy = xstrdup(uris); char *usave = NULL;
+            for (char *u = strtok_r(ucopy, " \t", &usave); u;
+                 u = strtok_r(NULL, " \t", &usave))
+                mintsrc_check_suite(st, MHC_OTHER, suite, comps,
+                                    is_binary, file, mint_codename, ucod, u);
+            free(ucopy);
+        } else if (mintsrc_check_suite(st, hc, suite, comps, is_binary, file, mint_codename, ucod, NULL))
             bad = 1;
+    }
     free(scopy);
+    if (bad) {
+        st->have_mint_repo = sv_mint;
+        st->have_ubuntu_security = sv_sec;
+        st->have_ubuntu_updates = sv_upd;
+        st->have_ubuntu_base = sv_base;
+        st->mint_missing_upstream = sv_upstream;
+    }
     return bad;
 }
 
@@ -1123,12 +1523,22 @@ static void mintsrc_free(struct mintsrc_state *st)
     sv_free(&st->disabled_official_files);
     sv_free(&st->bad_enabled_files);
     sv_free(&st->lookalike_uris);
+    sv_free(&st->mirror_uris);
     for (int i = 0; i < st->n_bad_ranges; i++) free(st->bad_ranges[i].file);
     free(st->bad_ranges);
     st->bad_ranges = NULL;
     st->n_bad_ranges = st->cap_bad_ranges = 0;
 }
 
+/* deep25 A-P2-7：LMDE（Debian 系 Mint）无 UBUNTU_CODENAME、
+ * 代号不在 Ubuntu 映射表（faye/gigi 等）。旧口径按 Ubuntu
+ * 安全源判定 FAIL 并可能补 Ubuntu 源串台。LMDE 降级：
+ * 只查 Mint 源/cdrom，Ubuntu 面 WARN 明示不支持。 */
+static int mint_is_lmde(const struct mint_info *mi)
+{
+    /* deep31 A-P2-8：与 identity 同口径双信号 */
+    return mint_is_lmde2(mi);
+}
 static int scan_mint_sources_policy(struct findings *out)
 {
     struct mint_info mi;
@@ -1147,31 +1557,101 @@ static int scan_mint_sources_policy(struct findings *out)
     else
         findings_add(out, F_PASS, "Mint 官方源存在（packages.linuxmint.com，代号 %s）",
                      mi.codename[0] ? mi.codename : "?");
-    if (!st.have_ubuntu_security)
+    if (mint_is_lmde(&mi))
+        findings_add(out, F_WARN, "LMDE（Debian 系 Mint）无 Ubuntu base，Ubuntu 安全/更新源判定不适用（只查 Mint 源与 cdrom，Debian 安全源由人工确认）");
+    else if (!st.have_ubuntu_security)
         findings_add(out, F_FAIL, "缺少 Ubuntu 安全更新源（security.ubuntu.com/%s-security）",
                      ucod ? ucod : "?");
     else
         findings_add(out, F_PASS, "Ubuntu 安全更新源存在（%s-security）", ucod ? ucod : "?");
-    if (ucod && *ucod && !st.have_ubuntu_updates)
+    if (!mint_is_lmde(&mi) && ucod && *ucod && !st.have_ubuntu_base)
+        findings_add(out, F_FAIL, "缺少 Ubuntu base 源（%s，base 仓缺失时未被 updates/security 覆盖的包无候选）", ucod);
+    else if (!mint_is_lmde(&mi) && ucod && *ucod)
+        findings_add(out, F_PASS, "Ubuntu base 源存在（%s）", ucod);
+    if (!mint_is_lmde(&mi) && ucod && *ucod && !st.have_ubuntu_updates)
         findings_add(out, F_FAIL, "缺少 Ubuntu 更新源（%s-updates）", ucod);
-    else if (ucod && *ucod)
+    else if (!mint_is_lmde(&mi) && ucod && *ucod)
         findings_add(out, F_PASS, "Ubuntu 更新源存在（%s-updates）", ucod);
     for (size_t i = 0; i < st.bad_cdrom_files.n; i++)
         findings_add(out, F_FAIL, "软件源含过期 CD-ROM 条目：%s（fix 可注释该行/段）", st.bad_cdrom_files.v[i]);
     for (size_t i = 0; i < st.bad_codename_files.n; i++)
         findings_add(out, F_FAIL, "软件源代号与当前 Ubuntu base（%s）不符：%s 含代号 %s（过期/错版源，fix 可注释该行/段）",
                      ucod ? ucod : "未知", st.bad_codename_files.v[i], st.bad_codename_suites.v[i]);
-    for (size_t i = 0; i < st.disabled_official_files.n; i++)
-        findings_add(out, F_WARN, "官方源被注释/停用禁用：%s（需人工确认是否恢复）",
-                     st.disabled_official_files.v[i]);
+    /* deep29 A-P2-3：官方源已由启用行补齐时，被注释的旧官方行
+     * 不再 WARN 永续（仅当 Mint/安全源仍缺失才提示恢复）。 */
+    if (!st.have_mint_repo || !st.have_ubuntu_security)
+        for (size_t i = 0; i < st.disabled_official_files.n; i++)
+            findings_add(out, F_WARN, "官方源被注释/停用禁用：%s（需人工确认是否恢复）",
+                         st.disabled_official_files.v[i]);
     for (size_t i = 0; i < st.bad_enabled_files.n; i++)
         findings_add(out, F_WARN, "软件源 Enabled 值无法识别：%s（已按停用处理、该段不计入有效源，请人工确认）",
                      st.bad_enabled_files.v[i]);
     for (size_t i = 0; i < st.lookalike_uris.n; i++)
         findings_add(out, F_WARN, "疑似仿冒官方域名：%s（官方域名嵌在非后缀位置、并非官方子域名，未自动修改，请人工确认该源可信）",
                      st.lookalike_uris.v[i]);
+    /* deep26 B-P2-3：Signed-By 非标准 keyring / preferences
+     * 负优先级钉死（只查不改 WARN；nosnap 的 snapd -1 豁免） */
+    {
+        struct strvec sf = {0};
+        if (collect_dir_files_mint("/etc/apt/sources.list.d", NULL, &sf, 128))
+            findings_add(out, F_WARN,
+                         "sources.list.d 枚举截断，Signed-By 判定不完整，不给 PASS");
+        for (size_t i = 0; i < sf.n; i++) {
+            char *c = NULL;
+            if (read_text(sf.v[i], &c) != 0 || !c) { free(c); continue; }
+            const char *p = c;
+            while ((p = strcasestr(p, "signed-by")) != NULL) {
+                const char *q = p + 9;
+                while (*q == ' ' || *q == '\t' || *q == '=' || *q == ':')
+                    q++;
+                if (*q == '/' &&
+                    strncmp(q, "/usr/share/keyrings/", 20) != 0 &&
+                    strncmp(q, "/etc/apt/keyrings/", 18) != 0 &&
+                    strncmp(q, "/usr/share/doc/", 15) != 0)
+                    findings_add(out, F_WARN,
+                                 "软件源 Signed-By 指向非标准 keyring：%s（人工核对签名信任）",
+                                 sf.v[i]);
+                p = q;
+            }
+            free(c);
+        }
+        sv_free(&sf);
+        struct strvec pf = {0};
+        if (collect_dir_files_mint("/etc/apt/preferences.d", NULL, &pf, 64))
+            findings_add(out, F_WARN,
+                         "preferences.d 枚举截断，钉版判定不完整，不给 PASS");
+        for (size_t i = 0; i < pf.n; i++) {
+            char *c = NULL;
+            if (read_text(pf.v[i], &c) != 0 || !c) { free(c); continue; }
+            int n2 = 0;
+            char **ls = split_lines(c, &n2);
+            char pkgname[128] = "";
+            for (int j = 0; j < n2; j++) {
+                char *q = trim(ls[j]);
+                /* deep31 A-P2-7：空行清零 pkgname，防 snapd
+                 * 豁免跨 stanza 泄漏到下一段 */
+                if (!*q) { pkgname[0] = '\0'; continue; }
+                if (strncasecmp(q, "Package:", 8) == 0)
+                    snprintf(pkgname, sizeof(pkgname), "%s", trim(q + 8));
+                if (strncasecmp(q, "Pin-Priority:", 13) == 0) {
+                    long pr = strtol(q + 13, NULL, 10);
+                    if ((pr < 0 || pr > 1000) &&
+                        strcmp(pkgname, "snapd") != 0)
+                        findings_add(out, F_WARN,
+                                     "apt preferences 钉版 %s Pin-Priority=%ld（%s；负优先级/降级钉版可使更新假 PASS，人工核对）",
+                                     pkgname[0] ? pkgname : "?", pr, pf.v[i]);
+                }
+            }
+            free_lines(ls, n2);
+            free(c);
+        }
+        sv_free(&pf);
+    }
+    for (size_t i = 0; i < st.mirror_uris.n; i++)
+        findings_add(out, F_WARN, "软件源为非官方 host 镜像（%s）：已按 suite/component 计入存在性，请人工确认镜像可信且同步及时",
+                     st.mirror_uris.v[i]);
     if (st.mint_missing_upstream)
-        findings_add(out, F_WARN, "Mint 官方源行缺少 upstream 组件（正常应为 main upstream import backport）");
+        findings_add(out, F_WARN, "Mint 官方源行缺少 upstream 组件（正常应为 main upstream import backport，fix 可补 .list 行）");
     mintsrc_free(&st);
     return 0;
 }
@@ -1186,7 +1666,7 @@ static int fix_mint_sources_policy(struct txn *t)
     int queued = 0;
     /* P1-6/U1：按解析时记录的行/段范围精确注释（整文件 FS_WRITE
      * nofollow），.sources 坏段整段注释不损坏文件；绝不把 suite
-     * 当 ERE。缺失源与被停用官方源不自动修。 */
+     * 当 ERE。被停用官方源不自动恢复；缺失官方源在下方补齐。 */
     struct strvec done = {0};
     for (int i = 0; i < st.n_bad_ranges; i++) {
         const char *f = st.bad_ranges[i].file;
@@ -1220,6 +1700,159 @@ static int fix_mint_sources_policy(struct txn *t)
         sb_free(&sb);
     }
     sv_free(&done);
+    /* deep29 A-P2-3：Mint 源行缺 upstream 组件可修——重写 .list
+     * 中 Mint 官方行补齐 main upstream import backport（保留
+     * deb/deb-src 与选项段）；.sources 段缺 upstream 明示 MANUAL。 */
+    if (st.mint_missing_upstream) {
+        struct strvec files = {0};
+        if (eng_is_regular_file(RP("/etc/apt/sources.list")))
+            sv_push_dup(&files, "/etc/apt/sources.list");
+        char **names = NULL; size_t nn = 0;
+        if (eng_listdir(RP("/etc/apt/sources.list.d"), &names, &nn) == 0) {
+            for (size_t i = 0; i < nn; i++)
+                if (ends_with(names[i], ".list"))
+                    sv_push(&files, str_fmt("/etc/apt/sources.list.d/%s", names[i]));
+            eng_listdir_free(names, nn);
+        }
+        int upstream_queued = 0;
+        for (size_t fi = 0; fi < files.n; fi++) {
+            char *c = NULL;
+            if (read_text(files.v[fi], &c) != 0) continue;
+            int n = 0; char **lines = split_lines(c, &n);
+            struct sbuf sb; sb_init(&sb);
+            int changed = 0;
+            for (int j = 0; j < n; j++) {
+                const char *p = skip_sp(lines[j]);
+                /* 同文件冲突合并：坏行注释一并应用，不被整写覆盖 */
+                int in_bad = 0;
+                for (int r = 0; r < st.n_bad_ranges; r++)
+                    if (strcmp(st.bad_ranges[r].file, files.v[fi]) == 0 &&
+                        j >= st.bad_ranges[r].start &&
+                        j <= st.bad_ranges[r].end) in_bad = 1;
+                if (in_bad && *p && *p != '#') {
+                    sb_addf(&sb, "#%s\n", lines[j]);
+                    changed = 1;
+                    continue;
+                }
+                /* deep31 A-P2-7：host 分类判定（非子串）、只改
+                 * 代号正确的 binary deb 行、缺失组件插入行内
+                 * 注释之前、只在真改时计 changed。 */
+                int did_upstream = 0;
+                {
+                    const char *mcod = mi.codename[0] ? mi.codename
+                                                      : mi.version_codename;
+                    if ((strncmp(p, "deb ", 4) == 0 ||
+                         strncmp(p, "deb\t", 4) == 0) && mcod && *mcod) {
+                        const char *q = skip_sp(p + 3);
+                        if (*q == '[') {
+                            const char *close = strchr(q, ']');
+                            if (close) q = skip_sp(close + 1);
+                        }
+                        const char *ub = q;
+                        while (*q && *q != ' ' && *q != '\t') q++;
+                        char *uri = xstrndup(ub, (size_t)(q - ub));
+                        q = skip_sp(q);
+                        const char *sb2 = q;
+                        while (*q && *q != ' ' && *q != '\t') q++;
+                        char *suite = xstrndup(sb2, (size_t)(q - sb2));
+                        if (mint_classify_uri(uri) == MHC_MINT &&
+                            strcmp(suite, mcod) == 0 &&
+                            !token_list_has(q, "upstream")) {
+                            const char *hash = strstr(lines[j], " #");
+                            struct sbuf add; sb_init(&add);
+                            if (!token_list_has(q, "main")) sb_add(&add, " main");
+                            sb_add(&add, " upstream");
+                            if (!token_list_has(q, "import")) sb_add(&add, " import");
+                            if (!token_list_has(q, "backport")) sb_add(&add, " backport");
+                            if (hash)
+                                sb_addf(&sb, "%.*s%s%s\n",
+                                        (int)(hash - lines[j]), lines[j],
+                                        add.buf ? add.buf : "", hash);
+                            else
+                                sb_addf(&sb, "%s%s\n", lines[j],
+                                        add.buf ? add.buf : "");
+                            sb_free(&add);
+                            changed = 1;
+                            did_upstream = 1;
+                        }
+                        free(uri);
+                        free(suite);
+                    }
+                }
+                if (!did_upstream)
+                    sb_addf(&sb, "%s\n", lines[j]);
+            }
+            free_lines(lines, n); free(c);
+            if (changed && sb.buf) {
+                txn_queue_fs_write_nofollow(t, RP(files.v[fi]), sb.buf);
+                queued = 1; upstream_queued = 1;
+            }
+            sb_free(&sb);
+        }
+        sv_free(&files);
+        if (!upstream_queued)
+            ccs_fix_skip_reason_set(
+                "mint_sources_policy MANUAL：Mint 源缺 upstream 组件位于 "
+                ".sources 段或无法定位行，请人工在 Components 中补 upstream");
+    }
+    /* deep13 B：缺失官方源补齐（旧 fix 只注释坏行，缺 Mint/Ubuntu
+     * security/updates 源永不收敛，vsftpd 更新无候选版本）。代号
+     * 来自 os-release 事实，入源行前严格校验字符集防注入；代号
+     * 未知不猜不补。追加到 Mint 标准官方源文件，FS_APPEND 幂等。 */
+    {
+        char ubuf[64];
+        const char *ucod = expected_ubuntu_codename(&mi, ubuf, sizeof(ubuf));
+        const char *mcod = mi.codename[0] ? mi.codename : mi.version_codename;
+        char dst_buf[PATH_MAX];
+        snprintf(dst_buf, sizeof(dst_buf), "%s",
+                 RP("/etc/apt/sources.list.d/official-package-repositories.list"));
+        const char *dst = dst_buf;
+        if (!st.have_mint_repo && mcod && *mcod &&
+            strspn(mcod, "abcdefghijklmnopqrstuvwxyz0123456789-") == strlen(mcod)) {
+            char *line = str_fmt("deb http://packages.linuxmint.com %s main upstream import backport", mcod);
+            txn_queue_fs_append(t, dst, line);
+            free(line);
+            queued = 1;
+        }
+        if (!mint_is_lmde(&mi) && ucod && *ucod &&
+            strspn(ucod, "abcdefghijklmnopqrstuvwxyz0123456789-") == strlen(ucod)) {
+            if (!st.have_ubuntu_base) {
+                char *line = str_fmt("deb http://archive.ubuntu.com/ubuntu %s main restricted universe multiverse", ucod);
+                txn_queue_fs_append(t, dst, line);
+                free(line);
+                queued = 1;
+            }
+            if (!st.have_ubuntu_updates) {
+                char *line = str_fmt("deb http://archive.ubuntu.com/ubuntu %s-updates main restricted universe multiverse", ucod);
+                txn_queue_fs_append(t, dst, line);
+                free(line);
+                queued = 1;
+            }
+            if (!st.have_ubuntu_security) {
+                char *line = str_fmt("deb http://security.ubuntu.com/ubuntu %s-security main restricted universe multiverse", ucod);
+                txn_queue_fs_append(t, dst, line);
+                free(line);
+                queued = 1;
+            }
+        }
+    }
+    /* deep29 A-P2-3：代号含大写等无法补源时明示，不静默 FAIL 残留 */
+    {
+        char ubuf[64];
+        const char *ucod = expected_ubuntu_codename(&mi, ubuf, sizeof(ubuf));
+        const char *mcod = mi.codename[0] ? mi.codename : mi.version_codename;
+        int mcod_bad = mcod && *mcod &&
+            strspn(mcod, "abcdefghijklmnopqrstuvwxyz0123456789-") != strlen(mcod);
+        int ucod_bad = ucod && *ucod &&
+            strspn(ucod, "abcdefghijklmnopqrstuvwxyz0123456789-") != strlen(ucod);
+        if ((!st.have_mint_repo && mcod_bad) ||
+            (!mint_is_lmde(&mi) && ucod_bad &&
+             (!st.have_ubuntu_base || !st.have_ubuntu_updates ||
+              !st.have_ubuntu_security)))
+            ccs_fix_skip_reason_set(
+                "mint_sources_policy MANUAL：发行代号含非常规字符，"
+                "拒绝自动拼源行（防注入），请人工核对代号后补官方源");
+    }
     mintsrc_free(&st);
     return queued ? 0 : 2;
 }
@@ -1446,64 +2079,9 @@ static void cinnamon_dconf_file(const char *abs_path, void *ctx)
     free(c);
 }
 
-static int cinnamon_rec_has(struct strvec *sv, const char *s)
-{
-    for (size_t i = 0; i < sv->n; i++)
-        if (strcmp(sv->v[i], s) == 0) return 1;
-    return 0;
-}
-
-/* 二进制缓冲是否含子串（dconf user 库是 GVDB，键名以明文路径存储；
- * 离线无法可靠解码 GVariant 值，只判定"存在覆盖"并 WARN，不猜值）。 */
-static int buf_contains(const char *buf, size_t len, const char *needle)
-{
-    size_t nl = strlen(needle);
-    if (nl == 0 || len < nl) return 0;
-    for (size_t i = 0; i + nl <= len; i++)
-        if (memcmp(buf + i, needle, nl) == 0) return 1;
-    return 0;
-}
-
-/* 系统 dconf locks 是否已锁定某键（系统 dconf db 的 locks 目录内含
- * cinnamon 键路径行）。锁定后用户级覆盖不生效。 */
-static int cinnamon_key_locked(const char *keypath)
-{
-    char **dirs = NULL;
-    size_t nd = 0;
-    int locked = 0;
-    if (eng_listdir(RP("/etc/dconf/db"), &dirs, &nd) != 0) return 0;
-    for (size_t i = 0; i < nd && !locked; i++) {
-        if (!ends_with(dirs[i], ".d")) continue;
-        char *ldir = str_fmt("/etc/dconf/db/%s/locks", dirs[i]);
-        char **names = NULL;
-        size_t nn = 0;
-        if (eng_listdir(RP(ldir), &names, &nn) == 0) {
-            for (size_t j = 0; j < nn && !locked; j++) {
-                char *lp = str_fmt("%s/%s", ldir, names[j]);
-                char *c = NULL;
-                if (read_text(lp, &c) == 0) {
-                    int ln = 0;
-                    char **lines = split_lines(c, &ln);
-                    for (int k = 0; k < ln; k++)
-                        if (strcmp(trim(lines[k]), keypath) == 0) locked = 1;
-                    free_lines(lines, ln);
-                    free(c);
-                }
-                free(lp);
-            }
-            eng_listdir_free(names, nn);
-        }
-        free(ldir);
-    }
-    eng_listdir_free(dirs, nd);
-    return locked;
-}
-
-/* 枚举真实用户的 dconf/user 库，记录含 cinnamon 锁屏键覆盖
- * 且未被系统 locks 锁定的用户（"user:key" 串）。 */
 static void cinnamon_user_overrides(struct cinnamon_state *st)
 {
-    static const struct { const char *name; const char *path; } keys[] = {
+    static const struct dconf_key_spec keys[] = {
         {"lock-enabled", "/org/cinnamon/desktop/screensaver/lock-enabled"},
         {"idle-activation-enabled", "/org/cinnamon/desktop/screensaver/idle-activation-enabled"},
         {"disable-lock-screen", "/org/cinnamon/desktop/lockdown/disable-lock-screen"},
@@ -1511,50 +2089,7 @@ static void cinnamon_user_overrides(struct cinnamon_state *st)
         {"idle-delay", "/org/cinnamon/desktop/session/idle-delay"},
         {NULL, NULL}
     };
-    char *pw = NULL;
-    if (read_text("/etc/passwd", &pw) != 0) return;
-    int n = 0;
-    char **lines = split_lines(pw, &n);
-    for (int i = 0; i < n; i++) {
-        if (!line_is_data(lines[i])) continue;
-        char *copy = xstrdup(lines[i]);
-        char *f[7];
-        /* 冒号切分保留空段：手工数段 */
-        int nf = 0;
-        f[nf++] = copy;
-        for (char *q = copy; *q && nf < 7; q++)
-            if (*q == ':') { *q = '\0'; f[nf++] = q + 1; }
-        if (nf == 7) {
-            long uid = strtol(f[2], NULL, 10);
-            const char *shell = f[6];
-            int login = shell && !strstr(shell, "nologin") &&
-                        strcmp(shell, "/bin/false") != 0;
-            if (uid >= 1000 && uid != 65534 && login && f[5][0] == '/') {
-                char *db = str_fmt("%s/.config/dconf/user", f[5]);
-                if (eng_is_regular_file(RP(db))) {
-                    char *buf = NULL;
-                    size_t blen = 0;
-                    if (eng_read(RP(db), &buf, &blen) == 0 && buf) {
-                        for (int k = 0; keys[k].name; k++) {
-                            if (buf_contains(buf, blen, keys[k].name) &&
-                                !cinnamon_key_locked(keys[k].path)) {
-                                char *rec = str_fmt("%s:%s", f[0], keys[k].name);
-                                if (!cinnamon_rec_has(&st->user_overrides, rec))
-                                    sv_push(&st->user_overrides, rec);
-                                else
-                                    free(rec);
-                            }
-                        }
-                        free(buf);
-                    }
-                }
-                free(db);
-            }
-        }
-        free(copy);
-    }
-    free_lines(lines, n);
-    free(pw);
+    dconf_user_overrides(&st->user_overrides, keys);
 }
 
 static void cinnamon_collect(struct cinnamon_state *st)
@@ -1597,7 +2132,7 @@ static int scan_cinnamon_security(struct findings *out)
     struct cinnamon_state st;
     cinnamon_collect(&st);
     if (!st.present) {
-        findings_add(out, F_UNSUPPORTED, "非 Cinnamon 桌面（未发现 cinnamon-session/cinnamon-screensaver），本项不适用");
+        findings_add(out, F_PASS, "非 Cinnamon 桌面（MATE/Xfce 等），Cinnamon 锁屏项不适用，不计失败"); /* deep27 A-P2-6 */
         return 0;
     }
     long max_idle = exp_long("cinnamon_security", "max_idle_delay_seconds", 900);
@@ -1633,6 +2168,16 @@ static int scan_cinnamon_security(struct findings *out)
                      sb.buf ? sb.buf : "");
         sb_free(&sb);
     }
+    {
+        char *hi = dconf_higher_than_local();
+        if (hi) {
+            findings_add(out, F_WARN,
+                         "dconf profile 中 system-db:%s 优先级高于 local，"
+                         "其 Cinnamon 值压过 local.d 修复文件，fix 将注释其中坏键",
+                         hi);
+            free(hi);
+        }
+    }
     sv_free(&st.user_overrides);
     return 0;
 }
@@ -1665,10 +2210,17 @@ static int fix_cinnamon_security(struct txn *t)
               st.idle_delay == 0 || (st.idle_delay > 0 && st.idle_delay > max_idle) ||
               st.disable_lock_screen == 1 || st.user_overrides.n > 0;
     if (!bad) { sv_free(&st.user_overrides); return 2; }
-    txn_queue_fs_write(t, RP("/etc/dconf/db/local.d/00-mint-audit-cinnamon"), CINNAMON_DCONF_DEFAULTS);
+    txn_queue_fs_write(t, RP("/etc/dconf/db/local.d/99-zzz-ccs-audit-cinnamon"), CINNAMON_DCONF_DEFAULTS);
+    ccs_comment_later_dropins(t, "/etc/dconf/db/local.d",
+        "99-zzz-ccs-audit-cinnamon", NULL,
+        /* deep27 A-P2-8：lock-delay/idle-delay 任意值一并注释
+         * （超上限坏值在靠后 drop-in 时旧模式漏注释不收敛） */
+        "^[[:space:]]*((lock-enabled|idle-activation-enabled)[[:space:]]*=[[:space:]]*false|disable-lock-screen[[:space:]]*=[[:space:]]*true|(idle-delay|lock-delay)[[:space:]]*=)");
+    comment_higher_dconf_bad(t,
+        "^[[:space:]]*((lock-enabled|idle-activation-enabled)[[:space:]]*=[[:space:]]*false|disable-lock-screen[[:space:]]*=[[:space:]]*true|(idle-delay|lock-delay)[[:space:]]*=)");
     if (st.user_overrides.n) {
         /* P2-23：写 locks 使系统默认值不可被用户级覆盖绕过。 */
-        txn_queue_fs_write(t, RP("/etc/dconf/db/local.d/locks/00-mint-audit-cinnamon"),
+        txn_queue_fs_write(t, RP("/etc/dconf/db/local.d/locks/99-zzz-ccs-audit-cinnamon"),
                            "/org/cinnamon/desktop/screensaver/lock-enabled\n"
                            "/org/cinnamon/desktop/screensaver/idle-activation-enabled\n"
                            "/org/cinnamon/desktop/screensaver/lock-delay\n"
@@ -1681,7 +2233,7 @@ static int fix_cinnamon_security(struct txn *t)
         struct txn_step step;
         memset(&step, 0, sizeof(step));
         step.argv = upd;
-        step.onfail = ONFAIL_CONTINUE;
+        step.onfail = ONFAIL_ABORT; /* deep29 A-P2-2 同口径 */
         txn_queue_run_steps(t, &step, 1, 0);
     }
     return 0;
@@ -1704,7 +2256,7 @@ static int fix_cinnamon_security(struct txn *t)
  *   user-session 指向无桌面文件的会话 → WARN
  * 修明确违规配置：主文件自己写着违规值时原地改主文件（drop-in 会被主文件覆盖），
  * 否则写独立 drop-in 90-ccs-audit-slick.conf；场景豁免的 autologin/guest 不动。 */
-static int lightdm_conf_files(struct strvec *out)
+int ccs_lightdm_conf_files(struct strvec *out)
 {
     static const char *const dirs[] = {
         "/usr/share/lightdm/lightdm.conf.d", "/etc/xdg/lightdm/lightdm.conf.d",
@@ -1736,9 +2288,11 @@ struct lightdm_state {
     char user_session[128];
     char greeter_session[128];
     int main_sets_autologin;
+    int main_sets_autologin_guest;
     int main_sets_allow_guest;
     int main_sets_greeter_allow_guest;
     int main_sets_hide_users;
+    int main_sets_manual;
 };
 
 static void lightdm_collect(struct lightdm_state *st)
@@ -1748,24 +2302,42 @@ static void lightdm_collect(struct lightdm_state *st)
     st->greeter_allow_guest = st->greeter_hide_users = -1;
     st->greeter_manual = st->greeter_remote = -1;
     if (!eng_is_directory(RP("/etc/lightdm"))) return;
+    /* deep25 A-P2-10：present 不只看残留目录——包已删只剩空
+     * /etc/lightdm 时误判已装并 FAIL 暴露用户列表。须有主
+     * 配置/drop-in 目录/unit/可执行体任一证据。 */
+    if (!eng_exists(RP("/etc/lightdm/lightdm.conf")) &&
+        !eng_is_directory(RP("/etc/lightdm/lightdm.conf.d")) &&
+        !eng_exists(RP("/usr/sbin/lightdm")) &&
+        !eng_exists(RP("/usr/bin/lightdm")) &&
+        !eng_exists(RP("/lib/systemd/system/lightdm.service")) &&
+        !eng_exists(RP("/usr/lib/systemd/system/lightdm.service")))
+        return;
     st->present = 1;
     struct strvec files = {0};
-    lightdm_conf_files(&files);
+    ccs_lightdm_conf_files(&files);
+    /* deep28 A-P1-1：真实 LightDM 先应用 [Seat:*] 通配节、再以
+     * [Seat:seat0] 专属节覆盖，与文件序无关。旧口径按文件序
+     * 逐文件 SeatDefaults->Seat:-->seat0，后读文件的通配好值
+     * 会盖掉先读 drop-in 的 seat0 坏值假 PASS。改两遍：第一遍
+     * 全部文件 SeatDefaults/Seat:*（文件序），第二遍全部文件
+     * Seat:seat0（文件序），seat0 恒压通配。 */
+    for (int pass = 0; pass < 2; pass++)
     for (size_t i = 0; i < files.n; i++) {
         int is_main = strcmp(files.v[i], "/etc/lightdm/lightdm.conf") == 0;
         char *c = NULL;
         if (read_text(files.v[i], &c) != 0) continue;
         char v[128];
         int b;
-        /* 同一文件内 [SeatDefaults]（旧名）先读、[Seat:*] 后读：后者覆盖前者。 */
-        const char *sections[2] = {"SeatDefaults", "Seat:*"};
-        for (int s = 0; s < 2; s++) {
+        const char *sections[3] = {"SeatDefaults", "Seat:*", "Seat:seat0"};
+        for (int s = (pass ? 2 : 0); s < (pass ? 3 : 2); s++) {
             if (ini_get(c, sections[s], "autologin-user", v, sizeof(v))) {
                 snprintf(st->autologin_user, sizeof(st->autologin_user), "%s", v);
                 if (is_main) st->main_sets_autologin = 1;
             }
-            if (ini_get(c, sections[s], "autologin-guest", v, sizeof(v)) && ccs_parse_bool(v, &b))
+            if (ini_get(c, sections[s], "autologin-guest", v, sizeof(v)) && ccs_parse_bool(v, &b)) {
                 st->autologin_guest = b;
+                if (is_main) st->main_sets_autologin_guest = 1;
+            }
             if (ini_get(c, sections[s], "allow-guest", v, sizeof(v)) && ccs_parse_bool(v, &b)) {
                 st->allow_guest = b;
                 if (is_main) st->main_sets_allow_guest = 1;
@@ -1778,8 +2350,10 @@ static void lightdm_collect(struct lightdm_state *st)
                 st->greeter_hide_users = b;
                 if (is_main) st->main_sets_hide_users = 1;
             }
-            if (ini_get(c, sections[s], "greeter-show-manual-login", v, sizeof(v)) && ccs_parse_bool(v, &b))
+            if (ini_get(c, sections[s], "greeter-show-manual-login", v, sizeof(v)) && ccs_parse_bool(v, &b)) {
                 st->greeter_manual = b;
+                if (is_main) st->main_sets_manual = 1;
+            }
             if (ini_get(c, sections[s], "greeter-show-remote-login", v, sizeof(v)) && ccs_parse_bool(v, &b))
                 st->greeter_remote = b;
             if (ini_get(c, sections[s], "user-session", v, sizeof(v)))
@@ -1792,6 +2366,42 @@ static void lightdm_collect(struct lightdm_state *st)
     sv_free(&files);
 }
 
+/* deep31 A-P2-9：guest/autologin 豁免来源——scenario 可信
+ * 声明（allow_autologin_user/allow_guest）覆盖画像 EV，
+ * 空声明不回落 EV（显式空 = 不豁免）。guest 豁免覆盖
+ * allow-guest/greeter-allow-guest/autologin-guest 三面。 */
+static void lightdm_exemptions(char *auto_buf, size_t auto_sz,
+                               int *guest_exempt)
+{
+    auto_buf[0] = '\0';
+    *guest_exempt = 0;
+    if (ccs_scenario_key_present_trusted("allow_autologin_user")) {
+        const char *v = cfg_get("scenario", "allow_autologin_user");
+        if (v) {
+            char tmp[128];
+            snprintf(tmp, sizeof(tmp), "%s", v);
+            char *t = trim(tmp);
+            /* 单值：取首 token */
+            char *sp = t;
+            while (*sp && *sp != ' ' && *sp != '\t' && *sp != ',') sp++;
+            *sp = '\0';
+            snprintf(auto_buf, auto_sz, "%s", t);
+        }
+    } else {
+        const char *ev = exp_str("lightdm_slick_security",
+                                 "allow_autologin_user");
+        if (ev) snprintf(auto_buf, auto_sz, "%s", ev);
+    }
+    if (ccs_scenario_key_present_trusted("allow_guest")) {
+        const char *v = cfg_get("scenario", "allow_guest");
+        int gb;
+        if (v && ccs_parse_bool(v, &gb)) *guest_exempt = gb;
+    } else {
+        const char *ev = exp_str("lightdm_slick_security", "allow_guest");
+        int gb;
+        if (ev && ccs_parse_bool(ev, &gb)) *guest_exempt = gb;
+    }
+}
 static int scan_lightdm_slick_security(struct findings *out)
 {
     struct mint_info mi;
@@ -1806,24 +2416,29 @@ static int scan_lightdm_slick_security(struct findings *out)
         findings_add(out, F_UNSUPPORTED, "未安装 LightDM（无 /etc/lightdm），本项不适用");
         return 0;
     }
-    const char *allowed_auto = exp_str("lightdm_slick_security", "allow_autologin_user");
-    const char *allow_guest_exp = exp_str("lightdm_slick_security", "allow_guest");
+    char allowed_auto_buf[128];
     int guest_exempt = 0;
-    if (allow_guest_exp) { int gb; if (ccs_parse_bool(allow_guest_exp, &gb)) guest_exempt = gb; }
+    lightdm_exemptions(allowed_auto_buf, sizeof(allowed_auto_buf),
+                       &guest_exempt);
+    const char *allowed_auto = allowed_auto_buf[0] ? allowed_auto_buf : NULL;
     if (st.autologin_user[0]) {
         if (allowed_auto && strcmp(st.autologin_user, allowed_auto) == 0)
-            findings_add(out, F_PASS, "自动登录用户 %s 为场景要求（profile 已声明 allow_autologin_user），保留",
+            findings_add(out, F_PASS, "自动登录用户 %s 为场景要求（scenario/profile 已声明 allow_autologin_user），保留",
                          st.autologin_user);
         else
             findings_add(out, F_FAIL, "自动登录已启用（autologin-user=%s），绕过登录认证", st.autologin_user);
     } else {
         findings_add(out, F_PASS, "未启用用户自动登录");
     }
-    if (st.autologin_guest == 1)
-        findings_add(out, F_FAIL, "guest 自动登录已启用（autologin-guest=true）");
+    if (st.autologin_guest == 1) {
+        if (guest_exempt)
+            findings_add(out, F_PASS, "guest 自动登录已启用，但为场景要求（已声明 allow_guest=true），保留");
+        else
+            findings_add(out, F_FAIL, "guest 自动登录已启用（autologin-guest=true）");
+    }
     if (st.allow_guest == 1) {
         if (guest_exempt)
-            findings_add(out, F_PASS, "guest 登录已启用，但为场景要求（profile 已声明 allow_guest=true），保留");
+            findings_add(out, F_PASS, "guest 登录已启用，但为场景要求（scenario/profile 已声明 allow_guest=true），保留");
         else
             findings_add(out, F_FAIL, "guest 登录已启用（allow-guest=true），匿名账户可登录");
     } else if (st.allow_guest == 0) {
@@ -1831,9 +2446,12 @@ static int scan_lightdm_slick_security(struct findings *out)
     } else {
         findings_add(out, F_WARN, "allow-guest 未显式关闭（LightDM 默认允许 guest 登录）");
     }
-    if (st.greeter_allow_guest == 1)
-        findings_add(out, F_FAIL, "登录界面提供 guest 登录入口（greeter-allow-guest=true）");
-    else if (st.greeter_allow_guest == 0)
+    if (st.greeter_allow_guest == 1) {
+        if (guest_exempt)
+            findings_add(out, F_PASS, "登录界面提供 guest 登录入口，但为场景要求（已声明 allow_guest=true），保留");
+        else
+            findings_add(out, F_FAIL, "登录界面提供 guest 登录入口（greeter-allow-guest=true）");
+    } else if (st.greeter_allow_guest == 0)
         findings_add(out, F_PASS, "登录界面不提供 guest 登录入口");
     else
         findings_add(out, F_WARN, "greeter-allow-guest 未显式关闭（默认在登录界面提供 guest 入口）");
@@ -1854,18 +2472,40 @@ static int scan_lightdm_slick_security(struct findings *out)
             findings_add(out, F_PASS, "默认会话为 %s", st.user_session);
         free(desktop);
     }
-    if (st.greeter_session[0] && strstr(st.greeter_session, "slick-greeter"))
-        findings_add(out, F_PASS, "greeter 为 slick-greeter（%s）", st.greeter_session);
+    if (st.greeter_session[0]) {
+        /* deep31 A-P2-9：greeter-session 存在性检查——指向
+         * 不存在的 greeter 登录界面起不来（锁死面）。 */
+        char *gdesk = str_fmt("/usr/share/xgreeters/%s.desktop",
+                              st.greeter_session);
+        int gexists = eng_is_regular_file(RP(gdesk));
+        free(gdesk);
+        if (!gexists)
+            findings_add(out, F_WARN,
+                         "greeter-session=%s 无对应桌面文件（/usr/share/xgreeters/%s.desktop 缺失），登录界面可能无法启动，MANUAL 请改回已安装 greeter 或安装对应包",
+                         st.greeter_session, st.greeter_session);
+        else if (strstr(st.greeter_session, "slick-greeter"))
+            findings_add(out, F_PASS, "greeter 为 slick-greeter（%s）", st.greeter_session);
+        else
+            findings_add(out, F_WARN,
+                         "greeter 为 %s（非 slick-greeter，桌面文件存在），Mint 默认 slick-greeter，请人工确认是否为场景要求",
+                         st.greeter_session);
+    }
     return 0;
 }
 
-/* 主文件里某键所在的节（[Seat:*] 优先于 [SeatDefaults]；都不在则返回 Seat:*，
- * 供 ini_set 原地改主文件时选节——写错节会被另一节的旧值覆盖）。 */
+/* 主文件里某键所在的节（deep25 A-P1-3：[Seat:seat0] 优先于
+ * [Seat:*] 优先于 [SeatDefaults]，与 collect 读取序一致；
+ * 旧口径漏 seat0，主文件 seat0 坏值改 Seat:* 后仍被 seat0
+ * 覆盖永不收敛。都不在则返回 Seat:* 供 ini_set 落点）。 */
 static const char *main_section_for(const char *main_c, const char *key)
 {
     char v[64];
-    if (ini_get(main_c, "Seat:*", key, v, sizeof(v))) return "Seat:*";
-    if (ini_get(main_c, "SeatDefaults", key, v, sizeof(v))) return "SeatDefaults";
+    if (main_c && ini_get(main_c, "Seat:seat0", key, v, sizeof(v)))
+        return "Seat:seat0";
+    if (main_c && ini_get(main_c, "Seat:*", key, v, sizeof(v)))
+        return "Seat:*";
+    if (main_c && ini_get(main_c, "SeatDefaults", key, v, sizeof(v)))
+        return "SeatDefaults";
     return "Seat:*";
 }
 
@@ -1877,21 +2517,60 @@ static int fix_lightdm_slick_security(struct txn *t)
     struct lightdm_state st;
     lightdm_collect(&st);
     if (!st.present) return 2;
-    const char *allowed_auto = exp_str("lightdm_slick_security", "allow_autologin_user");
-    const char *allow_guest_exp = exp_str("lightdm_slick_security", "allow_guest");
+    char allowed_auto_buf[128];
     int guest_exempt = 0;
-    if (allow_guest_exp) { int gb; if (ccs_parse_bool(allow_guest_exp, &gb)) guest_exempt = gb; }
+    lightdm_exemptions(allowed_auto_buf, sizeof(allowed_auto_buf),
+                       &guest_exempt);
+    const char *allowed_auto = allowed_auto_buf[0] ? allowed_auto_buf : NULL;
     int bad_auto = st.autologin_user[0] && !(allowed_auto && strcmp(st.autologin_user, allowed_auto) == 0);
+    /* deep14 P0：关 autologin 前模拟——无口令型管理员路径时
+     * autologin 会话可能是唯一登录路径，保留并明示。 */
+    if (bad_auto && !ccs_usable_admin_path(NULL, 1)) {
+        ccs_fix_skip_reason_set("无口令型可用管理员路径，未关闭 LightDM 自动登录（防组合锁死）：MANUAL 先给管理员设置强口令后重跑");
+        bad_auto = 0;
+    }
     int bad_guest = st.allow_guest == 1 && !guest_exempt;
-    int bad_greeter_guest = st.greeter_allow_guest == 1;
+    int bad_greeter_guest = st.greeter_allow_guest == 1 && !guest_exempt;
     int bad_hide = st.greeter_hide_users != 1;
     /* 未显式关闭的 guest 也是真实暴露（LightDM 默认允许），fix 一并关闭；
      * 场景豁免的 guest 不动。 */
     int need_close_guest = (st.allow_guest != 0) && !guest_exempt;
-    int need_close_greeter_guest = st.greeter_allow_guest != 0;
+    int need_close_greeter_guest = st.greeter_allow_guest != 0 && !guest_exempt;
+    /* deep25 A-P1-3：hide=true 但 manual=false 时旧口径
+     * bad_hide=0 永不修 manual，用户列表隐藏后无法登录。
+     * manual 独立判定：hide 将为 true（已 true 或本轮修）
+     * 且 manual 显式 false 时补 true。 */
+    int need_manual = st.greeter_manual == 0 &&
+                      (bad_hide || st.greeter_hide_users == 1);
+    /* deep29 A-P2-5：remote-login=true 可写 drop-in 关闭；
+     * user-session 无桌面文件明示 MANUAL 不静默 return 2。 */
+    int need_remote_off = st.greeter_remote == 1;
+    int session_bad = 0;
+    if (st.user_session[0]) {
+        char *desktop = str_fmt("/usr/share/xsessions/%s.desktop", st.user_session);
+        session_bad = !eng_is_regular_file(RP(desktop));
+        free(desktop);
+    }
     if (!bad_auto && !bad_guest && !bad_greeter_guest && !bad_hide &&
-        !need_close_guest && !need_close_greeter_guest && st.autologin_guest != 1)
+        !need_close_guest && !need_close_greeter_guest &&
+        !(st.autologin_guest == 1 && !guest_exempt) &&
+        !need_manual && !need_remote_off) {
+        if (session_bad)
+            ccs_fix_skip_reason_set(
+                "lightdm_slick_security MANUAL：user-session 指向的桌面文件缺失，"
+                "请人工改回已安装会话或安装对应桌面包");
+        if (st.greeter_session[0]) {
+            char *gdesk = str_fmt("/usr/share/xgreeters/%s.desktop",
+                                  st.greeter_session);
+            int gexists = eng_is_regular_file(RP(gdesk));
+            free(gdesk);
+            if (!gexists)
+                ccs_fix_skip_reason_set(
+                    "lightdm_slick_security MANUAL：greeter-session 桌面文件缺失，"
+                    "请人工改回已安装 greeter（如 slick-greeter）或安装对应包，工具不自动切换 greeter");
+        }
         return 2;
+    }
     char *main_c = NULL;
     int have_main = read_text("/etc/lightdm/lightdm.conf", &main_c) == 0;
     char *edited = have_main ? xstrdup(main_c) : NULL;
@@ -1899,47 +2578,79 @@ static int fix_lightdm_slick_security(struct txn *t)
     struct sbuf sb;
     sb_init(&sb);
     /* 主文件自己写着违规值时必须原地改主文件（drop-in 会被主文件覆盖）。 */
-    if (bad_auto && st.main_sets_autologin) {
-        char *n2 = ini_set(edited, main_section_for(main_c, "autologin-user"), "autologin-user", "");
-        free(edited); edited = n2; edit_main = 1;
-    } else if (bad_auto) {
-        sb_addf(&sb, "[Seat:*]\nautologin-user=\n");
+    if (bad_auto) {
+        /* deep29 A-P1-1：与其它键同口径——主文件原地改后仍无条件
+         * 写双节 drop-in（靠前 drop-in 的 seat0 坏值只有 seat0
+         * 好值能压过；旧 else-if 在主文件有键时不写 drop-in，
+         * seat0 坏值永不收敛）。 */
+        if (st.main_sets_autologin) {
+            char *n2 = ini_set(edited, main_section_for(main_c, "autologin-user"), "autologin-user", "");
+            free(edited); edited = n2; edit_main = 1;
+        }
+        sb_addf(&sb, "[Seat:*]\nautologin-user=\n[Seat:seat0]\nautologin-user=\n");
     }
-    if (st.autologin_guest == 1) {
-        /* autologin-guest 只在主文件里出现才原地改，否则 drop-in 覆盖（主文件缺省 false，drop-in 后读优先） */
-        char v[64];
-        int in_main = have_main && (ini_get(main_c, "Seat:*", "autologin-guest", v, sizeof(v)) ||
-                                    ini_get(main_c, "SeatDefaults", "autologin-guest", v, sizeof(v)));
+    if (st.autologin_guest == 1 && !guest_exempt) {
+        /* autologin-guest 只在主文件里出现才原地改（含 seat0 节，
+         * deep25 A-P1-3），否则 drop-in 覆盖 */
+        int in_main = have_main && st.main_sets_autologin_guest;
         if (in_main) {
             char *n2 = ini_set(edited, main_section_for(main_c, "autologin-guest"), "autologin-guest", "false");
             free(edited); edited = n2; edit_main = 1;
-        } else sb_addf(&sb, "[Seat:*]\nautologin-guest=false\n");
+        } sb_addf(&sb, "[Seat:*]\nautologin-guest=false\n[Seat:seat0]\nautologin-guest=false\n");
     }
     if (need_close_guest) {
         if (st.main_sets_allow_guest) {
             char *n2 = ini_set(edited, main_section_for(main_c, "allow-guest"), "allow-guest", "false");
             free(edited); edited = n2; edit_main = 1;
-        } else sb_addf(&sb, "[Seat:*]\nallow-guest=false\n");
+        } sb_addf(&sb, "[Seat:*]\nallow-guest=false\n[Seat:seat0]\nallow-guest=false\n");
     }
     if (need_close_greeter_guest) {
         if (st.main_sets_greeter_allow_guest) {
             char *n2 = ini_set(edited, main_section_for(main_c, "greeter-allow-guest"), "greeter-allow-guest", "false");
             free(edited); edited = n2; edit_main = 1;
-        } else sb_addf(&sb, "[Seat:*]\ngreeter-allow-guest=false\n");
+        } sb_addf(&sb, "[Seat:*]\ngreeter-allow-guest=false\n[Seat:seat0]\ngreeter-allow-guest=false\n");
     }
     if (bad_hide) {
         if (st.main_sets_hide_users) {
             char *n2 = ini_set(edited, main_section_for(main_c, "greeter-hide-users"), "greeter-hide-users", "true");
             free(edited); edited = n2; edit_main = 1;
-        } else sb_addf(&sb, "[Seat:*]\ngreeter-hide-users=true\ngreeter-show-manual-login=true\n");
+        } sb_addf(&sb, "[Seat:*]\ngreeter-hide-users=true\ngreeter-show-manual-login=true\n[Seat:seat0]\ngreeter-hide-users=true\ngreeter-show-manual-login=true\n");
     }
+    if (need_manual && !bad_hide) {
+        /* hide 已 true 只缺 manual：主文件写 manual=false 原地
+         * 改（含 seat0），否则 drop-in 补 true */
+        if (st.main_sets_manual) {
+            char *n2 = ini_set(edited, main_section_for(main_c, "greeter-show-manual-login"), "greeter-show-manual-login", "true");
+            free(edited); edited = n2; edit_main = 1;
+        } sb_addf(&sb, "[Seat:*]\ngreeter-show-manual-login=true\n[Seat:seat0]\ngreeter-show-manual-login=true\n");
+    } else if (need_manual && bad_hide && st.main_sets_hide_users) {
+        /* hide 主文件原地改路径未带 manual，单独补 */
+        if (st.main_sets_manual) {
+            char *n2 = ini_set(edited, main_section_for(main_c, "greeter-show-manual-login"), "greeter-show-manual-login", "true");
+            free(edited); edited = n2; edit_main = 1;
+        } sb_addf(&sb, "[Seat:*]\ngreeter-show-manual-login=true\n[Seat:seat0]\ngreeter-show-manual-login=true\n");
+    }
+    if (need_remote_off) {
+        sb_addf(&sb, "[Seat:*]\ngreeter-show-remote-login=false\n[Seat:seat0]\ngreeter-show-remote-login=false\n");
+    }
+    if (session_bad)
+        ccs_fix_skip_reason_set(
+            "lightdm_slick_security MANUAL：user-session 桌面文件缺失，"
+            "其余项已修，该项请人工处理");
     if (edit_main) {
         txn_queue_fs_write(t, RP("/etc/lightdm/lightdm.conf"), edited);
     }
     if (sb.buf && *sb.buf) {
-        /* 各分支写 drop-in 时都以 "[Seat:*]\n" 开头或追加在同一节后；INI 语义下
-         * 重复节头无害（后者覆盖前者，同值）。 */
-        txn_queue_fs_write(t, RP("/etc/lightdm/lightdm.conf.d/90-ccs-audit-slick.conf"), sb.buf);
+        /* deep28 A-P1-1：drop-in 同写 [Seat:*] 与 [Seat:seat0]
+         * 两节好值（seat0 专属节压过靠前 drop-in 的 seat0 坏值，
+         * 只写通配节真实 LightDM 下不生效）；主文件原地改后仍
+         * 写 drop-in，因主文件通配好值压不过 drop-in seat0 坏值。
+         * 重复节头无害（同值）。 */
+        txn_queue_fs_write(t, RP("/etc/lightdm/lightdm.conf.d/99-zzz-ccs-audit-slick.conf"), sb.buf);
+        /* deep17 P2-3：排序更靠后的坏文件注释坏键（99-zzz 仍输 zzzz.conf） */
+        ccs_comment_later_dropins(t, "/etc/lightdm/lightdm.conf.d",
+            "99-zzz-ccs-audit-slick.conf", ".conf",
+            "^[[:space:]]*((autologin-guest|allow-guest|greeter-allow-guest)[[:space:]]*=[[:space:]]*(true|yes|1)|greeter-hide-users[[:space:]]*=[[:space:]]*(false|no|0)|greeter-show-manual-login[[:space:]]*=[[:space:]]*(false|no|0)|greeter-show-remote-login[[:space:]]*=[[:space:]]*(true|yes|1)|autologin-user[[:space:]]*=[[:space:]]*[^[:space:]#])");
     }
     sb_free(&sb);
     free(edited);
@@ -2047,23 +2758,26 @@ static int scan_mint_vsftpd_anon(struct findings *out)
     }
     struct vsftpd_state st;
     vsftpd_collect(&st);
+    int declared = ccs_required_service_has("vsftpd") ||
+                   ccs_required_service_has("ftp");
     if (!st.have_conf) {
-        findings_add(out, F_FAIL,
-                     "未找到 /etc/vsftpd.conf（Mint 关键服务 vsftpd 未配置为仅匿名，Q25）");
+        findings_add(out, declared ? F_FAIL : F_PASS,
+                     declared ? "未找到 /etc/vsftpd.conf（scenario 声明 vsftpd 必需，未配置为仅匿名）"
+                              : "vsftpd 未声明为必需服务且无配置，不盲装/不判定匿名三键");
         return 0;
     }
     if (strcasecmp(st.anonymous_enable, "YES") != 0)
-        findings_add(out, F_FAIL, "vsftpd anonymous_enable=%s（目标 YES，仅匿名登录）",
+        findings_add(out, declared ? F_FAIL : F_WARN, "vsftpd anonymous_enable=%s（目标 YES，仅匿名登录）",
                      st.anonymous_enable[0] ? st.anonymous_enable : "未设置");
     else
         findings_add(out, F_PASS, "vsftpd anonymous_enable=YES");
     if (strcasecmp(st.local_enable, "NO") != 0)
-        findings_add(out, F_FAIL, "vsftpd local_enable=%s（目标 NO，禁止本地用户登录）",
+        findings_add(out, declared ? F_FAIL : F_WARN, "vsftpd local_enable=%s（目标 NO，禁止本地用户登录）",
                      st.local_enable[0] ? st.local_enable : "未设置");
     else
         findings_add(out, F_PASS, "vsftpd local_enable=NO");
     if (!anon_root_ok(st.anon_root))
-        findings_add(out, F_FAIL, "vsftpd anon_root=%s（目标 /var/ftp）",
+        findings_add(out, declared ? F_FAIL : F_WARN, "vsftpd anon_root=%s（目标 /var/ftp）",
                      st.anon_root[0] ? st.anon_root : "未设置");
     else
         findings_add(out, F_PASS, "vsftpd anon_root=/var/ftp");
@@ -2084,13 +2798,13 @@ static int scan_mint_vsftpd_anon(struct findings *out)
                              danger[i].key);
     }
     if (vsftpd_listen_bad(&st))
-        findings_add(out, F_FAIL,
-                     "vsftpd listen=NO 且 listen_ipv6 非 YES（无监听，关键服务实际未提供）");
+        findings_add(out, declared ? F_FAIL : F_WARN,
+                     "vsftpd listen=NO 且 listen_ipv6 非 YES（无监听）");
     /* anon_root 目录状态：缺失/可写根 vsftpd 拒绝启动或拒绝登录。 */
     {
         struct stat dst;
         if (stat(RP("/var/ftp"), &dst) != 0 || !S_ISDIR(dst.st_mode))
-            findings_add(out, F_FAIL, "vsftpd anon_root 目录 /var/ftp 不存在（服务启动将失败）");
+            findings_add(out, declared ? F_FAIL : F_WARN, "vsftpd anon_root 目录 /var/ftp 不存在（服务启动将失败）");
         else {
             if (dst.st_mode & 0022)
                 findings_add(out, F_FAIL,
@@ -2110,17 +2824,35 @@ static int fix_mint_vsftpd_anon(struct txn *t)
     if (!mi.is_mint) return 2;
     struct vsftpd_state st;
     vsftpd_collect(&st);
-    if (!st.have_conf) return 2; /* 无配置文件不凭空创建，scan 已 FAIL 提示 */
-    int conf_ok = strcasecmp(st.anonymous_enable, "YES") == 0 &&
-                  strcasecmp(st.local_enable, "NO") == 0 &&
-                  anon_root_ok(st.anon_root) &&
-                  !vsftpd_danger_bad(&st) && !vsftpd_listen_bad(&st);
+    int declared = ccs_required_service_has("vsftpd") ||
+                   ccs_required_service_has("ftp");
+    if (!st.have_conf) {
+        /* deep29 A-P2-4：declared 但 conf 缺失明示依赖，不静默 */
+        if (declared)
+            ccs_fix_skip_reason_set(
+                "mint_vsftpd_anon MANUAL：scenario 声明 vsftpd 必需但 "
+                "/etc/vsftpd.conf 缺失，依赖 required_services 先装包；"
+                "装包后重跑 fix 配置仅匿名三键");
+        return 2;
+    }
+    /* deep14 B：未声明只处置匿名可写危险键，不改匿名三键/不拉起 */
+    int conf_ok = declared ?
+                  (strcasecmp(st.anonymous_enable, "YES") == 0 &&
+                   strcasecmp(st.local_enable, "NO") == 0 &&
+                   anon_root_ok(st.anon_root) &&
+                   !vsftpd_danger_bad(&st) && !vsftpd_listen_bad(&st)) :
+                  !vsftpd_danger_bad(&st);
     struct stat dst;
-    int dir_ok = stat(RP("/var/ftp"), &dst) == 0 && S_ISDIR(dst.st_mode) &&
-                 !(dst.st_mode & 0022);
+    int dir_exists = stat(RP("/var/ftp"), &dst) == 0 && S_ISDIR(dst.st_mode);
+    /* deep27 A-P2-7：未声明时可写 anon 根也修 chmod（不拉起
+     * 服务）；目录缺失未声明仍不创建 */
+    /* deep29 A-P2-4：属主非 root 纳入 dir_ok，fix chown root:root */
+    int dir_owner_bad = dir_exists && dst.st_uid != 0;
+    int dir_ok = declared ? (dir_exists && !(dst.st_mode & 0022) && !dir_owner_bad)
+                          : (!dir_exists || (!(dst.st_mode & 0022) && !dir_owner_bad));
     /* A-S-3：全对时不 mkdir、不 reload 关键服务。 */
     if (conf_ok && dir_ok) return 2;
-    if (!dir_ok) {
+    if (!dir_ok && declared) {
         const char **av = xmalloc(4 * sizeof(char *));
         av[0] = "mkdir"; av[1] = "-p"; av[2] = RP("/var/ftp"); av[3] = NULL;
         struct txn_step stp;
@@ -2139,34 +2871,101 @@ static int fix_mint_vsftpd_anon(struct txn *t)
             free((void *)cv);
         }
     }
+    if (dir_owner_bad && !in_sandbox()) {
+        const char **ov = xmalloc(4 * sizeof(char *));
+        ov[0] = "chown"; ov[1] = "root:root"; ov[2] = RP("/var/ftp"); ov[3] = NULL;
+        struct txn_step ost;
+        memset(&ost, 0, sizeof(ost));
+        ost.argv = ov; ost.onfail = ONFAIL_CONTINUE;
+        txn_queue_run_steps(t, &ost, 1, 0);
+        free((void *)ov);
+    } else if (dir_owner_bad) {
+        ccs_fix_skip_reason_set(
+            "mint_vsftpd_anon：anon_root 属主非 root，沙箱下不 chown，"
+            "真机 fix 将 chown root:root");
+    }
+    if (!dir_ok && !declared && dir_exists) {
+        const char **cv = xmalloc(4 * sizeof(char *));
+        cv[0] = "chmod"; cv[1] = "755"; cv[2] = RP("/var/ftp"); cv[3] = NULL;
+        struct txn_step cst;
+        memset(&cst, 0, sizeof(cst));
+        cst.argv = cv; cst.onfail = ONFAIL_CONTINUE;
+        txn_queue_run_steps(t, &cst, 1, 0);
+        free((void *)cv);
+    }
     if (!conf_ok) {
-        if (strcasecmp(st.anonymous_enable, "YES") != 0)
-            txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), "anonymous_enable", "anonymous_enable=YES");
-        if (strcasecmp(st.local_enable, "NO") != 0)
-            txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), "local_enable", "local_enable=NO");
-        if (!anon_root_ok(st.anon_root))
-            txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), "anon_root", "anon_root=/var/ftp");
-        const struct { const char *key; const char *val; } danger[] = {
-            {"write_enable", st.write_enable},
-            {"anon_upload_enable", st.anon_upload_enable},
-            {"anon_mkdir_write_enable", st.anon_mkdir_write_enable},
-            {"anon_other_write_enable", st.anon_other_write_enable},
-            {"chown_uploads", st.chown_uploads},
-            {NULL, NULL}
+        /* deep13 B：vsftpd 末行生效，FS_SET 只改首个匹配行——重复键
+         * 的后行坏值会继续生效（anonymous_enable=YES 后跟 =NO 时
+         * fix 后复扫/评分仍 FAIL）。单趟重写：删掉待纠正键的全部
+         * 数据行，正确行追加到文件尾（末行生效保证），其余行
+         * （含 pasv 钉值、注释）原样保留；不动 /srv/ftp 任何文件。 */
+        struct { const char *key; const char *line; } fix_keys[9];
+        int nfk = 0;
+        if (declared && strcasecmp(st.anonymous_enable, "YES") != 0) {
+            fix_keys[nfk].key = "anonymous_enable";
+            fix_keys[nfk++].line = "anonymous_enable=YES";
+        }
+        if (declared && strcasecmp(st.local_enable, "NO") != 0) {
+            fix_keys[nfk].key = "local_enable";
+            fix_keys[nfk++].line = "local_enable=NO";
+        }
+        if (declared && !anon_root_ok(st.anon_root)) {
+            fix_keys[nfk].key = "anon_root";
+            fix_keys[nfk++].line = "anon_root=/var/ftp";
+        }
+        const struct { const char *key; const char *val; const char *line; } danger[] = {
+            {"write_enable", st.write_enable, "write_enable=NO"},
+            {"anon_upload_enable", st.anon_upload_enable, "anon_upload_enable=NO"},
+            {"anon_mkdir_write_enable", st.anon_mkdir_write_enable, "anon_mkdir_write_enable=NO"},
+            {"anon_other_write_enable", st.anon_other_write_enable, "anon_other_write_enable=NO"},
+            {"chown_uploads", st.chown_uploads, "chown_uploads=NO"},
+            {NULL, NULL, NULL}
         };
         for (int i = 0; danger[i].key; i++)
             if (vsftpd_is_yes(danger[i].val)) {
-                char *line = str_fmt("%s=NO", danger[i].key);
-                txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), danger[i].key, line);
-                free(line);
+                fix_keys[nfk].key = danger[i].key;
+                fix_keys[nfk++].line = danger[i].line;
             }
-        if (vsftpd_listen_bad(&st))
-            txn_queue_fs_set(t, RP("/etc/vsftpd.conf"), "listen", "listen=YES");
+        if (declared && vsftpd_listen_bad(&st)) {
+            fix_keys[nfk].key = "listen";
+            fix_keys[nfk++].line = "listen=YES";
+        }
+        char *content = NULL;
+        if (read_text("/etc/vsftpd.conf", &content) == 0 && content) {
+            int n = 0;
+            char **lines = split_lines(content, &n);
+            struct sbuf sb; sb_init(&sb);
+            for (int i = 0; i < n; i++) {
+                int drop = 0;
+                if (line_is_data(lines[i])) {
+                    char v[256];
+                    for (int k = 0; k < nfk; k++)
+                        if (vsftpd_kv_strict(lines[i], fix_keys[k].key,
+                                             v, sizeof(v)))
+                            drop = 1;
+                }
+                if (!drop) {
+                    sb_add(&sb, lines[i]);
+                    sb_add(&sb, "\n");
+                }
+            }
+            free_lines(lines, n);
+            free(content);
+            for (int k = 0; k < nfk; k++) {
+                sb_add(&sb, fix_keys[k].line);
+                sb_add(&sb, "\n");
+            }
+            txn_queue_fs_write(t, RP("/etc/vsftpd.conf"),
+                               sb.buf ? sb.buf : "");
+            sb_free(&sb);
+        }
     }
-    if (!in_sandbox()) {
-        if (eng_service(ENGSVC_IS_MASKED, "vsftpd", NULL) == 0)
-            txn_queue_svc(t, ENGSVC_UNMASK, "vsftpd");
-        txn_queue_svc(t, ENGSVC_ENABLE, "vsftpd");
+    if (!in_sandbox() && declared) {
+        /* deep38 B-P2-6：执行期重判（masked+static 省略
+         * ENABLE、未知补 ENABLE、active RELOAD 生效配置） */
+        ccs_queue_svc_keepalive_recheck(t, "vsftpd", 1, 0);
+    } else if (!in_sandbox() &&
+               eng_service(ENGSVC_IS_ACTIVE, "vsftpd", NULL) == 0) {
         txn_queue_svc(t, ENGSVC_RELOAD, "vsftpd");
     }
     return 0;

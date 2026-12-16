@@ -190,6 +190,8 @@ struct win_b_fw_rule {
     char *localport;
     char *remoteaddr;
     char *group;
+    char *owner;       /* deep44 A-14 */
+    char *policystore; /* deep44 A-14 */
     int prog_exists; /* 1=程序文件存在或无程序，0=程序文件缺失 */
 };
 int win_b_parse_fw_rules(const char *text, struct win_b_fw_rule **rules_out,
@@ -255,5 +257,11 @@ int win_b_msi_guid_is_valid(const char *guid);
  * 非服务端监听）。返回 1 时 scan 只计数不告警。 */
 int win_b_listener_is_system_or_ephemeral(long pid, const char *proto,
                                           long port);
+
+/* deep40 A-P1-2: browser ProgId/name normalization, one
+ * table both directions (chrome == ChromeHTML). */
+const char *win_b_browser_canonical(const char *v, char *buf,
+                                    size_t bufsz);
+int win_b_browser_match(const char *progid, const char *expected);
 
 #endif /* CCS_WINDOWS_CHECKS_WIN_B_H */

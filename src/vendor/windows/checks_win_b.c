@@ -119,15 +119,35 @@ static const char *find_ci(const char *hay, const char *needle)
 /* 逗号分隔的清单：拆成 trim 后的 token（空 token 跳过；条目本身可含空格）。 */
 static void csv_tokens(const char *csv, struct strvec *out)
 {
+    /* deep44 A-11 unified grammar (schema/ps1 same):
+     * quoted item = one token (commas/spaces kept);
+     * closing quote must be followed by comma/space/end
+     * (apostrophe in O'Brien kept); junk after closing
+     * quote until comma discarded; unclosed quote takes
+     * the rest; unquoted items split on commas only. */
     if (!csv) return;
     const char *p = csv;
     while (*p) {
-        while (*p == ',') p++;
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
         if (!*p) break;
+        if (*p == '"' || *p == '\'') {
+            char q = *p++;
+            const char *e = p;
+            while (*e) {
+                if (*e == q &&
+                    (q == '"' || e[1] == '\0' || e[1] == ',' ||
+                     e[1] == ' ' || e[1] == '\t'))
+                    break;
+                e++;
+            }
+            if (e > p) sv_push(out, xstrndup(p, (size_t)(e - p)));
+            p = *e ? e + 1 : e;
+            while (*p && *p != ',') p++; /* discard junk */
+            continue;
+        }
         const char *e = strchr(p, ',');
         size_t len = e ? (size_t)(e - p) : strlen(p);
         while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
-        while (len > 0 && (*p == ' ' || *p == '\t')) { p++; len--; }
         if (len > 0) sv_push(out, xstrndup(p, len));
         p = e ? e + 1 : p + len;
     }
@@ -170,12 +190,15 @@ static EngResult run_av(const char *const *argv)
 static EngResult run_ps_static(const char *script)
 {
     /* deep12 B-P2-2：注入 ccsE 转义函数供 pipe 字段拼接使用 */
-    char *full = str_fmt("%s%s", WIN_PS_PIPE_ESCAPE_FN, script);
+    /* deep44 A-7: non-terminating errors must not
+     * become empty-set fake PASS */
+    char *full = str_fmt("$ErrorActionPreference='Stop';%s%s",
+                         WIN_PS_PIPE_ESCAPE_FN, script);
     char *enc = win_ps_encoded_command(full);
     free(full);
     if (!enc) {
         EngResult r;
-        r.rc = -1; r.out = xstrdup(""); r.err = xstrdup("encoded command failed");
+        r.rc = -1; r.out = xstrdup(""); r.err = xstrdup("encoded command failed"); r.truncated = 0;
         return r;
     }
     const char *av[8];
@@ -204,7 +227,12 @@ static void q_argv(struct txn *t, const char *const *argv, int required, int onf
 
 static void q_ps(struct txn *t, const char *script, int required)
 {
-    char *enc = win_ps_encoded_command(script);
+    /* deep45 A-9: non-terminating cmdlet errors must
+     * fail the step, not exit 0 as fake success */
+    char *full = str_fmt("$ErrorActionPreference='Stop';%s",
+                         script);
+    char *enc = win_ps_encoded_command(full);
+    free(full);
     if (!enc) return;
     const char *av[8];
     av[0] = "powershell.exe";
@@ -260,7 +288,10 @@ static void win_b_unsupported(struct findings *out, const char *what)
 static int field_value(const char *seg, const char *key, char *out, size_t sz)
 {
     /* deep12 B-P2-2：末次命中 + ccsE 解码（winutil 共享实现） */
-    return win_pipe_field_value(seg, key, out, sz);
+    int rc = win_pipe_field_value(seg, key, out, sz);
+    if (rc == -2)
+        win_reg_error_note("PS 结构化输出", key, "字段超长截断，未判定");
+    return rc;
 }
 
 static int field_bool(const char *seg, const char *key)
@@ -611,7 +642,8 @@ int win_b_parse_fw_rules(const char *text, struct win_b_fw_rule **rules_out,
         if (strncasecmp(t, "RULE=", 5) != 0) continue;
         const char *seg = t + 5;
         char name[512], disp[512], dir[32], act[32], prof[128], prog[1024],
-             svc[256], proto[32], port[128], remote[256], grp[512];
+             svc[256], proto[32], port[128], remote[256], grp[512],
+             owner[256], pstore[128];
         first_field(seg, name, sizeof(name));
         if (!name[0]) continue;
         field_value(seg, "DISP", disp, sizeof(disp));
@@ -624,6 +656,8 @@ int win_b_parse_fw_rules(const char *text, struct win_b_fw_rule **rules_out,
         field_value(seg, "PORT", port, sizeof(port));
         field_value(seg, "REMOTE", remote, sizeof(remote));
         field_value(seg, "GRP", grp, sizeof(grp));
+        field_value(seg, "OWNER", owner, sizeof(owner));
+        field_value(seg, "PSTORE", pstore, sizeof(pstore));
         int en = field_bool(seg, "EN");
         int ex = field_bool(seg, "EXISTS");
         if (n == cap) {
@@ -642,6 +676,8 @@ int win_b_parse_fw_rules(const char *text, struct win_b_fw_rule **rules_out,
         arr[n].localport = xstrdup(port);
         arr[n].remoteaddr = xstrdup(remote);
         arr[n].group = xstrdup(grp);
+        arr[n].owner = xstrdup(owner);
+        arr[n].policystore = xstrdup(pstore);
         arr[n].prog_exists = ex < 0 ? 1 : ex;
         n++;
     }
@@ -660,6 +696,7 @@ void win_b_free_fw_rules(struct win_b_fw_rule *v, int n)
         free(v[i].action); free(v[i].profile); free(v[i].program);
         free(v[i].service); free(v[i].proto); free(v[i].localport);
         free(v[i].remoteaddr); free(v[i].group);
+        free(v[i].owner); free(v[i].policystore);
     }
     free(v);
 }
@@ -802,6 +839,22 @@ int win_b_fw_group_builtin(const char *group)
     for (int i = 0; WIN_B_FW_BUILTIN_GROUPS[i]; i++)
         if (strcasecmp(group, WIN_B_FW_BUILTIN_GROUPS[i]) == 0) return 1;
     return 0;
+}
+
+/* deep44 A-14: Group alone is forgeable (-Group any
+ * string). Builtin requires group match AND system
+ * owner / GroupPolicy store. Empty owner = legacy
+ * capture without the field (group-only, documented). */
+static int fw_rule_builtin(const struct win_b_fw_rule *ru)
+{
+    if (!win_b_fw_group_builtin(ru->group)) return 0;
+    if (ru->policystore && *ru->policystore &&
+        strcasecmp(ru->policystore, "GroupPolicy") == 0)
+        return 1;
+    if (!ru->owner || !*ru->owner) return 1;
+    return strcmp(ru->owner, "S-1-5-18") == 0 ||
+           strcmp(ru->owner, "S-1-5-19") == 0 ||
+           strcmp(ru->owner, "S-1-5-20") == 0;
 }
 
 int win_b_parse_service_path(const char *pathname, const char *sysroot,
@@ -1021,7 +1074,7 @@ static char *resolve_winget_path(void)
     wav[0] = "where.exe"; wav[1] = "winget"; wav[2] = NULL;
     EngResult w = run_av(wav);
     char *found = NULL;
-    if (w.rc == 0 && w.out) {
+    if (w.rc == 0 && w.out && !w.truncated) {
         int nl = 0;
         char **lines = split_lines(w.out, &nl);
         for (int i = 0; i < nl && !found; i++) {
@@ -1040,7 +1093,7 @@ static char *resolve_winget_path(void)
         "$p=[Environment]::GetFolderPath('LocalApplicationData')+"
         "'\\Microsoft\\WindowsApps\\winget.exe';"
         "if(Test-Path $p){'WINGET='+$p}");
-    if (ps.rc == 0 && ps.out) {
+    if (ps.rc == 0 && ps.out && !ps.truncated) {
         char **vals = NULL;
         int nv = win_a_parse_kv_lines(ps.out, "WINGET", &vals);
         for (int i = 0; i < nv && !found; i++)
@@ -1068,7 +1121,7 @@ static int collect_installed_apps(struct win_b_app **apps_out, int *n_apps,
     if (n_exes) *n_exes = 0;
     if (winget_ok) *winget_ok = 0;
     EngResult r = run_ps_static(WIN_B_APPS_PS);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || !r.out || r.truncated) { eng_result_free(&r); return -1; }
     struct win_b_app *apps = NULL;
     int na = win_b_parse_apps(r.out, &apps, NULL);
     char **lnks = NULL;
@@ -1095,7 +1148,7 @@ static int collect_installed_apps(struct win_b_app **apps_out, int *n_apps,
         lav[0] = winget_path; lav[1] = "list";
         lav[2] = "--accept-source-agreements"; lav[3] = NULL;
         EngResult l = run_av(lav);
-        if (l.rc == 0 && l.out) {
+        if (l.rc == 0 && l.out && !l.truncated) {
             struct win_b_app *wapps = NULL;
             int nw = 0;
             win_b_parse_winget_lines(l.out, &wapps, &nw);
@@ -1172,7 +1225,7 @@ static const char *const WIN_B_APACHE_PS =
 static void scan_apache_serversignature(struct findings *out)
 {
     EngResult r = run_ps_static(WIN_B_APACHE_PS);
-    if (r.rc != 0 || !r.out) {
+    if (r.rc != 0 || !r.out || r.truncated) {
         findings_add(out, F_WARN,
                      "无法核查 Apache ServerSignature（PowerShell 查询失败），"
                      "请人工确认 httpd.conf 中 ServerSignature Off");
@@ -1235,6 +1288,15 @@ static int scan_win_installed_apps(struct findings *out)
     if (!win_b_is_windows()) {
         win_b_unsupported(out, "已安装软件清点");
         return 0;
+    }
+    /* deep29 B-P1-4：HKCU 卸载键为运行账户的 per-user 安装面 */
+    {
+        char cur[128], op[128];
+        if (win_hkcu_operator_mismatch(cur, sizeof(cur), op, sizeof(op)))
+            findings_add(out, F_WARN,
+                "HKCU 归属不一致：HKCU 卸载键清点的是运行账户 %s 的 "
+                "per-user 安装 ≠ operator_user %s，场景用户 per-user "
+                "软件未覆盖（MANUAL）", cur, op);
     }
     struct win_b_app *apps = NULL;
     int na = 0;
@@ -1526,7 +1588,7 @@ static int collect_services(struct win_b_service **svcs_out, int *n_out)
     if (svcs_out) *svcs_out = NULL;
     if (n_out) *n_out = 0;
     EngResult r = run_ps_static(WIN_B_SERVICES_PS);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || !r.out || r.truncated) { eng_result_free(&r); return -1; }
     struct win_b_service *svcs = NULL;
     int n = win_b_parse_services(r.out, &svcs, NULL);
     eng_result_free(&r);
@@ -1572,6 +1634,20 @@ static int scan_win_service_baseline(struct findings *out)
         const char *name = svcs[i].name;
         if (allowed && csv_has(allowed, name)) continue;
         if (prohibited && csv_has(prohibited, name)) {
+            /* deep18 B P2：prohibited 查 critical 域/系统服务
+             * 与 scenario required——NTDS/KDC/Netlogon/DFSR
+             * 等误配进 prohibited 时不判 FAIL、不禁用，报
+             * MANUAL 人工确认声明（旧实现照单 FAIL+禁用，
+             * 域服务被停即整域瘫痪） */
+            if (win_server_critical_service(name) ||
+                win_server_service_required(name)) {
+                findings_add(out, F_MANUAL,
+                             "服务 %s 在 prohibited_services 内但为 "
+                             "critical 域/系统服务或场景必需服务，"
+                             "疑声明误配：不禁用，MANUAL 确认",
+                             name);
+                continue;
+            }
             findings_add(out, F_FAIL, "场景禁止服务：%s（%s，%s）",
                          name, svcs[i].display, svcs[i].state);
             nbad++;
@@ -1643,8 +1719,8 @@ static int fix_win_service_baseline(struct txn *t)
     if (!win_b_is_windows()) return 2;
     /* deep audit-only 默认：须 [windows.services] disable_services 与
      * [core] destructive 双开，否则返回 2 由人工确认。 */
-    if (!cfg_get_bool("windows.services", "disable_services", 0) ||
-        !cfg_get_bool("core", "destructive", 0))
+    if (!win_cp_gate(cfg_get_bool("windows.services",
+                                  "disable_services", 0)))
         return 2;
     /* 只对场景明确禁止的服务排队禁用+停止；伪装名/可疑路径服务
      * 绝不自动禁用（误报面宽，人工研判）。 */
@@ -1665,15 +1741,21 @@ static int fix_win_service_baseline(struct txn *t)
     for (int i = 0; i < n; i++) {
         if (!csv_has(prohibited, svcs[i].name)) continue;
         if (allowed && csv_has(allowed, svcs[i].name)) continue;
+        /* deep18 B P2：critical 域/系统服务与 scenario
+         * required 绝不禁用（prohibited 误配兜底） */
+        if (win_server_critical_service(svcs[i].name) ||
+            win_server_service_required(svcs[i].name)) {
+            ccs_fix_skip_reason_set("win_service_baseline：prohibited 含 critical 域/系统或必需服务，已跳过禁用，MANUAL 确认声明");
+            continue;
+        }
         /* 角色相关服务不自动禁用（经映射判定，B-P1-8）。 */
         if (win_server_service_protected_by_role(svcs[i].name, roles, feats))
             continue;
-        if (strcasecmp(svcs[i].state, "Running") == 0) {
-            txn_queue_svc(t, ENGSVC_STOP, svcs[i].name);
+        if (strcasecmp(svcs[i].state, "Running") == 0 &&
+            txn_queue_svc_independent(t, ENGSVC_STOP, svcs[i].name) == 0)
             queued = 1;
-        }
-        txn_queue_svc(t, ENGSVC_DISABLE, svcs[i].name);
-        queued = 1;
+        if (txn_queue_svc_independent(t, ENGSVC_DISABLE, svcs[i].name) == 0)
+            queued = 1;
     }
     free(prohibited);
     free(allowed);
@@ -1732,7 +1814,7 @@ static int scan_win_process_listeners(struct findings *out)
         return 0;
     }
     EngResult r = run_ps_static(WIN_B_LISTENERS_PS);
-    if (r.rc != 0 || !r.out) {
+    if (r.rc != 0 || !r.out || r.truncated) {
         findings_add(out, F_UNSUPPORTED,
                      "无法枚举监听端口（PowerShell 查询失败：执行策略、"
                      "编码或权限问题），请人工执行 netstat -ano 核查");
@@ -1877,14 +1959,35 @@ static const char *const WIN_B_UPDATE_PS =
     "catch{$pending=-1};"
     "'UPDATE=LASTSCAN_DAYS='+$days+'|INSTALL_DAYS='+$idays+'|REBOOT='+$(if($reboot){'True'}else{'False'})+'|PENDING='+$pending";
 
+/* deep25 B-P2-8：缺省 scan 纯只读（注册表最后扫描/重启
+ * 标记），不跑 Microsoft.Update COM 搜索（无超时、联网
+ * 副作用）不跑 winget --accept-source-agreements（改协议
+ * 状态）。[windows.update] deep_scan=true 才跑 COM/winget。
+ * PENDING=-2 表示未核查（与 COM 失败 -1 区分）。 */
+static const char *const WIN_B_UPDATE_PS_LIGHT =
+    WIN_B_PS_PREAMBLE
+    "$d=Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\Results\\Detect' -ErrorAction SilentlyContinue;"
+    "$di=Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\Results\\Install' -ErrorAction SilentlyContinue;"
+    "$days=-1;$idays=-1;"
+    "if($d -and $d.LastSuccessTime){try{$t=[datetime]$d.LastSuccessTime;$days=(New-TimeSpan -Start $t -End (Get-Date)).Days}catch{}};"
+    "if($di -and $di.LastSuccessTime){try{$t=[datetime]$di.LastSuccessTime;$idays=(New-TimeSpan -Start $t -End (Get-Date)).Days}catch{}};"
+    "$reboot=$false;"
+    "if(Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired'){$reboot=$true};"
+    "if(Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending'){$reboot=$true};"
+    "$sm=Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue;"
+    "if($sm){$reboot=$true};"
+    "'UPDATE=LASTSCAN_DAYS='+$days+'|INSTALL_DAYS='+$idays+'|REBOOT='+$(if($reboot){'True'}else{'False'})+'|PENDING=-2'";
+
 static int scan_win_windows_update_scan(struct findings *out)
 {
     if (!win_b_is_windows()) {
         win_b_unsupported(out, "Windows Update 状态查询");
         return 0;
     }
-    EngResult r = run_ps_static(WIN_B_UPDATE_PS);
-    if (r.rc != 0 || !r.out) {
+    int deep_scan = cfg_get_bool("windows.update", "deep_scan", 0);
+    EngResult r = run_ps_static(deep_scan ? WIN_B_UPDATE_PS
+                                          : WIN_B_UPDATE_PS_LIGHT);
+    if (r.rc != 0 || !r.out || r.truncated) {
         findings_add(out, F_UNSUPPORTED,
                      "无法查询 Windows Update 状态（PowerShell 查询失败："
                      "执行策略、编码或权限问题），请人工打开 设置 → "
@@ -1925,7 +2028,12 @@ static int scan_win_windows_update_scan(struct findings *out)
                      "其一存在），请在维护窗口重启；工具绝不自动重启");
     else
         findings_add(out, F_PASS, "无待重启标记");
-    if (u.pending > 0)
+    if (u.pending == -2)
+        findings_add(out, F_WARN,
+                     "待安装更新数量未核查（deep_scan 未开启，scan 纯只读"
+                     "不跑 Microsoft.Update COM；开 [windows.update] "
+                     "deep_scan=true 或人工打开 Windows 更新核查）");
+    else if (u.pending > 0)
         findings_add(out, F_FAIL,
                      "有 %ld 个待安装更新（请人工安装；工具绝不自动安装/重启）",
                      u.pending);
@@ -1940,7 +2048,12 @@ static int scan_win_windows_update_scan(struct findings *out)
      * 经可信绝对路径跑 winget upgrade 只读列出可升级包；winget
      * 不可用/输出不可解析时 WARN 人工更新全部应用，不假阴性。
      * 覆盖面为 winget 源内应用（PARTIAL），非 winget 应用仍须人工。 */
-    {
+    if (!deep_scan) {
+        findings_add(out, F_WARN,
+                     "单应用更新（winget）未核查（deep_scan 未开启，"
+                     "winget upgrade 会联网并接受源协议，scan 纯只读"
+                     "不跑；人工更新全部应用）");
+    } else {
         char *wp = resolve_winget_path();
         if (!wp) {
             findings_add(out, F_WARN,
@@ -2039,7 +2152,7 @@ static int collect_acls(struct win_b_acl **acls_out, int *n_out,
     if (acl_errs) *acl_errs = NULL;
     if (n_acl_errs) *n_acl_errs = 0;
     EngResult r = run_ps_static(WIN_B_ACL_PS);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || !r.out || r.truncated) { eng_result_free(&r); return -1; }
     if (share_err && find_ci(r.out, "SHARE_ERR=1")) *share_err = 1;
     char **errs = NULL;
     int ne = win_a_parse_kv_lines(r.out, "ACL_ERR", &errs);
@@ -2097,6 +2210,13 @@ static int scan_win_file_acl(struct findings *out)
         }
         if (exempt) {
             findings_add(out, F_PASS, "Everyone 可写已列入豁免：%s", acls[i].path);
+            continue;
+        }
+        if (win_server_path_is_protected(acls[i].path)) {
+            findings_add(out, F_PASS,
+                         "AD 保护路径 %s（SYSVOL/NETLOGON/NTDS：不判违规、"
+                         "永不自动改 ACL，见 win_server_sysvol_guard）",
+                         acls[i].path);
             continue;
         }
         int bad = 0;
@@ -2173,6 +2293,9 @@ static int fix_win_file_acl(struct txn *t)
         for (size_t j = 0; j < rv.n; j++)
             if (strcasecmp(rv.v[j], acls[i].path) == 0) listed = 1;
         if (!listed) continue;
+        /* deep14 SYSVOL 锁死：AD 保护路径绝不改 ACL，即使
+         * repair_paths 逐项列明（deep12 P0 同类） */
+        if (win_server_path_is_protected(acls[i].path)) continue;
         int bad = acls[i].everyone_write || acls[i].guests_write ||
                   acls[i].anon_write || win_b_owner_is_loose(acls[i].owner);
         if (!bad) continue;
@@ -2236,7 +2359,7 @@ static const char *const WIN_B_FW_PS =
     "foreach($r in $rules){"
     "if($r.Enabled -ne 'True'){continue};"
     "if($r.Action -ne 'Allow'){continue};"
-    "if($r.Direction -ne 'Inbound'){continue};"
+    /* deep19 P2-15：入站+出站都采（出站 allow 是后门外连面） */
     "$app='';$port='';$proto='';$remote='';$ex=1;"
     "if($appmap.ContainsKey($r.InstanceID)){$app=$appmap[$r.InstanceID]};"
     "if($portmap.ContainsKey($r.InstanceID)){$port=$portmap[$r.InstanceID][0];$proto=$portmap[$r.InstanceID][1]};"
@@ -2245,15 +2368,21 @@ static const char *const WIN_B_FW_PS =
     "if($app){$ex=Test-Path ([Environment]::ExpandEnvironmentVariables($app))};"
     "'RULE='+(ccsE $r.Name)+'|DISP='+(ccsE $r.DisplayName)+'|DIR='+(ccsE $r.Direction)+'|ACT='+(ccsE $r.Action)+"
     "'|EN=1|PROF='+(ccsE $r.Profile)+'|PROG='+(ccsE $app)+'|SVC='+(ccsE $r.ServiceName)+'|PROTO='+(ccsE $proto)+"
-    "'|PORT='+(ccsE $port)+'|REMOTE='+(ccsE $remote)+'|GRP='+(ccsE $r.Group)+'|EXISTS='+$(if($ex){'True'}else{'False'})}";
+    "'|PORT='+(ccsE $port)+'|REMOTE='+(ccsE $remote)+'|GRP='+(ccsE $r.Group)+'|OWNER='+(ccsE $r.Owner)+'|PSTORE='+(ccsE $r.PolicyStoreSource)+'|EXISTS='+$(if($ex){'True'}else{'False'})}";
 
 static int collect_fw_rules(struct win_b_fw_rule **rules_out, int *n_out)
 {
     if (rules_out) *rules_out = NULL;
     if (n_out) *n_out = 0;
     EngResult r = run_ps_static(WIN_B_FW_PS);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || !r.out || r.truncated) { eng_result_free(&r); return -1; }
     if (find_ci(r.out, "FW_ERR=1")) { eng_result_free(&r); return -2; }
+    /* deep44 A-14: filter map failure = UNSUPPORTED,
+     * not empty-program downgrade */
+    if (find_ci(r.out, "FW_FILTER_ERR=1")) {
+        eng_result_free(&r);
+        return -3;
+    }
     struct win_b_fw_rule *rules = NULL;
     int n = win_b_parse_fw_rules(r.out, &rules, NULL);
     eng_result_free(&r);
@@ -2264,16 +2393,35 @@ static int collect_fw_rules(struct win_b_fw_rule **rules_out, int *n_out)
 }
 
 /* 规则是否命中场景清单（按唯一名/显示名/程序路径子串任一匹配）。 */
+static int fw_token_matches(const char *tok, const char *val)
+{
+    if (!tok || !*tok || !val || !*val) return 0;
+    if (strcasecmp(tok, val) == 0) return 1;
+    size_t tl = strlen(tok);
+    if (tl < 4) return 0; /* short word: exact only */
+    /* controlled prefix: token + separator boundary */
+    if (strncasecmp(val, tok, tl) == 0 &&
+        (val[tl] == ' ' || val[tl] == '-' || val[tl] == '(' ||
+         val[tl] == '_'))
+        return 1;
+    return 0;
+}
 static int fw_rule_matches(const char *csv, const struct win_b_fw_rule *ru)
 {
     if (!csv) return 0;
     struct strvec tv = {0};
     csv_tokens(csv, &tv);
     int found = 0;
+    const char *prog_base = ru->program;
+    const char *bs = strrchr(ru->program, '\\');
+    if (bs) prog_base = bs + 1;
     for (size_t i = 0; i < tv.n; i++) {
         if (!tv.v[i][0]) continue;
-        if (find_ci(ru->name, tv.v[i]) || find_ci(ru->display, tv.v[i]) ||
-            (ru->program[0] && find_ci(ru->program, tv.v[i])))
+        if (fw_token_matches(tv.v[i], ru->name) ||
+            fw_token_matches(tv.v[i], ru->display) ||
+            (ru->program[0] &&
+             (strcasecmp(tv.v[i], ru->program) == 0 ||
+              fw_token_matches(tv.v[i], prog_base))))
             found = 1;
     }
     sv_free(&tv);
@@ -2296,6 +2444,12 @@ static int scan_win_firewall_rules(struct findings *out)
                      "show rule name=all 核查");
         return 0;
     }
+    if (rc == -3) {
+        findings_add(out, F_UNSUPPORTED,
+                     "防火墙 filter 映射采集失败，规则程序/端口/远端"
+                     "不可判定，本项不判通过");
+        return 0;
+    }
     if (rc == -2) {
         findings_add(out, F_UNSUPPORTED,
                      "无法清点防火墙规则（Get-NetFirewallRule 不可用："
@@ -2310,9 +2464,70 @@ static int scan_win_firewall_rules(struct findings *out)
         findings_add(out, F_PASS,
                      "INFO：未声明场景防火墙例外（allowed_rules/prohibited_rules），"
                      "仅按默认规则判定（内置规则通过，可疑程序 FAIL，其余 WARN）");
-    int ndef = 0, nbad = 0, nwarn = 0;
+    int ndef = 0, nbad = 0, nwarn = 0, nout = 0;
     for (int i = 0; i < n; i++) {
+        /* deep44 A-14: allowed+prohibited conflict is
+         * explicit FAIL, allowed does not silently win */
+        if (allowed && prohibited &&
+            fw_rule_matches(allowed, &rules[i]) &&
+            fw_rule_matches(prohibited, &rules[i])) {
+            findings_add(out, F_FAIL,
+                         "防火墙规则同时命中 allowed 与 prohibited"
+                         " 清单（冲突须人工裁决）：%s（%s）",
+                         rules[i].display, rules[i].name);
+            nbad++;
+            continue;
+        }
         if (allowed && fw_rule_matches(allowed, &rules[i])) continue;
+        int outbound = strcasecmp(rules[i].dir, "Outbound") == 0;
+        if (outbound) {
+            nout++;
+            /* 出站非默认 allow 至少 WARN 列出（内置组除外）；
+             * 可疑程序出站仍 FAIL。fix 不自动禁用出站 WARN。 */
+            if (fw_rule_builtin(&rules[i])) { ndef++; continue; }
+            if (rules[i].program[0] &&
+                (win_b_path_in_user_writable(rules[i].program) ||
+                 (win_b_is_system_binary_name(rules[i].program) &&
+                  !win_b_path_is_system(rules[i].program)))) {
+                findings_add(out, F_FAIL,
+                             "出站 allow 规则指向可疑程序：%s（%s %s，程序 %s，"
+                             "远端 %s）——后门外连面",
+                             rules[i].display, rules[i].proto,
+                             rules[i].localport, rules[i].program,
+                             rules[i].remoteaddr);
+                nbad++;
+            } else {
+                findings_add(out, F_WARN,
+                             "非默认出站 allow 规则：%s（%s %s，程序 %s，远端 %s）"
+                             "——请人工确认是否为场景必需（MANUAL）",
+                             rules[i].display, rules[i].proto,
+                             rules[i].localport,
+                             rules[i].program[0] ? rules[i].program : "(端口型)",
+                             rules[i].remoteaddr);
+                nwarn++;
+            }
+            continue;
+        }
+        /* 内置高危组（远程桌面/文件和打印机共享）查 RemoteAddress：
+         * 对 Any 开放降 WARN，不再一律 PASS。 */
+        if (fw_rule_builtin(&rules[i]) &&
+            (find_ci(rules[i].display, "Remote Desktop") ||
+             find_ci(rules[i].group, "Remote Desktop") ||
+             find_ci(rules[i].display, "File and Printer Sharing") ||
+             find_ci(rules[i].group, "File and Printer Sharing")) &&
+            (strcasecmp(rules[i].remoteaddr, "Any") == 0 ||
+             !rules[i].remoteaddr[0])) {
+            findings_add(out, F_WARN,
+                         "内置高危入站规则对任意远端开放：%s（%s %s，远端 %s）"
+                         "——MANUAL：Set-NetFirewallRule -Name '%s' "
+                         "-RemoteAddress <管理网段> 收窄，或确认场景需要",
+                         rules[i].display, rules[i].proto,
+                         rules[i].localport,
+                         rules[i].remoteaddr[0] ? rules[i].remoteaddr : "Any(默认)",
+                         rules[i].name);
+            nwarn++;
+            continue;
+        }
         if (prohibited && fw_rule_matches(prohibited, &rules[i])) {
             findings_add(out, F_FAIL, "场景禁止防火墙规则：%s（%s，%s %s，程序 %s）",
                          rules[i].display, rules[i].name, rules[i].proto,
@@ -2320,7 +2535,7 @@ static int scan_win_firewall_rules(struct findings *out)
             nbad++;
             continue;
         }
-        if (win_b_fw_group_builtin(rules[i].group)) { ndef++; continue; }
+        if (fw_rule_builtin(&rules[i])) { ndef++; continue; }
         /* 程序缺失：规则指向不存在的程序文件。 */
         if (rules[i].program[0] && !rules[i].prog_exists) {
             findings_add(out, F_FAIL,
@@ -2358,8 +2573,8 @@ static int scan_win_firewall_rules(struct findings *out)
                          rules[i].remoteaddr);
     }
     findings_add(out, F_PASS,
-                 "防火墙 inbound allow 规则：共 %d 条，内置规则 %d 条，"
-                 "待研判 %d 条，明确违规 %d 条", n, ndef, nwarn, nbad);
+                 "防火墙 allow 规则：共 %d 条（出站 %d 条），内置规则 %d 条，"
+                 "待研判 %d 条，明确违规 %d 条", n, nout, ndef, nwarn, nbad);
     free(allowed);
     free(prohibited);
     win_b_free_fw_rules(rules, n);
@@ -2372,8 +2587,8 @@ static int fix_win_firewall_rules(struct txn *t)
     /* 禁用明确违规规则需确认：须 [windows.firewall] disable_rules 与
      * [core] destructive 双开；只禁用 scan 判 FAIL 的规则（场景禁止/
      * 可疑程序/程序缺失），WARN 级规则绝不自动禁用。 */
-    if (!cfg_get_bool("windows.firewall", "disable_rules", 0) ||
-        !cfg_get_bool("core", "destructive", 0))
+    if (!win_cp_gate(cfg_get_bool("windows.firewall",
+                                  "disable_rules", 0)))
         return 2;
     struct win_b_fw_rule *rules = NULL;
     int n = 0;
@@ -2384,10 +2599,10 @@ static int fix_win_firewall_rules(struct txn *t)
     char *allowed = win_a_scenario_list("win_firewall_rules", "allowed_rules");
     int queued = 0;
     for (int i = 0; i < n; i++) {
-        if (allowed && fw_rule_matches(allowed, &rules[i])) continue;
         int fail = 0;
         if (prohibited && fw_rule_matches(prohibited, &rules[i])) fail = 1;
-        else if (win_b_fw_group_builtin(rules[i].group)) fail = 0;
+        else if (allowed && fw_rule_matches(allowed, &rules[i])) continue;
+        else if (fw_rule_builtin(&rules[i])) fail = 0;
         else if (rules[i].program[0] && !rules[i].prog_exists) fail = 1;
         else if (rules[i].program[0] &&
                  (win_b_path_in_user_writable(rules[i].program) ||
@@ -2435,9 +2650,17 @@ static int reg_query_value_b(const char *key, const char *name,
         av[3] = "/v"; av[4] = name; av[5] = NULL;
     }
     EngResult r = run_av(av);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || !r.out || r.truncated) {
+        int cls = r.truncated ? -2
+                              : win_reg_query_classify_key(r.rc, r.out, r.err, key);
+        if (cls == -2)
+            win_reg_error_note(key, name, r.truncated ? "输出截断" : "ACL/超时/采集失败");
+        eng_result_free(&r);
+        return cls == 0 ? -2 : cls;
+    }
     int found = win_a_parse_reg_value(r.out, name, type_out, tsz,
                                       data_out, dsz);
+    if (found == -2) win_reg_error_note(key, name, "值超长截断");
     eng_result_free(&r);
     return found;
 }
@@ -2445,12 +2668,17 @@ static int reg_query_value_b(const char *key, const char *name,
 static int reg_query_dword_b(const char *key, const char *name, long *out)
 {
     char type[64], data[256];
-    if (reg_query_value_b(key, name, type, sizeof(type), data, sizeof(data)) != 0)
+    int qrc = reg_query_value_b(key, name, type, sizeof(type), data, sizeof(data));
+    if (qrc != 0) return qrc;
+    if (strcasecmp(type, "REG_DWORD") != 0) {
+        win_reg_error_note(key, name, "类型非 REG_DWORD");
+        return -3;
+    }
+    long v;
+    if (win_parse_dword_data(data, &v) != 0) {
+        win_reg_error_note(key, name, "REG_DWORD 数据形态异常");
         return -1;
-    if (strcasecmp(type, "REG_DWORD") != 0) return -1;
-    char *end = NULL;
-    long v = strtol(data, &end, 0); /* reg 输出为 0x 十六进制 */
-    if (end == data) return -1;
+    }
     *out = v;
     return 0;
 }
@@ -2465,7 +2693,13 @@ static int reg_list_values_b(const char *key, char ***vals_out, int *n_out)
     const char *av[4];
     av[0] = "reg.exe"; av[1] = "query"; av[2] = key; av[3] = NULL;
     EngResult r = run_av(av);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || !r.out || r.truncated) {
+        if (r.truncated ||
+            win_reg_query_classify_key(r.rc, r.out, r.err, key) == -2)
+            win_reg_error_note(key, NULL, "整键枚举采集失败/截断");
+        eng_result_free(&r);
+        return -1;
+    }
     struct strvec sv = {0};
     int n = 0;
     char **lines = split_lines(r.out, &n);
@@ -2588,6 +2822,64 @@ static void check_download_restrictions(struct findings *out, const char *browse
     }
 }
 
+/* deep40 A-P1-2: one normalization table both directions:
+ * ProgId (ChromeHTML/MSEdgeHTM/FirefoxURL/BraveHTML/
+ * OperaStable/IE.HTTP, versioned suffixes) and scenario
+ * names (chrome/google chrome/edge/microsoft edge/
+ * firefox/mozilla firefox/brave/opera/ie/internet
+ * explorer/chromium) map to a canonical name; unknown
+ * values compare case-insensitively as-is. */
+const char *win_b_browser_canonical(const char *v, char *buf,
+                                    size_t bufsz)
+{
+    if (!v) v = "";
+    while (*v == ' ' || *v == '\t' || *v == '"' || *v == '\'') v++;
+    size_t n = strlen(v);
+    while (n > 0 && (v[n - 1] == ' ' || v[n - 1] == '\t' ||
+                     v[n - 1] == '"' || v[n - 1] == '\''))
+        n--;
+    char low[128];
+    if (n >= sizeof(low)) n = sizeof(low) - 1;
+    for (size_t i = 0; i < n; i++)
+        low[i] = (char)tolower((unsigned char)v[i]);
+    low[n] = '\0';
+    static const struct { const char *alias, *canon; } tab[] = {
+        {"chrome", "chrome"}, {"google chrome", "chrome"},
+        {"chromehtml", "chrome"}, {"chromium", "chromium"},
+        {"edge", "edge"}, {"microsoft edge", "edge"},
+        {"msedgehtm", "edge"}, {"msedge", "edge"},
+        {"firefox", "firefox"}, {"mozilla firefox", "firefox"},
+        {"firefoxurl", "firefox"}, {"firefoxhtml", "firefox"},
+        {"brave", "brave"}, {"bravehtml", "brave"},
+        {"opera", "opera"}, {"operastable", "opera"},
+        {"operahtml", "opera"},
+        {"ie", "ie"}, {"internet explorer", "ie"},
+        {"ie.http", "ie"}, {"ie.https", "ie"},
+        {"safari", "safari"}, {"vivaldi", "vivaldi"},
+        {"arc", "arc"}, {NULL, NULL}
+    };
+    const char *canon = low;
+    for (int i = 0; tab[i].alias; i++) {
+        size_t al = strlen(tab[i].alias);
+        if (strcmp(low, tab[i].alias) == 0 ||
+            (strncmp(low, tab[i].alias, al) == 0 &&
+             (low[al] == '.' || low[al] == '-' ||
+              isdigit((unsigned char)low[al])) &&
+             strstr(tab[i].alias, "html") != NULL)) {
+            canon = tab[i].canon;
+            break;
+        }
+    }
+    snprintf(buf, bufsz, "%s", canon);
+    return buf;
+}
+int win_b_browser_match(const char *progid, const char *expected)
+{
+    char a[128], b[128];
+    win_b_browser_canonical(progid, a, sizeof(a));
+    win_b_browser_canonical(expected, b, sizeof(b));
+    return strcmp(a, b) == 0;
+}
 static int scan_win_browser_policies(struct findings *out)
 {
     if (!win_b_is_windows()) {
@@ -2646,16 +2938,29 @@ static int scan_win_browser_policies(struct findings *out)
     /* 默认浏览器：EV expected_default_browser（ProgId）有值才判 FAIL，
      * 否则只 INFO。注意 HKCU 反映运行扫描的账户。 */
     char *expected = win_a_scenario_list("win_browser_policies", "expected_default_browser");
+    /* deep29 B-P1-4：UserChoice 为运行账户 HKCU，mismatch 时
+     * 不符降 WARN 不 FAIL（判定不作用于场景用户） */
+    char cur_u[128], op_u[128];
+    int hkcu_mismatch = win_hkcu_operator_mismatch(
+        cur_u, sizeof(cur_u), op_u, sizeof(op_u));
+    if (hkcu_mismatch)
+        findings_add(out, F_WARN,
+            "HKCU 归属不一致：默认浏览器 UserChoice 读的是运行账户 %s "
+            "的 hive ≠ operator_user %s（MANUAL：以场景用户身份复核）",
+            cur_u, op_u);
     char type[64], prog[256];
+    /* deep40 A-P1-2: expected and ProgId normalized
+     * through the same table (chrome == ChromeHTML) */
     if (reg_query_value_b(WIN_B_URL_HTTP, "ProgId", type, sizeof(type),
                           prog, sizeof(prog)) == 0) {
         if (expected)
-            if (strcasecmp(prog, expected) == 0)
+            if (win_b_browser_match(prog, expected))
                 findings_add(out, F_PASS, "默认浏览器（http）符合场景：%s", prog);
             else
-                findings_add(out, F_FAIL,
-                             "默认浏览器（http）为 %s，与场景期望 %s 不符",
-                             prog, expected);
+                findings_add(out, hkcu_mismatch ? F_WARN : F_FAIL,
+                             "默认浏览器（http）为 %s，与场景期望 %s 不符%s",
+                             prog, expected,
+                             hkcu_mismatch ? "（HKCU 归属不一致，仅 WARN）" : "");
         else
             findings_add(out, F_PASS, "INFO：默认浏览器（http）ProgId=%s"
                          "（未声明场景期望，仅提示）", prog);

@@ -144,4 +144,24 @@ int win_d_legal_notice_eval(const char *caption, const char *text,
                             int require_notice,
                             const char *exp_caption, const char *exp_text);
 
+/* deep14 G：CIS 注册表策略基线表（win_cis_baseline）。
+ * cmp：0 等于 / 1 ≥ / 2 ≤ / 3 在 1..want / 4 为 {1,2}；audit=1 只报告不写；
+ * want_sz 非空为 REG_SZ 条目。表以 cis=NULL 结尾。 */
+struct win_cis_reg {
+    const char *cis;
+    const char *key;
+    const char *name;
+    long want;
+    int cmp;
+    int audit;
+    const char *want_sz;
+    const char *label;
+    /* deep16 B-P1-3：场景面标签（winrm/print/credssp/rpc/smb）。scenario
+     * required_services/required_software/required_roles 声明对应依赖时该行
+     * 降 MANUAL 不自动写；未声明照常自动修。NULL=无场景面。 */
+    const char *scenario_tag;
+};
+const struct win_cis_reg *win_cis_baseline_table(int *n_out);
+int win_cis_reg_verdict(const struct win_cis_reg *e, int has, long cur);
+
 #endif /* CCS_WINDOWS_CHECKS_WIN_D_H */

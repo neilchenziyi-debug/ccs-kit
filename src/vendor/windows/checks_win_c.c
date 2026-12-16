@@ -113,15 +113,35 @@ static const char *find_ci(const char *hay, const char *needle)
 /* 逗号分隔的清单：拆成 trim 后的 token（空 token 跳过；条目本身可含空格）。 */
 static void csv_tokens(const char *csv, struct strvec *out)
 {
+    /* deep44 A-11 unified grammar (schema/ps1 same):
+     * quoted item = one token (commas/spaces kept);
+     * closing quote must be followed by comma/space/end
+     * (apostrophe in O'Brien kept); junk after closing
+     * quote until comma discarded; unclosed quote takes
+     * the rest; unquoted items split on commas only. */
     if (!csv) return;
     const char *p = csv;
     while (*p) {
-        while (*p == ',') p++;
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
         if (!*p) break;
+        if (*p == '"' || *p == '\'') {
+            char q = *p++;
+            const char *e = p;
+            while (*e) {
+                if (*e == q &&
+                    (q == '"' || e[1] == '\0' || e[1] == ',' ||
+                     e[1] == ' ' || e[1] == '\t'))
+                    break;
+                e++;
+            }
+            if (e > p) sv_push(out, xstrndup(p, (size_t)(e - p)));
+            p = *e ? e + 1 : e;
+            while (*p && *p != ',') p++; /* discard junk */
+            continue;
+        }
         const char *e = strchr(p, ',');
         size_t len = e ? (size_t)(e - p) : strlen(p);
         while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
-        while (len > 0 && (*p == ' ' || *p == '\t')) { p++; len--; }
         if (len > 0) sv_push(out, xstrndup(p, len));
         p = e ? e + 1 : p + len;
     }
@@ -158,12 +178,15 @@ static EngResult run_av(const char *const *argv)
 static EngResult run_ps_static(const char *script)
 {
     /* deep12 B-P2-2：注入 ccsE 转义函数供 pipe 字段拼接使用 */
-    char *full = str_fmt("%s%s", WIN_PS_PIPE_ESCAPE_FN, script);
+    /* deep44 A-7: non-terminating errors must not
+     * become empty-set fake PASS */
+    char *full = str_fmt("$ErrorActionPreference='Stop';%s%s",
+                         WIN_PS_PIPE_ESCAPE_FN, script);
     char *enc = win_ps_encoded_command(full);
     free(full);
     if (!enc) {
         EngResult r;
-        r.rc = -1; r.out = xstrdup(""); r.err = xstrdup("encoded command failed");
+        r.rc = -1; r.out = xstrdup(""); r.err = xstrdup("encoded command failed"); r.truncated = 0;
         return r;
     }
     const char *av[8];
@@ -239,9 +262,12 @@ static int win_c_reg_query(const char *key, const char *name,
         av[3] = "/v"; av[4] = name; av[5] = NULL;
     }
     EngResult r = run_av(av);
-    if (r.rc != 0 || !r.out) {
-        int absent = (r.err && find_ci(r.err, "unable to find the specified registry")) ||
-                     (r.out && find_ci(r.out, "unable to find the specified registry"));
+    if (r.rc != 0 || !r.out || r.truncated) {
+        /* deep28 B-P1-1 同类：双查 err/out + 结构化探针 */
+        int absent = !r.truncated &&
+                     win_reg_query_classify_key(r.rc, r.out, r.err, key) == -1;
+        if (!absent)
+            win_reg_error_note(key, name, r.truncated ? "输出截断" : "ACL/超时/采集失败");
         eng_result_free(&r);
         return absent ? 1 : -1;
     }
@@ -258,8 +284,10 @@ static int win_c_reg_query_sz(const char *key, const char *name,
     char type[64];
     int rc = win_c_reg_query(key, name, type, sizeof(type), data_out, dsz);
     if (rc != 0) return rc;
-    if (strcasecmp(type, "REG_SZ") != 0 && strcasecmp(type, "REG_EXPAND_SZ") != 0)
-        return -1;
+    if (strcasecmp(type, "REG_SZ") != 0 && strcasecmp(type, "REG_EXPAND_SZ") != 0) {
+        win_reg_error_note(key, name, "类型非 REG_SZ");
+        return -3; /* deep30 B-P1-4 三分类同口径 */
+    }
     return 0;
 }
 
@@ -269,10 +297,15 @@ static int win_c_reg_query_dword(const char *key, const char *name, long *out)
     char type[64], data[256];
     int rc = win_c_reg_query(key, name, type, sizeof(type), data, sizeof(data));
     if (rc != 0) return rc;
-    if (strcasecmp(type, "REG_DWORD") != 0) return -1;
-    char *end = NULL;
-    long v = strtol(data, &end, 0); /* reg 输出为 0x 十六进制 */
-    if (end == data) return -1;
+    if (strcasecmp(type, "REG_DWORD") != 0) {
+        win_reg_error_note(key, name, "类型非 REG_DWORD");
+        return -3;
+    }
+    long v;
+    if (win_parse_dword_data(data, &v) != 0) {
+        win_reg_error_note(key, name, "REG_DWORD 数据形态异常");
+        return -1;
+    }
     *out = v;
     return 0;
 }
@@ -782,11 +815,29 @@ static char *win_c_allowed_list(const char *check_id, const char *key,
                                 const char *section)
 {
     if (!check_id || !*check_id || !key || !*key) return NULL;
-    const char *ev = profile_expected_value(check_id, key);
-    if (ev && *ev) return xstrdup(ev);
+    /* deep23 收尾残余 2：[scenario] 优先于 EV/配置段；
+     * deep27 B-P1-5：来源可信才认，空声明=显式空不回落 */
+    if (win_scenario_key_present_trusted(key)) {
+        const char *sraw = cfg_get("scenario", key);
+        if (!sraw || !*sraw) return NULL;
+        struct strvec stv = {0};
+        csv_tokens(sraw, &stv);
+        if (stv.n == 0) { sv_free(&stv); return NULL; }
+        struct sbuf ssb;
+        sb_init(&ssb);
+        for (size_t i = 0; i < stv.n; i++) {
+            if (i) sb_add(&ssb, ",");
+            sb_add(&ssb, stv.v[i]);
+        }
+        sv_free(&stv);
+        return ssb.buf ? ssb.buf : NULL;
+    }
     const char *raw = NULL;
-    if (section && *section) raw = cfg_get(section, key);
-    if ((!raw || !*raw)) raw = cfg_get("scenario", key);
+    if (!raw || !*raw) {
+        const char *ev = profile_expected_value(check_id, key);
+        if (ev && *ev) return xstrdup(ev);
+        if (section && *section) raw = cfg_get(section, key);
+    }
     if (!raw || !*raw) return NULL;
     struct strvec tv = {0};
     csv_tokens(raw, &tv);
@@ -795,7 +846,11 @@ static char *win_c_allowed_list(const char *check_id, const char *key,
     sb_init(&sb);
     for (size_t i = 0; i < tv.n; i++) {
         if (i) sb_add(&sb, ",");
+        /* deep48 A-P1-3 same rejoin quoting as win_a */
+        int need_q = strchr(tv.v[i], ',') != NULL;
+        if (need_q) sb_add(&sb, "\"");
         sb_add(&sb, tv.v[i]);
+        if (need_q) sb_add(&sb, "\"");
     }
     sv_free(&tv);
     return sb.buf ? sb.buf : NULL;
@@ -832,11 +887,76 @@ static int scan_win_scenario_baseline(struct findings *out)
                          win_c_baseline_keys[i]);
         }
     }
+    {
+        /* deep25 B-P1-9：cp_destructive 画像预开旁路 baked
+         * destructive=false，醒目明示（可逆/场景驱动类 fix
+         * 已放行，真删除仍须 destructive+确认）。 */
+        const char *cpd = profile_expected_value(
+            "win_scenario_baseline", "cp_destructive");
+        int b;
+        if (cpd && ccs_parse_bool(cpd, &b) && b)
+            findings_add(out, F_WARN,
+                         "cp_destructive=true（画像预开）：已旁路 baked "
+                         "destructive=false，可逆/场景驱动类 fix 放行；"
+                         "真删除类仍须 destructive+逐项确认");
+    }
     int missing = 0;
     int v = win_c_baseline_verdict(counts, nkeys, &missing);
     if (v == F_WARN && missing == nkeys)
         findings_add(out, F_WARN,
                      "TIP：未提供任何场景输入，本次仅执行通用安全基线");
+    /* deep22 P2-5：Linux 专用 scenario 键在 Windows 无消费方，
+     * 与 Linux 基线 deep21 口径对称逐键 WARN 明示（allowed_paths/
+     * allowed_hosts/allowed_shares 在 Windows 只读 EV/配置段、
+     * 不读 [scenario] 同名键）。纯 findings 文案，无真机验证。 */
+    {
+        static const char *const linux_only_keys[] = {
+            "required_group_members", "required_groups",
+            "root_authorized_keys",
+            /* deep30 B-P1-3：operator_user 在 Windows 有 HKCU
+             * 归属消费方，不再列无消费键（旧口径诱导删声明） */
+            "reset_last_change", "reset_last_change_users",
+            "allow_network", "external_mail", "mail_server",
+            "remote_access", "media_exempt_paths", NULL
+        };
+        for (int i = 0; linux_only_keys[i]; i++) {
+            int n = 0;
+            char **list = cfg_get_list("scenario", linux_only_keys[i], &n);
+            if (list && n > 0)
+                findings_add(out, F_WARN,
+                             "已声明 %s（%d 项）但 Windows 本平台无消费方，"
+                             "此声明在 Server/Win11 不生效（Linux 键或只读 "
+                             "EV/配置段），请勿据此以为已覆盖",
+                             linux_only_keys[i], n);
+            cfg_free_list(list, n);
+        }
+    }
+    /* deep30 B-P1-3：已声明账户面未声明 operator_user 时
+     * HKCU 归属未知（提权账户≠场景用户时判定作用于错误
+     * hive），明示补声明。 */
+    if ((win_scenario_key_present_trusted("authorized_users") ||
+         win_scenario_key_present_trusted("admins")) &&
+        !win_scenario_key_present_trusted("operator_user"))
+        findings_add(out, F_WARN,
+                     "scenario 未声明 operator_user：HKCU 面（Run/代理/"
+                     "锁屏/UserChoice/CIS 19.x）归属按运行令牌用户判定，"
+                     "提权账户≠场景用户时会作用于错误 hive；请在 "
+                     "scenario 声明 operator_user = 场景用户"
+                     "（DOMAIN\\user 或 user@domain）");
+    /* deep24 P1-3：weak_password_users 在 Win11 旧口径无消费
+     * 方静默无效。逐人 MANUAL 明示（Server DC 面另有
+     * scan_dc_weak_manual 同口径）；fix 不自动写口令。 */
+    {
+        int n = 0;
+        char **list = win_scenario_key_present_trusted("weak_password_users") ? cfg_get_list("scenario", "weak_password_users", &n) : NULL; /* deep27 B-P1-3 */
+        for (int i = 0; i < n; i++)
+            findings_add(out, F_MANUAL,
+                         "MANUAL 清单：弱密码用户 %s 须人工改密"
+                         "（net user %s * 设置强口令，域账户在 DC 上改），"
+                         "改完从 weak_password_users 移除后复扫；"
+                         "工具不自动写口令", list[i], list[i]);
+        cfg_free_list(list, n);
+    }
     /* deep12 建议1：AK 手工项清单化——工具不判定、须人工完成的
      * 计分面集中明示，避免误以为全绿即满分。 */
     findings_add(out, F_PASS,
@@ -916,10 +1036,10 @@ static int collect_proxy_state(struct win_c_proxy_state *st)
     char buf[1024];
     rc = win_c_reg_query_sz(WIN_C_REG_IE_USER, "ProxyServer", buf, sizeof(buf));
     if (rc == 0 && buf[0]) st->hkcu_server = xstrdup(buf);
-    else if (rc == -1) st->hkcu_failed = 1;
+    else if (rc < 0) st->hkcu_failed = 1;
     rc = win_c_reg_query_sz(WIN_C_REG_IE_USER, "AutoConfigURL", buf, sizeof(buf));
     if (rc == 0 && buf[0]) st->hkcu_pac = xstrdup(buf);
-    else if (rc == -1) st->hkcu_failed = 1;
+    else if (rc < 0) st->hkcu_failed = 1;
 
     /* IE HKLM */
     rc = win_c_reg_query_dword(WIN_C_REG_IE_MACHINE, "ProxyEnable", &en);
@@ -928,17 +1048,17 @@ static int collect_proxy_state(struct win_c_proxy_state *st)
     else { st->hklm_enabled = -1; st->hklm_failed = 1; }
     rc = win_c_reg_query_sz(WIN_C_REG_IE_MACHINE, "ProxyServer", buf, sizeof(buf));
     if (rc == 0 && buf[0]) st->hklm_server = xstrdup(buf);
-    else if (rc == -1) st->hklm_failed = 1;
+    else if (rc < 0) st->hklm_failed = 1;
     rc = win_c_reg_query_sz(WIN_C_REG_IE_MACHINE, "AutoConfigURL", buf, sizeof(buf));
     if (rc == 0 && buf[0]) st->hklm_pac = xstrdup(buf);
-    else if (rc == -1) st->hklm_failed = 1;
+    else if (rc < 0) st->hklm_failed = 1;
 
     /* WinHTTP（netsh 结构化输出） */
     const char *nav[5];
     nav[0] = "netsh.exe"; nav[1] = "winhttp"; nav[2] = "show"; nav[3] = "proxy";
     nav[4] = NULL;
     EngResult nr = run_av(nav);
-    if (nr.rc == 0 && nr.out) {
+    if (nr.rc == 0 && nr.out && !nr.truncated) {
         char server[1024], bypass[1024];
         int pr = win_c_parse_netsh_proxy(nr.out, server, sizeof(server),
                                          bypass, sizeof(bypass));
@@ -983,7 +1103,7 @@ static int collect_proxy_state(struct win_c_proxy_state *st)
         "Get-DnsClientServerAddress -AddressFamily IPv4 "
         "-ErrorAction SilentlyContinue|"
         "ForEach-Object{foreach($a in $_.ServerAddresses){'DNS='+$a}}");
-    if (dr.rc == 0 && dr.out) {
+    if (dr.rc == 0 && dr.out && !dr.truncated) {
         st->n_dns = win_c_parse_dns_servers(dr.out, &st->dns);
         st->dns_ok = 1;
     }
@@ -1073,6 +1193,15 @@ static int scan_win_proxy_hosts_policy(struct findings *out)
     struct win_c_proxy_state st;
     collect_proxy_state(&st);
     int any_proxy = 0;
+    /* deep29 B-P1-4：IE(HKCU) 代理归属运行账户 */
+    {
+        char cur[128], op[128];
+        if (win_hkcu_operator_mismatch(cur, sizeof(cur), op, sizeof(op)))
+            findings_add(out, F_WARN,
+                "HKCU 归属不一致：IE(HKCU) 代理读的是运行账户 %s 的 "
+                "hive ≠ operator_user %s，场景用户代理面未覆盖（MANUAL）",
+                cur, op);
+    }
 
     if (st.hkcu_failed)
         findings_add(out, F_WARN,
@@ -1139,9 +1268,22 @@ static int fix_win_proxy_hosts_policy(struct txn *t)
     struct win_c_proxy_state st;
     collect_proxy_state(&st);
     int queued = 0;
+    /* deep29 B-P1-4：mismatch 时不写 HKCU 代理（管理员 hive） */
+    char cur_u[128], op_u[128];
+    int hkcu_mismatch = win_hkcu_operator_mismatch(
+        cur_u, sizeof(cur_u), op_u, sizeof(op_u));
+    if (hkcu_mismatch &&
+        ((st.hkcu_enabled == 1 && st.hkcu_server) || st.hkcu_pac)) {
+        char msg[768];
+        snprintf(msg, sizeof(msg),
+                 "partial: IE(HKCU) 代理未处理（运行账户 %s ≠ "
+                 "operator_user %s）；请以场景用户身份重跑",
+                 cur_u, op_u);
+        ccs_fix_skip_reason_set(msg);
+    }
 
     /* IE HKCU：只对联动确认的 Server/PAC 分别处理。 */
-    if (st.hkcu_enabled == 1 && st.hkcu_server && *st.hkcu_server) {
+    if (!hkcu_mismatch && st.hkcu_enabled == 1 && st.hkcu_server && *st.hkcu_server) {
         char *link = NULL;
         int v = assess_proxy_value(st.hkcu_server, 0, allowed_proxies,
                                    st.hosts, st.n_hosts,
@@ -1154,7 +1296,7 @@ static int fix_win_proxy_hosts_policy(struct txn *t)
         }
         free(link);
     }
-    if (st.hkcu_pac && *st.hkcu_pac) {
+    if (!hkcu_mismatch && st.hkcu_pac && *st.hkcu_pac) {
         char *link = NULL;
         int v = assess_proxy_value(st.hkcu_pac, 1, allowed_proxies,
                                    st.hosts, st.n_hosts,

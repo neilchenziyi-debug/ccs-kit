@@ -77,6 +77,9 @@
 #include "../../core/txn.h"
 #include "../../engine/engine.h"
 #include "../../util.h"
+#include "../../engine/winutil.h"
+#include <time.h>
+#include <unistd.h>
 
 #include <ctype.h>
 #include <stdio.h>
@@ -86,6 +89,18 @@
 
 /* ---------- 通用辅助（与 checks_win_a.c 同口径的小副本） ---------- */
 
+/* deep49 A-P1-6: backup temp dir derived from a
+ * validated absolute USERPROFILE, never parent TEMP,
+ * never C:\Windows\Temp fallback. NULL = fail-closed. */
+static char *win_backup_temp_dir49(void)
+{
+    const char *up = getenv("USERPROFILE");
+    if (!up || !isalpha((unsigned char)up[0]) ||
+        up[1] != ':' || up[2] != '\\' ||
+        strpbrk(up, ";\"'\r\n\t") || strstr(up, ".."))
+        return NULL;
+    return str_fmt("%s\\AppData\\Local\\Temp", up);
+}
 static char **split_lines(const char *content, int *n_out)
 {
     struct strvec sv = {0};
@@ -184,9 +199,18 @@ static int reg_query_value(const char *key, const char *name,
         av[3] = "/v"; av[4] = name; av[5] = NULL;
     }
     EngResult r = run_av(av);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    /* deep27 B-P2-2：区分值缺失(-1)与采集失败(-2) */
+    if (r.rc != 0 || !r.out || r.truncated) {
+        int cls = r.truncated ? -2
+                              : win_reg_query_classify_key(r.rc, r.out, r.err, key);
+        if (cls == -2)
+            win_reg_error_note(key, name, r.truncated ? "输出截断" : "ACL/超时/采集失败");
+        eng_result_free(&r);
+        return cls == 0 ? -2 : cls;
+    }
     int found = win_a_parse_reg_value(r.out, name, type_out, tsz,
                                       data_out, dsz);
+    if (found == -2) win_reg_error_note(key, name, "值超长截断");
     eng_result_free(&r);
     return found;
 }
@@ -194,12 +218,17 @@ static int reg_query_value(const char *key, const char *name,
 static int reg_query_dword(const char *key, const char *name, long *out)
 {
     char type[64], data[256];
-    if (reg_query_value(key, name, type, sizeof(type), data, sizeof(data)) != 0)
+    int qrc = reg_query_value(key, name, type, sizeof(type), data, sizeof(data));
+    if (qrc != 0) return qrc;
+    if (strcasecmp(type, "REG_DWORD") != 0) {
+        win_reg_error_note(key, name, "类型非 REG_DWORD");
+        return -3;
+    }
+    long v;
+    if (win_parse_dword_data(data, &v) != 0) {
+        win_reg_error_note(key, name, "REG_DWORD 数据形态异常");
         return -1;
-    if (strcasecmp(type, "REG_DWORD") != 0) return -1;
-    char *end = NULL;
-    long v = strtol(data, &end, 0); /* reg 输出为 0x 十六进制 */
-    if (end == data) return -1;
+    }
     *out = v;
     return 0;
 }
@@ -208,10 +237,12 @@ static int reg_query_dword(const char *key, const char *name, long *out)
 static int reg_query_sz(const char *key, const char *name, char *data_out, size_t dsz)
 {
     char type[64];
-    if (reg_query_value(key, name, type, sizeof(type), data_out, dsz) != 0)
-        return -1;
-    if (strcasecmp(type, "REG_SZ") != 0 && strcasecmp(type, "REG_EXPAND_SZ") != 0)
-        return -1;
+    int qrc = reg_query_value(key, name, type, sizeof(type), data_out, dsz);
+    if (qrc != 0) return qrc;
+    if (strcasecmp(type, "REG_SZ") != 0 && strcasecmp(type, "REG_EXPAND_SZ") != 0) {
+        win_reg_error_note(key, name, "类型非 REG_SZ");
+        return -3;
+    }
     return 0;
 }
 
@@ -467,6 +498,7 @@ int win_d_fw_log_eval(const struct win_d_fw_log *e, long min_kb)
     if (e->filename[0] == '\0') return 1;
     if (e->maxsize_kb < 0 || e->maxsize_kb < min_kb) return 1;
     if (e->log_dropped != 1) return 1;
+    if (e->log_success != 1) return 1; /* CIS 9.2.7/9.3.7 成功连接日志 */
     return 0;
 }
 
@@ -512,11 +544,11 @@ static int collect_service(const char *svc, struct win_d_service *out)
     const char *avq[4];
     avq[0] = "sc.exe"; avq[1] = "query"; avq[2] = svc; avq[3] = NULL;
     EngResult q = run_av(avq);
-    if (q.rc != 0 || !q.out) { eng_result_free(&q); return 1; }
+    if (q.rc != 0 || !q.out || q.truncated) { eng_result_free(&q); return 1; }
     const char *avc[4];
     avc[0] = "sc.exe"; avc[1] = "qc"; avc[2] = svc; avc[3] = NULL;
     EngResult c = run_av(avc);
-    if (c.rc != 0 || !c.out) {
+    if (c.rc != 0 || !c.out || c.truncated) {
         eng_result_free(&q);
         eng_result_free(&c);
         return -1;
@@ -599,24 +631,26 @@ static int scan_anon_access(struct findings *out)
     int has_sam = reg_query_dword(WIN_D_REG_LSA, "RestrictAnonymousSAM", &sam) == 0;
     if (win_d_anon_eval(ra, has_ra, sam, has_sam, exp_ra, exp_sam) == 0) {
         findings_add(out, F_PASS,
-                     "匿名访问已限制（RestrictAnonymous=%ld，RestrictAnonymousSAM=%ld）",
+                     "匿名访问已限制（HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\RestrictAnonymous=%ld，HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\RestrictAnonymousSAM=%ld）",
                      ra, sam);
         return 0;
     }
     if (!has_ra)
         findings_add(out, F_FAIL,
-                     "RestrictAnonymous 未设置（系统默认 0，匿名用户可枚举账户/共享）");
+                     "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\RestrictAnonymous 未设置 现值 缺失 目标 %ld（系统默认 0，匿名用户可枚举账户/共享）",
+                     exp_ra);
     else if (ra < exp_ra)
         findings_add(out, F_FAIL,
-                     "RestrictAnonymous=%ld 小于期望 %ld，匿名访问未充分限制", ra, exp_ra);
+                     "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\RestrictAnonymous 现值 %ld 目标 %ld，匿名访问未充分限制", ra, exp_ra);
     else
         findings_add(out, F_PASS, "RestrictAnonymous=%ld 已达期望 %ld", ra, exp_ra);
     if (!has_sam)
         findings_add(out, F_FAIL,
-                     "RestrictAnonymousSAM 未设置（系统默认 0，匿名用户可枚举 SAM 账户）");
+                     "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\RestrictAnonymousSAM 未设置 现值 缺失 目标 %ld（系统默认 0，匿名用户可枚举 SAM 账户）",
+                     exp_sam);
     else if (sam < exp_sam)
         findings_add(out, F_FAIL,
-                     "RestrictAnonymousSAM=%ld 小于期望 %ld，匿名 SAM 枚举未充分限制",
+                     "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\RestrictAnonymousSAM 现值 %ld 目标 %ld，匿名 SAM 枚举未充分限制",
                      sam, exp_sam);
     else
         findings_add(out, F_PASS, "RestrictAnonymousSAM=%ld 已达期望 %ld", sam, exp_sam);
@@ -929,7 +963,7 @@ static int scan_ps_logging(struct findings *out)
         av[0] = "reg.exe"; av[1] = "query";
         av[2] = WIN_D_REG_PS_MODULE "\\ModuleNames"; av[3] = NULL;
         EngResult rr = run_av(av);
-        if (rr.rc == 0 && rr.out && find_ci(rr.out, "REG_SZ")) has_names = 1;
+        if (rr.rc == 0 && rr.out && !rr.truncated && find_ci(rr.out, "REG_SZ")) has_names = 1;
         eng_result_free(&rr);
     }
     int r = win_d_ps_logging_eval(mod, has_mod, sb, has_sb);
@@ -987,7 +1021,7 @@ static int fix_ps_logging(struct txn *t)
         av[0] = "reg.exe"; av[1] = "query";
         av[2] = WIN_D_REG_PS_MODULE "\\ModuleNames"; av[3] = NULL;
         EngResult rr = run_av(av);
-        int has_names = (rr.rc == 0 && rr.out && find_ci(rr.out, "REG_SZ"));
+        int has_names = (rr.rc == 0 && rr.out && !rr.truncated && find_ci(rr.out, "REG_SZ"));
         eng_result_free(&rr);
         if (!has_names) {
             q_reg_sz(t, WIN_D_REG_PS_MODULE "\\ModuleNames", "*", "*");
@@ -1122,7 +1156,7 @@ static int collect_fw_logging(struct win_d_fw_log *out, int max_n, int *n_out)
     av[0] = "netsh.exe"; av[1] = "advfirewall"; av[2] = "show";
     av[3] = "allprofiles"; av[4] = "logging"; av[5] = NULL;
     EngResult r = run_av(av);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || !r.out || r.truncated) { eng_result_free(&r); return -1; }
     int n = win_d_parse_fw_logging(r.out, out, max_n);
     eng_result_free(&r);
     if (n < 0) return -1;
@@ -1181,6 +1215,10 @@ static int scan_firewall_logging(struct findings *out)
                 findings_add(out, F_FAIL,
                              "防火墙 %s profile 未记录丢包（LogDroppedPackets 非 Yes）",
                              e->profile);
+            if (e->log_success != 1)
+                findings_add(out, F_FAIL,
+                             "防火墙 %s profile 未记录成功连接（CIS 9.2.7/9.3.7）",
+                             e->profile);
         }
         if (e->log_success == 1)
             findings_add(out, F_PASS,
@@ -1233,12 +1271,13 @@ static int fix_firewall_logging(struct txn *t)
         return 2;
     }
     char *kb = str_fmt("%ld", min_kb);
-    const char *av[12];
+    const char *av[14];
     av[0] = "netsh.exe"; av[1] = "advfirewall"; av[2] = "set";
     av[3] = "allprofiles"; av[4] = "logging"; av[5] = "filename";
     av[6] = filename; av[7] = "maxfilesize"; av[8] = kb;
     av[9] = "droppedconnections"; av[10] = log_dropped == 1 ? "enable" : "disable";
-    av[11] = NULL;
+    av[11] = "allowedconnections"; av[12] = "enable"; /* CIS 9.2.7/9.3.7 */
+    av[13] = NULL;
     q_argv(t, av, 1, ONFAIL_ABORT);
     free(kb);
     free(filename);
@@ -1486,6 +1525,546 @@ static int fix_interactive_logon(struct txn *t)
     return queued ? 0 : 2;
 }
 
+
+/* ================= 12. win_cis_baseline CIS 注册表策略基线 =================
+ * deep14 G（Win11 standalone CIS v5 + Server 共通口径）：表驱动
+ * 注册表策略面，覆盖 §2.3 安全选项余项与 §18 管理模板中可安全
+ * 自动修的工作站/共通项。audit=1 的条目只报告不写（写会断
+ * 场景核心面：相机/OneDrive/Store/Hello PIN/RDP 重定向/
+ * Kerberos 加密类型/NTLM 限制等，人工裁决）。绝不含 AD/DC
+ * 专属项（域策略见 checks_server.c，win11 不串台）。
+ * scan：逐条 reg query，PASS 聚合计数、FAIL/WARN 逐条；
+ * fix：只写 audit=0 且未达标条目（幂等、已达标不排队、
+ * 更严值按 cmp 保留），audit 未达标明示跳过。 */
+#define CIS_POL "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows"
+#define CIS_POL_MS "HKLM\\SOFTWARE\\Policies\\Microsoft"
+#define CIS_LSA "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa"
+#define CIS_SVC "HKLM\\SYSTEM\\CurrentControlSet\\Services"
+static const struct win_cis_reg WIN_CIS_TABLE[] = {
+    /* §2.3 安全选项余项 */
+    {"2.3.2.1", CIS_LSA, "SCENoApplyLegacyAuditPolicy", 1, 0, 0, NULL, "强制审核子类别覆盖类别", NULL},
+    {"2.3.2.2", CIS_LSA, "CrashOnAuditFail", 0, 0, 0, NULL, "无法记安全日志不立即关机", NULL},
+    {"2.3.7.6", "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", "PasswordExpiryWarning", 14, 3, 0, NULL, "密码到期提前警告天数", NULL},
+    {"2.3.7.7", "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", "ScRemoveOption", 0, 0, 0, "1", "智能卡移除锁定工作站", NULL},
+    {"2.3.8.2", CIS_SVC "\\LanmanWorkstation\\Parameters", "EnablePlainTextPassword", 0, 0, 0, NULL, "SMB 客户端不发明文密码", NULL},
+    {"2.3.9.1", CIS_SVC "\\LanmanServer\\Parameters", "AutoDisconnect", 15, 3, 0, NULL, "SMB 会话空闲断开分钟", NULL},
+    {"2.3.9.3", CIS_SVC "\\LanmanServer\\Parameters", "EnableForcedLogoff", 1, 0, 0, NULL, "登录时段外强制注销 SMB", NULL},
+    {"2.3.9.4", CIS_SVC "\\LanmanServer\\Parameters", "SMBServerNameHardeningLevel", 1, 4, 1, NULL, "SMB 服务器 SPN 目标校验", NULL},
+    {"2.3.10.4", CIS_LSA, "DisableDomainCreds", 1, 0, 0, NULL, "不存网络认证密码凭据", NULL},
+    {"2.3.10.5", CIS_LSA, "EveryoneIncludesAnonymous", 0, 0, 0, NULL, "Everyone 不含匿名", NULL},
+    {"2.3.10.9", CIS_SVC "\\LanmanServer\\Parameters", "RestrictNullSessAccess", 1, 0, 0, NULL, "限制匿名空会话访问", NULL},
+    {"2.3.10.10", CIS_LSA, "RestrictRemoteSAM", 0, 0, 0, "O:BAG:BAD:(A;;RC;;;BA)", "限制远程 SAM 调用者", NULL},
+    {"2.3.10.12", CIS_LSA, "ForceGuest", 0, 0, 0, NULL, "本地账户经典共享模型", NULL},
+    {"2.3.11.3", CIS_LSA "\\pku2u", "AllowOnlineID", 0, 0, 0, NULL, "不允许 PKU2U 在线 ID 认证", NULL},
+    {"2.3.11.4", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\\Kerberos\\Parameters", "SupportedEncryptionTypes", 2147483640L, 0, 1, NULL, "Kerberos 加密类型 AES+", NULL},
+    {"2.3.11.8", CIS_SVC "\\LDAP", "LDAPClientIntegrity", 1, 4, 0, NULL, "LDAP 客户端签名协商", NULL},
+    {"2.3.11.11", CIS_LSA "\\MSV1_0", "AuditReceivingNTLMTraffic", 2, 0, 0, NULL, "审核传入 NTLM", NULL},
+    {"2.3.11.12", CIS_LSA "\\MSV1_0", "RestrictSendingNTLMTraffic", 1, 4, 1, NULL, "限制传出 NTLM", NULL},
+    {"2.3.14.1", CIS_POL_MS "\\Cryptography", "ForceKeyProtection", 2, 0, 1, NULL, "强密钥保护每次输密码", NULL},
+    {"2.3.15.1", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel", "ObCaseInsensitive", 1, 0, 0, NULL, "非 Windows 子系统大小写不敏感", NULL},
+    {"2.3.15.2", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager", "ProtectionMode", 1, 0, 0, NULL, "系统对象默认权限加强", NULL},
+    /* §18.1/18.4/18.5 */
+    {"18.1.1.1", CIS_POL "\\Personalization", "NoLockScreenCamera", 1, 0, 0, NULL, "锁屏不启用相机", NULL},
+    {"18.1.1.2", CIS_POL "\\Personalization", "NoLockScreenSlideshow", 1, 0, 0, NULL, "锁屏不启用幻灯片", NULL},
+    {"18.1.2.2", CIS_POL_MS "\\InputPersonalization", "AllowInputPersonalization", 0, 0, 0, NULL, "不允许在线语音识别个性化", NULL},
+    {"18.1.3", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "AllowOnlineTips", 0, 0, 0, NULL, "关在线提示", NULL},
+    {"18.4.3", "HKLM\\SOFTWARE\\Microsoft\\Cryptography\\Wintrust\\Config", "EnableCertPaddingCheck", 0, 0, 0, "1", "证书填充检查", NULL},
+    {"18.4.3", "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Cryptography\\Wintrust\\Config", "EnableCertPaddingCheck", 0, 0, 0, "1", "证书填充检查(32位)", NULL},
+    {"18.4.4", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel", "DisableExceptionChainValidation", 0, 0, 0, NULL, "SEHOP 启用", NULL},
+    {"18.5.2", CIS_SVC "\\Tcpip6\\Parameters", "DisableIPSourceRouting", 2, 0, 0, NULL, "IPv6 源路由禁用", NULL},
+    {"18.5.3", CIS_SVC "\\Tcpip\\Parameters", "DisableIPSourceRouting", 2, 0, 0, NULL, "IPv4 源路由禁用", NULL},
+    {"18.5.4", CIS_SVC "\\RasMan\\Parameters", "DisableSavePassword", 1, 0, 0, NULL, "拨号不存密码", NULL},
+    {"18.5.5", CIS_SVC "\\Tcpip\\Parameters", "EnableICMPRedirect", 0, 0, 0, NULL, "不接受 ICMP 重定向", NULL},
+    {"18.5.7", CIS_SVC "\\NetBT\\Parameters", "NoNameReleaseOnDemand", 1, 0, 0, NULL, "NetBIOS 不按需释放名字", NULL},
+    {"18.5.8", CIS_SVC "\\Tcpip\\Parameters", "PerformRouterDiscovery", 0, 0, 0, NULL, "关 IRDP 路由发现", NULL},
+    {"18.5.9", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager", "SafeDllSearchMode", 1, 0, 0, NULL, "安全 DLL 搜索模式", NULL},
+    /* §18.6 网络 */
+    {"18.6.4.1", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient", "EnableMDNS", 0, 0, 0, NULL, "关 mDNS", NULL},
+    {"18.6.5.1", CIS_POL "\\System", "EnableFontProviders", 0, 0, 0, NULL, "关字体提供程序", NULL},
+    {"18.6.7.3", CIS_POL "\\LanmanServer", "AuditInsecureGuestLogon", 1, 0, 0, NULL, "审核不安全来宾登录(服务器审客户端)", NULL},
+    {"18.6.7.5", CIS_POL "\\Bowser", "EnableMailslots", 0, 0, 0, NULL, "关远程 mailslot(客户端)", NULL},
+    {"18.6.8.1", CIS_POL "\\LanmanWorkstation", "AuditInsecureGuestLogon", 1, 0, 0, NULL, "审核不安全来宾登录(客户端)", NULL},
+    {"18.6.8.4", CIS_POL "\\LanmanWorkstation", "AllowInsecureGuestAuth", 0, 0, 0, NULL, "禁不安全来宾认证", NULL},
+    {"18.6.8.5", CIS_POL "\\NetworkProvider", "EnableMailslots", 0, 0, 0, NULL, "关远程 mailslot(服务器)", NULL},
+    {"18.6.8.7", CIS_POL "\\LanmanWorkstation", "RequireEncryption", 1, 0, 0, NULL, "SMB 客户端要求加密", "smb"},
+    {"18.6.10.2", CIS_POL_MS "\\Peernet", "Disabled", 1, 0, 0, NULL, "关对等网络", NULL},
+    /* §18.7 打印 / 18.8 / 18.9 系统 */
+    {"18.7.1", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Printers", "RegisterSpoolerRemoteRpcEndPoint", 2, 0, 0, NULL, "Spooler 不接受客户端连接", "print"},
+    {"18.7.2", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Printers", "RedirectionGuardPolicy", 1, 0, 0, NULL, "打印重定向防护", NULL},
+    {"18.8.1.1", CIS_POL "\\CurrentVersion\\PushNotifications", "NoCloudApplicationNotification", 1, 0, 0, NULL, "关通知网络使用", NULL},
+    {"18.9.3.1", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\\Audit", "ProcessCreationIncludeCmdLine_Enabled", 1, 0, 0, NULL, "进程创建含命令行", NULL},
+    {"18.9.4.1", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\\CredSSP\\Parameters", "AllowEncryptionOracle", 0, 0, 0, NULL, "CredSSP 加密预言修复", "credssp"},
+    {"18.9.4.2", CIS_POL_MS "\\Windows\\CredentialsDelegation", "AllowProtectedCreds", 1, 0, 0, NULL, "远程主机凭据委托保护", NULL},
+    {"18.9.19.2", CIS_POL "\\System", "EnableCdp", 0, 0, 0, NULL, "关跨设备继续体验(CDP)", NULL},
+    {"18.9.19.2", CIS_POL "\\System", "EnableMmx", 0, 0, 0, NULL, "关跨设备继续体验(MMX，CIS 外附加)", NULL},
+    {"18.9.20.1.1", CIS_POL "\\Explorer", "NoUseStoreOpenWith", 1, 0, 1, NULL, "关 Store 访问入口", NULL},
+    {"18.10.66.4", CIS_POL_MS "\\WindowsStore", "RemoveWindowsStore", 1, 0, 1, NULL, "关 Store 应用", NULL},
+    {"18.9.20.1.7", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Printers", "DisableHTTPPrinting", 1, 0, 0, NULL, "关 HTTP 打印", "print"},
+    {"18.9.20.1.9", CIS_POL_MS "\\SearchCompanion", "DisableContentFileUpdates", 1, 0, 0, NULL, "关 Search Companion 内容文件更新", NULL},
+    {"18.9.20.1.10", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "NoOnlinePrintsWizard", 1, 0, 0, NULL, "关在线打印向导", NULL},
+    {"18.9.20.1.11", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "NoPublishingWizard", 1, 0, 0, NULL, "关 Web 发布向导", NULL},
+    {"18.9.20.1.13", CIS_POL_MS "\\SQMClient\\Windows", "CEIPEnable", 0, 0, 0, NULL, "关客户体验改善计划", NULL},
+    {"18.9.20.1.14", CIS_POL "\\Windows Error Reporting", "Disabled", 1, 0, 0, NULL, "关 Windows 错误报告", NULL},
+    {"18.9.20.1.14", CIS_POL_MS "\\PCHealth\\ErrorReporting", "DoReport", 0, 0, 0, NULL, "Windows 错误报告不发送报告", NULL},
+    {"18.9.24.1", CIS_POL "\\Kernel DMA Protection", "DeviceEnumerationPolicy", 0, 0, 1, NULL, "外部设备 DMA 枚举策略", NULL},
+    {"18.9.27.1", CIS_POL "\\System", "AllowCustomSSPsAPs", 0, 0, 0, NULL, "不允许自定义 SSP/AP", NULL},
+    {"18.9.28.1", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Control Panel\\International", "BlockUserInputMethodsForSignIn", 1, 0, 0, NULL, "登录不复制用户输入法", NULL},
+    {"18.9.29.1", CIS_POL "\\System", "BlockUserFromShowingAccountDetailsOnSignin", 1, 0, 0, NULL, "登录不显示账户详情", NULL},
+    {"18.9.29.2", CIS_POL "\\System", "DontDisplayNetworkSelectionUI", 1, 0, 0, NULL, "登录不显示网络选择", NULL},
+    {"18.9.29.3", CIS_POL "\\System", "DisableLockScreenAppNotifications", 1, 0, 0, NULL, "锁屏关应用通知", NULL},
+    {"18.9.29.4", CIS_POL "\\System", "AllowDomainPINLogon", 0, 0, 1, NULL, "关便利 PIN 登录", NULL},
+    {"18.9.33.1", CIS_POL "\\System", "AllowCrossDeviceClipboard", 0, 0, 0, NULL, "关剪贴板跨设备同步", NULL},
+    {"18.9.33.2", CIS_POL "\\System", "UploadUserActivities", 0, 0, 0, NULL, "不上传用户活动", NULL},
+    {"18.9.33.2", CIS_POL "\\System", "PublishUserActivities", 0, 0, 0, NULL, "不发布用户活动（CIS 外附加）", NULL},
+    {"18.9.38.1", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Rpc", "EnableAuthEpResolution", 1, 0, 0, NULL, "RPC 终结点映射认证", NULL},
+    {"18.9.38.2", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Rpc", "RestrictRemoteClients", 1, 0, 0, NULL, "限制未认证 RPC 客户端", "rpc"},
+    {"18.9.51.1", CIS_POL "\\AdvertisingInfo", "DisabledByGroupPolicy", 1, 0, 0, NULL, "关广告 ID", NULL},
+    {"18.9.53.1.1", CIS_POL_MS "\\W32Time\\TimeProviders\\NtpClient", "Enabled", 1, 0, 0, NULL, "Windows NTP 客户端启用", NULL},
+    {"18.9.54", CIS_POL "\\Sudo", "Enabled", 0, 0, 0, NULL, "关 Windows sudo", NULL},
+    /* §18.10 Windows 组件 */
+    {"18.10.5.1", CIS_POL "\\AppPrivacy", "LetAppsActivateWithVoiceAboveLock", 2, 0, 0, NULL, "锁屏上不语音激活应用", NULL},
+    {"18.10.4.2", CIS_POL "\\Appx", "DisablePerUserUnsignedPackagesByDefault", 1, 0, 0, NULL, "默认不允许每用户未签名包安装", NULL},
+    {"18.10.4.3", CIS_POL "\\Appx", "BlockNonAdminUserInstall", 1, 0, 0, NULL, "禁非管理员安装打包应用", NULL},
+    {"18.10.6.1", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", "MSAOptional", 1, 0, 0, NULL, "Microsoft 账户可选", NULL},
+    {"18.10.8.1", CIS_POL "\\Explorer", "NoAutoplayfornonVolume", 1, 0, 0, NULL, "非卷设备关 Autoplay", NULL},
+    {"18.10.8.2", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "NoAutorun", 1, 0, 0, NULL, "AutoRun 默认不执行", NULL},
+    {"18.10.9.1.1", CIS_POL_MS "\\Biometrics\\FacialFeatures", "EnhancedAntiSpoofing", 1, 0, 0, NULL, "人脸增强防欺骗", NULL},
+    {"18.10.11.1", CIS_POL_MS "\\Camera", "AllowCamera", 0, 0, 1, NULL, "禁相机", NULL},
+    {"18.10.13.2", CIS_POL "\\CloudContent", "DisableCloudOptimizedContent", 1, 0, 0, NULL, "关云优化内容", NULL},
+    {"18.10.13.3", CIS_POL "\\CloudContent", "DisableWindowsConsumerFeatures", 1, 0, 0, NULL, "关消费者体验", NULL},
+    {"18.10.14.1", CIS_POL "\\Connect", "RequirePinForPairing", 1, 4, 0, NULL, "无线显示配对需 PIN", NULL},
+    {"18.10.15.1", CIS_POL "\\CredUI", "DisablePasswordReveal", 1, 0, 0, NULL, "不显示密码显形按钮", NULL},
+    {"18.10.15.3", CIS_POL "\\System", "NoLocalPasswordResetQuestions", 1, 0, 0, NULL, "禁本地账户安全问题", NULL},
+    {"18.10.16.1", CIS_POL "\\DataCollection", "AllowTelemetry", 1, 2, 0, NULL, "诊断数据最低级别", NULL},
+    {"18.10.16.3", CIS_POL "\\DataCollection", "DoNotShowFeedbackNotifications", 1, 0, 0, NULL, "不显示反馈通知", NULL},
+    {"18.10.17.1", CIS_POL "\\DeliveryOptimization", "DODownloadMode", 0, 0, 1, NULL, "传递优化下载模式", NULL},
+    {"18.10.18.1", CIS_POL "\\AppInstaller", "EnableAppInstaller", 0, 0, 1, NULL, "关 App Installer", NULL},
+    {"18.10.18.6", CIS_POL "\\AppInstaller", "EnableMSAppInstallerProtocol", 0, 0, 0, NULL, "关 ms-appinstaller 协议", NULL},
+    {"18.10.36.1", CIS_POL "\\LocationAndSensors", "DisableLocation", 1, 0, 0, NULL, "关位置", NULL},
+    {"18.10.41.1", CIS_POL_MS "\\MicrosoftAccount", "DisableUserAuth", 1, 0, 1, NULL, "阻消费者 MS 账户认证", NULL},
+    {"18.10.49.1", CIS_POL "\\Windows Feeds", "EnableFeeds", 0, 0, 0, NULL, "关新闻和兴趣", NULL},
+    {"18.10.50.1", CIS_POL "\\OneDrive", "DisableFileSyncNGSC", 1, 0, 1, NULL, "禁 OneDrive 文件存储", NULL},
+    {"18.10.56.1", CIS_POL_MS "\\PushToInstall", "DisablePushToInstall", 1, 0, 0, NULL, "关 Push To Install", NULL},
+    /* RDP 策略面（连接开关/NLA 见 win_rdp_nla；重定向 audit） */
+    {"18.10.57.3.3.3", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", "fDisableCdm", 1, 0, 1, NULL, "RDP 禁驱动器重定向", NULL},
+    {"18.10.57.3.3.2", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", "fDisableCcm", 1, 0, 1, NULL, "RDP 禁 COM 重定向", NULL},
+    {"18.10.57.3.3.5", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", "fDisableLPT", 1, 0, 1, NULL, "RDP 禁 LPT 重定向", NULL},
+    {"18.10.57.3.3.6", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", "fDisablePNPRedir", 1, 0, 1, NULL, "RDP 禁 PnP 重定向", NULL},
+    {"18.10.57.3.9.1", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", "fPromptForPassword", 1, 0, 0, NULL, "RDP 连接总提示密码", NULL},
+    {"18.10.57.3.9.2", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", "fEncryptRPCTraffic", 1, 0, 0, NULL, "RDP 安全 RPC", NULL},
+    {"18.10.57.3.9.3", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", "SecurityLayer", 2, 0, 0, NULL, "RDP 安全层 TLS", NULL},
+    {"18.10.57.3.9.4", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", "UserAuthentication", 1, 0, 0, NULL, "RDP 要求 NLA", NULL},
+    {"18.10.57.3.9.5", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", "MinEncryptionLevel", 3, 1, 0, NULL, "RDP 加密级别高", NULL},
+    {"18.10.58.1", CIS_POL_MS "\\Internet Explorer\\Feeds", "DisableEnclosureDownload", 1, 0, 0, NULL, "禁 RSS 附件下载", NULL},
+    {"18.10.59.2", CIS_POL "\\Windows Search", "AllowCloudSearch", 0, 0, 0, NULL, "关云搜索", NULL},
+    {"18.10.59.3", CIS_POL "\\Windows Search", "AllowCortana", 0, 0, 0, NULL, "关 Cortana", NULL},
+    {"18.10.59.4", CIS_POL "\\Windows Search", "AllowCortanaAboveLock", 0, 0, 0, NULL, "锁屏上关 Cortana", NULL},
+    {"18.10.59.5", CIS_POL "\\Windows Search", "AllowIndexingEncryptedStoresOrItems", 0, 0, 0, NULL, "不索引加密文件", NULL},
+    {"18.10.59.6", CIS_POL "\\Windows Search", "AllowSearchToUseLocation", 0, 0, 0, NULL, "搜索不用位置", NULL},
+    {"18.10.59.7", CIS_POL "\\Windows Search", "EnableDynamicContentInWSB", 0, 0, 0, NULL, "关搜索亮点", NULL},
+    {"18.10.66.1", CIS_POL_MS "\\WindowsStore", "DisableStoreApps", 1, 0, 1, NULL, "禁 Store 应用", NULL},
+    {"18.10.66.3", CIS_POL_MS "\\WindowsStore", "DisableOSUpgrade", 1, 0, 0, NULL, "不提供最新版升级", NULL},
+    {"18.10.72.1", CIS_POL_MS "\\Dsh", "AllowNewsAndInterests", 0, 0, 0, NULL, "关小部件", NULL},
+    {"18.10.73.1", CIS_POL "\\WindowsAI", "AllowRecallEnablement", 0, 0, 0, NULL, "禁 Recall", NULL},
+    {"18.10.79.1", CIS_POL "\\GameDVR", "AllowGameDVR", 0, 0, 0, NULL, "关 Game DVR", NULL},
+    {"18.10.81.1", CIS_POL_MS "\\WindowsInkWorkspace", "AllowSuggestedAppsInWindowsInkWorkspace", 0, 0, 0, NULL, "Ink 工作区不建议应用", NULL},
+    {"18.10.81.2", CIS_POL_MS "\\WindowsInkWorkspace", "AllowWindowsInkWorkspace", 1, 2, 1, NULL, "Ink 工作区关闭或锁屏上禁用（0/1 均达标）", NULL},
+    {"18.10.82.1", CIS_POL_MS "\\Windows\\Installer", "EnableUserControl", 0, 0, 0, NULL, "安装程序不允许用户控制", NULL},
+    {"18.10.82.2", CIS_POL_MS "\\Windows\\Installer", "AlwaysInstallElevated", 0, 0, 0, NULL, "不总是提权安装", NULL},
+    {"18.10.83.2", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", "DisableAutomaticRestartSignOn", 1, 0, 0, NULL, "重启不自动登录", NULL},
+    {"18.10.88.2", CIS_POL_MS "\\Windows\\PowerShell\\Transcription", "EnableTranscripting", 1, 0, 0, NULL, "PowerShell 转录日志", NULL},
+    {"18.10.91.1", CIS_POL "\\WinRM\\Service\\WinRS", "AllowRemoteShellAccess", 0, 0, 0, NULL, "关 WinRM 远程 Shell", "winrm"},
+    {"18.10.92.1", CIS_POL "\\Sandbox", "AllowClipboardRedirection", 0, 0, 1, NULL, "Sandbox 禁剪贴板共享", NULL},
+    {"18.10.92.3", CIS_POL "\\Sandbox", "AllowNetworking", 0, 0, 1, NULL, "Sandbox 禁联网", NULL},
+    {"18.10.94.2.4", CIS_POL "\\WindowsUpdate", "SetDisablePauseUXAccess", 1, 0, 0, NULL, "移除暂停更新入口", NULL},
+    {"18.10.94.4.1", CIS_POL "\\WindowsUpdate", "ManagePreviewBuildsPolicyValue", 1, 0, 0, NULL, "禁预览版本", NULL},
+    {"2.3.10.1", CIS_LSA, "LSAAnonymousNameLookup", 0, 0, 0, NULL, "禁匿名 SID/名称转换", NULL},
+    {"18.6.7.1", CIS_POL "\\LanmanServer", "AuditClientDoesNotSupportEncryption", 1, 0, 0, NULL, "审核客户端不支持加密", NULL},
+    {"18.6.7.2", CIS_POL "\\LanmanServer", "AuditClientDoesNotSupportSigning", 1, 0, 0, NULL, "审核客户端不支持签名", NULL},
+    {"18.6.7.4", CIS_POL "\\LanmanServer", "EnableAuthRateLimiter", 1, 0, 0, NULL, "SMB 认证速率限制", NULL},
+    {"18.6.8.2", CIS_POL "\\LanmanWorkstation", "AuditServerDoesNotSupportEncryption", 1, 0, 0, NULL, "审核服务器不支持加密", NULL},
+    {"18.6.8.3", CIS_POL "\\LanmanWorkstation", "AuditServerDoesNotSupportSigning", 1, 0, 0, NULL, "审核服务器不支持签名", NULL},
+    {"18.10.13.1", CIS_POL "\\CloudContent", "DisableConsumerAccountStateContent", 1, 0, 0, NULL, "关云消费者账户状态内容", NULL},
+    {"18.10.15.2", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\CredUI", "EnumerateAdministrators", 0, 0, 0, NULL, "提权不枚举管理员账户", NULL},
+    {"18.10.29.3", CIS_POL "\\Explorer", "NoDataExecutionPrevention", 0, 0, 0, NULL, "资源管理器 DEP 开", NULL},
+    {"18.10.29.5", CIS_POL "\\Explorer", "NoHeapTerminationOnCorruption", 0, 0, 0, NULL, "堆损坏终止开", NULL},
+    {"18.10.29.6", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "PreXPSP2ShellProtocolBehavior", 0, 0, 0, NULL, "Shell 协议保护模式开", NULL},
+    {"18.10.40.1", CIS_POL "\\Messaging", "AllowMessageSync", 0, 0, 0, NULL, "关消息云同步", NULL},
+    {"18.10.57.2.3", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", "DisablePasswordSaving", 1, 0, 0, NULL, "RDP 客户端不保存密码", NULL},
+    {"18.10.57.3.11.1", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", "DeleteTempDirsOnExit", 1, 0, 0, NULL, "RDP 退出删临时文件夹", NULL},
+    {"18.10.66.2", CIS_POL_MS "\\WindowsStore", "AutoDownload", 4, 0, 0, NULL, "关 Store 自动下载安装", NULL},
+    {"18.10.92.2", CIS_POL "\\Sandbox", "AllowWriteToMappedFolders", 0, 0, 1, NULL, "Sandbox 禁文件夹映射", NULL},
+    {NULL, NULL, NULL, 0, 0, 0, NULL, NULL, NULL}
+};
+const struct win_cis_reg *win_cis_baseline_table(int *n_out)
+{
+    int n = 0;
+    while (WIN_CIS_TABLE[n].cis) n++;
+    if (n_out) *n_out = n;
+    return WIN_CIS_TABLE;
+}
+/* 判定：0=PASS 1=FAIL 2=WARN（audit 条目缺失）。cmp 0 等于/
+ * 1 ≥/2 ≤/3 在 1..want 内/4 为 {1,2}（deep17：CIS "1 or 2"
+ * 行，fix 写 want=1 不降级现值 2）。SZ 条目 scan 侧比串。 */
+int win_cis_reg_verdict(const struct win_cis_reg *e, int has, long cur)
+{
+    if (!e) return 2;
+    if (!has) return e->audit ? 2 : 1;
+    switch (e->cmp) {
+    case 1: return cur >= e->want ? 0 : 1;
+    case 2: return cur <= e->want ? 0 : 1;
+    case 3: return (cur >= 1 && cur <= e->want) ? 0 : 1;
+    case 4: return (cur == 1 || cur == 2) ? 0 : 1;
+    default: return cur == e->want ? 0 : 1;
+    }
+}
+/* deep16 B-P1-3：scenario 声明依赖判定。required_services/
+ * required_software 任一词命中标签别名即视为场景依赖该面。 */
+static int win_cis_scenario_gated(const struct win_cis_reg *e)
+{
+    if (!e->scenario_tag) return 0;
+    static const char *const W_WINRM[] = {"winrm", "winrs", "remoteshell",
+                                          "remote shell", NULL};
+    static const char *const W_PRINT[] = {"spooler", "printspooler",
+                                          "printing", "printer", "print",
+                                          NULL};
+    static const char *const W_CREDSSP[] = {"credssp", "rdp",
+                                            "remotedesktop",
+                                            "remote desktop", "termservice",
+                                            NULL};
+    static const char *const W_RPC[] = {"rpc", "rpcss", "remote procedure",
+                                        NULL};
+    static const char *const W_SMB[] = {"smb", "lanmanserver",
+                                        "lanmanworkstation", "file server",
+                                        "fileserver", "samba", NULL};
+    static const struct { const char *tag; const char *const *words; } ALIAS[] = {
+        { "winrm", W_WINRM }, { "print", W_PRINT },
+        { "credssp", W_CREDSSP }, { "rpc", W_RPC },
+        { "smb", W_SMB }, { NULL, NULL }
+    };
+    const char *const *words = NULL;
+    for (int i = 0; ALIAS[i].tag; i++)
+        if (strcmp(ALIAS[i].tag, e->scenario_tag) == 0) words = ALIAS[i].words;
+    if (!words) return 0;
+    const char *keys[] = {"required_services", "required_software",
+                          "required_roles", NULL};
+    for (int k = 0; keys[k]; k++) {
+        /* deep27 B-P2-3：统一 scenario 名单入口（含 EV 角色
+         * 回落口径）+ 整词匹配，子串不误门控 */
+        char *list = win_a_scenario_list("win_scenario_baseline",
+                                         keys[k]);
+        if (!list) continue;
+        struct strvec tv = {0};
+        win_csv_tokens(list, &tv);
+        int hit = 0;
+        for (size_t i = 0; i < tv.n && !hit; i++)
+            if (win_cis_alias_match(tv.v[i], words)) hit = 1;
+        sv_free(&tv);
+        free(list);
+        if (hit) return 1;
+    }
+    return 0;
+}
+
+static int scan_win_cis_baseline(struct findings *out)
+{
+    if (!win_d_is_windows()) {
+        win_d_unsupported(out, "CIS 注册表策略基线读取");
+        return 0;
+    }
+    int pass = 0, fail = 0, manual = 0, collect_failed = 0;
+    for (int i = 0; WIN_CIS_TABLE[i].cis; i++) {
+        const struct win_cis_reg *e = &WIN_CIS_TABLE[i];
+        int verdict;
+        long cur = 0;
+        char cur_sz[256] = "";
+        int qrc;
+        if (e->want_sz) {
+            qrc = reg_query_sz(e->key, e->name, cur_sz, sizeof(cur_sz));
+            verdict = qrc != 0 ? (e->audit ? 2 : 1)
+                           : (strcmp(cur_sz, e->want_sz) == 0 ? 0 : 1);
+        } else {
+            qrc = reg_query_dword(e->key, e->name, &cur);
+            verdict = win_cis_reg_verdict(e, qrc == 0, cur);
+        }
+        /* deep27 B-P2-2：采集失败行计 UNSUPPORTED，不冒充未达标 */
+        if (qrc == -2) {
+            collect_failed++;
+            findings_add(out, F_UNSUPPORTED,
+                         "CIS %s %s 采集失败（%s\\%s reg 查询执行失败/ACL 拒绝，"
+                         "非值缺失），本行无法判定",
+                         e->cis, e->label, e->key, e->name);
+            continue;
+        }
+        if (verdict == 0) { pass++; continue; }
+        /* deep16 B-P1-2/B-P1-3：audit-only 与 scenario 门控行
+         * 未达标记 MANUAL（不永计失败）；自动行未达标记 FAIL。 */
+        int is_manual = e->audit || win_cis_scenario_gated(e);
+        /* deep28 B-P1-2：三类行统一可操作格式（键\\值名 现值
+         * 目标），与 Server CIS 表同口径，照报告可手动修。 */
+        char cur_desc[320], want_desc[160];
+        /* deep31 B-P2-2：现值区分缺失/类型不符，目标按 cmp
+         * 语义写范围（cmp3=1..want、cmp4=1 或 2、cmp1 ≥、
+         * cmp2 ≤），不再一律写单值误导手动修。 */
+        const char *cur_absent = qrc == -3 ? "类型不符" : "缺失";
+        if (e->want_sz) {
+            snprintf(cur_desc, sizeof(cur_desc), "现值=%s",
+                     qrc == 0 ? cur_sz : cur_absent);
+            snprintf(want_desc, sizeof(want_desc), "目标 %s (REG_SZ)",
+                     e->want_sz);
+        } else {
+            if (qrc == 0)
+                snprintf(cur_desc, sizeof(cur_desc), "现值=%ld", cur);
+            else
+                snprintf(cur_desc, sizeof(cur_desc), "现值=%s", cur_absent);
+            switch (e->cmp) {
+            case 1:
+                snprintf(want_desc, sizeof(want_desc),
+                         "目标 >=%ld (REG_DWORD)", e->want);
+                break;
+            case 2:
+                snprintf(want_desc, sizeof(want_desc),
+                         "目标 <=%ld (REG_DWORD)", e->want);
+                break;
+            case 3:
+                snprintf(want_desc, sizeof(want_desc),
+                         "目标 1..%ld (REG_DWORD)", e->want);
+                break;
+            case 4:
+                snprintf(want_desc, sizeof(want_desc),
+                         "目标 1 或 2 (REG_DWORD)");
+                break;
+            default:
+                snprintf(want_desc, sizeof(want_desc),
+                         "目标 %ld (REG_DWORD)", e->want);
+                break;
+            }
+        }
+        if (is_manual) {
+            manual++;
+            findings_add(out, F_MANUAL,
+                         "CIS %s %s 未达标（%s\\%s %s，%s；%s，MANUAL："
+                         "手动经组策略/注册表改到目标值，域环境以胜出 "
+                         "GPO 为准，改后 gpupdate /force 复扫）",
+                         e->cis, e->label, e->key, e->name,
+                         cur_desc, want_desc,
+                         e->audit ? "audit-only"
+                                  : "scenario 声明依赖该面");
+        } else {
+            fail++;
+            findings_add(out, F_FAIL,
+                         "CIS %s %s 未达标（%s\\%s %s，%s；fix 备份后"
+                         "写目标值，手动同上经组策略/注册表）",
+                         e->cis, e->label, e->key, e->name,
+                         cur_desc, want_desc);
+        }
+    }
+    findings_add(out, fail ? F_WARN : F_PASS,
+                 "CIS 注册表策略基线：%d 达标 / %d 未达标(自动) / %d MANUAL / %d 采集失败",
+                 pass, fail, manual, collect_failed);
+    return 0;
+}
+
+/* deep16 B-P1-1：注册表备份硬门（与 Server q_reg_backup 同口径）。
+ * 备份目录由 C 侧确定性生成，备份成功后路径进 undo manifest
+ * （M 注记）；备份失败 required+ABORT，后续写永不执行。 */
+static char *win_d_ps_sq_escape(const char *s)
+{
+    struct sbuf sb;
+    sb_init(&sb);
+    for (const char *p = s; *p; p++) {
+        if (*p == '\'') sb_add(&sb, "''");
+        else sb_addn(&sb, p, 1);
+    }
+    return sb.buf ? sb.buf : xstrdup("");
+}
+
+static void q_reg_backup_d(struct txn *t, const char *const *keys)
+{
+    char *tmp = win_backup_temp_dir49();
+    char rnd[25];
+    if (!tmp || ccs_random_hex(rnd, 24) != 0) {
+        free(tmp);
+        /* required throw step blocks subsequent writes */
+        const char *av[6];
+        char *enc = win_ps_encoded_command(
+            "throw 'registry backup temp dir unavailable "
+            "(USERPROFILE invalid)'");
+        if (enc) {
+            av[0] = "powershell.exe"; av[1] = "-NoProfile";
+            av[2] = "-NonInteractive";
+            av[3] = "-EncodedCommand"; av[4] = enc;
+            av[5] = NULL;
+            q_argv(t, av, 1, ONFAIL_ABORT);
+            free(enc);
+        }
+        return;
+    }
+    char *dir = str_fmt("%s\\ccs-reg-backup-%s", tmp, rnd);
+    free(tmp);
+    char *edir = win_d_ps_sq_escape(dir);
+    struct sbuf sb;
+    sb_init(&sb);
+    sb_addf(&sb, "$ErrorActionPreference='Stop';$d='%s';"
+                 "if(Test-Path -LiteralPath $d){throw 'reg backup dir exists'};"
+                 "New-Item -ItemType Directory -Path $d|Out-Null;"
+                 "if(([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint)){throw 'reg backup dir is a reparse point'};", edir);
+    for (int i = 0; keys[i]; i++) {
+        char *esc = win_d_ps_sq_escape(keys[i]);
+        char *part = str_fmt("$f=Join-Path $d 'key%d.reg';"
+            "$rk='Registry::'+('%s' -replace '^HKLM\\','HKEY_LOCAL_MACHINE\\\\' -replace '^HKCU\\','HKEY_CURRENT_USER\\\\');"
+            "if(Test-Path -LiteralPath $rk){"
+            "reg.exe export '%s' $f /y|Out-Null;"
+            "if($LASTEXITCODE -ne 0){throw 'reg export backup failed'};"
+            "if(-not (Test-Path -LiteralPath $f)){throw 'reg backup missing'};"
+            "$fi=Get-Item -LiteralPath $f;"
+            "if($fi.Length -le 0){throw 'reg backup empty'};"
+            "$h=Get-Content -LiteralPath $f -TotalCount 1 -ErrorAction Stop;"
+            "if($h -notmatch 'Registry Editor'){throw 'reg backup unparseable'}"
+            "}else{"
+            "[IO.File]::WriteAllText($f,'CCS-ABSENT-KEY %s');"
+            "if(-not (Test-Path -LiteralPath $f)){throw 'reg backup marker missing'}"
+            "};",
+            i, esc, esc, esc);
+        sb_add(&sb, part);
+        free(part);
+        free(esc);
+    }
+    sb_add(&sb, "'REG_BACKUP='+$d");
+    char *full = str_fmt(
+        "$OutputEncoding=[Console]::OutputEncoding="
+        "[System.Text.Encoding]::UTF8;" WIN_PS_PIPE_ESCAPE_FN "%s",
+        sb.buf ? sb.buf : "");
+    char *enc = win_ps_encoded_command(full);
+    free(full);
+    sb_free(&sb);
+    if (enc) {
+        const char *av[6];
+        av[0] = "powershell.exe"; av[1] = "-NoProfile";
+        av[2] = "-NonInteractive"; av[3] = "-EncodedCommand";
+        av[4] = enc; av[5] = NULL;
+        q_argv(t, av, 1, ONFAIL_ABORT);
+        free(enc);
+    }
+    /* 备份路径进 undo manifest（备份步失败时本注记不执行）。 */
+    char *note = str_fmt("registry backup dir: %s (reg.exe import keyN.reg "
+                         "to restore; CCS-ABSENT-KEY marker = key was absent)",
+                         dir);
+    txn_queue_manifest_note(t, "win-registry-backup", note);
+    free(note);
+    free(edir);
+    free(dir);
+}
+
+/* deep16 B-P1-1：带逆操作的注册表写。原值存在→逆操作写回原
+ * 类型/数据；原值缺失→逆操作删除新建值。 */
+static void q_reg_write_inv(struct txn *t, const char *key,
+                            const char *name, const char *type,
+                            const char *data, int old_present,
+                            const char *old_type, const char *old_data)
+{
+    const char *av[11];
+    av[0] = "reg.exe"; av[1] = "add"; av[2] = key; av[3] = "/v";
+    av[4] = name; av[5] = "/t"; av[6] = type; av[7] = "/d";
+    av[8] = data; av[9] = "/f"; av[10] = NULL;
+    const char *inv[11];
+    if (old_present) {
+        inv[0] = "reg.exe"; inv[1] = "add"; inv[2] = key; inv[3] = "/v";
+        inv[4] = name; inv[5] = "/t"; inv[6] = old_type; inv[7] = "/d";
+        inv[8] = old_data; inv[9] = "/f"; inv[10] = NULL;
+    } else {
+        inv[0] = "reg.exe"; inv[1] = "delete"; inv[2] = key;
+        inv[3] = "/v"; inv[4] = name; inv[5] = "/f"; inv[6] = NULL;
+    }
+    struct txn_step st;
+    memset(&st, 0, sizeof(st));
+    st.argv = av;
+    st.inverse_argv = inv;
+    st.onfail = ONFAIL_ABORT;
+    txn_queue_run_steps(t, &st, 1, 1);
+}
+
+static int fix_win_cis_baseline(struct txn *t)
+{
+    if (!win_d_is_windows()) return 2;
+    struct pend { const struct win_cis_reg *e; int present;
+                  char old_type[64]; char old_data[4096]; };
+    struct pend *pend = NULL;
+    size_t npend = 0, capp = 0;
+    const char **keys = NULL;
+    size_t nkeys = 0, capk = 0;
+    int manual_bad = 0;
+    for (int i = 0; WIN_CIS_TABLE[i].cis; i++) {
+        const struct win_cis_reg *e = &WIN_CIS_TABLE[i];
+        char type[64] = "", data[4096] = "";
+        int qrc = reg_query_value(e->key, e->name, type, sizeof(type),
+                                  data, sizeof(data));
+        /* deep28 B-P2-1：原值截断时不写（逆操作会写回截断
+         * 值），本行降 MANUAL。deep31 B-P1-2：采集失败
+         * qrc==-2 同样不盲写（旧口径 present=0 盲写且逆
+         * 操作 delete，可能删掉真实原值），与 Server 同口径。 */
+        if (qrc == 1 || qrc == -2) { manual_bad++; continue; }
+        int present = qrc == 0;
+        int verdict;
+        if (e->want_sz) {
+            verdict = present && strcmp(data, e->want_sz) == 0 ? 0 : 1;
+        } else {
+            long cur = 0;
+            int cur_ok = present &&
+                win_parse_dword_data(data, &cur) == 0;
+            int has_dw = cur_ok && strcasecmp(type, "REG_DWORD") == 0;
+            verdict = win_cis_reg_verdict(e, has_dw, cur);
+        }
+        if (verdict == 0) continue;
+        if (e->audit || win_cis_scenario_gated(e)) { manual_bad++; continue; }
+        if (npend == capp) {
+            capp = capp ? capp * 2 : 16;
+            pend = xrealloc(pend, capp * sizeof(*pend));
+        }
+        pend[npend].e = e;
+        pend[npend].present = present;
+        snprintf(pend[npend].old_type, sizeof(pend[npend].old_type),
+                 "%s", type);
+        snprintf(pend[npend].old_data, sizeof(pend[npend].old_data),
+                 "%s", data);
+        npend++;
+        int dup = 0;
+        for (size_t k = 0; k < nkeys; k++)
+            if (strcmp(keys[k], e->key) == 0) dup = 1;
+        if (!dup) {
+            if (nkeys + 2 > capk) {
+                capk = capk ? capk * 2 : 16;
+                keys = xrealloc(keys, capk * sizeof(*keys));
+            }
+            keys[nkeys++] = e->key;
+            keys[nkeys] = NULL;
+        }
+    }
+    if (manual_bad)
+        ccs_fix_skip_reason_set(
+            "partial: CIS audit-only/scenario-gated rows not written "
+            "(MANUAL, see scan)");
+    if (npend == 0) { free(pend); free(keys); return 2; }
+    if (keys) q_reg_backup_d(t, keys);
+    free(keys);
+    for (size_t i = 0; i < npend; i++) {
+        const struct win_cis_reg *e = pend[i].e;
+        if (e->want_sz)
+            q_reg_write_inv(t, e->key, e->name, "REG_SZ", e->want_sz,
+                            pend[i].present, pend[i].old_type,
+                            pend[i].old_data);
+        else {
+            char dstr[32];
+            snprintf(dstr, sizeof(dstr), "%ld", e->want);
+            q_reg_write_inv(t, e->key, e->name, "REG_DWORD", dstr,
+                            pend[i].present, pend[i].old_type,
+                            pend[i].old_data);
+        }
+    }
+    free(pend);
+    return 0;
+}
+
 /* ================= 注册表 ================= */
 const struct check_item windows_win_d_checks[] = {
     {"wdigest",            "WDigest 明文凭据缓存",     "security",   RISK_MED, scan_wdigest,            fix_wdigest},
@@ -1499,5 +2078,6 @@ const struct check_item windows_win_d_checks[] = {
     {"firewall_logging",   "防火墙日志配置",           "network",    RISK_MED, scan_firewall_logging,   fix_firewall_logging},
     {"eventlog_retention", "事件日志保留策略",         "logging",    RISK_MED, scan_eventlog_retention, fix_eventlog_retention},
     {"interactive_logon",  "交互式登录策略",           "accounts",   RISK_MED, scan_interactive_logon,  fix_interactive_logon},
+    {"win_cis_baseline",   "CIS 注册表策略基线",       "security",   RISK_MED, scan_win_cis_baseline,   fix_win_cis_baseline},
 };
 const int windows_win_d_checks_count = (int)(sizeof(windows_win_d_checks) / sizeof(windows_win_d_checks[0]));

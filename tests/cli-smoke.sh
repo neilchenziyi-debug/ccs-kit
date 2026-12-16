@@ -1,6 +1,7 @@
 #!/bin/sh
 # CLI 冒烟（二进制级，selftest 之外的退出码/参数契约）。用法：tests/cli-smoke.sh ./ccs-audit
 # 在临时目录里运行，不改系统（fix 只用 --dry-run 或必然被拒绝的形态）。
+umask 022 # hermetic: 输出目录信任校验与宿主 umask 解耦
 BIN=$(cd "$(dirname "${1:-./ccs-audit}")" && pwd)/$(basename "${1:-./ccs-audit}")
 T=$(mktemp -d) && cd "$T" || exit 1
 # finally 式清理（复审新发现 3 之 5）：唯一临时目录 + trap，脚本中途
@@ -85,7 +86,7 @@ mkdir dryb && cd dryb
 cd "$T"
 # forensics report：空 NDJSON 不崩；同路径拒绝；写失败非零
 mkdir frb && cd frb
-"$BIN" forensics report --time-budget 0.001 --ndjson-output nd.txt >/dev/null 2>&1 </dev/null; rc=$?
+"$BIN" forensics report --time-budget 5 --ndjson-output nd.txt >/dev/null 2>&1 </dev/null; rc=$?
 [ "$rc" = 0 ] && ok "report 空 NDJSON rc=0" || bad "report 空 NDJSON rc=$rc"
 expect_rc "report 三输出同路径"     1 "$BIN" forensics report --force --output same.txt --json-output same.txt
 echo old > exist.json

@@ -5,6 +5,7 @@
 #ifndef CCS_WINDOWS_CHECKS_H
 #define CCS_WINDOWS_CHECKS_H
 
+#include <stddef.h>
 #include "../../core/registry.h"
 
 extern const struct check_item windows_checks[];
@@ -49,12 +50,23 @@ char *win_llmnr_merge_detail(const char *llmnr_detail, const char *netbios_detai
  * mshta/bitsadmin 等，合法路径也不能豁免强标记），
  * 2=弱信号（AppData/ProgramData 落点的未知程序，仅 WARN 不删）。 */
 int win_persistence_classify(const char *data);
+/* deep25 纯函数（供自检）：管理员成员编码行类别
+ * 1=组 0=用户 -1=未知；任务 State 禁用；共享 ACL 过宽；
+ * Winlogon Shell/Userinit 坏值。 */
+int win_admin_member_class(const char *encoded, char *name_out,
+                           size_t name_sz);
+int win_task_state_disabled(const char *state);
+int win_share_acl_broad(const char *acl);
+int win_winlogon_shell_bad(const char *data);
+int win_winlogon_userinit_bad(const char *data);
 
 /* 内置 Administrator 禁用安全性（D-16）：members_text 为每行
  * "名|Enabled(True/False/unknown)|SID" 的管理员成员表；
  * 存在 builtin_name 之外、Enabled=True 且 SID 非 RID500 的成员
  * 返回 1（可安全禁用），否则 0（WARN 不自动禁）。 */
 int win_admin_disable_safe(const char *members_text, const char *builtin_name);
+int win_expected_admin_usable(const char *members_text,
+                              char **expected, int nexp);
 
 /* 密码复杂度 fix 的静态 PowerShell 脚本（D-01，secedit 路径）：
  * 返回静态串（勿释放），含 PasswordComplexity = 1 与
@@ -100,3 +112,5 @@ int win_rdp_requirement_mode(const char *declared, int rds_installed);
 int win_uac_consent_verdict(long v);
 
 #endif /* CCS_WINDOWS_CHECKS_H */
+
+int ccs_win_svc_stop_rank(const char *name);

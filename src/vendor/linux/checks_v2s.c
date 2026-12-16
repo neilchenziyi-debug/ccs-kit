@@ -95,23 +95,7 @@ static int read_text(const char *abs, char **out)
 /* 包是否已安装。沙箱下把 dpkg 管理目录指到夹具（<root>/var/lib/dpkg），避免宿主状态渗入。 */
 static int pkg_installed(const char *name)
 {
-    char *admin = NULL;
-    const char *av[6];
-    int n = 0;
-    av[n++] = "dpkg-query";
-    if (in_sandbox()) {
-        admin = str_fmt("--admindir=%s", RP("/var/lib/dpkg"));
-        av[n++] = admin;
-    }
-    av[n++] = "-W";
-    av[n++] = "--showformat=${Status}";
-    av[n++] = name;
-    av[n] = NULL;
-    EngResult r = eng_shell_argv(av);
-    int ok = r.rc == 0 && r.out && strstr(r.out, "install ok installed") != NULL;
-    eng_result_free(&r);
-    free(admin);
-    return ok;
+    return ccs_pkg_installed(name); /* deep16 速度：统一 dpkg 缓存 */
 }
 
 /* "key = value" / "key=value" 行取值（去首尾空白）；key 须在行首（允许前导空白）。 */
@@ -223,20 +207,166 @@ static int value_all_loopback(const char *v)
     return ntok > 0 && !bad;
 }
 
-/* postfix：取 inet_interfaces（最后一次生效）；未设置返回 0（默认 all） */
-static int postfix_inet_interfaces(char *val, size_t vsz)
+/* deep17 P1-5：main.cf 逻辑行（续行以空白开头并入上一行）+
+ * mynetworks CIDR 逐 token 校验（旧子串判定被
+ * "127.0.0.0/8 172.17.0.0/16" 绕过）。 */
+static int postfix_maincf_get(const char *key, char *val, size_t vsz)
 {
     char *c = NULL;
     if (read_text("/etc/postfix/main.cf", &c) != 0) return -1;
     int n = 0, found = 0;
     char **lines = split_lines(c, &n);
-    for (int i = 0; i < n; i++) {
-        if (!line_is_data(lines[i])) continue;
-        if (kv_line_value(lines[i], "inet_interfaces", val, vsz)) found = 1;
+    struct sbuf logical; sb_init(&logical);
+    for (int i = 0; i <= n; i++) {
+        int cont = i < n && (lines[i][0] == ' ' || lines[i][0] == '\t') &&
+                   logical.buf && *logical.buf;
+        if (cont) {
+            sb_add(&logical, " ");
+            sb_add(&logical, lines[i]);
+            continue;
+        }
+        if (logical.buf && line_is_data(logical.buf) &&
+            kv_line_value(logical.buf, key, val, vsz))
+            found = 1;
+        sb_free(&logical); sb_init(&logical);
+        if (i < n) sb_add(&logical, lines[i]);
     }
+    sb_free(&logical);
     free_lines(lines, n);
     free(c);
     return found;
+}
+static int mynetworks_token_ok(const char *tok)
+{
+    if (strcmp(tok, "localhost") == 0 || strcmp(tok, "::1") == 0 ||
+        strcmp(tok, "[::1]/128") == 0 || strcmp(tok, "[::1]") == 0)
+        return 1;
+    if (tok[0] == '$') return 0; /* 变量展开不可判，fail-closed */
+    unsigned a, b, cc, d;
+    int prefix = 32, used = 0;
+    if (sscanf(tok, "%u.%u.%u.%u/%d%n", &a, &b, &cc, &d, &prefix, &used) >= 4 &&
+        tok[used] == '\0') {
+        if (a != 127 || b > 255 || cc > 255 || d > 255) return 0;
+        if (prefix < 8 || prefix > 32) return 0;
+        return 1;
+    }
+    return 0;
+}
+static int mynetworks_all_loopback(const char *v)
+{
+    char *c = xstrdup(v);
+    int ntok = 0, bad = 0;
+    for (char *p = c; *p; p++)
+        if (*p == ',' || *p == ';' || *p == '\t') *p = ' ';
+    char *save = NULL;
+    for (char *tok = strtok_r(c, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
+        ntok++;
+        if (!mynetworks_token_ok(tok)) bad = 1;
+    }
+    free(c);
+    return ntok > 0 && !bad;
+}
+static int postfix_master_override(void)
+{
+    char *c = NULL;
+    if (read_text("/etc/postfix/master.cf", &c) != 0) return 0;
+    int bad = 0, n = 0;
+    char **lines = split_lines(c, &n);
+    for (int i = 0; i < n; i++) {
+        if (!line_is_data(lines[i])) continue;
+        if (strstr(lines[i], "-o mynetworks=") ||
+            strstr(lines[i], "-o inet_interfaces=") ||
+            strstr(lines[i], "-o smtpd_relay_restrictions="))
+            bad = 1;
+    }
+    free_lines(lines, n);
+    free(c);
+    return bad;
+}
+
+/* deep18 B P1-7：master.cf -o 覆盖了哪个键（逐键判定，fix
+ * 对被覆盖键不盲改 main.cf——改了也不生效，还可能掩盖真实
+ * 生效值；未被覆盖的键照常修）。 */
+static int postfix_master_override_key(const char *key)
+{
+    char *c = NULL;
+    if (read_text("/etc/postfix/master.cf", &c) != 0) return 0;
+    char pat[128];
+    snprintf(pat, sizeof(pat), "-o %s=", key);
+    int bad = 0, n = 0;
+    char **lines = split_lines(c, &n);
+    for (int i = 0; i < n; i++)
+        if (line_is_data(lines[i]) && strstr(lines[i], pat)) bad = 1;
+    free_lines(lines, n);
+    free(c);
+    return bad;
+}
+/* deep19 A P1-4：对外邮件只认显式声明键
+ * scenario allow_network/external_mail/mail_server=true。
+ * required_services 含 postfix 是保活声明（下午测试
+ * ReadMe 写 required_services=postfix 是预期动作），
+ * 绝不能据此跳过 loopback/mynetworks 加固——旧口径把
+ * 保活声明误读为对外邮件，inet_interfaces=all +
+ * mynetworks 宽网段原样保留、scan 只报 MANUAL。 */
+static int mta_external_declared(void)
+{
+    /* deep34 B-P2-1：只认 trusted scenario 声明，baked/
+     * 模板/ambient 残留真值不跳过 postfix 加固。 */
+    static const char *const keys[] = {
+        "allow_network", "external_mail", "mail_server", NULL
+    };
+    for (int i = 0; keys[i]; i++)
+        if (ccs_scenario_key_present_trusted(keys[i]) &&
+            cfg_get_bool("scenario", keys[i], 0))
+            return 1;
+    return 0;
+}
+/* smtpd_relay_restrictions 只补缺失 token、保留既有
+ * check_/permit_ 类 token 顺序（旧整行替换会删掉场景的
+ * check_recipient_access 等策略）。want_mynetworks=0 时不补
+ * permit_mynetworks（对外邮件+mynetworks 宽时补它即开放中继）。
+ * 返回 malloc 新值；无缺失返回 NULL。 */
+static char *postfix_relay_merged(const char *cur, int want_mynetworks)
+{
+    int has_my = 0, has_sasl = 0, has_unauth = 0;
+    if (cur) {
+        char *copy = xstrdup(cur);
+        for (char *q = copy; *q; q++)
+            if (*q == ',' || *q == '\t') *q = ' ';
+        char *save = NULL;
+        for (char *tok = strtok_r(copy, " ", &save); tok;
+             tok = strtok_r(NULL, " ", &save)) {
+            if (strcmp(tok, "permit_mynetworks") == 0) has_my = 1;
+            if (strcmp(tok, "permit_sasl_authenticated") == 0) has_sasl = 1;
+            if (strcmp(tok, "defer_unauth_destination") == 0 ||
+                strcmp(tok, "reject_unauth_destination") == 0) has_unauth = 1;
+        }
+        free(copy);
+    }
+    struct sbuf sb; sb_init(&sb);
+    if (cur && *cur) sb_add(&sb, cur);
+    int added = 0;
+    struct { int need; const char *tok; } adds[3];
+    adds[0].need = want_mynetworks && !has_my;
+    adds[0].tok = "permit_mynetworks";
+    adds[1].need = !has_sasl;
+    adds[1].tok = "permit_sasl_authenticated";
+    adds[2].need = !has_unauth;
+    adds[2].tok = "defer_unauth_destination";
+    for (int i = 0; i < 3; i++) {
+        if (!adds[i].need) continue;
+        if (sb.len) sb_add(&sb, ", ");
+        sb_add(&sb, adds[i].tok);
+        added = 1;
+    }
+    if (!added) { sb_free(&sb); return NULL; }
+    return sb.buf ? sb.buf : xstrdup("");
+}
+
+/* postfix：取 inet_interfaces（最后一次生效）；未设置返回 0（默认 all） */
+static int postfix_inet_interfaces(char *val, size_t vsz)
+{
+    return postfix_maincf_get("inet_interfaces", val, vsz);
 }
 
 static int exim_local_interfaces(char *val, size_t vsz)
@@ -260,23 +390,73 @@ static int scan_mta_local_only(struct findings *out)
         findings_add(out, F_PASS, "配置声明本机为需对外收信的邮件服务器（[linux.mta] allow_network），不检查监听范围");
         return 0;
     }
+    /* deep18 B P1-7：scenario 声明对外邮件时不判 loopback
+     * FAIL、报 MANUAL（fix 不收缩，人工确认非开放中继） */
+    int external = mta_external_declared();
     int seen = 0;
     char val[256];
     int pf = postfix_inet_interfaces(val, sizeof(val));
+    /* deep14 B：postfix_harden EV（cp-debian）查 mynetworks 开放中继 */
+    {
+        const char *ev = profile_expected_value("mta_local_only", "postfix_harden");
+        int b, harden = (ev && ccs_parse_bool(ev, &b) && b) ||
+                        ccs_scenario_required_has("postfix");
+        if (harden && eng_is_regular_file(RP("/etc/postfix/main.cf"))) {
+            char mv[1024] = "";
+            int found2 = postfix_maincf_get("mynetworks", mv, sizeof(mv)) == 1;
+            int ok = found2 && mynetworks_all_loopback(mv);
+            findings_add(out, ok ? F_PASS : external ? F_MANUAL : F_FAIL,
+                         "postfix mynetworks = %s（目标仅 loopback 网段，逐 token CIDR 校验，防开放中继）%s",
+                         found2 ? mv : "未设置（默认按网卡子网放行）",
+                         (!ok && external)
+                             ? "；scenario 声明对外邮件，未收缩，MANUAL 确认非开放中继" : "");
+            if (postfix_master_override())
+                findings_add(out, external ? F_MANUAL : F_FAIL,
+                             "postfix master.cf 含 -o mynetworks/inet_interfaces/smtpd_relay_restrictions 覆盖（绕过 main.cf，须人工移除）");
+            /* relay restrictions 缺 unauth 兜底 = 开放中继面，
+             * 对外声明亦不豁免 */
+            char rv[1024] = "";
+            int rf = postfix_maincf_get("smtpd_relay_restrictions",
+                                        rv, sizeof(rv)) == 1;
+            int rok = rf && (strstr(rv, "defer_unauth_destination") ||
+                             strstr(rv, "reject_unauth_destination"));
+            if (!rok)
+                findings_add(out, F_FAIL,
+                             "postfix smtpd_relay_restrictions 缺 defer/reject_unauth_destination（开放中继风险，fix 只补缺失 token）");
+        }
+    }
     if (pf >= 0) {
         seen = 1;
+        /* deep50 A-P2-4: cp profile without harden EV
+         * and without required postfix: WARN/MANUAL,
+         * not FAIL the fix will never touch */
+        int pf_manual = ccs_cp_destructive() &&
+            !ccs_scenario_required_has("postfix") &&
+            !profile_expected_value("mta_local_only",
+                                    "postfix_harden");
         if (pf == 0)
-            findings_add(out, F_FAIL, "postfix 未设置 inet_interfaces（默认 all，对所有接口监听）");
+            findings_add(out, external || pf_manual ? F_MANUAL : F_FAIL,
+                         "postfix 未设置 inet_interfaces（默认 all，对所有接口监听）%s",
+                         external ? "；scenario 声明对外邮件，MANUAL 确认" : "");
         else if (value_all_loopback(val))
             findings_add(out, F_PASS, "postfix inet_interfaces = %s（仅本地）", val);
         else
-            findings_add(out, F_FAIL, "postfix inet_interfaces = %s（目标 loopback-only）", val);
+            findings_add(out, external || pf_manual ? F_MANUAL : F_FAIL,
+                         "postfix inet_interfaces = %s（目标 loopback-only）%s",
+                         val, external ? "；scenario 声明对外邮件，MANUAL 确认"
+                              : pf_manual ? "；本画像不自动加固 postfix（未声明 required postfix），MANUAL 确认" : "");
     }
     int ex = exim_local_interfaces(val, sizeof(val));
     if (ex >= 0) {
         seen = 1;
+        int ex_manual = ccs_cp_destructive() &&
+            !ccs_scenario_required_has("exim4") &&
+            !ccs_scenario_required_has("exim");
         if (ex == 0 || !value_all_loopback(val))
-            findings_add(out, F_FAIL, "exim4 dc_local_interfaces = '%s'（目标仅 127.0.0.1 ; ::1）", ex ? val : "");
+            findings_add(out, external || ex_manual ? F_MANUAL : F_FAIL,
+                         "exim4 dc_local_interfaces = '%s'（目标仅 127.0.0.1 ; ::1）%s",
+                         ex ? val : "",
+                         external ? "；scenario 声明对外邮件，MANUAL 确认" : "");
         else
             findings_add(out, F_PASS, "exim4 dc_local_interfaces = %s（仅本地）", val);
     }
@@ -284,33 +464,141 @@ static int scan_mta_local_only(struct findings *out)
     return 0;
 }
 
+/* deep31 A-P2-12 同类：postfix/exim 当前配置已坏时跳过该面
+ * MANUAL，另一面照常（validate ABORT 整项回滚连累）。 */
+static int mta_precheck_bad(const char *const *av)
+{
+    if (in_sandbox()) return 0;
+    if (!eng_is_executable_file(av[0])) return 0;
+    EngResult r = eng_shell_argv((const char **)av);
+    int bad = r.rc != 0;
+    eng_result_free(&r);
+    return bad;
+}
 static int fix_mta_local_only(struct txn *t)
 {
     if (cfg_get_bool("linux.mta", "allow_network", 0)) return 2;
-    char val[256];
+    int postfix_precheck_bad = 0, exim_precheck_bad = 0;
+    {
+        static const char *const pchk[] = {"/usr/sbin/postfix", "check", NULL};
+        static const char *const echk[] = {"/usr/sbin/exim4", "-bV", NULL};
+        postfix_precheck_bad = mta_precheck_bad(pchk);
+        exim_precheck_bad = mta_precheck_bad(echk);
+    }
+    int external = mta_external_declared();
     int queued = 0;
+    int postfix_queued = 0;
+    /* deep14 B 画像不串台：cp 画像无 postfix_harden EV（cp-mint）
+     * 不改 Postfix；非 cp 保持通用 loopback 修复。 */
+    {
+        const char *ev = profile_expected_value("mta_local_only", "postfix_harden");
+        int b, harden = (ev && ccs_parse_bool(ev, &b) && b) ||
+                        ccs_scenario_required_has("postfix");
+        /* deep50 A-P2-4: no whole-item return; exim face
+         * judged on its own declaration */
+        if (ccs_cp_destructive() && !harden)
+            ccs_fix_skip_reason_set(
+                "mta_local_only MANUAL：本画像不自动加固 postfix（未声明 required postfix），postfix 面须人工确认");
+        if (postfix_precheck_bad) {
+            ccs_fix_skip_reason_set(
+                "mta_local_only MANUAL：postfix 当前配置 postfix check 已失败，"
+                "跳过 postfix 面（不连累 exim 面），请人工修复后重跑");
+            queued = 1;
+        }
+        if (harden && !postfix_precheck_bad &&
+            eng_is_regular_file(RP("/etc/postfix/main.cf"))) {
+            char mv[1024] = "", rv[1024] = "";
+            int mf = postfix_maincf_get("mynetworks", mv, sizeof(mv)) == 1;
+            int my_loop = mf && mynetworks_all_loopback(mv);
+            /* deep18 B P1-7：对外声明不收缩 mynetworks；
+             * master.cf -o 覆盖的键不盲改 main.cf */
+            if (!external && !my_loop &&
+                !postfix_master_override_key("mynetworks")) {
+                txn_queue_fs_set(t, RP("/etc/postfix/main.cf"), "mynetworks",
+                                 "mynetworks = 127.0.0.0/8 [::1]/128");
+                queued = 1; postfix_queued = 1;
+                my_loop = 1;
+            }
+            int rf = postfix_maincf_get("smtpd_relay_restrictions", rv, sizeof(rv)) == 1;
+            if (!postfix_master_override_key("smtpd_relay_restrictions")) {
+                /* 只补缺失 token，保留既有策略顺序；mynetworks
+                 * 非 loopback（对外）时不补 permit_mynetworks */
+                char *merged = postfix_relay_merged(rf ? rv : NULL,
+                                                    my_loop || !external);
+                if (merged) {
+                    char *line = str_fmt("smtpd_relay_restrictions = %s",
+                                         merged);
+                    txn_queue_fs_set(t, RP("/etc/postfix/main.cf"),
+                                     "smtpd_relay_restrictions", line);
+                    free(line);
+                    free(merged);
+                    queued = 1; postfix_queued = 1;
+                }
+            }
+            if (postfix_master_override())
+                ccs_fix_skip_reason_set("mta_local_only：master.cf 含 -o 覆盖绕过 main.cf，被覆盖键未盲改，须人工移除后重跑");
+            else if (external)
+                ccs_fix_skip_reason_set("mta_local_only：scenario 声明对外邮件，未 loopback 化/未收缩 mynetworks，MANUAL 确认非开放中继");
+        }
+    }
+    char val[256];
     int pf = postfix_inet_interfaces(val, sizeof(val));
-    if (pf >= 0 && (pf == 0 || !value_all_loopback(val))) {
+    if (!external && !postfix_precheck_bad && pf >= 0 &&
+        (!ccs_cp_destructive() ||
+         ccs_scenario_required_has("postfix") ||
+         profile_expected_value("mta_local_only",
+                                "postfix_harden")) &&
+        (pf == 0 || !value_all_loopback(val)) &&
+        !postfix_master_override_key("inet_interfaces")) {
         txn_queue_fs_set(t, RP("/etc/postfix/main.cf"), "inet_interfaces",
                          "inet_interfaces = loopback-only");
-        queued = 1;
-        /* 仅当 postfix 正在运行才 reload（未运行时 reload 会失败并让本项回滚） */
-        if (!in_sandbox() && eng_service(ENGSVC_IS_ACTIVE, "postfix", NULL) == 0)
-            txn_queue_svc(t, ENGSVC_RELOAD, "postfix");
+        queued = 1; postfix_queued = 1;
+    }
+    /* deep17 P1-5 + deep18 B P1-7：main.cf 变更后先
+     * `postfix check` validate 再 reload（配置坏时整项回滚，
+     * 不把坏配置 reload 进运行中 Postfix） */
+    if (postfix_queued && !in_sandbox() &&
+        eng_service(ENGSVC_IS_ACTIVE, "postfix", NULL) == 0) {
+        if (eng_is_executable_file("/usr/sbin/postfix")) {
+            static const char *chk[] = {"/usr/sbin/postfix", "check", NULL};
+            struct txn_step vs;
+            memset(&vs, 0, sizeof(vs));
+            vs.argv = chk; vs.onfail = ONFAIL_ABORT;
+            txn_queue_validate_steps(t, &vs, 1);
+        }
+        txn_queue_svc(t, ENGSVC_RELOAD, "postfix");
     }
     int ex = exim_local_interfaces(val, sizeof(val));
-    if (ex >= 0 && (ex == 0 || !value_all_loopback(val))) {
+    if (exim_precheck_bad && ex >= 0) {
+        ccs_fix_skip_reason_set(
+            "mta_local_only MANUAL：exim4 当前配置 exim4 -bV 已失败，"
+            "跳过 exim 面（不连累 postfix 面），请人工修复后重跑");
+        queued = 1;
+    }
+    if (!external && !exim_precheck_bad && ex >= 0 &&
+        (!ccs_cp_destructive() ||
+         ccs_scenario_required_has("exim4") ||
+         ccs_scenario_required_has("exim")) &&
+        (ex == 0 || !value_all_loopback(val))) {
         txn_queue_fs_set(t, RP("/etc/exim4/update-exim4.conf.conf"), "dc_local_interfaces",
                          "dc_local_interfaces='127.0.0.1 ; ::1'");
         queued = 1;
         if (!in_sandbox()) {
-            /* exim4 配置需先 update-exim4.conf 重新生成再重启 */
+            /* exim4 配置需先 update-exim4.conf 重新生成，
+             * `exim4 -bV` validate 后再 reload（同 Postfix） */
             static const char *gen[] = {"update-exim4.conf", NULL};
             struct txn_step st;
             memset(&st, 0, sizeof(st));
             st.argv = gen;
             st.onfail = ONFAIL_ABORT;
             txn_queue_run_steps(t, &st, 1, 1);
+            if (eng_is_executable_file("/usr/sbin/exim4")) {
+                static const char *chk[] = {"/usr/sbin/exim4", "-bV", NULL};
+                struct txn_step vs;
+                memset(&vs, 0, sizeof(vs));
+                vs.argv = chk; vs.onfail = ONFAIL_ABORT;
+                txn_queue_validate_steps(t, &vs, 1);
+            }
             if (eng_service(ENGSVC_IS_ACTIVE, "exim4", NULL) == 0)
                 txn_queue_svc(t, ENGSVC_RELOAD, "exim4");
         }
@@ -330,38 +618,24 @@ static int name_cmp(const void *a, const void *b)
 /* lightdm 配置读取顺序（官方文档）：/usr/share、/etc/xdg 与 /etc/lightdm 下的 lightdm.conf.d 目录里的 .conf 文件
  * 按名字排序依次读取，最后读 /etc/lightdm/lightdm.conf——主文件优先级最高，会覆盖
  * 所有 drop-in。因此"最终生效值"= 按此顺序后者覆盖前者。 */
-static int lightdm_conf_files(struct strvec *out)
-{
-    static const char *const dirs[] = {
-        "/usr/share/lightdm/lightdm.conf.d", "/etc/xdg/lightdm/lightdm.conf.d",
-        "/etc/lightdm/lightdm.conf.d", NULL };
-    for (int d = 0; dirs[d]; d++) {
-        char **names = NULL;
-        size_t nn = 0;
-        if (eng_listdir(RP(dirs[d]), &names, &nn) != 0) continue;
-        qsort(names, nn, sizeof(char *), name_cmp);
-        for (size_t i = 0; i < nn; i++)
-            if (ends_with(names[i], ".conf"))
-                sv_push(out, str_fmt("%s/%s", dirs[d], names[i]));
-        eng_listdir_free(names, nn);
-    }
-    sv_push_dup(out, "/etc/lightdm/lightdm.conf");   /* 最后读、优先级最高 */
-    return 0;
-}
-
+/* deep41 B-P2: shared ccs_lightdm_conf_files (checks_mint.c) */
 /* lightdm 的 greeter-hide-users（[Seat:*] 或 [SeatDefaults]；后读文件覆盖先读）。返回 -1 未设置。 */
 static int lightdm_hide_users(void)
 {
     struct strvec files = {0};
-    lightdm_conf_files(&files);
+    ccs_lightdm_conf_files(&files);
     int result = -1;
+    /* deep28 A-P1-1 同类：seat0 专属节恒压通配节（与文件序
+     * 无关），两遍读：先全部通配、后全部 seat0。 */
+    for (int pass = 0; pass < 2; pass++)
     for (size_t i = 0; i < files.n; i++) {
         char *c = NULL;
         if (read_text(files.v[i], &c) != 0) continue;
         char v[64];
-        if (ini_get(c, "Seat:*", "greeter-hide-users", v, sizeof(v)) ||
-            ini_get(c, "SeatDefaults", "greeter-hide-users", v, sizeof(v)))
-            { int b; result = (ccs_parse_bool(v, &b) && b == 1) ? 1 : 0; }
+        static const char *const secs[] = {"SeatDefaults", "Seat:*", "Seat:seat0", NULL};
+        for (int si = (pass ? 2 : 0); si < (pass ? 3 : 2); si++)
+            if (ini_get(c, secs[si], "greeter-hide-users", v, sizeof(v)))
+                { int b; result = (ccs_parse_bool(v, &b) && b == 1) ? 1 : 0; }
         free(c);
     }
     sv_free(&files);
@@ -371,7 +645,7 @@ static int lightdm_hide_users(void)
 static int lightdm_xdmcp_enabled(void)
 {
     struct strvec files = {0};
-    lightdm_conf_files(&files);
+    ccs_lightdm_conf_files(&files);
     int on = 0;
     for (size_t i = 0; i < files.n; i++) {
         char *c = NULL;
@@ -420,14 +694,7 @@ static int gdm_hide_users(void)
 /* GDM 生效配置文件（审查 P1，与 checks.c 的同名 helper 同款：Debian 的
  * gdm3 只读 daemon.conf，Ubuntu/上游只读 custom.conf；读错文件会误报
  * FAIL 或漏报真实 XDMCP 开启。判定取 os-release 的 ID（facts 系统）。 */
-static int gdm_is_debian(void)
-{
-    struct fact_set *fs = facts_collect();
-    const char *id = fs ? fact_get(fs, "os_release.id") : NULL;
-    int d = id && strcasecmp(id, "debian") == 0;
-    facts_free(fs);
-    return d;
-}
+static int gdm_is_debian(void) { return ccs_distro_kind() == 2; }
 static const char *gdm_effective_conf(void)
 {
     return gdm_is_debian() ? "/etc/gdm3/daemon.conf" : "/etc/gdm3/custom.conf";
@@ -444,10 +711,39 @@ static int gdm_xdmcp_enabled(void)
     return on;
 }
 
+/* deep31 A-P2-10：DM present 与 lightdm_slick 同口径——
+ * 主配置/drop-in 目录/unit/可执行体任一证据；残留空目录
+ * 只 WARN 不写 drop-in（包已删只剩 /etc/lightdm 时旧口径
+ * 误判已装 FAIL 并落 drop-in）。 */
+static int login_lightdm_present(void)
+{
+    return eng_exists(RP("/etc/lightdm/lightdm.conf")) ||
+           eng_is_directory(RP("/etc/lightdm/lightdm.conf.d")) ||
+           eng_exists(RP("/usr/sbin/lightdm")) ||
+           eng_exists(RP("/usr/bin/lightdm")) ||
+           eng_exists(RP("/lib/systemd/system/lightdm.service")) ||
+           eng_exists(RP("/usr/lib/systemd/system/lightdm.service"));
+}
+static int login_gdm_present(void)
+{
+    return eng_exists(RP("/etc/gdm3/daemon.conf")) ||
+           eng_exists(RP("/etc/gdm3/custom.conf")) ||
+           eng_exists(RP("/etc/gdm3/greeter.dconf-defaults")) ||
+           eng_exists(RP("/usr/sbin/gdm3")) ||
+           eng_exists(RP("/usr/bin/gdm3")) ||
+           eng_exists(RP("/lib/systemd/system/gdm3.service")) ||
+           eng_exists(RP("/usr/lib/systemd/system/gdm3.service")) ||
+           eng_exists(RP("/lib/systemd/system/gdm.service")) ||
+           eng_exists(RP("/usr/lib/systemd/system/gdm.service"));
+}
 static int scan_login_screen_hardening(struct findings *out)
 {
-    int have_lightdm = eng_is_directory(RP("/etc/lightdm"));
-    int have_gdm = eng_is_directory(RP("/etc/gdm3"));
+    int have_lightdm = login_lightdm_present();
+    int have_gdm = login_gdm_present();
+    if (!have_lightdm && eng_is_directory(RP("/etc/lightdm")))
+        findings_add(out, F_WARN, "仅残留 /etc/lightdm 目录（无配置/unit/可执行体，LightDM 疑已卸载），不按已装判定");
+    if (!have_gdm && eng_is_directory(RP("/etc/gdm3")))
+        findings_add(out, F_WARN, "仅残留 /etc/gdm3 目录（无配置/unit/可执行体，GDM 疑已卸载），不按已装判定");
     if (!have_lightdm && !have_gdm) {
         findings_add(out, F_PASS, "未安装 lightdm/gdm3（无图形登录界面）");
         return 0;
@@ -470,7 +766,7 @@ static int scan_login_screen_hardening(struct findings *out)
 static int fix_login_screen_hardening(struct txn *t)
 {
     int queued = 0;
-    if (eng_is_directory(RP("/etc/lightdm"))) {
+    if (login_lightdm_present()) {
         int need_hide = lightdm_hide_users() != 1;
         int need_xdmcp = lightdm_xdmcp_enabled();
         char *main_c = NULL;
@@ -478,7 +774,8 @@ static int fix_login_screen_hardening(struct txn *t)
         char v[64];
         /* 主文件优先级最高：它自己写着违规值时，只放 drop-in 会被它覆盖，必须原地改主文件；
          * 否则用独立 drop-in（不碰用户原有配置，整文件写入，幂等）。 */
-        int main_hide = have_main && (ini_get(main_c, "Seat:*", "greeter-hide-users", v, sizeof(v)) ||
+        int main_hide = have_main && (ini_get(main_c, "Seat:seat0", "greeter-hide-users", v, sizeof(v)) ||
+                                      ini_get(main_c, "Seat:*", "greeter-hide-users", v, sizeof(v)) ||
                                       ini_get(main_c, "SeatDefaults", "greeter-hide-users", v, sizeof(v)));
         int main_xdmcp = have_main && ini_get(main_c, "XDMCPServer", "enabled", v, sizeof(v));
         char *edited = have_main ? xstrdup(main_c) : NULL;
@@ -487,10 +784,14 @@ static int fix_login_screen_hardening(struct txn *t)
         sb_init(&sb);
         if (need_hide) {
             if (main_hide) {
-                char *n2 = ini_set(edited, ini_get(main_c, "Seat:*", "greeter-hide-users", v, sizeof(v)) ? "Seat:*" : "SeatDefaults",
-                                   "greeter-hide-users", "true");
+                const char *sec = ini_get(main_c, "Seat:seat0", "greeter-hide-users", v, sizeof(v)) ? "Seat:seat0"
+                    : ini_get(main_c, "Seat:*", "greeter-hide-users", v, sizeof(v)) ? "Seat:*" : "SeatDefaults";
+                char *n2 = ini_set(edited, sec, "greeter-hide-users", "true");
                 free(edited); edited = n2; edit_main = 1;
-            } else sb_addf(&sb, "[Seat:*]\ngreeter-hide-users=true\n");
+            }
+            /* deep28 A-P1-1：恒写双节 drop-in（主文件通配好值
+             * 压不过靠前 drop-in 的 seat0 坏值） */
+            sb_addf(&sb, "[Seat:*]\ngreeter-hide-users=true\n[Seat:seat0]\ngreeter-hide-users=true\n");
         }
         if (need_xdmcp) {
             if (main_xdmcp) {
@@ -503,17 +804,23 @@ static int fix_login_screen_hardening(struct txn *t)
             queued = 1;
         }
         if (sb.buf && *sb.buf) {
-            txn_queue_fs_write(t, RP("/etc/lightdm/lightdm.conf.d/90-ccs-audit-login.conf"), sb.buf);
+            txn_queue_fs_write(t, RP("/etc/lightdm/lightdm.conf.d/99-zzz-ccs-audit-login.conf"), sb.buf);
+            ccs_comment_later_dropins(t, "/etc/lightdm/lightdm.conf.d",
+                "99-zzz-ccs-audit-login.conf", ".conf",
+                "^[[:space:]]*greeter-hide-users[[:space:]]*=[[:space:]]*(false|no|0)");
             queued = 1;
         }
         sb_free(&sb);
         free(edited);
         free(main_c);
     }
-    if (eng_is_directory(RP("/etc/gdm3"))) {
+    if (login_gdm_present()) {
         if (!gdm_hide_users()) {
-            txn_queue_fs_write(t, RP("/etc/dconf/db/gdm.d/90-ccs-audit-login"),
+            txn_queue_fs_write(t, RP("/etc/dconf/db/gdm.d/99-zzz-ccs-audit-login"),
                                "[org/gnome/login-screen]\ndisable-user-list=true\n");
+            ccs_comment_later_dropins(t, "/etc/dconf/db/gdm.d",
+                "99-zzz-ccs-audit-login", NULL,
+                "^[[:space:]]*disable-user-list[[:space:]]*=[[:space:]]*false");
             if (!in_sandbox() && eng_is_executable_file("/usr/bin/dconf")) {
                 static const char *upd[] = {"dconf", "update", NULL};
                 struct txn_step st;
@@ -557,13 +864,30 @@ static int apport_enabled(void)
     return on;
 }
 
+/* deep19 A P1-8：legacy 豁免统一 required_software ∪
+ * required_services（旧 prelink/whoopsie 无豁免、clients
+ * 只认 required_service，scenario 声明 ftp 工具仍 purge） */
+static int legacy_pkg_exempt(const char *pkg)
+{
+    if (ccs_required_service_has(pkg)) return 1;
+    int n = 0, hit = 0;
+    char **list = ccs_required_software_list(&n);
+    for (int i = 0; i < n; i++)
+        if (strcmp(list[i], pkg) == 0 ||
+            (strncmp(pkg, list[i], strlen(list[i])) == 0 &&
+             pkg[strlen(list[i])] == '-'))
+            hit = 1;
+    cfg_free_list(list, n);
+    return hit;
+}
 static int scan_legacy_components(struct findings *out)
 {
     int bad = 0;
     int have_dpkg = eng_is_executable_file("/usr/bin/dpkg-query");
     if (!have_dpkg)
         findings_add(out, F_UNSUPPORTED, "无 dpkg-query：无法判定 prelink/whoopsie 是否已安装（非 Debian 系包管理）");
-    if (have_dpkg && pkg_installed("prelink")) {
+    if (have_dpkg && pkg_installed("prelink") &&
+        !legacy_pkg_exempt("prelink")) {
         findings_add(out, F_FAIL, "prelink 已安装（会改写二进制，破坏 dpkg 完整性校验）");
         bad++;
     }
@@ -571,11 +895,29 @@ static int scan_legacy_components(struct findings *out)
         findings_add(out, F_FAIL, "apport 崩溃报告已启用（/etc/default/apport enabled=1）");
         bad++;
     }
-    if (have_dpkg && pkg_installed("whoopsie")) {
+    if (have_dpkg && pkg_installed("whoopsie") &&
+        !legacy_pkg_exempt("whoopsie")) {
         findings_add(out, F_FAIL, "whoopsie 已安装（崩溃报告上传守护进程）");
         bad++;
     }
-    if (!bad && have_dpkg) findings_add(out, F_PASS, "未发现 prelink/apport/whoopsie 遗留组件");
+    /* deep14 F CIS 2.2.x：不安全客户端包（nis/rsh/talk/telnet/
+     * ldap/ftp 客户端）。scenario 必需服务声明同名豁免（ftp
+     * 客户端可能是取证任务工具，声明才保）；未声明 fix purge。 */
+    if (have_dpkg) {
+        static const char *const clients[] = {
+            "nis", "rsh-client", "talk", "telnet", "ldap-utils", "ftp", NULL
+        };
+        for (int i = 0; clients[i]; i++) {
+            if (legacy_pkg_exempt(clients[i])) continue;
+            if (pkg_installed(clients[i])) {
+                findings_add(out, F_FAIL,
+                             "不安全客户端包 %s 已安装（CIS 2.2.x，fix 将 purge；必需则 scenario 声明）",
+                             clients[i]);
+                bad++;
+            }
+        }
+    }
+    if (!bad && have_dpkg) findings_add(out, F_PASS, "未发现 prelink/apport/whoopsie/不安全客户端遗留组件");
     return 0;
 }
 
@@ -587,25 +929,45 @@ static int fix_legacy_components(struct txn *t)
         queued = 1;
     }
     if (in_sandbox()) return queued ? 0 : 2;   /* 卸包动作不感知沙箱根，沙箱内不排队 */
-    if (pkg_installed("prelink")) {
+    if (pkg_installed("prelink") && !legacy_pkg_exempt("prelink") &&
+        !ccs_apt_purge_cascade_bad("prelink")) {
         /* 先还原被 prelink 改写的二进制（CIS 要求），失败可容忍；再卸载 */
         static const char *un[] = {"prelink", "-ua", NULL};
         static const char *rm[] = {"apt-get", "purge", "-y", "prelink", NULL};
-        struct txn_step s1, s2;
-        memset(&s1, 0, sizeof(s1)); memset(&s2, 0, sizeof(s2));
+        struct txn_step s1;
+        memset(&s1, 0, sizeof(s1));
         s1.argv = un; s1.onfail = ONFAIL_CONTINUE;
-        s2.argv = rm; s2.onfail = ONFAIL_ABORT;
+        s1.timeout_secs = 900; /* prelink -ua 全盘还原亦长耗时 */
         txn_queue_run_steps(t, &s1, 1, 0);
-        txn_queue_run_steps(t, &s2, 1, 1);
+        /* deep19 A P2-4：purge CONTINUE（旧 ABORT 拖整批
+         * 回滚，与客户端 purge 口径统一） */
+        ccs_queue_apt_step(t, rm, ONFAIL_CONTINUE, 0, 900);
         queued = 1;
     }
-    if (pkg_installed("whoopsie")) {
+    if (pkg_installed("whoopsie") && !legacy_pkg_exempt("whoopsie") &&
+        !ccs_apt_purge_cascade_bad("whoopsie")) {
         static const char *rm[] = {"apt-get", "purge", "-y", "whoopsie", NULL};
-        struct txn_step s;
-        memset(&s, 0, sizeof(s));
-        s.argv = rm; s.onfail = ONFAIL_ABORT;
-        txn_queue_run_steps(t, &s, 1, 1);
+        ccs_queue_apt_step(t, rm, ONFAIL_CONTINUE, 0, 900);
         queued = 1;
+    }
+    /* deep14 F：不安全客户端 purge（required 声明豁免同 scan；
+     * 逐包容错，单包失败不回滚整批） */
+    {
+        static const char *const clients[] = {
+            "nis", "rsh-client", "talk", "telnet", "ldap-utils", "ftp", NULL
+        };
+        for (int i = 0; clients[i]; i++) {
+            if (legacy_pkg_exempt(clients[i])) continue;
+            if (!pkg_installed(clients[i])) continue;
+            if (ccs_apt_purge_cascade_bad(clients[i])) {
+                ccs_fix_skip_reason_set("legacy_components：purge 模拟显示连带删除关键/必需包，已跳过该客户端 purge");
+                continue;
+            }
+            const char *rm[] = {"apt-get", "purge", "-y",
+                                clients[i], NULL};
+            ccs_queue_apt_step(t, rm, ONFAIL_CONTINUE, 0, 900);
+            queued = 1;
+        }
     }
     return queued ? 0 : 2;
 }
@@ -624,6 +986,14 @@ static int bt_active(void)
 
 static int scan_bluetooth_service(struct findings *out)
 {
+    /* deep19 A P2-4：required 声明 bluetooth 时保活优先，
+     * disable=true 也不停（scenario 声明是现场需求） */
+    if (ccs_required_service_has("bluetooth")) {
+        findings_add(out, F_PASS,
+                     "蓝牙服务为 scenario 必需服务（required_services "
+                     "含 bluetooth），保活不禁用");
+        return 0;
+    }
     int want_off = cfg_get_bool("linux.bluetooth", "disable", 0);
     /* 查询失败（负值，如无 systemd）≠ "未启用"：不能据此报 PASS */
     int ren = eng_service(ENGSVC_IS_ENABLED, "bluetooth.service", NULL);
@@ -646,12 +1016,18 @@ static int scan_bluetooth_service(struct findings *out)
 
 static int fix_bluetooth_service(struct txn *t)
 {
+    if (ccs_required_service_has("bluetooth")) return 2; /* P2-4 保活 */
     if (!cfg_get_bool("linux.bluetooth", "disable", 0)) return 2;   /* 前置不适用：未要求停用 */
     if (!bt_enabled() && !bt_active()) return 2;
-    if (bt_active()) txn_queue_svc(t, ENGSVC_STOP, "bluetooth.service");
-    txn_queue_svc(t, ENGSVC_DISABLE, "bluetooth.service");
-    txn_queue_svc(t, ENGSVC_MASK, "bluetooth.service");
-    return 0;
+    int q = 0;
+    if (bt_active() &&
+        txn_queue_svc_independent(t, ENGSVC_STOP, "bluetooth.service") == 0)
+        q++;
+    if (txn_queue_svc_independent(t, ENGSVC_DISABLE, "bluetooth.service") == 0)
+        q++;
+    if (txn_queue_svc_independent(t, ENGSVC_MASK, "bluetooth.service") == 0)
+        q++;
+    return q ? 0 : 2;
 }
 
 /* ================= 5. pam_unix_hardening pam_unix 强化 =================
@@ -668,11 +1044,13 @@ static int fix_bluetooth_service(struct txn *t)
  *   profile 与全部 pam.d 文件的 nullok（A-P1-4）。 */
 static const char *const PAM_UNIX_FILES[] = {"/etc/pam.d/common-auth", "/etc/pam.d/common-password", NULL};
 
-/* shadow 中密码字段为空（可无密码登录）的账户数。读失败返回 -1（未知），
- * 调用方不得当作 0 处理：去掉 pam_unix 的 nullok 后这些账户将无法再
- * 登录——未知时 fix 必须照有空密码账户一样拦截去 nullok（审查 P2，
- * 旧实现读失败返回 0，fail-open）。 */
-static int empty_password_accounts(char *first, size_t fsz)
+/* shadow 中密码字段为空（可无密码登录）的账户清单。读失败返回 -1
+ * （未知），调用方不得当作 0 处理：去掉 pam_unix 的 nullok 后这些
+ * 账户将无法再登录——未知时 fix 必须照有空密码账户一样拦截去
+ * nullok（审查 P2，旧实现读失败返回 0，fail-open）。names 非 NULL
+ * 时逐个 sv_push 账户名（调用方 sv_free）。 */
+static int empty_password_accounts(char *first, size_t fsz,
+                                   struct strvec *names)
 {
     char *c = NULL;
     int count = 0;
@@ -684,18 +1062,32 @@ static int empty_password_accounts(char *first, size_t fsz)
         const char *colon = strchr(lines[i], ':');
         if (!colon || colon == lines[i]) continue;
         if (colon[1] == ':') {                       /* name:: → 第二字段为空 */
+            size_t l = (size_t)(colon - lines[i]);
             if (count == 0 && first && fsz) {
-                size_t l = (size_t)(colon - lines[i]);
-                if (l >= fsz) l = fsz - 1;
-                memcpy(first, lines[i], l);
-                first[l] = '\0';
+                size_t cl = l >= fsz ? fsz - 1 : l;
+                memcpy(first, lines[i], cl);
+                first[cl] = '\0';
             }
+            if (names) sv_push(names, xstrndup(lines[i], l));
             count++;
         }
     }
     free_lines(lines, n);
     free(c);
     return count;
+}
+/* cp 画像显式声明 nullok=absent（Answer Key Q10/Q14）：此时空密码
+ * 账户不再是去 nullok 的拦截理由——fix 先 usermod -L 锁定它们
+ * （Mint AK Q10 root 空口令的官方解法即 passwd -l），再剥 nullok。
+ * deep13 真机：Debian nullok 3 分丢失，根因即旧守卫见空密码账户
+ * （或 shadow 不可读）整项拦截且跳过原因只报“前置条件不适用”，
+ * empty_password_fields 又是 RISK_HIGH、auto 无 --yes 时先被跳过，
+ * 两项互相等待、nullok 永不去除。无 EV 的通用画像保持旧守卫
+ * （不擅自锁账户），但跳过原因必须明示。 */
+static int nullok_ev_absent(void)
+{
+    const char *ev = profile_expected_value("pam_unix_hardening", "nullok");
+    return ev && strcmp(ev, "absent") == 0;
 }
 
 /* common-password 是否需要 use_authtok：pam_unix 之前存在设置
@@ -709,8 +1101,9 @@ static int pam_unix_needs_use_authtok(const char *content)
         struct ccs_pam_line pl;
         if (!ccs_pam_parse_line(lines[i], &pl)) continue;
         if (strcmp(pl.type, "password") != 0) continue;
+        /* P2：只有 pwquality/cracklib 提示并设置 authtok；
+         * pwhistory 不设置，其后 unix 不要求 use_authtok */
         if (ccs_pam_module_is(&pl, "pam_pwquality.so") ||
-            ccs_pam_module_is(&pl, "pam_pwhistory.so") ||
             ccs_pam_module_is(&pl, "pam_cracklib.so"))
             seen_setter = 1;
         else if (ccs_pam_module_is(&pl, "pam_unix.so") && seen_setter &&
@@ -733,7 +1126,8 @@ static int pam_unix_nullok_count(const char *content, int *seen_unix)
         if (seen_unix) *seen_unix = 1;
         if ((strcmp(pl.type, "auth") == 0 ||
              strcmp(pl.type, "password") == 0) &&
-            ccs_pam_arg_token(&pl, "nullok"))
+            (ccs_pam_arg_token(&pl, "nullok") ||
+             ccs_pam_arg_token(&pl, "nullok_secure")))
             hits++;
     }
     ccs_pam_free_lines(lines, n);
@@ -805,8 +1199,12 @@ static int scan_pam_unix_hardening(struct findings *out)
         free(files);
     }
     char who[64];
-    int empties = empty_password_accounts(who, sizeof(who));
-    if (bad && empties > 0)
+    int empties = empty_password_accounts(who, sizeof(who), NULL);
+    if (bad && empties > 0 && nullok_ev_absent())
+        findings_add(out, F_WARN, "存在 %d 个空密码账户（如 %s）：cp 画像 fix 将先 usermod -L 锁定这些账户"
+                                  "（空口令不可认证），再去除 nullok 并同步 pam-configs profile",
+                     empties, who);
+    else if (bad && empties > 0)
         findings_add(out, F_WARN, "存在 %d 个空密码账户（如 %s）：去 nullok 前须先设置密码，否则这些账户将无法登录；"
                                   "fix 在此之前不会去 nullok", empties, who);
     else if (bad && empties < 0)
@@ -836,8 +1234,14 @@ static int pam_unix_file_rewrite(struct txn *t, const char *path,
     struct sbuf sb;
     sb_init(&sb);
     int changed = 0;
+    int seen_pwquality = 0;
     for (int i = 0; i < n; i++) {
         struct ccs_pam_line pl;
+        if (ccs_pam_parse_line(lines[i], &pl) &&
+            strcmp(pl.type, "password") == 0 &&
+            (ccs_pam_module_is(&pl, "pam_pwquality.so") ||
+             ccs_pam_module_is(&pl, "pam_cracklib.so")))
+            seen_pwquality = 1;
         int is_unix = ccs_pam_parse_line(lines[i], &pl) &&
                       ccs_pam_module_is(&pl, "pam_unix.so") &&
                       (strcmp(pl.type, "auth") == 0 ||
@@ -854,15 +1258,17 @@ static int pam_unix_file_rewrite(struct txn *t, const char *path,
                 const char *st = p;
                 while (*p && *p != ' ' && *p != '\t') p++;
                 size_t len = (size_t)(p - st);
-                if (strip_nullok && len == 6 &&
-                    strncmp(st, "nullok", 6) == 0) continue;
+                if (strip_nullok &&
+                    ((len == 6 && strncmp(st, "nullok", 6) == 0) ||
+                     (len == 13 && strncmp(st, "nullok_secure", 13) == 0)))
+                    continue;
                 if (len == 11 && strncmp(st, "use_authtok", 11) == 0)
                     has_authtok = 1;
                 if (args.buf) sb_add(&args, " ");
                 sb_addn(&args, st, len);
             }
-            if (add_use_authtok && strcmp(pl.type, "password") == 0 &&
-                !has_authtok) {
+            if (add_use_authtok && seen_pwquality &&
+                strcmp(pl.type, "password") == 0 && !has_authtok) {
                 if (args.buf) sb_add(&args, " ");
                 sb_add(&args, "use_authtok");
             }
@@ -888,8 +1294,42 @@ static int pam_unix_file_rewrite(struct txn *t, const char *path,
 static int fix_pam_unix_hardening(struct txn *t)
 {
     int queued = 0;
-    int n_empty = empty_password_accounts(NULL, 0);
-    int block_nullok = n_empty != 0;
+    struct strvec empties = {0};
+    char who[64];
+    int n_empty = empty_password_accounts(who, sizeof(who), &empties);
+    /* cp 画像（EV nullok=absent）：先锁定空密码账户再去 nullok，
+     * 同一 txn 内动作按排队序执行，锁定步在所有 FS 写之前排队；
+     * 任一锁定失败（RUN_REQ）整项回滚、nullok 保留，不留半成品。
+     * shadow 不可读（未知）与无 EV 的通用画像仍拦截，并明示原因
+     * （旧实现返 2 无原因，main 只报“前置条件不适用”，真机无从
+     * 判断 nullok 为何没去掉）。 */
+    int lock_empties = n_empty > 0 && nullok_ev_absent();
+    /* deep14 P0：空密码锁定豁免操作用户/唯一可用管理员；有
+     * 账户因此锁不了时阻断去 nullok（去 nullok 后该账户无法
+     * 登录=组合锁死），改 MANUAL 先设强口令。 */
+    int guard_blocked = 0;
+    if (lock_empties) {
+        for (size_t i = 0; i < empties.n; i++)
+            if (ccs_operator_protected(empties.v[i]))
+                guard_blocked = 1;
+        /* deep15 P0-2 batch final-state for empty-password locks */
+        if (!ccs_usable_admin_path_excluding(empties.v, (int)empties.n, 0))
+            guard_blocked = 1;
+        if (guard_blocked) lock_empties = 0;
+    }
+    int block_nullok = n_empty != 0 && !lock_empties;
+    if (lock_empties) {
+        for (size_t i = 0; i < empties.n; i++) {
+            const char *av[] = {"usermod", "-L", "--", empties.v[i], NULL};
+            struct txn_step st;
+            memset(&st, 0, sizeof(st));
+            st.argv = av;
+            st.onfail = ONFAIL_ABORT;
+            txn_queue_run_steps(t, &st, 1, 1);
+        }
+        queued = 1;
+    }
+    sv_free(&empties);
     /* common-password use_authtok 需求先判定 */
     int need_authtok = 0;
     {
@@ -925,11 +1365,26 @@ static int fix_pam_unix_hardening(struct txn *t)
     if (!block_nullok &&
         ccs_pam_profile_strip_token(t, "pam_unix.so", "nullok") > 0)
         queued = 1;
+    if (!block_nullok &&
+        ccs_pam_profile_strip_token(t, "pam_unix.so", "nullok_secure") > 0)
+        queued = 1;
     if (need_authtok &&
         ccs_pam_profile_password_token(t, "pam_unix.so", NULL,
                                        "use_authtok") > 0)
         queued = 1;
-    return queued ? 0 : 2;
+    if (!queued) {
+        if (n_empty < 0)
+            ccs_fix_skip_reason_set("pam_unix_hardening：无法读取 /etc/shadow，未知是否存在空密码账户，"
+                                    "为防锁死账户未去除 nullok（请以 root 重跑或先人工核查 shadow）");
+        else if (guard_blocked)
+            ccs_fix_skip_reason_set("pam_unix_hardening：空密码账户为操作用户或唯一可用管理员路径，"
+                                    "未锁定也未去除 nullok（防组合锁死）：MANUAL 先设强口令后重跑");
+        else if (block_nullok)
+            ccs_fix_skip_reason_set("pam_unix_hardening：存在空密码账户且画像未声明 nullok=absent，"
+                                    "未去除 nullok（先给空密码账户设密/锁定，或用 cp 画像自动锁定后去除）");
+        return 2;
+    }
+    return 0;
 }
 
 /* ================= 6. separate_partitions 独立分区存在性（D 类） =================
@@ -1061,6 +1516,153 @@ static int fix_duplicate_ids(struct txn *t)
     return 2;   /* D 类：仅报告（改账户归属会让文件属主错位，须人工逐项处理） */
 }
 
+/* ---------- cis_file_access（deep14 F CIS 对照新增） ----------
+ * 目录内文件访问面：apt 密钥/源/auth 文件、sshd_config.d、
+ * audit 配置/日志/工具（Debian CIS 1.2.1.3/1.2.1.6/1.2.1.9、
+ * 5.1.1、6.2.4.x；Mint 6.2.4.x）。目录本身由 permissions
+ * 基线覆盖。口径：只收紧不放宽（cur & ~max 才 FAIL/fix chmod
+ * 到 max，保留更严模式）；属主非 root 只 WARN 不 chown（audit
+ * 日志属主 root、工具 root 为 CIS 目标，chown 迁移人工确认）；
+ * 缺失目录跳过（组件未装不 FAIL）；单次 fix 上限 64。 */
+struct cis_access_dir { const char *dir; unsigned max_mode; };
+static const struct cis_access_dir CIS_ACCESS_DIRS[] = {
+    {"/etc/apt/trusted.gpg.d", 0644},
+    {"/etc/apt/auth.conf.d", 0640},
+    {"/usr/share/keyrings", 0644},
+    {"/etc/apt/sources.list.d", 0644},
+    {"/etc/ssh/sshd_config.d", 0600},
+    {"/etc/audit", 0640},
+    {"/etc/audit/rules.d", 0640},
+    {"/var/log/audit", 0640},
+    {NULL, 0}
+};
+static const char *const CIS_AUDIT_TOOLS[] = {
+    "/sbin/auditctl", "/sbin/aureport", "/sbin/ausearch",
+    "/sbin/autrace", "/sbin/auditd", "/usr/sbin/auditctl",
+    "/usr/sbin/aureport", "/usr/sbin/ausearch",
+    "/usr/sbin/autrace", "/usr/sbin/auditd", NULL
+};
+static void cis_queue_chmod(struct txn *t, const char *abs, unsigned mode)
+{
+    char ms[16];
+    snprintf(ms, sizeof(ms), "%04o", mode);
+    const char *av[] = {"chmod", ms, RP(abs), NULL};
+    struct txn_step st;
+    memset(&st, 0, sizeof(st));
+    st.argv = av;
+    st.onfail = ONFAIL_CONTINUE;
+    txn_queue_run_steps(t, &st, 1, 0);
+}
+static int scan_cis_file_access(struct findings *out)
+{
+    int checked = 0, bad = 0;
+    for (int d = 0; CIS_ACCESS_DIRS[d].dir; d++) {
+        char **names = NULL;
+        size_t nn = 0;
+        if (eng_listdir(RP(CIS_ACCESS_DIRS[d].dir), &names, &nn) != 0)
+            continue;
+        for (size_t i = 0; i < nn; i++) {
+            char *abs = str_fmt("%s/%s", CIS_ACCESS_DIRS[d].dir, names[i]);
+            struct stat st;
+            if (lstat(RP(abs), &st) == 0 && S_ISREG(st.st_mode)) {
+                checked++;
+                unsigned cur = (unsigned)(st.st_mode & 07777);
+                if (cur & ~CIS_ACCESS_DIRS[d].max_mode) {
+                    if (bad < 20)
+                        findings_add(out, F_FAIL,
+                                     "%s 权限 %04o 宽于 CIS 上限 %04o（fix 只收紧）",
+                                     abs, cur, CIS_ACCESS_DIRS[d].max_mode);
+                    bad++;
+                }
+                if (st.st_uid != 0)
+                    findings_add(out, F_WARN,
+                                 "%s 属主 uid=%u（CIS 目标 root，只审计不 chown）",
+                                 abs, (unsigned)st.st_uid);
+            }
+            free(abs);
+        }
+        eng_listdir_free(names, nn);
+    }
+    /* /var/log/audit 目录本身 <=0750（CIS 6.2.4.1/6.2.4.4） */
+    {
+        struct stat st;
+        if (lstat(RP("/var/log/audit"), &st) == 0 && S_ISDIR(st.st_mode)) {
+            checked++;
+            unsigned cur = (unsigned)(st.st_mode & 07777);
+            if (cur & ~0750u) {
+                findings_add(out, F_FAIL,
+                             "/var/log/audit 目录权限 %04o 宽于 CIS 上限 0750", cur);
+                bad++;
+            }
+        }
+    }
+    for (int i = 0; CIS_AUDIT_TOOLS[i]; i++) {
+        struct stat st;
+        if (lstat(RP(CIS_AUDIT_TOOLS[i]), &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+        checked++;
+        unsigned cur = (unsigned)(st.st_mode & 07777);
+        if (cur & ~0755u) {
+            findings_add(out, F_FAIL,
+                         "audit 工具 %s 权限 %04o 宽于 CIS 上限 0755",
+                         CIS_AUDIT_TOOLS[i], cur);
+            bad++;
+        }
+        if (st.st_uid != 0)
+            findings_add(out, F_WARN,
+                         "audit 工具 %s 属主 uid=%u（CIS 目标 root，只审计）",
+                         CIS_AUDIT_TOOLS[i], (unsigned)st.st_uid);
+    }
+    if (checked == 0)
+        findings_add(out, F_UNSUPPORTED,
+                     "未发现 apt/sshd/audit 访问面文件，无法判定");
+    else if (bad == 0)
+        findings_add(out, F_PASS,
+                     "CIS 文件访问面 %d 个文件权限全部不宽于上限", checked);
+    else if (bad > 20)
+        findings_add(out, F_WARN, "CIS 文件访问面过宽共 %d 个（仅列前 20）", bad);
+    return 0;
+}
+static int fix_cis_file_access(struct txn *t)
+{
+    int queued = 0;
+    for (int d = 0; CIS_ACCESS_DIRS[d].dir && queued < 64; d++) {
+        char **names = NULL;
+        size_t nn = 0;
+        if (eng_listdir(RP(CIS_ACCESS_DIRS[d].dir), &names, &nn) != 0)
+            continue;
+        for (size_t i = 0; i < nn && queued < 64; i++) {
+            char *abs = str_fmt("%s/%s", CIS_ACCESS_DIRS[d].dir, names[i]);
+            struct stat st;
+            if (lstat(RP(abs), &st) == 0 && S_ISREG(st.st_mode) &&
+                ((unsigned)(st.st_mode & 07777) & ~CIS_ACCESS_DIRS[d].max_mode)) {
+                cis_queue_chmod(t, abs, (unsigned)(st.st_mode & 07777) & CIS_ACCESS_DIRS[d].max_mode);
+                queued++;
+            }
+            free(abs);
+        }
+        eng_listdir_free(names, nn);
+    }
+    {
+        struct stat st;
+        if (queued < 64 && lstat(RP("/var/log/audit"), &st) == 0 &&
+            S_ISDIR(st.st_mode) &&
+            ((unsigned)(st.st_mode & 07777) & ~0750u)) {
+            cis_queue_chmod(t, "/var/log/audit", (unsigned)(st.st_mode & 07777) & 0750u);
+            queued++;
+        }
+    }
+    for (int i = 0; CIS_AUDIT_TOOLS[i] && queued < 64; i++) {
+        struct stat st;
+        if (lstat(RP(CIS_AUDIT_TOOLS[i]), &st) == 0 && S_ISREG(st.st_mode) &&
+            ((unsigned)(st.st_mode & 07777) & ~0755u)) {
+            cis_queue_chmod(t, CIS_AUDIT_TOOLS[i], (unsigned)(st.st_mode & 07777) & 0755u);
+            queued++;
+        }
+    }
+    return queued ? 0 : 2;
+}
+
 /* ---------- 注册表 ---------- */
 const struct check_item linux_v2s_checks[] = {
     {"mta_local_only",         "MTA 仅本地投递",     "services", RISK_MED, scan_mta_local_only,         fix_mta_local_only},
@@ -1070,5 +1672,6 @@ const struct check_item linux_v2s_checks[] = {
     {"pam_unix_hardening",     "pam_unix 强化",      "accounts", RISK_MED, scan_pam_unix_hardening,     fix_pam_unix_hardening},
     {"separate_partitions",    "独立分区",           "system",   RISK_LOW, scan_separate_partitions,    fix_separate_partitions},
     {"duplicate_ids",          "账户/组唯一性",      "accounts", RISK_LOW, scan_duplicate_ids,          fix_duplicate_ids},
+    {"cis_file_access",        "CIS 文件访问面",     "files",    RISK_LOW, scan_cis_file_access,        fix_cis_file_access},
 };
 const int linux_v2s_checks_count = (int)(sizeof(linux_v2s_checks) / sizeof(linux_v2s_checks[0]));

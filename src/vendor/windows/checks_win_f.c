@@ -75,6 +75,7 @@
  *   win_wmi_persistence 无 EV（系统自带订阅白名单为内置小表）
  */
 #include "checks_win_f.h"
+#include "checks_server.h"
 #include "../../config.h"
 #include "../../core/txn.h"
 #include "../../engine/engine.h"
@@ -121,15 +122,35 @@ static void free_lines(char **v, int n)
 /* 逗号分隔的清单：拆成 trim 后的 token（空 token 跳过；条目本身可含空格）。 */
 static void csv_tokens(const char *csv, struct strvec *out)
 {
+    /* deep44 A-11 unified grammar (schema/ps1 same):
+     * quoted item = one token (commas/spaces kept);
+     * closing quote must be followed by comma/space/end
+     * (apostrophe in O'Brien kept); junk after closing
+     * quote until comma discarded; unclosed quote takes
+     * the rest; unquoted items split on commas only. */
     if (!csv) return;
     const char *p = csv;
     while (*p) {
-        while (*p == ',') p++;
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
         if (!*p) break;
+        if (*p == '"' || *p == '\'') {
+            char q = *p++;
+            const char *e = p;
+            while (*e) {
+                if (*e == q &&
+                    (q == '"' || e[1] == '\0' || e[1] == ',' ||
+                     e[1] == ' ' || e[1] == '\t'))
+                    break;
+                e++;
+            }
+            if (e > p) sv_push(out, xstrndup(p, (size_t)(e - p)));
+            p = *e ? e + 1 : e;
+            while (*p && *p != ',') p++; /* discard junk */
+            continue;
+        }
         const char *e = strchr(p, ',');
         size_t len = e ? (size_t)(e - p) : strlen(p);
         while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
-        while (len > 0 && (*p == ' ' || *p == '\t')) { p++; len--; }
         if (len > 0) sv_push(out, xstrndup(p, len));
         p = e ? e + 1 : p + len;
     }
@@ -145,12 +166,15 @@ static EngResult run_av(const char *const *argv)
 static EngResult run_ps_static(const char *script)
 {
     /* deep12 B-P2-2：注入 ccsE 转义函数供 pipe 字段拼接使用 */
-    char *full = str_fmt("%s%s", WIN_PS_PIPE_ESCAPE_FN, script);
+    /* deep44 A-7: non-terminating errors must not
+     * become empty-set fake PASS */
+    char *full = str_fmt("$ErrorActionPreference='Stop';%s%s",
+                         WIN_PS_PIPE_ESCAPE_FN, script);
     char *enc = win_ps_encoded_command(full);
     free(full);
     if (!enc) {
         EngResult r;
-        r.rc = -1; r.out = xstrdup(""); r.err = xstrdup("encoded command failed");
+        r.rc = -1; r.out = xstrdup(""); r.err = xstrdup("encoded command failed"); r.truncated = 0;
         return r;
     }
     const char *av[8];
@@ -179,7 +203,12 @@ static void q_argv(struct txn *t, const char *const *argv, int required, int onf
 
 static void q_ps(struct txn *t, const char *script, int required)
 {
-    char *enc = win_ps_encoded_command(script);
+    /* deep45 A-9: non-terminating cmdlet errors must
+     * fail the step, not exit 0 as fake success */
+    char *full = str_fmt("$ErrorActionPreference='Stop';%s",
+                         script);
+    char *enc = win_ps_encoded_command(full);
+    free(full);
     if (!enc) return;
     const char *av[8];
     av[0] = "powershell.exe";
@@ -1040,7 +1069,7 @@ static int scan_win_wmi_persistence(struct findings *out)
         return 0;
     }
     EngResult r = run_ps_static(WIN_F_WMI_PS);
-    if (r.rc != 0 || !r.out) {
+    if (r.rc != 0 || !r.out || r.truncated) {
         eng_result_free(&r);
         findings_add(out, F_UNSUPPORTED,
                      "无法枚举 WMI 事件订阅（Get-CimInstance root/subscription 执行失败："
@@ -1128,7 +1157,7 @@ static int collect_reg_s_text(const char *key, char **out)
     av[0] = "reg.exe"; av[1] = "query"; av[2] = key;
     av[3] = "/s"; av[4] = NULL;
     EngResult r = run_av(av);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || !r.out || r.truncated) { eng_result_free(&r); return -1; }
     if (out) *out = r.out;
     else free(r.out);
     free(r.err);
@@ -1158,19 +1187,19 @@ static int collect_appinit_text_key(const char *key, char **out)
     av1[0] = "reg.exe"; av1[1] = "query"; av1[2] = key;
     av1[3] = "/v"; av1[4] = "AppInit_DLLs"; av1[5] = NULL;
     EngResult r1 = run_av(av1);
-    if (r1.rc == 0 && r1.out) { sb_add(&sb, r1.out); ok = 1; }
+    if (r1.rc == 0 && r1.out && !r1.truncated) { sb_add(&sb, r1.out); ok = 1; }
     eng_result_free(&r1);
     const char *av2[6];
     av2[0] = "reg.exe"; av2[1] = "query"; av2[2] = key;
     av2[3] = "/v"; av2[4] = "LoadAppInit_DLLs"; av2[5] = NULL;
     EngResult r2 = run_av(av2);
-    if (r2.rc == 0 && r2.out) { sb_add(&sb, r2.out); ok = 1; }
+    if (r2.rc == 0 && r2.out && !r2.truncated) { sb_add(&sb, r2.out); ok = 1; }
     eng_result_free(&r2);
     const char *av3[6];
     av3[0] = "reg.exe"; av3[1] = "query"; av3[2] = key;
     av3[3] = "/v"; av3[4] = "RequireSignedAppInit_DLLs"; av3[5] = NULL;
     EngResult r3 = run_av(av3);
-    if (r3.rc == 0 && r3.out) sb_add(&sb, r3.out);
+    if (r3.rc == 0 && r3.out && !r3.truncated) sb_add(&sb, r3.out);
     eng_result_free(&r3);
     if (!ok) { sb_free(&sb); return -1; }
     if (out) *out = sb.buf ? sb.buf : xstrdup("");
@@ -1339,7 +1368,7 @@ static int fix_win_ifeo_hijack(struct txn *t)
     /* destructive 动作级门：删除注册表值/清空注入列表须经确认门
      * （与批 A/B 的 destructive 门同语义；本项无专用 [windows.ifeo]
      * 确认键，协调员接线时如需可追加）。 */
-    if (!cfg_get_bool("core", "destructive", 0)) return 2;
+    if (!win_cp_destructive_gate()) return 2;
     char *allowed_dbg = win_a_scenario_list("win_ifeo_hijack", "allowed_debuggers");
     char *allowed_dlls = win_a_scenario_list("win_ifeo_hijack", "allowed_appinit_dlls");
     int queued = 0;

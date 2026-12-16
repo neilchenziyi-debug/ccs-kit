@@ -24,6 +24,8 @@
 #ifndef CCS_WINDOWS_CHECKS_WIN_A_H
 #define CCS_WINDOWS_CHECKS_WIN_A_H
 
+#include "../../util.h"
+
 #include <stddef.h>
 
 #include "../../core/registry.h"
@@ -87,7 +89,9 @@ int win_a_parse_reg_dword(const char *text, const char *name, long *out);
  * "(Default)" 时匹配默认值行（真实输出显示 "(Default)"，本地化系统
  * 为本地化名称，故按"行首 token 后跟 REG_* 类型"识别，不比对字面名）；
  * name 含空格时按整名前缀 + 空白 + REG_* 类型匹配（D-22 同类）。
- * 成功返回 0 并填 type_out/data_out（可为 NULL 跳过）；否则 -1。 */
+ * 成功返回 0 并填 type_out/data_out（可为 NULL 跳过）；
+ * 数据超缓冲截断返回 1（deep28 B-P2-1，调用方不得把截断
+ * 值当完整原值回滚）；未找到 -1。 */
 int win_a_parse_reg_value(const char *text, const char *name,
                           char *type_out, size_t tsz,
                           char *data_out, size_t dsz);
@@ -120,6 +124,7 @@ int win_a_is_media_ext(const char *path);
 /* 路径是否位于 <盘>:\Windows\ 或 <盘>:\Program Files[(x86)]\
  * （锚定首分量；C:\evil\Windows\ 不算）。 */
 int win_a_path_is_system_dir(const char *path);
+int win_a_startup_ignored(const char *path);
 
 /* 功能名是否在默认禁用表（TelnetClient、TFTP、SMB1Protocol 家族、
  * PowerShell v2 引擎）：启用即 FAIL，与场景声明无关。name 为 NULL 返回 0。 */
@@ -138,8 +143,34 @@ const char *win_a_group_sid(const char *group);
 
 /* 场景期望清单：EV checks.<check_id>.expected_values.<key> 优先，
  * 其次 [scenario] <key>（cfg_get_list 语义）；key 可含 '.'（如
- * "expected_remote_desktop_users"）。返回 malloc'd 逗号串（调用方释放），
- * 未声明时返回 NULL。 */
+ * "expected_remote_desktop_users"）。返回 malloc'd 逗号串（调用方释放）；
+ * deep43 A-P1-2 三态：未声明 NULL、显式空声明 ""（零基线，
+ * 不回落默认/EV）、有值逗号串。 */
 char *win_a_scenario_list(const char *check_id, const char *key);
+/* deep27 B-P1-3/P1-5：scenario 来源门（baked/模板不计可信，
+ * 与 Linux ccs_scenario_* 同口径）+ 已注入判定。 */
+int win_scenario_key_present_trusted(const char *key);
+int win_scenario_any_declared(void);
+/* deep27 B-P2-2 + deep28 B-P1-1：reg.exe 查询结果分类。
+ * 0=成功，-1=键/值不存在，-2=采集失败。classify 双查
+ * out/err（reg 错误走 stderr）且认中英文缺失/拒绝文案；
+ * classify_key 文案不可判时结构化探针（查键/父键存在性，
+ * 与本地化文案无关）区分缺失与采集失败。 */
+int win_reg_query_classify(int rc, const char *out, const char *err);
+int win_reg_query_classify_key(int rc, const char *out, const char *err,
+                               const char *key);
+/* deep28 B-P1-8：HKCU 归属核对。scenario operator_user 已
+ * 声明且与运行账户 USERNAME 不一致时返回 1 并填两名。 */
+int win_hkcu_operator_mismatch(char *cur, size_t csz, char *op, size_t osz);
+/* deep29 B-P2-12：reg 采集失败中央记录（首个点名+计数），
+ * scan 包装/fix partial 统一取走；缺失(-1)不记录。 */
+void win_reg_error_clear(void);
+void win_reg_error_note(const char *key, const char *name, const char *why);
+int win_reg_error_take(char *buf, size_t n);
+/* deep27 B-P2-3：CIS scenario 别名整词匹配纯函数（entry 为
+ * 单个声明词，words 为别名表；子串不命中，如 fingerprint
+ * 不命中 print）。 */
+int win_cis_alias_match(const char *entry, const char *const *words);
+void win_csv_tokens(const char *csv, struct strvec *out);
 
 #endif /* CCS_WINDOWS_CHECKS_WIN_A_H */

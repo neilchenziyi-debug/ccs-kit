@@ -60,6 +60,8 @@
  *     与 win_guest_admin_accounts 的移除门同语义）
  */
 #include "checks_win_a.h"
+#include "checks.h" /* win_admin_member_class */
+#include "checks_server.h"
 #include "../../config.h"
 #include "../../core/facts.h"
 #include "../../core/profile.h"
@@ -115,15 +117,35 @@ static const char *find_ci(const char *hay, const char *needle)
 /* 逗号分隔的清单：拆成 trim 后的 token（空 token 跳过；条目本身可含空格）。 */
 static void csv_tokens(const char *csv, struct strvec *out)
 {
+    /* deep44 A-11 unified grammar (schema/ps1 same):
+     * quoted item = one token (commas/spaces kept);
+     * closing quote must be followed by comma/space/end
+     * (apostrophe in O'Brien kept); junk after closing
+     * quote until comma discarded; unclosed quote takes
+     * the rest; unquoted items split on commas only. */
     if (!csv) return;
     const char *p = csv;
     while (*p) {
-        while (*p == ',') p++;
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
         if (!*p) break;
+        if (*p == '"' || *p == '\'') {
+            char q = *p++;
+            const char *e = p;
+            while (*e) {
+                if (*e == q &&
+                    (q == '"' || e[1] == '\0' || e[1] == ',' ||
+                     e[1] == ' ' || e[1] == '\t'))
+                    break;
+                e++;
+            }
+            if (e > p) sv_push(out, xstrndup(p, (size_t)(e - p)));
+            p = *e ? e + 1 : e;
+            while (*p && *p != ',') p++; /* discard junk */
+            continue;
+        }
         const char *e = strchr(p, ',');
         size_t len = e ? (size_t)(e - p) : strlen(p);
         while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
-        while (len > 0 && (*p == ' ' || *p == '\t')) { p++; len--; }
         if (len > 0) sv_push(out, xstrndup(p, len));
         p = e ? e + 1 : p + len;
     }
@@ -166,12 +188,15 @@ static EngResult run_av(const char *const *argv)
 static EngResult run_ps_static(const char *script)
 {
     /* deep12 B-P2-2：注入 ccsE 转义函数供 pipe 字段拼接使用 */
-    char *full = str_fmt("%s%s", WIN_PS_PIPE_ESCAPE_FN, script);
+    /* deep44 A-7: non-terminating errors must not
+     * become empty-set fake PASS */
+    char *full = str_fmt("$ErrorActionPreference='Stop';%s%s",
+                         WIN_PS_PIPE_ESCAPE_FN, script);
     char *enc = win_ps_encoded_command(full);
     free(full);
     if (!enc) {
         EngResult r;
-        r.rc = -1; r.out = xstrdup(""); r.err = xstrdup("encoded command failed");
+        r.rc = -1; r.out = xstrdup(""); r.err = xstrdup("encoded command failed"); r.truncated = 0;
         return r;
     }
     const char *av[8];
@@ -200,7 +225,12 @@ static void q_argv(struct txn *t, const char *const *argv, int required, int onf
 
 static void q_ps(struct txn *t, const char *script, int required)
 {
-    char *enc = win_ps_encoded_command(script);
+    /* deep45 A-9: non-terminating cmdlet errors must
+     * fail the step, not exit 0 as fake success */
+    char *full = str_fmt("$ErrorActionPreference='Stop';%s",
+                         script);
+    char *enc = win_ps_encoded_command(full);
+    free(full);
     if (!enc) return;
     const char *av[8];
     av[0] = "powershell.exe";
@@ -276,9 +306,17 @@ static int reg_query_value(const char *key, const char *name,
         av[3] = "/v"; av[4] = name; av[5] = NULL;
     }
     EngResult r = run_av(av);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || !r.out || r.truncated) {
+        int cls = r.truncated ? -2
+                              : win_reg_query_classify_key(r.rc, r.out, r.err, key);
+        if (cls == -2)
+            win_reg_error_note(key, name, r.truncated ? "输出截断" : "ACL/超时/采集失败");
+        eng_result_free(&r);
+        return cls == 0 ? -2 : cls;
+    }
     int found = win_a_parse_reg_value(r.out, name, type_out, tsz,
                                       data_out, dsz);
+    if (found == -2) win_reg_error_note(key, name, "值超长截断");
     eng_result_free(&r);
     return found;
 }
@@ -286,12 +324,17 @@ static int reg_query_value(const char *key, const char *name,
 static int reg_query_dword(const char *key, const char *name, long *out)
 {
     char type[64], data[256];
-    if (reg_query_value(key, name, type, sizeof(type), data, sizeof(data)) != 0)
+    int qrc = reg_query_value(key, name, type, sizeof(type), data, sizeof(data));
+    if (qrc != 0) return qrc;
+    if (strcasecmp(type, "REG_DWORD") != 0) {
+        win_reg_error_note(key, name, "类型非 REG_DWORD");
+        return -3;
+    }
+    long v;
+    if (win_parse_dword_data(data, &v) != 0) {
+        win_reg_error_note(key, name, "REG_DWORD 数据形态异常");
         return -1;
-    if (strcasecmp(type, "REG_DWORD") != 0) return -1;
-    char *end = NULL;
-    long v = strtol(data, &end, 0); /* reg 输出为 0x 十六进制 */
-    if (end == data) return -1;
+    }
     *out = v;
     return 0;
 }
@@ -351,7 +394,54 @@ int win_a_parse_group_members(const char *text, const char *group_sid,
         while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
         if (len == 0) continue;
         char *kv = xstrndup(v, len);
-        win_pipe_unescape(kv); /* deep12 B-P2-2 */
+        /* deep33 A6：新格式 name|CLASS=X|SID=Y 归一为
+         * name|X|Y（win_admin_member_class 可解析）；
+         * 旧格式纯名保持（类别未知，fix 不摘）。 */
+        char *cls = strstr(kv, "|CLASS=");
+        if (cls) {
+            /* deep34 A-P2-14：归一 name|Class|SID|Enabled|pwstate */
+            char *sidp = strstr(cls, "|SID=");
+            char *enp = strstr(cls, "|ENABLED=");
+            char *pwp = strstr(cls, "|PWSTATE=");
+            char clsbuf[64] = "", sidbuf[128] = "";
+            char enbuf[32] = "unknown", pwbuf[32] = "unknown";
+            {
+                const char *e = sidp ? sidp : cls + strlen(cls);
+                size_t l = (size_t)(e - (cls + 7));
+                if (l >= sizeof(clsbuf)) l = sizeof(clsbuf) - 1;
+                memcpy(clsbuf, cls + 7, l); clsbuf[l] = '\0';
+            }
+            if (sidp) {
+                const char *e = enp ? enp : sidp + strlen(sidp);
+                size_t l = (size_t)(e - (sidp + 5));
+                if (l >= sizeof(sidbuf)) l = sizeof(sidbuf) - 1;
+                memcpy(sidbuf, sidp + 5, l); sidbuf[l] = '\0';
+            }
+            if (enp) {
+                const char *e = pwp ? pwp : enp + strlen(enp);
+                size_t l = (size_t)(e - (enp + 9));
+                if (l >= sizeof(enbuf)) l = sizeof(enbuf) - 1;
+                memcpy(enbuf, enp + 9, l); enbuf[l] = '\0';
+            }
+            if (pwp) snprintf(pwbuf, sizeof(pwbuf), "%s", pwp + 9);
+            *cls = '\0';
+            char enc[768];
+            snprintf(enc, sizeof(enc), "%s|%s|%s|%s|%s", kv,
+                     clsbuf, sidbuf, enbuf, pwbuf);
+            free(kv);
+            kv = xstrdup(enc);
+        }
+        /* 名段 ccsE 解码（类别/SID 无转义） */
+        {
+            char *bar = strchr(kv, '|');
+            if (bar) {
+                *bar = '\0';
+                win_pipe_unescape(kv);
+                *bar = '|';
+            } else {
+                win_pipe_unescape(kv);
+            }
+        }
         sv_push(&sv, kv);
     }
     free_lines(lines, n);
@@ -365,7 +455,10 @@ int win_a_parse_group_members(const char *text, const char *group_sid,
 static int field_value(const char *seg, const char *key, char *out, size_t sz)
 {
     /* deep12 B-P2-2：末次命中 + ccsE 解码（winutil 共享实现） */
-    return win_pipe_field_value(seg, key, out, sz);
+    int rc = win_pipe_field_value(seg, key, out, sz);
+    if (rc == -2)
+        win_reg_error_note("PS 结构化输出", key, "字段超长截断，未判定");
+    return rc;
 }
 
 static int field_bool(const char *seg, const char *key)
@@ -588,12 +681,14 @@ int win_a_parse_reg_value(const char *text, const char *name,
         while (dl > 0 && (d[dl - 1] == ' ' || d[dl - 1] == '\t' ||
                           d[dl - 1] == '\r'))
             dl--;
+        int trunc = 0;
         if (data_out && dsz) {
-            if (dl >= dsz) dl = dsz - 1;
+            if (dl >= dsz) { dl = dsz - 1; trunc = 1; }
             memcpy(data_out, d, dl);
             data_out[dl] = '\0';
         }
-        found = 0;
+        /* deep28 B-P2-1：截断明示返回 1，不静默当完整值 */
+        found = trunc ? 1 : 0;
     }
     free_lines(lines, n);
     return found;
@@ -686,6 +781,13 @@ static const struct win_a_group_sid_map WIN_A_GROUP_SIDS[] = {
     { "Remote Desktop Users", "S-1-5-32-555" },
     { "Backup Operators",     "S-1-5-32-551" },
     { "Power Users",          "S-1-5-32-547" },
+    /* deep19 P1-3：本地特权组扩全（DC 域面见 priv_groups） */
+    { "Account Operators",    "S-1-5-32-548" },
+    { "Server Operators",     "S-1-5-32-549" },
+    { "Print Operators",      "S-1-5-32-550" },
+    { "Network Configuration Operators", "S-1-5-32-556" },
+    { "Hyper-V Administrators", "S-1-5-32-578" },
+    { "Remote Management Users", "S-1-5-32-580" },
 };
 
 const char *win_a_group_sid(const char *group)
@@ -697,18 +799,299 @@ const char *win_a_group_sid(const char *group)
     return NULL;
 }
 
-/* 场景期望清单：EV checks.<check_id>.expected_values.<key> 优先，
- * 其次 [scenario] <key>。与 win_server_scenario_roles 不同：
- * [scenario] 键只按逗号切分（成员名/功能名可含空格，不用
- * cfg_get_list 的空白切分）。返回 malloc'd 逗号串（调用方释放），
- * 未声明时返回 NULL。 */
+/* 场景期望清单：deep23 真机 P0 同类——[scenario] 声明即当轮
+ * ReadMe 完整基线，覆盖 baked/profile EV 预声明（旧口径 EV
+ * 优先，baked 值会盖掉现场 scenario）；仅 scenario 未声明时
+ * 回落 EV checks.<check_id>.expected_values.<key> 与
+ * win_scenario_baseline EV 槽。[scenario] 键只按逗号切分
+ * （成员名/功能名可含空格，不用 cfg_get_list 的空白切分）。
+ * 返回 malloc'd 逗号串（调用方释放），未声明时返回 NULL。 */
+int win_scenario_key_present_trusted(const char *key)
+{
+    if (!key || !cfg_get("scenario", key)) return 0;
+    int src = cfg_source_of("scenario", key);
+    return src == CFG_SRC_CONFIG || src == CFG_SRC_EXPLICIT ||
+           src == CFG_SRC_CLI;
+}
+void win_csv_tokens(const char *csv, struct strvec *out)
+{
+    csv_tokens(csv, out);
+}
+int win_reg_query_classify(int rc, const char *out, const char *err)
+{
+    if (rc == 0) return 0;
+    /* deep28 B-P1-1：reg.exe 错误走 stderr，旧口径只查 stdout
+     * 且只认英文，缺失行全变采集失败。双查 + 中英文文案。 */
+    static const char *const missing[] = {
+        "unable to find", "找不到指定的注册表", "系统找不到指定的",
+        NULL };
+    static const char *const denied[] = {
+        "access is denied", "拒绝访问", NULL };
+    for (int i = 0; missing[i]; i++)
+        if ((out && find_ci(out, missing[i])) ||
+            (err && find_ci(err, missing[i])))
+            return -1;
+    for (int i = 0; denied[i]; i++)
+        if ((out && find_ci(out, denied[i])) ||
+            (err && find_ci(err, denied[i])))
+            return -2;
+    return -2;
+}
+/* deep29 B-P2-12 中央记录 */
+static char g_reg_err[1024];
+static int g_reg_err_n = 0;
+void win_reg_error_clear(void) { g_reg_err[0] = '\0'; g_reg_err_n = 0; }
+void win_reg_error_note(const char *key, const char *name, const char *why)
+{
+    if (g_reg_err_n == 0)
+        snprintf(g_reg_err, sizeof(g_reg_err), "%s\\%s（%s）",
+                 key ? key : "?", name ? name : "(Default)",
+                 why ? why : "采集失败");
+    g_reg_err_n++;
+}
+int win_reg_error_take(char *buf, size_t n)
+{
+    if (!g_reg_err_n) return 0;
+    if (buf && n)
+        snprintf(buf, n, "%s%s", g_reg_err,
+                 g_reg_err_n > 1 ? " 等多处" : "");
+    win_reg_error_clear();
+    return 1;
+}
+int win_reg_query_classify_key(int rc, const char *out, const char *err,
+                               const char *key)
+{
+    int cls = win_reg_query_classify(rc, out, err);
+    if (cls != -2 || rc == 0 || !key || !*key) return cls;
+    /* deep29 B-P1-5：超时/引擎错误（rc<0）不走探针直接 -2；
+     * 探针须枚举父键子键清单确认目标子键确实不在清单中才判
+     * 缺失（父键可查≠子键缺失，ACL 拒绝子键时父键仍可查）；
+     * 只缓存 -1（缺失），-2 不缓存（fix 建键后不 stale）。 */
+    if (rc < 0) return -2;
+    static char cache_key[64][512];
+    static int cache_n = 0;
+    for (int i = 0; i < cache_n; i++)
+        if (strcmp(cache_key[i], key) == 0) return -1;
+    /* deep30 B-P2：键长超缓冲时 parent 截断会假判缺失，
+     * 不探针直接采集失败（保守方向）。 */
+    if (strlen(key) >= 512) return -2;
+    int result = -2;
+    const char *av[4];
+    av[0] = "reg.exe"; av[1] = "query"; av[2] = key; av[3] = NULL;
+    EngResult r = run_av(av);
+    if (r.rc == 0 && !r.truncated) result = -1; /* 键在、值缺失 */
+    eng_result_free(&r);
+    if (result == -2) {
+        char parent[512];
+        snprintf(parent, sizeof(parent), "%s", key);
+        char *slash = strrchr(parent, '\\');
+        if (slash && slash != parent) {
+            const char *leaf = slash + 1;
+            *slash = '\0';
+            av[2] = parent;
+            r = run_av(av);
+            if (r.rc == 0 && r.out && !r.truncated) {
+                /* deep33 B-P2-3：只匹配子键行——整行恰为
+                 * 父键全路径+\\leaf（或其子路径），父键路径
+                 * 自身重复组件（…\\Foo\\Foo）不再误判在清单。
+                 * reg 输出子键为 HKEY_ 全称，与 parent 简写
+                 * 经 win_reg_output_key_is_child 归一比对；
+                 * leaf 须为紧随父路径的整组件。 */
+                int in_list = 0;
+                int nl = 0;
+                char **lines = split_lines(r.out, &nl);
+                for (int i = 0; i < nl && !in_list; i++) {
+                    char *line = trim(lines[i]);
+                    if (!win_reg_output_key_is_child(line, parent))
+                        continue;
+                    /* 子键行相对父路径的尾部：取最后一个
+                     * 组件序列首段与 leaf 比 */
+                    const char *tail = line + strlen(line);
+                    /* 找父路径组件数对应的分隔：简化为尾部
+                     * 须以 \\leaf 结尾或含 \\leaf\\ 且行
+                     * 组件数=父组件数+1（或更多时首子组件
+                     * 为 leaf 时尾部形态同判） */
+                    size_t llen = strlen(line), leaflen = strlen(leaf);
+                    if (llen > leaflen &&
+                        line[llen - leaflen - 1] == '\\' &&
+                        strcasecmp(line + llen - leaflen, leaf) == 0)
+                        in_list = 1;
+                    (void)tail;
+                }
+                free_lines(lines, nl);
+                if (!in_list) result = -1;
+            }
+            eng_result_free(&r);
+        }
+    }
+    if (result == -1 && cache_n < 64) {
+        snprintf(cache_key[cache_n], sizeof(cache_key[0]), "%s", key);
+        cache_n++;
+    }
+    return result;
+}
+/* deep30 B-P1-3：HKCU 归属以进程令牌用户为准（whoami 输出
+ * DOMAIN\\user），不信可伪造的 USERNAME 环境；whoami 失败
+ * 才回落 USERDOMAIN\\USERNAME 并在 cur 标注未验证。
+ * operator_user 只认可信来源声明；scenario 已声明账户面
+ * 却未声明 operator_user 时按归属未知判 mismatch（不再
+ * 静默当一致，提权账户≠场景用户是 Win11 代测常态）。
+ * 域比对：声明带域须域+名全等（OTHER\\alice ≠ 本机 alice）；
+ * UPN alice@corp.example 与令牌 CORP\\alice 按本地部+域
+ * 前缀比对；裸名声明只比名（本机账户假设）。 */
+static void win_token_user(char *buf, size_t bufsz)
+{
+    static char cache[256] = "";
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        const char *av[] = {"whoami.exe", NULL};
+        EngResult r = run_av(av);
+        if (r.rc == 0 && r.out) {
+            char *line = r.out;
+            while (*line == ' ' || *line == '\t') line++;
+            char *eol = strpbrk(line, "\r\n");
+            if (eol) *eol = '\0';
+            if (*line && strchr(line, '\\'))
+                snprintf(cache, sizeof(cache), "%s", line);
+        }
+        eng_result_free(&r);
+    }
+    if (cache[0]) { snprintf(buf, bufsz, "%s", cache); return; }
+    /* 回落 env 不缓存（自检/环境变化须即时反映） */
+    const char *u = getenv("USERNAME");
+    const char *d = getenv("USERDOMAIN");
+    if (u && *u)
+        snprintf(buf, bufsz, "%s\\%s(未验证)", d && *d ? d : "?", u);
+    else
+        snprintf(buf, bufsz, "(未知)");
+}
+int win_hkcu_operator_mismatch(char *cur, size_t csz, char *op, size_t osz)
+{
+    const char *decl = win_scenario_key_present_trusted("operator_user")
+        ? cfg_get("scenario", "operator_user") : NULL;
+    char token[256];
+    win_token_user(token, sizeof(token));
+    if (cur && csz) snprintf(cur, csz, "%s", token);
+    if (op && osz)
+        snprintf(op, osz, "%s",
+                 decl && *decl ? decl : "(未声明 operator_user)");
+    /* deep48 A-P2: operator_user=root/Administrator is
+     * never a valid operator declaration - mismatch
+     * (WARN + no HKCU writes) */
+    if (decl && *decl) {
+        const char *lp = strrchr(decl, '\\');
+        lp = lp ? lp + 1 : decl;
+        char bare[128];
+        size_t bn = strcspn(lp, "@ \t,");
+        if (bn >= sizeof(bare)) bn = sizeof(bare) - 1;
+        memcpy(bare, lp, bn);
+        bare[bn] = '\0';
+        if (strcasecmp(bare, "root") == 0 ||
+            strcasecmp(bare, "administrator") == 0)
+            return 1;
+    }
+    if (!decl || !*decl) {
+        /* 无 scenario 账户面时 HKCU 即运行用户自身，不报；
+         * 已声明 authorized_users/admins 却缺 operator_user
+         * 时归属未知，按 mismatch 处理（WARN+不写 HKCU）。 */
+        return win_scenario_key_present_trusted("authorized_users") ||
+               win_scenario_key_present_trusted("admins");
+    }
+    /* deep33 B-P1-7：whoami 失败回落 env 未验证身份直接
+     * 判 mismatch（fail-closed，WARN+不写 HKCU），不再剥
+     * 标注与令牌同等对待——env 可伪造。 */
+    if (strstr(token, "(未验证)") || strcmp(token, "(未知)") == 0)
+        return 1;
+    char tok[256];
+    snprintf(tok, sizeof(tok), "%s", token);
+    const char *tok_bare = strrchr(tok, '\\');
+    tok_bare = tok_bare ? tok_bare + 1 : tok;
+    char tok_dom[128] = "";
+    if (tok_bare > tok)
+        snprintf(tok_dom, sizeof(tok_dom), "%.*s",
+                 (int)(tok_bare - tok - 1), tok);
+    const char *at = strchr(decl, '@');
+    if (at && at != decl) { /* UPN */
+        if (strncasecmp(decl, tok_bare, (size_t)(at - decl)) != 0 ||
+            tok_bare[at - decl] != '\0')
+            return 1;
+        const char *udom = at + 1;
+        size_t dl = strlen(tok_dom);
+        return !(dl && strncasecmp(udom, tok_dom, dl) == 0 &&
+                 (udom[dl] == '\0' || udom[dl] == '.'));
+    }
+    const char *bare = strrchr(decl, '\\');
+    if (bare) {
+        char decl_dom[128];
+        snprintf(decl_dom, sizeof(decl_dom), "%.*s",
+                 (int)(bare - decl), decl);
+        /* deep33 B-P1-7：机器名取注册表 ComputerName（系统
+         * 面），不用可伪造的 COMPUTERNAME env 做等价判定；
+         * 注册表取不到时只有 .\\ 声明算本机且令牌域须与
+         * 声明域严格比对（不假定令牌为本机）。 */
+        char machine_buf[128] = "";
+        {
+            char type[64], data[256];
+            if (reg_query_value(
+                    "HKLM\\SYSTEM\\CurrentControlSet\\Control\\"
+                    "ComputerName\\ComputerName",
+                    "ComputerName", type, sizeof(type),
+                    data, sizeof(data)) == 0)
+                snprintf(machine_buf, sizeof(machine_buf), "%s",
+                         trim(data));
+        }
+        const char *machine = machine_buf[0] ? machine_buf : NULL;
+        int decl_local = strcmp(decl_dom, ".") == 0 ||
+            (machine && strcasecmp(decl_dom, machine) == 0);
+        int tok_local = machine && strcasecmp(tok_dom, machine) == 0;
+        if (decl_local && !tok_local && machine) return 1;
+        if (decl_local && !machine) {
+            /* 无机器名证据：.\\alice 无法证明令牌即本机
+             * alice（域同名账户 hive 不同），保守 mismatch；
+             * 声明域恰等于令牌域时走下方严格比对。 */
+            if (strcmp(decl_dom, ".") == 0) return 1;
+        }
+        if (decl_local && tok_local)
+            return strcasecmp(bare + 1, tok_bare) != 0;
+        if (strcasecmp(decl_dom, tok_dom) != 0) return 1;
+        return strcasecmp(bare + 1, tok_bare) != 0;
+    }
+    return strcasecmp(decl, tok_bare) != 0;
+}
+int win_cis_alias_match(const char *entry, const char *const *words)
+{
+    if (!entry || !words) return 0;
+    char low[256];
+    snprintf(low, sizeof(low), "%s", entry);
+    for (char *q = low; *q; q++) *q = (char)tolower((unsigned char)*q);
+    /* 整串比对（含空格别名 remote shell / file server） */
+    for (int w = 0; words[w]; w++)
+        if (strcmp(low, words[w]) == 0) return 1;
+    /* 分词整词比对（Print Spooler -> print/spooler） */
+    char *copy = xstrdup(low);
+    int hit = 0;
+    for (char *save = NULL, *tok = strtok_r(copy, " \t-_./", &save);
+         tok && !hit; tok = strtok_r(NULL, " \t-_./", &save))
+        for (int w = 0; words[w]; w++)
+            if (strcmp(tok, words[w]) == 0) hit = 1;
+    free(copy);
+    return hit;
+}
+int win_scenario_any_declared(void)
+{
+    int nk = 0;
+    char **keys = cfg_list_keys("scenario", &nk);
+    int any = 0;
+    for (int i = 0; i < nk && !any; i++)
+        if (win_scenario_key_present_trusted(keys[i])) any = 1;
+    cfg_free_list(keys, nk);
+    return any;
+}
 char *win_a_scenario_list(const char *check_id, const char *key)
 {
     if (!check_id || !*check_id || !key || !*key) return NULL;
-    const char *ev = profile_expected_value(check_id, key);
-    if (ev && *ev) return xstrdup(ev);
-    /* deep12 B-P1-3：回落 win_scenario_baseline EV 槽——模板引导
-     * 填写的七槽此前无消费者。同名键直落（required_services /
+    /* deep12 B-P1-3 槽映射：同名键直落（required_services /
      * required_software）；语义映射：required_apps←required_software、
      * prohibited_apps/prohibited_services/prohibited_rules←
      * prohibited_items、allowed_services←required_services。 */
@@ -723,20 +1106,75 @@ char *win_a_scenario_list(const char *check_id, const char *key)
     const char *slot = key;
     for (int i = 0; SLOT_MAP[i].from; i++)
         if (strcmp(key, SLOT_MAP[i].from) == 0) slot = SLOT_MAP[i].to;
-    ev = profile_expected_value("win_scenario_baseline", slot);
-    if (ev && *ev) return xstrdup(ev);
-    const char *raw = cfg_get("scenario", key);
-    if ((!raw || !*raw) && strcmp(slot, key) != 0)
+    /* deep27 B-P1-3/P1-5：来源可信才认 scenario（baked
+     * [scenario] 视同未声明）；键存在（含空）即已声明——
+     * 空声明=显式空基线，不看槽键、不回落 EV。 */
+    /* deep43 A-P1-2 tri-state: NULL=undeclared,
+     * ""=explicit empty (zero baseline, never falls back
+     * to defaults/EV), non-empty=declared list */
+    const char *raw = NULL;
+    if (win_scenario_key_present_trusted(key)) {
+        raw = cfg_get("scenario", key);
+        if (!raw || !*raw) return xstrdup("");
+    } else if (strcmp(slot, key) != 0 &&
+               win_scenario_key_present_trusted(slot)) {
         raw = cfg_get("scenario", slot);
-    if (!raw || !*raw) return NULL;
+        if (!raw || !*raw) return xstrdup("");
+    }
+    if (!raw || !*raw) {
+        /* deep23 收尾残余 1/2：scenario 已注入但正向义务键
+         * 未声明时，baked EV（如 server2022
+         * expected_default_browser=ChromeHTML）不回落驱动
+         * 判定/变更，声明什么修什么。allowed/prohibited
+         * 等保护性清单仍回落 EV。 */
+        static const char *const positive_keys[] = {
+            "required_services", "required_software",
+            "required_apps", "required_features",
+            "required_roles", "required_shares",
+            "expected_default_browser", "authorized_users",
+            "admins", "rdp_requirement",
+            /* deep45 A-P2 B-8: full positive-obligation set */
+            "expected_admins", "expected_users",
+            "expected_account_operators",
+            "expected_backup_operators",
+            "expected_server_operators",
+            "expected_print_operators",
+            "expected_power_users",
+            "expected_remote_desktop_users",
+            "expected_remote_management_users",
+            "expected_network_configuration_operators",
+            "expected_hyperv_administrators",
+            "expected_block_rules", "expected_maps",
+            "required_groups", "required_group_members",
+            "operator_user", "allow_guest", NULL
+        };
+        int is_positive = 0;
+        for (int i = 0; positive_keys[i]; i++)
+            if (strcmp(key, positive_keys[i]) == 0 ||
+                strcmp(slot, positive_keys[i]) == 0)
+                is_positive = 1;
+        if (is_positive && win_scenario_any_declared())
+            return NULL;
+        const char *ev = profile_expected_value(check_id, key);
+        if (ev && *ev) return xstrdup(ev);
+        ev = profile_expected_value("win_scenario_baseline", slot);
+        if (ev && *ev) return xstrdup(ev);
+        return NULL;
+    }
     struct strvec tv = {0};
     csv_tokens(raw, &tv);
-    if (tv.n == 0) { sv_free(&tv); return NULL; }
+    if (tv.n == 0) { sv_free(&tv); return xstrdup(""); }
     struct sbuf sb;
     sb_init(&sb);
     for (size_t i = 0; i < tv.n; i++) {
         if (i) sb_add(&sb, ",");
+        /* deep48 A-P1-3: rejoin with quotes around
+         * comma/space-bearing items so the consumer's
+         * second csv split keeps them one name */
+        int need_q = strchr(tv.v[i], ',') != NULL;
+        if (need_q) sb_add(&sb, "\"");
         sb_add(&sb, tv.v[i]);
+        if (need_q) sb_add(&sb, "\"");
     }
     sv_free(&tv);
     return sb.buf ? sb.buf : NULL;
@@ -821,7 +1259,7 @@ static int scan_win_forensics_files(struct findings *out)
         "Get-ChildItem -Force -Path $_.FullName -File -ErrorAction SilentlyContinue|"
         "ForEach-Object{'FOUND='+$_.FullName}}"
         "}}");
-    if (r.rc != 0 || !r.out) {
+    if (r.rc != 0 || !r.out || r.truncated) {
         findings_add(out, F_UNSUPPORTED,
                      "无法枚举取证入口文件（PowerShell 查询失败：执行策略、"
                      "编码或权限问题），请人工确认桌面/文档中的 README 与 "
@@ -893,7 +1331,17 @@ static const char *const WIN_A_MEDIA_ROOTS_PS =
     "Get-ChildItem -Force -Path \"$env:SystemDrive\\Users\" -Directory -ErrorAction SilentlyContinue|"
     "Where-Object{$_.Name -notin @('Public','Default','Default User','All Users')}|"
     "ForEach-Object{$u=$_.FullName;$roots+=@(($u+'\\Desktop'),($u+'\\Documents'),($u+'\\Downloads'),($u+'\\Music'),($u+'\\Videos'),($u+'\\Pictures'))};"
-    "$roots=@($roots|Where-Object{$_});";
+    /* deep25 B-P2-9：profile 根/AppData/ProgramData/其他盘
+     * Users+根目录补枚举（旧口径只扫已知文件夹，便携工具/
+     * 媒体藏 profile 根与 AppData 漏检）。递归面变大，脚本
+     * 侧限量 5000 条截断（见 win_a_media_script）。 */
+    "Get-ChildItem -Force -Path \"$env:SystemDrive\\Users\" -Directory -ErrorAction SilentlyContinue|"
+    "ForEach-Object{$roots+=@($_.FullName,($_.FullName+'\\AppData'))};"
+    "if($env:ProgramData){$roots+=$env:ProgramData};"
+    "Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue|"
+    "Where-Object{$_.Root -and $_.Root -ne ($env:SystemDrive+'\\')}|"
+    "ForEach-Object{$roots+=@($_.Root,($_.Root+'Users'))};"
+    "$roots=@($roots|Select-Object -Unique|Where-Object{$_});";
 
 /* 媒体后缀（配置 [windows.media] extensions 覆盖时只接受纯字母数字后缀，
  * 其余丢弃，避免配置值拼进脚本造成 PowerShell 注入）。 */
@@ -929,10 +1377,19 @@ static char *win_a_media_script(void)
     }
     cfg_free_list(exts, n);
     sb_add(&sb, ");");
+    /* deep31 B-P2-8：真停——Select-Object -First $remain
+     * 截断 pipeline（旧口径计数满 5000 后仍全盘递归）；
+     * 外层 roots 满额 break；排除 reparse point 防 junction
+     * 循环。真机计时列残余。 */
     sb_add(&sb,
-        "foreach($r in $roots){if(Test-Path $r){"
+        "$script:mediaCount=0;"
+        "foreach($r in $roots){"
+        "$remain=5000-$script:mediaCount;if($remain -le 0){break};"
+        "if(Test-Path $r){"
         "Get-ChildItem -Force -Path $r -Recurse -File -Include $pats "
-        "-ErrorAction SilentlyContinue|ForEach-Object{'MEDIA='+$_.FullName}}}");
+        "-Attributes !ReparsePoint -ErrorAction SilentlyContinue|"
+        "Select-Object -First $remain|ForEach-Object{"
+        "$script:mediaCount++;" "'MEDIA='+$_.FullName}}}");
     return sb.buf ? sb.buf : xstrdup("");
 }
 
@@ -962,20 +1419,27 @@ static int collect_media_files(char ***paths_out, int *n_out)
     char *script = win_a_media_script();
     EngResult r = run_ps_static(script);
     free(script);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || !r.out || r.truncated) { eng_result_free(&r); return -1; }
     char **all = NULL;
     int nall = win_a_parse_kv_lines(r.out, "MEDIA", &all);
     eng_result_free(&r);
     int na = 0;
     char **allow = NULL;
     const char *ev = profile_expected_value("win_media_files", "allowed_paths");
-    if (ev && *ev) {
+    {
+        /* deep25 B-P1-8：scenario allowed_paths 并入 EV/配置 */
         struct strvec tv = {0};
-        csv_tokens(ev, &tv);
+        if (ev && *ev) csv_tokens(ev, &tv);
+        else {
+            int nc = 0;
+            char **cfg = cfg_get_list("windows.media", "allowlist", &nc);
+            for (int i = 0; i < nc; i++) sv_push_dup(&tv, cfg[i]);
+            cfg_free_list(cfg, nc);
+        }
+        char *sc = win_a_scenario_list("win_media_files", "allowed_paths");
+        if (sc) { csv_tokens(sc, &tv); free(sc); }
         na = (int)tv.n;
         allow = tv.v;
-    } else {
-        allow = cfg_get_list("windows.media", "allowlist", &na);
     }
     struct strvec sv = {0};
     for (int i = 0; i < nall; i++) {
@@ -984,7 +1448,10 @@ static int collect_media_files(char ***paths_out, int *n_out)
         if (win_a_path_is_system_dir(all[i]))
             continue;
         if (allow && allowlist_has_substr(allow, na, all[i])) continue;
-        sv_push_dup(&sv, all[i]);
+        int dup = 0;
+        for (size_t j = 0; j < sv.n; j++)
+            if (strcasecmp(sv.v[j], all[i]) == 0) dup = 1;
+        if (!dup) sv_push_dup(&sv, all[i]);
     }
     for (int i = 0; i < nall; i++) free(all[i]);
     free(all);
@@ -1037,7 +1504,7 @@ static int fix_win_media_files(struct txn *t)
     if (!win_a_is_windows()) return 2;
     /* deep10 D-39：隔离范围收窄——须 [core] destructive 显式开启，
      * 否则只报告（scan 已列清单），不无门隔离全部非取证路径媒体。 */
-    if (!cfg_get_bool("core", "destructive", 0)) return 2;
+    if (!win_cp_destructive_gate()) return 2;
     char **paths = NULL;
     int n = 0;
     if (collect_media_files(&paths, &n) != 0) return 1;
@@ -1058,8 +1525,23 @@ static int fix_win_media_files(struct txn *t)
  * 不依赖组名）；Administrators 由 win_guest_admin_accounts 负责，
  * 本项不重复。基线未声明时只 INFO，不误判 FAIL。 */
 static const char *const WIN_A_GROUPS[] = {
-    "Remote Desktop Users", "Backup Operators", "Power Users", NULL
+    "Remote Desktop Users", "Backup Operators", "Power Users",
+    "Account Operators", "Server Operators", "Print Operators",
+    "Network Configuration Operators", "Hyper-V Administrators",
+    "Remote Management Users", NULL
 };
+/* deep19 P1-3：无基线时这些组有成员即 FAIL（日常应为空），
+ * 不再仅 INFO 列名；其余组无基线维持 INFO。 */
+static int win_a_group_strict_empty(const char *group)
+{
+    static const char *const STRICT[] = {
+        "Account Operators", "Server Operators", "Print Operators",
+        "Power Users", NULL
+    };
+    for (int i = 0; STRICT[i]; i++)
+        if (strcasecmp(group, STRICT[i]) == 0) return 1;
+    return 0;
+}
 
 /* 组期望成员键：EV/场景键与组名一一对应 */
 static const char *win_a_group_baseline_key(const char *group)
@@ -1070,11 +1552,23 @@ static const char *win_a_group_baseline_key(const char *group)
         return "expected_backup_operators";
     if (strcasecmp(group, "Power Users") == 0)
         return "expected_power_users";
+    if (strcasecmp(group, "Account Operators") == 0)
+        return "expected_account_operators";
+    if (strcasecmp(group, "Server Operators") == 0)
+        return "expected_server_operators";
+    if (strcasecmp(group, "Print Operators") == 0)
+        return "expected_print_operators";
+    if (strcasecmp(group, "Network Configuration Operators") == 0)
+        return "expected_network_configuration_operators";
+    if (strcasecmp(group, "Hyper-V Administrators") == 0)
+        return "expected_hyperv_administrators";
+    if (strcasecmp(group, "Remote Management Users") == 0)
+        return "expected_remote_management_users";
     return NULL;
 }
 
-/* 组员枚举：成功返回 0 并填 members（指定 SID 的成员）；组不存在或
- * 枚举失败返回 -1。 */
+/* 组员枚举：成功 0；deep43 A-P2-11 两态：组不存在 -2
+ * （not-found，与查询失败 -1 分开计），枚举失败 -1。 */
 static int collect_group_members(const char *sid, char ***members_out, int *n_out)
 {
     if (members_out) *members_out = NULL;
@@ -1084,12 +1578,24 @@ static int collect_group_members(const char *sid, char ***members_out, int *n_ou
         "try{$g=Get-LocalGroup -SID '%s' -ErrorAction Stop;"
         "Get-LocalGroupMember -SID '%s'|ForEach-Object{"
         "$m=$_.Name -replace ('^'+[regex]::Escape($env:COMPUTERNAME)+'\\\\'),'');"
-        "'GROUP=%s|MEMBER='+(ccsE $m)}}"
-        "catch{'GROUP=%s|ERROR=1'}",
-        sid, sid, sid, sid);
+        /* deep33 A6 + deep34 A-P2-14：ObjectClass/SID/Enabled/
+         * pwstate 同 Administrators 明细口径 */
+        "$en='unknown';$pw='unknown';"
+        "try{$u=Get-LocalUser -SID $_.SID -ErrorAction Stop;"
+        "$en=[string]$u.Enabled;"
+        "if($null -eq $u.PasswordLastSet){$pw='unknown'}"
+        "elseif($u.PasswordExpires -and $u.PasswordExpires -lt (Get-Date)){$pw='expired'}"
+        "else{$pw='ok'}}catch{};"
+        "'GROUP=%s|MEMBER='+(ccsE $m)+'|CLASS='+$_.ObjectClass+'|SID='+$_.SID.Value+'|ENABLED='+$en+'|PWSTATE='+$pw}}"
+        "catch{if($_.FullyQualifiedErrorId -match 'GroupNotFound|ObjectNotFound|ItemNotFound|CannotFind'){'GROUP=%s|NOTFOUND=1'}else{'GROUP=%s|ERROR=1'}}",
+        sid, sid, sid, sid, sid);
     EngResult r = run_ps_static(script);
     free(script);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || !r.out || r.truncated) { eng_result_free(&r); return -1; }
+    if (find_ci(r.out, "|NOTFOUND=1")) {
+        eng_result_free(&r);
+        return -2;
+    }
     if (find_ci(r.out, "|ERROR=1")) { eng_result_free(&r); return -1; }
     char **members = NULL;
     int n = win_a_parse_group_members(r.out, sid, &members);
@@ -1114,7 +1620,7 @@ static int win_a_group_name_by_sid(const char *sid, char *out, size_t sz)
         sid);
     EngResult r = run_ps_static(script);
     free(script);
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || !r.out || r.truncated) { eng_result_free(&r); return -1; }
     char *tr = trim(r.out);
     if (!*tr) { eng_result_free(&r); return -1; }
     snprintf(out, sz, "%s", tr);
@@ -1133,30 +1639,86 @@ static int scan_win_group_membership(struct findings *out)
         const char *sid = win_a_group_sid(group);
         char **members = NULL;
         int n = 0;
-        if (collect_group_members(sid, &members, &n) != 0) {
-            findings_add(out, F_WARN,
-                         "无法枚举组 %s 的成员（组不存在或查询失败），请人工确认",
-                         group);
+        const char *key = win_a_group_baseline_key(group);
+        int crc = collect_group_members(sid, &members, &n);
+        if (crc == -2) {
+            /* deep43 A-P2-11: not-found separate from error */
+            char *expected0 =
+                win_a_scenario_list("win_group_membership", key);
+            if (expected0 && *expected0)
+                findings_add(out, F_FAIL,
+                             "特权组 %s 不存在，但基线 %s 声明了期望成员 %s"
+                             "（组缺失与查询失败分开计）",
+                             group, key, expected0);
+            else
+                findings_add(out, F_PASS,
+                             "INFO：特权组 %s 不存在（未声明期望成员，"
+                             "不计错误）", group);
+            free(expected0);
             continue;
         }
-        const char *key = win_a_group_baseline_key(group);
+        if (crc != 0) {
+            findings_add(out, F_WARN,
+                         "无法枚举组 %s 的成员（查询失败，非组不存在），"
+                         "请人工确认", group);
+            continue;
+        }
+        /* deep43 A-P2-11: MANUAL commands cite the
+         * localized group name (net localgroup needs it) */
+        char local_gname[128];
+        const char *gname = group;
+        if (win_a_group_name_by_sid(sid, local_gname,
+                                    sizeof(local_gname)) == 0 &&
+            local_gname[0])
+            gname = local_gname;
         char *expected = win_a_scenario_list("win_group_membership", key);
-        if (!expected) {
+        if (!expected && win_a_group_strict_empty(group) && n > 0) {
+            for (int i = 0; i < n; i++) {
+                char mname[256];
+                int mcls = win_admin_member_class(members[i], mname,
+                                                  sizeof(mname));
+                findings_add(out, mcls == 0 ? F_FAIL : F_WARN,
+                             "特权组 %s 成员 %s%s（该组日常应为空且未声明基线 %s；"
+                             "MANUAL：先确认非嵌套组/服务账户，再 net localgroup "
+                             "\"%s\" %s /delete，或声明基线后复扫）",
+                             group, mname,
+                             mcls == 1 ? "（嵌套组，fix 永不自动摘）" :
+                             mcls < 0 ? "（类别未知，fix 不自动摘）" : "",
+                             key, gname, mname);
+            }
+        } else if (!expected) {
             findings_add(out, F_PASS,
                          "INFO：组 %s 共 %d 名成员（未声明场景基线 %s，仅提示）",
                          group, n, key);
-            for (int i = 0; i < n; i++)
-                findings_add(out, F_PASS, "  组 %s 成员：%s", group, members[i]);
+            for (int i = 0; i < n; i++) {
+                char mname[256];
+                win_admin_member_class(members[i], mname, sizeof(mname));
+                findings_add(out, F_PASS, "  组 %s 成员：%s", group, mname);
+            }
         } else {
-            for (int i = 0; i < n; i++)
-                if (!csv_has(expected, members[i]))
-                    findings_add(out, F_FAIL, "基线外组成员：组 %s 有 %s", group, members[i]);
+            for (int i = 0; i < n; i++) {
+                char mname[256];
+                int mcls = win_admin_member_class(members[i], mname,
+                                                  sizeof(mname));
+                if (!csv_has(expected, mname))
+                    findings_add(out, mcls == 0 ? F_FAIL : F_WARN,
+                                 "基线外组成员：组 %s 有 %s%s；MANUAL：先确认非嵌套组/"
+                                 "服务账户，再 net localgroup \"%s\" %s /delete",
+                                 group, mname,
+                                 mcls == 1 ? "（嵌套组，fix 永不自动摘）" :
+                                 mcls < 0 ? "（类别未知，fix 不自动摘）" : "",
+                                 gname, mname);
+            }
             struct strvec tv = {0};
             csv_tokens(expected, &tv);
             for (size_t i = 0; i < tv.n; i++) {
                 int found = 0;
-                for (int j = 0; j < n; j++)
-                    if (strcasecmp(tv.v[i], members[j]) == 0) found = 1;
+                for (int j = 0; j < n; j++) {
+                    char mname[256];
+                    win_admin_member_class(members[j], mname,
+                                           sizeof(mname));
+                    if (strcasecmp(tv.v[i], mname) == 0) found = 1;
+                }
                 if (!found)
                     findings_add(out, F_FAIL, "期望成员不在组内：组 %s 缺 %s", group, tv.v[i]);
             }
@@ -1169,14 +1731,35 @@ static int scan_win_group_membership(struct findings *out)
     return 0;
 }
 
+/* deep43 A-P2-13: well-known / service SIDs are never
+ * auto-removed by baseline convergence (SYSTEM, LOCAL/
+ * NETWORK SERVICE, NT SERVICE S-1-5-80-*, builtin groups
+ * S-1-5-32-*, Everyone/Authenticated/Anonymous/SERVICE). */
+static int win_a_sid_never_remove(const char *sid)
+{
+    if (!sid || !*sid) return 0;
+    static const char *const WK[] = {
+        "S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-6",
+        "S-1-5-7", "S-1-5-11", "S-1-1-0", NULL
+    };
+    for (int i = 0; WK[i]; i++)
+        if (strcasecmp(sid, WK[i]) == 0) return 1;
+    if (strncasecmp(sid, "S-1-5-80-", 9) == 0) return 1;
+    if (strncasecmp(sid, "S-1-5-32-", 9) == 0) return 1;
+    return 0;
+}
+
 static int fix_win_group_membership(struct txn *t)
 {
     if (!win_a_is_windows()) return 2;
+    /* deep14+deep33 A2：DC/角色未知时 net localgroup 改的
+     * 可能是域本地组，成员机式组员增删不执行 */
+    if (win_server_host_is_dc() != 0) return 2;
     /* 组员增删是动作级 gate：须 [windows.groups] manage_membership
      * 与 [core] destructive 双开（与 win_guest_admin_accounts 的
      * 移除门同语义），否则返回 2 由人工确认。 */
-    if (!cfg_get_bool("windows.groups", "manage_membership", 0) ||
-        !cfg_get_bool("core", "destructive", 0))
+    if (!win_cp_gate(cfg_get_bool("windows.groups",
+                                  "manage_membership", 0)))
         return 2;
     int queued = 0;
     for (int g = 0; WIN_A_GROUPS[g]; g++) {
@@ -1198,20 +1781,89 @@ static int fix_win_group_membership(struct txn *t)
             free(members);
             continue;
         }
+        /* deep33 A6：期望成员无一在组内时不摘现有成员
+         * （名单写错防清空）；嵌套组/未知类永不摘；当前
+         * 操作者（SID 比对令牌）永不摘。 */
+        int expected_present = 0;
+        char cur_sid[128] = "";
+        {
+            EngResult cr = run_ps_static(
+                "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value");
+            if (cr.rc == 0 && cr.out)
+                snprintf(cur_sid, sizeof(cur_sid), "%s", trim(cr.out));
+            eng_result_free(&cr);
+        }
         for (int i = 0; i < n; i++) {
-            if (csv_has(expected, members[i])) continue;
+            char mname[256];
+            int mcls = win_admin_member_class(members[i], mname,
+                                              sizeof(mname));
+            /* deep34 A-P2-14：期望成员须用户类+启用+pwstate ok
+             * 才算可用在场（嵌套组/禁用/过期不算） */
+            if (mcls != 0 || !csv_has(expected, mname)) continue;
+            const char *f[5];
+            int nf = 0;
+            char *copy = xstrdup(members[i]);
+            char *save = NULL;
+            for (char *tok = strtok_r(copy, "|", &save);
+                 tok && nf < 5; tok = strtok_r(NULL, "|", &save))
+                f[nf++] = tok;
+            if (nf >= 5 && strcasecmp(f[3], "True") == 0 &&
+                strcasecmp(f[4], "ok") == 0)
+                expected_present = 1;
+            free(copy);
+        }
+        for (int i = 0; expected_present && i < n; i++) {
+            char mname[256];
+            int mcls = win_admin_member_class(members[i], mname,
+                                              sizeof(mname));
+            if (mcls != 0) continue; /* 组/未知永不摘 */
+            if (csv_has(expected, mname)) continue;
+            /* SID 为第 3 字段（name|Class|SID|Enabled|pwstate） */
+            char msidbuf[128] = "";
+            {
+                const char *b1 = strchr(members[i], '|');
+                const char *b2 = b1 ? strchr(b1 + 1, '|') : NULL;
+                const char *b3 = b2 ? strchr(b2 + 1, '|') : NULL;
+                if (b2) {
+                    size_t l = b3 ? (size_t)(b3 - (b2 + 1))
+                                  : strlen(b2 + 1);
+                    if (l >= sizeof(msidbuf)) l = sizeof(msidbuf) - 1;
+                    memcpy(msidbuf, b2 + 1, l);
+                    msidbuf[l] = '\0';
+                }
+            }
+            if (win_a_sid_never_remove(msidbuf)) {
+                ccs_fix_skip_reason_set(
+                    "win_group_membership MANUAL：基线外成员为 "
+                    "well-known/服务 SID，未自动摘组（勿摘标记）");
+                continue;
+            }
+            if (msidbuf[0] && cur_sid[0] &&
+                strcasecmp(msidbuf, cur_sid) == 0) {
+                ccs_fix_skip_reason_set(
+                    "win_group_membership MANUAL：当前操作者为"
+                    "基线外组成员，未自动摘组（防锁死）");
+                continue;
+            }
             const char *av[6];
             av[0] = "net.exe"; av[1] = "localgroup"; av[2] = gname;
-            av[3] = members[i]; av[4] = "/delete"; av[5] = NULL;
+            av[3] = mname; av[4] = "/delete"; av[5] = NULL;
             q_argv(t, av, 1, ONFAIL_ABORT);
             queued = 1;
         }
+        if (!expected_present && n > 0)
+            ccs_fix_skip_reason_set(
+                "win_group_membership MANUAL：期望成员无一在组内，"
+                "未摘除现有成员（防名单写错清空），请人工核对");
         struct strvec tv = {0};
         csv_tokens(expected, &tv);
         for (size_t i = 0; i < tv.n; i++) {
             int found = 0;
-            for (int j = 0; j < n; j++)
-                if (strcasecmp(tv.v[i], members[j]) == 0) found = 1;
+            for (int j = 0; j < n; j++) {
+                char mname[256];
+                win_admin_member_class(members[j], mname, sizeof(mname));
+                if (strcasecmp(tv.v[i], mname) == 0) found = 1;
+            }
             if (found) continue;
             const char *av[6];
             av[0] = "net.exe"; av[1] = "localgroup"; av[2] = gname;
@@ -1244,7 +1896,7 @@ static int collect_local_users(struct win_a_user **users_out, int *n_out)
         "'USER='+(ccsE $_.Name)+'|ENABLED='+$_.Enabled+'|PASSREQ='+$_.PasswordRequired+"
         "'|PASSEXP='+$_.PasswordExpires+'|NEVEREXP='+$_.PasswordNeverExpires+"
         "'|LASTSETDAYS='+$d}");
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || !r.out || r.truncated) { eng_result_free(&r); return -1; }
     struct win_a_user *users = NULL;
     int n = 0;
     win_a_parse_local_users(r.out, &users, &n);
@@ -1268,16 +1920,16 @@ static int scan_win_account_password_state(struct findings *out)
                         "LimitBlankPasswordUse", &v) == 0) {
         if (v == 0)
             findings_add(out, F_FAIL,
-                         "空密码可登录迹象：LimitBlankPasswordUse=0（空密码账户"
+                         "空密码可登录迹象：HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\LimitBlankPasswordUse 现值 0 目标 1（空密码账户"
                          "可网络登录）");
         else
             findings_add(out, F_PASS,
-                         "空密码登录已限制（LimitBlankPasswordUse=%ld）", v);
+                         "空密码登录已限制（HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\LimitBlankPasswordUse=%ld 目标 1）", v);
     } else {
         /* deep12 B-P2-4（AK #17）：须显式 =1，缺失判 FAIL 使
          * auto 触发 fix 写入（旧 WARN + fix 不写缺失值永不收敛）。 */
         findings_add(out, F_FAIL,
-                     "LimitBlankPasswordUse 未设置（AK #17 要求显式设为 1，"
+                     "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\LimitBlankPasswordUse 未设置 现值 缺失 目标 1（AK #17 要求显式设为 1，"
                      "缺失虽默认仅限控制台登录但未显式配置）");
     }
     struct win_a_user *users = NULL;
@@ -1345,6 +1997,7 @@ static int scan_win_account_password_state(struct findings *out)
 static int fix_win_account_password_state(struct txn *t)
 {
     if (!win_a_is_windows()) return 2;
+    if (win_server_host_is_dc() == 1) return 2; /* DC 无本地账户 */
     struct win_a_user *users = NULL;
     int n = 0;
     if (collect_local_users(&users, &n) != 0) return 1;
@@ -1405,6 +2058,25 @@ static int fix_win_account_password_state(struct txn *t)
  *（eng_service IS_ENABLED/IS_ACTIVE：0=真、1=假、-1=不可判定）；
  * 场景未声明时只 INFO，不误判 FAIL。fix 只排队 ENABLE/START，
  * 绝不默认重启关键服务；未安装的服务不排队（sc query 探活）。 */
+/* deep26 B-P2-8：StartType 直查（sc qc），Manual(3) 不算
+ * Automatic 已启用。返回 -1 未知。 */
+static int win_a_svc_start_type(const char *svc)
+{
+    const char *av[4];
+    av[0] = "sc.exe"; av[1] = "qc"; av[2] = svc; av[3] = NULL;
+    EngResult r = run_av(av);
+    int st = -1;
+    if (r.rc == 0 && r.out && !r.truncated) {
+        const char *p = strstr(r.out, "START_TYPE");
+        if (p) {
+            p = strchr(p, ':');
+            if (p) st = atoi(p + 1);
+        }
+    }
+    eng_result_free(&r);
+    return st;
+}
+static int win_a_svc_installed(const char *svc);
 static int scan_win_required_services(struct findings *out)
 {
     if (!win_a_is_windows()) {
@@ -1423,12 +2095,39 @@ static int scan_win_required_services(struct findings *out)
     csv_tokens(required, &tv);
     for (size_t i = 0; i < tv.n; i++) {
         const char *svc = tv.v[i];
-        int en = eng_service(ENGSVC_IS_ENABLED, svc, NULL);
-        int ac = eng_service(ENGSVC_IS_ACTIVE, svc, NULL);
-        if (en == 0 && ac == 0) {
-            findings_add(out, F_PASS, "场景必需服务 %s：已启用、正在运行", svc);
+        /* deep36 A-P2：显示名声明归一为服务 Name 查询 */
+        char canon[256];
+        eng_win_service_canonical(svc, canon, sizeof(canon));
+        int en = eng_service(ENGSVC_IS_ENABLED, canon, NULL);
+        int ac = eng_service(ENGSVC_IS_ACTIVE, canon, NULL);
+        int st = win_a_svc_start_type(canon);
+        /* deep50 A-P2-3: distinguish not-installed /
+         * disabled / StartType unknown; never PASS
+         * Automatic on unknown evidence */
+        if (!win_a_svc_installed(canon)) {
+            findings_add(out, F_FAIL,
+                         "场景必需服务 %s 未安装（sc query 探活失败）；MANUAL：安装对应角色/功能或修正 required_services 声明",
+                         svc);
+        } else if (st == 4) {
+            findings_add(out, F_FAIL,
+                         "场景必需服务 %s StartType=Disabled(4)（已禁用，fix 将设 Automatic 并拉起）",
+                         svc);
+        } else if (en == 0 && ac == 0 && st == 3) {
+            findings_add(out, F_WARN,
+                         "场景必需服务 %s：正在运行但 StartType=Manual(3)（非 Automatic，重启后不自启；fix 将设 Automatic）",
+                         svc);
+        } else if (en == 0 && ac == 0 && st == 2) {
+            findings_add(out, F_PASS, "场景必需服务 %s：已启用（Automatic）、正在运行", svc);
+        } else if (en == 0 && ac == 0 && (st == 0 || st == 1)) {
+            findings_add(out, F_WARN,
+                         "场景必需服务 %s：正在运行但 StartType=%d（Boot/System，非 Automatic 口径），请人工确认",
+                         svc, st);
+        } else if (en == 0 && ac == 0) {
+            findings_add(out, F_WARN,
+                         "场景必需服务 %s：正在运行但 StartType 无法判定（sc qc 查询失败），不报 Automatic，请人工确认",
+                         svc);
         } else if (en == 1) {
-            findings_add(out, F_FAIL, "场景必需服务 %s 未启用或未安装（IS_ENABLED 假）", svc);
+            findings_add(out, F_FAIL, "场景必需服务 %s 未启用（IS_ENABLED 假）", svc);
         } else if (en < 0 && ac < 0) {
             findings_add(out, F_WARN,
                          "场景必需服务 %s 启用与运行状态均无法判定"
@@ -1474,16 +2173,33 @@ static int fix_win_required_services(struct txn *t)
     csv_tokens(required, &tv);
     for (size_t i = 0; i < tv.n; i++) {
         const char *svc = tv.v[i];
-        if (!win_a_svc_installed(svc)) continue;
-        int en = eng_service(ENGSVC_IS_ENABLED, svc, NULL);
-        int ac = eng_service(ENGSVC_IS_ACTIVE, svc, NULL);
-        if (en == 1) {
-            txn_queue_svc(t, ENGSVC_ENABLE, svc);
+        char canon[256];
+        eng_win_service_canonical(svc, canon, sizeof(canon));
+        if (!win_a_svc_installed(canon)) {
+            char msg[512];
+            snprintf(msg, sizeof(msg),
+                     "win_required_services MANUAL：%s 未安装，未自动处理，请安装对应角色/功能或修正声明",
+                     svc);
+            ccs_fix_skip_reason_set(msg);
+            continue;
+        }
+        int en = eng_service(ENGSVC_IS_ENABLED, canon, NULL);
+        int ac = eng_service(ENGSVC_IS_ACTIVE, canon, NULL);
+        if (en < 0) {
+            char msg[512];
+            snprintf(msg, sizeof(msg),
+                     "win_required_services MANUAL：%s 启用状态无法判定（rc=%d），未自动 ENABLE/START，请人工确认",
+                     svc, en);
+            ccs_fix_skip_reason_set(msg);
+            continue;
+        }
+        if (en == 1 || win_a_svc_start_type(canon) == 3) {
+            txn_queue_svc(t, ENGSVC_ENABLE, canon);
             queued = 1;
         }
         /* 只拉起已启用（或刚排队启用）的服务；绝不 restart。 */
         if (ac == 1 && en != -1) {
-            txn_queue_svc(t, ENGSVC_START, svc);
+            txn_queue_svc(t, ENGSVC_START, canon);
             queued = 1;
         }
     }
@@ -1498,6 +2214,17 @@ static int fix_win_required_services(struct txn *t)
  *（Startup folder 条目本身就是持久化，未知项必须人工研判；可疑路径
  * 另标“可疑”）。fix 为隔离（quarantine，可经 txn undo 还原），
  * 须 [windows.persistence] quarantine_startup 显式确认，默认不隔离。 */
+/* deep25 B-P1-7：标准 desktop.ini 不是启动项（每台 Windows
+ * Startup 文件夹都有），旧口径判 FAIL 且隔离门开时连它隔离。
+ * 供自检断言。 */
+int win_a_startup_ignored(const char *path)
+{
+    if (!path) return 0;
+    const char *base = strrchr(path, '\\');
+    if (!base) base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    return strcasecmp(base, "desktop.ini") == 0;
+}
 static int collect_startup_files(char ***paths_out, int *n_out)
 {
     if (paths_out) *paths_out = NULL;
@@ -1515,10 +2242,18 @@ static int collect_startup_files(char ***paths_out, int *n_out)
         "foreach($r in $roots){if(Test-Path $r){"
         "Get-ChildItem -Force -Path $r -File -ErrorAction SilentlyContinue|"
         "ForEach-Object{'STARTUP='+$_.FullName}}}");
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
-    char **paths = NULL;
-    int n = win_a_parse_kv_lines(r.out, "STARTUP", &paths);
+    if (r.rc != 0 || !r.out || r.truncated) { eng_result_free(&r); return -1; }
+    char **all = NULL;
+    int nall = win_a_parse_kv_lines(r.out, "STARTUP", &all);
     eng_result_free(&r);
+    struct strvec kept = {0};
+    for (int i = 0; i < nall; i++) {
+        if (!win_a_startup_ignored(all[i])) sv_push_dup(&kept, all[i]);
+        free(all[i]);
+    }
+    free(all);
+    char **paths = kept.v;
+    int n = (int)kept.n;
     if (paths_out) *paths_out = paths;
     else {
         for (int i = 0; i < n; i++) free(paths[i]);
@@ -1574,10 +2309,21 @@ static int scan_win_startup_folder(struct findings *out)
 static int fix_win_startup_folder(struct txn *t)
 {
     if (!win_a_is_windows()) return 2;
-    /* 隔离需确认：须 [windows.persistence] quarantine_startup 显式开启，
-     * 否则返回 2 由人工确认（quarantine 可经 txn undo 还原，仍不默认执行）。 */
-    if (!cfg_get_bool("windows.persistence", "quarantine_startup", 0))
-        return 2;
+    /* 隔离需确认：[windows.persistence] quarantine_startup
+     * 或画像 EV win_startup_folder.quarantine_startup 任一
+     * 显式开启（deep33 B-P2-2：与 fix_tier GATE_CONFIRM
+     * 标注口径一致，旧实现只读 cfg，EV 开门标注开但不修）。 */
+    {
+        const char *ev = profile_expected_value(
+            "win_startup_folder", "quarantine_startup");
+        int ev_on = ev && (strcasecmp(ev, "1") == 0 ||
+                           strcasecmp(ev, "true") == 0 ||
+                           strcasecmp(ev, "yes") == 0 ||
+                           strcasecmp(ev, "on") == 0);
+        if (!cfg_get_bool("windows.persistence",
+                          "quarantine_startup", 0) && !ev_on)
+            return 2;
+    }
     char **paths = NULL;
     int n = 0;
     if (collect_startup_files(&paths, &n) != 0) return 1;
@@ -1613,10 +2359,12 @@ static int fix_win_startup_folder(struct txn *t)
 static int reg_query_sz(const char *key, const char *name, char *data_out, size_t dsz)
 {
     char type[64];
-    if (reg_query_value(key, name, type, sizeof(type), data_out, dsz) != 0)
-        return -1;
-    if (strcasecmp(type, "REG_SZ") != 0 && strcasecmp(type, "REG_EXPAND_SZ") != 0)
-        return -1;
+    int qrc = reg_query_value(key, name, type, sizeof(type), data_out, dsz);
+    if (qrc != 0) return qrc;
+    if (strcasecmp(type, "REG_SZ") != 0 && strcasecmp(type, "REG_EXPAND_SZ") != 0) {
+        win_reg_error_note(key, name, "类型非 REG_SZ");
+        return -3;
+    }
     return 0;
 }
 
@@ -1626,7 +2374,9 @@ static int parse_flag_01(const char *s)
     if (!s) return -1;
     char *end = NULL;
     long v = strtol(s, &end, 10);
-    if (end == s) return -1;
+    /* deep29 B-P2-13：整串校验，尾随字符不判 PASS */
+    while (end && (*end == ' ' || *end == '\t' || *end == '\r')) end++;
+    if (end == s || !end || *end) return -1;
     if (v == 1) return 1;
     if (v == 0) return 0;
     return -1;
@@ -1638,7 +2388,8 @@ static long parse_timeout_secs(const char *s)
     if (!s) return -1;
     char *end = NULL;
     long v = strtol(s, &end, 10);
-    if (end == s || v < 0) return -1;
+    while (end && (*end == ' ' || *end == '\t' || *end == '\r')) end++;
+    if (end == s || !end || *end || v < 0) return -1;
     return v;
 }
 
@@ -1653,6 +2404,32 @@ static int scan_win_screen_lock(struct findings *out)
                                           "windows.screenlock", "max_timeout_seconds",
                                           900);
     char buf[64];
+    /* deep28 B-P1-8 + deep29 B-P2-13：Policies 全覆盖三值时
+     * HKCU 不参与判定，mismatch 不报 WARN 假阳性。 */
+    {
+        char cur[128], op[128];
+        int mismatch = win_hkcu_operator_mismatch(cur, sizeof(cur),
+                                                  op, sizeof(op));
+        char pbuf[64];
+        int policy_full =
+            reg_query_sz(WIN_A_REG_DESKTOP_POLICY, "ScreenSaveActive", pbuf, sizeof(pbuf)) == 0 &&
+            reg_query_sz(WIN_A_REG_DESKTOP_POLICY, "ScreenSaverIsSecure", pbuf, sizeof(pbuf)) == 0 &&
+            reg_query_sz(WIN_A_REG_DESKTOP_POLICY, "ScreenSaveTimeOut", pbuf, sizeof(pbuf)) == 0;
+        if (mismatch && policy_full)
+            findings_add(out, F_PASS,
+                "INFO：HKCU 归属与 operator_user 不一致，但组策略全覆盖"
+                "锁屏三值，判定不依赖 HKCU（运行账户 %s）", cur);
+        else if (mismatch)
+            findings_add(out, F_WARN,
+                "HKCU 归属不一致：本项 HKCU 面读的是运行账户 %s 的 "
+                "hive，scenario operator_user=%s；提权账户≠场景用户"
+                "时锁屏判定/修复不作用于场景用户，请以场景用户身份"
+                "重跑或经组策略下发（MANUAL）", cur, op);
+        else
+            findings_add(out, F_PASS,
+                "INFO：HKCU 面为运行账户 %s 的 hive%s", cur,
+                op[0] ? "（与 operator_user 一致）" : "");
+    }
     /* 锁屏开关：Policies\Desktop 也有 ScreenSaveActive（deep10 D-27），
      * 组策略值优先于 HKCU。 */
     int active = -1, active_policy = 0;
@@ -1663,14 +2440,14 @@ static int scan_win_screen_lock(struct findings *out)
         active = parse_flag_01(buf);
     }
     if (active == 1)
-        findings_add(out, F_PASS, "屏幕保护已启用（ScreenSaveActive=1%s）",
+        findings_add(out, F_PASS, "屏幕保护已启用（HKCU\\Software\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop\\ScreenSaveActive=1 目标 1%s）",
                      active_policy ? "，组策略" : "");
     else if (active == 0)
-        findings_add(out, F_FAIL, "屏幕保护未启用（ScreenSaveActive=0%s）",
+        findings_add(out, F_FAIL, "屏幕保护未启用（HKCU\\Software\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop\\ScreenSaveActive=0 目标 1%s）",
                      active_policy ? "，组策略" : "");
     else
         findings_add(out, F_WARN,
-                     "ScreenSaveActive 未显式设置（取系统默认），请人工确认屏幕保护是否启用");
+                     "HKCU\\Software\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop\\ScreenSaveActive 未显式设置 现值 缺失 目标 1（取系统默认），请人工确认屏幕保护是否启用");
     /* 锁屏密码：组策略值优先于 HKCU */
     int secure = -1;
     int from_policy = 0;
@@ -1721,8 +2498,21 @@ static int scan_win_screen_lock(struct findings *out)
         if (!has_scr)
             has_scr = reg_query_sz(WIN_A_REG_DESKTOP, "SCRNSAVE.EXE",
                                    scr, sizeof(scr)) == 0 && scr[0];
-        if (has_scr)
-            findings_add(out, F_PASS, "屏幕保护程序已选定（SCRNSAVE.EXE=%s）", scr);
+        if (has_scr) {
+            /* deep29 B-P2-13：路径存在性（展开 %SystemRoot% 后查） */
+            char exp[512];
+            const char *root = getenv("SystemRoot");
+            if (root && strncasecmp(scr, "%SystemRoot%", 12) == 0)
+                snprintf(exp, sizeof(exp), "%s%s", root, scr + 12);
+            else
+                snprintf(exp, sizeof(exp), "%s", scr);
+            if (eng_is_regular_file(exp))
+                findings_add(out, F_PASS, "屏幕保护程序已选定（SCRNSAVE.EXE=%s）", scr);
+            else
+                findings_add(out, F_WARN,
+                             "SCRNSAVE.EXE=%s 指向的文件不存在，锁屏可能不触发，请人工确认",
+                             scr);
+        }
         else
             findings_add(out, F_WARN,
                          "SCRNSAVE.EXE 未设置（未选屏幕保护程序），"
@@ -1746,6 +2536,20 @@ static int scan_win_screen_lock(struct findings *out)
 static int fix_win_screen_lock(struct txn *t)
 {
     if (!win_a_is_windows()) return 2;
+    /* deep28 B-P1-8：运行账户≠operator_user 时不写 HKCU
+     * （写的是管理员 hive，复扫假 PASS）；Policies/机器锁
+     * 面照修，HKCU 面降 MANUAL 明示。 */
+    char cur_user[128], op_user[128];
+    int hkcu_mismatch = win_hkcu_operator_mismatch(
+        cur_user, sizeof(cur_user), op_user, sizeof(op_user));
+    if (hkcu_mismatch) {
+        char msg[768];
+        snprintf(msg, sizeof(msg),
+                 "partial: HKCU 锁屏面未写（运行账户 %s ≠ operator_user "
+                 "%s，写 HKCU 只改管理员 hive）；请以场景用户身份重跑"
+                 "或经组策略下发", cur_user, op_user);
+        ccs_fix_skip_reason_set(msg);
+    }
     long max_timeout = win_a_expected_int("win_screen_lock",
                                           "max_timeout_seconds",
                                           "windows.screenlock", "max_timeout_seconds",
@@ -1761,7 +2565,7 @@ static int fix_win_screen_lock(struct txn *t)
     } else if (reg_query_sz(WIN_A_REG_DESKTOP, "ScreenSaveActive", buf, sizeof(buf)) == 0) {
         active = parse_flag_01(buf);
     }
-    if (active != 1) {
+    if (active != 1 && (active_policy || !hkcu_mismatch)) {
         q_reg_sz(t, active_policy ? WIN_A_REG_DESKTOP_POLICY : WIN_A_REG_DESKTOP,
                  "ScreenSaveActive", "1");
         queued = 1;
@@ -1787,9 +2591,11 @@ static int fix_win_screen_lock(struct txn *t)
             (void)root;
             path = xstrdup("%SystemRoot%\\System32\\scrnsave.scr");
 #endif
-            q_reg_sz(t, WIN_A_REG_DESKTOP, "SCRNSAVE.EXE", path);
+            if (!hkcu_mismatch) {
+                q_reg_sz(t, WIN_A_REG_DESKTOP, "SCRNSAVE.EXE", path);
+                queued = 1;
+            }
             free(path);
-            queued = 1;
         }
     }
     /* 锁屏密码：组策略值存在且错误时修策略键，否则修 HKCU */
@@ -1801,7 +2607,7 @@ static int fix_win_screen_lock(struct txn *t)
     } else if (reg_query_sz(WIN_A_REG_DESKTOP, "ScreenSaverIsSecure", buf, sizeof(buf)) == 0) {
         secure = parse_flag_01(buf);
     }
-    if (secure != 1) {
+    if (secure != 1 && (policy_has || !hkcu_mismatch)) {
         q_reg_sz(t, policy_has ? WIN_A_REG_DESKTOP_POLICY : WIN_A_REG_DESKTOP,
                  "ScreenSaverIsSecure", "1");
         queued = 1;
@@ -1815,7 +2621,8 @@ static int fix_win_screen_lock(struct txn *t)
     } else if (reg_query_sz(WIN_A_REG_DESKTOP, "ScreenSaveTimeOut", buf, sizeof(buf)) == 0) {
         timeout = parse_timeout_secs(buf);
     }
-    if (win_a_screensave_timeout_verdict(timeout, max_timeout) != 0) {
+    if (win_a_screensave_timeout_verdict(timeout, max_timeout) != 0 &&
+        (timeout_policy || !hkcu_mismatch)) {
         char *dstr = str_fmt("%ld", max_timeout);
         q_reg_sz(t, timeout_policy ? WIN_A_REG_DESKTOP_POLICY : WIN_A_REG_DESKTOP,
                  "ScreenSaveTimeOut", dstr);
@@ -1848,7 +2655,7 @@ static int collect_optional_features(struct win_a_feature **feats_out, int *n_ou
         WIN_A_PS_PREAMBLE
         "Get-WindowsOptionalFeature -Online|"
         "ForEach-Object{'FEATURE='+(ccsE $_.FeatureName)+'|STATE='+(ccsE $_.State)}");
-    if (r.rc != 0 || !r.out) { eng_result_free(&r); return -1; }
+    if (r.rc != 0 || !r.out || r.truncated) { eng_result_free(&r); return -1; }
     struct win_a_feature *feats = NULL;
     int n = 0;
     win_a_parse_features(r.out, &feats, &n);
@@ -1977,8 +2784,8 @@ static int fix_win_optional_features(struct txn *t)
     if (!win_a_is_windows()) return 2;
     /* 禁用需确认：须 [windows.features] disable_features 与
      * [core] destructive 双开，否则返回 2 由人工确认。 */
-    if (!cfg_get_bool("windows.features", "disable_features", 0) ||
-        !cfg_get_bool("core", "destructive", 0))
+    if (!win_cp_gate(cfg_get_bool("windows.features",
+                                  "disable_features", 0)))
         return 2;
     struct win_a_feature *feats = NULL;
     int n = 0;
