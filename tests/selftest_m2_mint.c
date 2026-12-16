@@ -51,6 +51,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_m2_mint: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static void vwfile(const char *abs, const char *content)
@@ -210,6 +211,16 @@ static void reset_env(void)
     reset_cfg();
 }
 
+/* deep15 P0-6: usable admin fixture (fail-closed invariant) */
+static void write_admin_fixture(void)
+{
+    vwfile("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\n"
+           "alice:x:1000:1000:A:/home/alice:/bin/bash\n");
+    vwfile("/etc/group", "root:x:0:\nsudo:x:27:alice\nalice:x:1000:\n");
+    vwfile("/etc/shadow", "root:!:19000:0:99999:7:::\n"
+           "alice:$6$salt$hash:19000:7:90:7:::\n");
+    vwfile("/etc/sudoers", "root ALL=(ALL) ALL\n%sudo ALL=(ALL) ALL\n");
+}
 static const char *OS_RELEASE_MINT21 =
     "NAME=\"Linux Mint\"\n"
     "VERSION=\"21.2 (Victoria)\"\n"
@@ -258,6 +269,8 @@ static void write_mint21(void)
     reset_env();
     vwfile("/etc/os-release", OS_RELEASE_MINT21);
     vwfile("/etc/linuxmint/info", MINT_INFO_21);
+    /* deep31 A-P2-9 greeter-session 存在性检查夹具 */
+    vwfile("/usr/share/xgreeters/slick-greeter.desktop", "[Desktop Entry]\n");
 }
 
 static void write_mint22(void)
@@ -359,7 +372,7 @@ static void test_mintupdate_policy(void)
     CHECK(scan_has_status(it, F_FAIL, "长期未刷新"));
     /* fix 写 dconf 默认值；模拟一次刷新后复扫 PASS */
     real_fix_ok(it);
-    char *fixed = vread("/etc/dconf/db/local.d/00-mint-audit-mintupdate");
+    char *fixed = vread("/etc/dconf/db/local.d/99-zzz-ccs-audit-mintupdate");
     CHECK(fixed != NULL);
     if (fixed) {
         CHECK(strstr(fixed, "security-updates-are-safe=true") != NULL);
@@ -435,11 +448,11 @@ static void test_mint_sources_policy(void)
     CHECK(scan_has_status(it, F_FAIL, "代号"));
     CHECK(scan_has_status(it, F_FAIL, "缺少 Ubuntu 安全更新源"));
     real_fix_ok(it);
-    /* 复扫：cdrom/错代号已注释，只剩缺安全源 FAIL */
-    CHECK(scan_status(it) == F_FAIL);
+    /* 复扫：cdrom/错代号已注释，缺失安全源自 deep13 B 起由 fix 补齐 */
+    CHECK(scan_status(it) != F_FAIL);
     CHECK(!scan_has_status(it, F_FAIL, "CD-ROM"));
     CHECK(!scan_has_status(it, F_FAIL, "代号"));
-    CHECK(scan_has_status(it, F_FAIL, "缺少 Ubuntu 安全更新源"));
+    CHECK(!scan_has_status(it, F_FAIL, "缺少 Ubuntu 安全更新源"));
     char *after = vread("/etc/apt/sources.list.d/official-package-repositories.list");
     CHECK(after != NULL);
     if (after) {
@@ -474,7 +487,8 @@ static void test_mint_sources_policy(void)
            "# deb http://security.ubuntu.com/ubuntu/ jammy-security main restricted universe multiverse\n");
     CHECK(scan_status(it) == F_WARN);
     CHECK(scan_has_status(it, F_WARN, "缺少 upstream"));
-    CHECK(scan_has_status(it, F_WARN, "被注释/停用禁用"));
+    /* deep29 A-P2-3：安全源已启用补齐，被注释旧行不再 WARN */
+    CHECK(!scan_has_status(it, F_WARN, "被注释/停用禁用"));
     /* deb822 .sources：双 stanza（Mint + Ubuntu 安全源）→ PASS */
     write_mint21();
     vwfile("/etc/apt/sources.list.d/official.sources",
@@ -616,7 +630,7 @@ static void test_cinnamon_security(void)
     CHECK(scan_has_status(it, F_FAIL, "永不启动"));
     CHECK(scan_has_status(it, F_FAIL, "禁用锁屏功能"));
     real_fix_ok(it);
-    char *fixed = vread("/etc/dconf/db/local.d/00-mint-audit-cinnamon");
+    char *fixed = vread("/etc/dconf/db/local.d/99-zzz-ccs-audit-cinnamon");
     CHECK(fixed != NULL);
     if (fixed) {
         CHECK(strstr(fixed, "lock-enabled=true") != NULL);
@@ -647,10 +661,11 @@ static void test_cinnamon_security(void)
     vchmod("/usr/bin/cinnamon-session", 0755);
     vwfile("/etc/dconf/db/local.d/00-aaa-test", CINNAMON_BAD_DCONF);
     CHECK(scan_status(it) == F_UNSUPPORTED);
-    /* not-applicable：Mint 但非 Cinnamon 桌面（无 cinnamon 痕迹） */
+    /* not-applicable：Mint 但非 Cinnamon 桌面（MATE/Xfce）——
+     * deep27 A-P2-6 不计失败（旧 UNSUPPORTED 恒 exit 2） */
     write_mint21();
     vwfile("/etc/dconf/db/local.d/00-aaa-test", CINNAMON_BAD_DCONF);
-    CHECK(scan_status(it) == F_UNSUPPORTED);
+    CHECK(scan_status(it) == F_PASS);
     CHECK(scan_has(it, "非 Cinnamon 桌面"));
 }
 
@@ -680,6 +695,7 @@ static void test_lightdm_slick_security(void)
     if (!it) return;
     /* positive：好配置（cinnamon 桌面文件存在） */
     write_mint21();
+    write_admin_fixture();
     vmkdir("/etc/lightdm", 0755);
     vwfile("/etc/lightdm/lightdm.conf", LIGHTDM_GOOD);
     vwfile("/usr/share/xsessions/cinnamon.desktop", "[Desktop Entry]\n");
@@ -688,6 +704,7 @@ static void test_lightdm_slick_security(void)
     CHECK(scan_has(it, "slick-greeter"));
     /* negative：主文件违规（自动登录 + guest + 暴露用户列表） */
     write_mint21();
+    write_admin_fixture();
     vmkdir("/etc/lightdm", 0755);
     vwfile("/etc/lightdm/lightdm.conf", LIGHTDM_BAD);
     vwfile("/usr/share/xsessions/cinnamon.desktop", "[Desktop Entry]\n");
@@ -708,6 +725,7 @@ static void test_lightdm_slick_security(void)
     CHECK(scan_status(it) == F_PASS);
     /* drop-in 违规：主文件干净，50-foo.conf 设 autologin-user=bob → fix 写 90- drop-in 后复扫 PASS */
     write_mint21();
+    write_admin_fixture();
     vmkdir("/etc/lightdm", 0755);
     vwfile("/etc/lightdm/lightdm.conf", LIGHTDM_GOOD);
     vwfile("/etc/lightdm/lightdm.conf.d/50-foo.conf", "[Seat:*]\nautologin-user=bob\n");
@@ -715,7 +733,7 @@ static void test_lightdm_slick_security(void)
     CHECK(scan_status(it) == F_FAIL);
     CHECK(scan_has_status(it, F_FAIL, "autologin-user=bob"));
     real_fix_ok(it);
-    char *dropin = vread("/etc/lightdm/lightdm.conf.d/90-ccs-audit-slick.conf");
+    char *dropin = vread("/etc/lightdm/lightdm.conf.d/99-zzz-ccs-audit-slick.conf");
     CHECK(dropin != NULL);
     if (dropin) {
         CHECK(strstr(dropin, "autologin-user=") != NULL);
@@ -724,6 +742,7 @@ static void test_lightdm_slick_security(void)
     CHECK(scan_status(it) == F_PASS);
     /* 场景豁免：profile 期望值声明 allow_autologin_user=alice（走真实 profile_expected_value 路径：写入 [profile.effective]；下一 fixture 的 write_mint21() 会 reset_cfg 清除） */
     write_mint21();
+    write_admin_fixture();
     vmkdir("/etc/lightdm", 0755);
     vwfile("/etc/lightdm/lightdm.conf", LIGHTDM_GOOD);
     vwfile("/etc/lightdm/lightdm.conf.d/50-foo.conf", "[Seat:*]\nautologin-user=alice\n");
@@ -733,6 +752,7 @@ static void test_lightdm_slick_security(void)
     CHECK(scan_has(it, "场景要求"));
     /* guest 未显式关闭：WARN（LightDM 默认允许 guest） */
     write_mint21();
+    write_admin_fixture();
     vmkdir("/etc/lightdm", 0755);
     vwfile("/etc/lightdm/lightdm.conf",
            "[Seat:*]\ngreeter-session=slick-greeter\ngreeter-hide-users=true\n"
@@ -742,6 +762,7 @@ static void test_lightdm_slick_security(void)
     CHECK(scan_has_status(it, F_WARN, "allow-guest 未显式关闭"));
     /* 默认会话无桌面文件：WARN */
     write_mint21();
+    write_admin_fixture();
     vmkdir("/etc/lightdm", 0755);
     vwfile("/etc/lightdm/lightdm.conf",
            "[Seat:*]\ngreeter-session=slick-greeter\ngreeter-hide-users=true\n"
@@ -755,6 +776,7 @@ static void test_lightdm_slick_security(void)
     CHECK(scan_status(it) == F_UNSUPPORTED);
     /* not-applicable：Mint 但未装 LightDM */
     write_mint21();
+    write_admin_fixture();
     CHECK(scan_status(it) == F_UNSUPPORTED);
     CHECK(scan_has(it, "未安装 LightDM"));
 }

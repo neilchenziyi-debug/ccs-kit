@@ -72,6 +72,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_m3_debian: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static void vwfile(const char *abs, const char *content)
@@ -254,6 +255,16 @@ static int fix_dry_action_count(const struct check_item *it, int *rc_out)
 }
 
 /* ---- OS 身份夹具 ---- */
+/* deep15 P0-6: usable admin fixture (fail-closed invariant) */
+static void write_admin_fixture(void)
+{
+    vwfile("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\n"
+           "alice:x:1000:1000:A:/home/alice:/bin/bash\n");
+    vwfile("/etc/group", "root:x:0:\nsudo:x:27:alice\nalice:x:1000:\n");
+    vwfile("/etc/shadow", "root:!:19000:0:99999:7:::\n"
+           "alice:$6$salt$hash:19000:7:90:7:::\n");
+    vwfile("/etc/sudoers", "root ALL=(ALL) ALL\n%sudo ALL=(ALL) ALL\n");
+}
 static void write_os_release(const char *id, const char *version_id,
                              const char *codename, const char *id_like)
 {
@@ -658,6 +669,7 @@ static void test_gdm3_security(void)
     /* 不适用：Debian 根但未装 GDM3 */
     reset_env();
     write_debian12();
+    write_admin_fixture();
     CHECK(scan_status(it) == F_UNSUPPORTED);
     CHECK(scan_has_status(it, F_UNSUPPORTED, "未安装 GDM3"));
     CHECK(fix_returns(it, 2));
@@ -665,6 +677,7 @@ static void test_gdm3_security(void)
     /* 正：GDM3 已装且合规（生效文件是 daemon.conf） */
     reset_env();
     write_debian12();
+    write_admin_fixture();
     vmkdir("/etc/gdm3", 0755);
     vwfile("/etc/gdm3/daemon.conf", GDM3_CLEAN);
     CHECK(scan_status(it) == F_PASS);
@@ -676,6 +689,7 @@ static void test_gdm3_security(void)
     /* 反：TimedLogin + DisallowTCP FAIL；Wayland/DefaultSession 只 WARN 不修 */
     reset_env();
     write_debian12();
+    write_admin_fixture();
     vmkdir("/etc/gdm3", 0755);
     vwfile("/etc/gdm3/daemon.conf", GDM3_BAD);
     CHECK(scan_has_status(it, F_FAIL, "GDM3 定时自动登录已启用：alice"));
@@ -717,6 +731,7 @@ static void test_gdm3_security(void)
      * 只出“死配置”WARN，fix 无动作；daemon.conf 干净时结论为 PASS。 */
     reset_env();
     write_debian12();
+    write_admin_fixture();
     vmkdir("/etc/gdm3", 0755);
     vwfile("/etc/gdm3/custom.conf", GDM3_BAD);
     CHECK(!scan_has_fail(it));
@@ -728,6 +743,7 @@ static void test_gdm3_security(void)
     /* 边界：违规键只在 daemon.conf 时，fix 只改 daemon.conf */
     reset_env();
     write_debian12();
+    write_admin_fixture();
     vmkdir("/etc/gdm3", 0755);
     vwfile("/etc/gdm3/daemon.conf",
            "[daemon]\nTimedLoginEnable=true\nTimedLogin=bob\n");
@@ -736,23 +752,26 @@ static void test_gdm3_security(void)
     {
         char *c = vread("/etc/gdm3/daemon.conf");
         CHECK(c && strstr(c, "TimedLoginEnable=false"));
-        CHECK(c && strstr(c, "TimedLogin=bob"));
+        CHECK(c && strstr(c, "#TimedLogin=bob")); /* deep14 残留行注释清理 */
         free(c);
     }
     CHECK(!scan_has_fail(it));
 
-    /* 边界：只配 TimedLogin 用户、未启用 → PASS，不误报 */
+    /* deep14：只配 TimedLogin 用户、未启用 → 残留行 FAIL，fix 清理保留 GDM */
     reset_env();
     write_debian12();
+    write_admin_fixture();
     vmkdir("/etc/gdm3", 0755);
     vwfile("/etc/gdm3/daemon.conf",
            "[daemon]\nTimedLogin=alice\n");
-    CHECK(scan_has_status(it, F_PASS, "定时登录用户已配置（alice）但未启用定时登录"));
+    CHECK(scan_has_status(it, F_FAIL, "TimedLogin 残留行：alice"));
+    real_fix_ok(it);
     CHECK(!scan_has_fail(it));
 
     /* 分工：AutomaticLoginEnable 是 desktop_autologin 的面，本项不重复 FAIL */
     reset_env();
     write_debian12();
+    write_admin_fixture();
     vmkdir("/etc/gdm3", 0755);
     vwfile("/etc/gdm3/daemon.conf",
            "[daemon]\nAutomaticLoginEnable=true\nAutomaticLogin=alice\nTimedLoginEnable=false\n");
@@ -1230,6 +1249,15 @@ static void write_cp19_debian12_root(void)
            "auth sufficient pam_faillock.so authsucc\n"
            "auth requisite pam_deny.so\n");
     vwfile("/etc/pam.d/common-account", "account required pam_faillock.so\naccount required pam_unix.so\n");
+    /* deep13：cp-debian require_module（AK Q8 先装 libpam-pwquality）：
+     * 合规夹具须含模块文件与 pam_pwquality 行，仅 pwquality.conf
+     * minlen 不再算合规。 */
+    vwfile("/lib/x86_64-linux-gnu/security/pam_pwquality.so", "");
+    vwfile("/etc/pam.d/common-password",
+           "password requisite pam_pwquality.so retry=3 minlen=12\n"
+           "password [success=1 default=ignore] pam_unix.so obscure use_authtok try_first_pass yescrypt\n"
+           "password requisite pam_deny.so\n"
+           "password required pam_permit.so\n");
     vwfile("/etc/apt/apt.conf.d/20auto-upgrades",
            "APT::Periodic::Update-Package-Lists \"1\";\n"
            "APT::Periodic::Unattended-Upgrade \"1\";\n");
@@ -1293,7 +1321,7 @@ static void test_cp19_debian12_fixture(void)
     if (sel) {
         /* debian12/cp-debian 合并启用集 113 项（general-linux 107 + 6 Debian；
          * general-linux 含 B2 新增 required_software） */
-        CHECK(sel->n_enabled == 113);
+        CHECK(sel->n_enabled == 114); /* deep14 F +cis_file_access */
         for (size_t i = 0; i < sizeof(debian_ids) / sizeof(debian_ids[0]); i++)
             CHECK(profile_enabled_has(sel, debian_ids[i]));
     }
@@ -1303,6 +1331,7 @@ static void test_cp19_debian12_fixture(void)
     CHECK(ev_is("passwd_policy", "PASS_MIN_DAYS", "7"));
     CHECK(ev_is("passwd_policy", "minlen", "12"));
     CHECK(ev_is("pwquality_config", "minlen", "12"));
+    CHECK(ev_is("pwquality_config", "require_module", "true"));
     CHECK(ev_is("pam_lockout", "faillock_preauth",
                "auth required pam_faillock.so preauth silent deny=5 unlock_time=900"));
     CHECK(ev_is("pam_lockout", "faillock_authfail",

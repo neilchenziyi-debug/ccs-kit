@@ -8,7 +8,7 @@
  *   win_screen_lock / win_optional_features
  *
  *   1. 元数据：8 个 id 均在注册表内（windows_win_a_checks 8 项 +
- *      registry_platform_all("windows") 62 项含全部 8 个）、难度全 BASE、
+ *      registry_platform_all("windows") 78 项含全部 8 个）、难度全 BASE、
  *      CP 类别与 §3.7 首列一致、group/risk 与注册表一致、fix 序相对位置合理。
  *   2. 模板：win11=59 项（含 8 个批 A id 与 8 个批 B id）、windows-server=23 项（不含批 A
  *      与批 B id）、cp-win11 的 22 条 EV（max_password_age_days=365、
@@ -95,6 +95,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_m4_win_a: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static int contains(const char *hay, const char *needle)
@@ -131,11 +132,11 @@ static void test_metadata(void)
         CHECK(windows_win_a_checks[i].scan != NULL);
         CHECK(windows_win_a_checks[i].fix != NULL);
     }
-    /* Windows 合并表 62 项（共享 win_* 20 + Server 角色 3 + 批 A 8 + 批 B 8，B2 新增 win_required_software + 全补 23），
+    /* Windows 合并表 78 项（共享 win_* 20 + Server 角色 3 + 批 A 8 + 批 B 8，B2 新增 win_required_software + 全补 23），
      * 含全部 8 个批 A id；id 全局唯一。 */
     int n = 0;
     const struct check_item *all = registry_platform_all("windows", &n);
-    CHECK(n == 62);
+    CHECK(n == 79);
     for (int i = 0; i < 8; i++) {
         const struct check_item *it = win_a_item(WIN_A_IDS[i]);
         CHECK(it != NULL);
@@ -258,19 +259,28 @@ static void test_templates(void)
     CHECK(cp->fix_tier && strcmp(cp->fix_tier, "cp-core") == 0);
     CHECK(srv->fix_tier && strcmp(srv->fix_tier, "base") == 0);
 
-    /* 启用集：Windows 合并表 62 项；win11 = 共享 20 + 批 A 8 + 批 B 8 + 全补 23 = 59 项，
-     * windows-server = 全集 62 项（deep12 B-P1-2）；cp-win11 不改启用集。 */
+    /* 启用集：Windows 合并表 78 项；win11 = 共享 20 + 批 A 8 + 批 B 8 + 全补 23 = 59 项，
+     * windows-server = 全集 78 项（deep12 B-P1-2）；cp-win11 不改启用集。 */
     int n = 0;
     const struct check_item *all = registry_platform_all("windows", &n);
-    CHECK(n == 62);
-    CHECK(w11->n_enabled == n - 3);
-    CHECK(w11->n_enabled == 59);
-    CHECK(srv->n_enabled == n); /* deep12 B-P1-2 全集 */
-    CHECK(srv->n_enabled == 62); /* deep12 B-P1-2 全集 */
+    CHECK(n == 79);
+    CHECK(w11->n_enabled == n - 19);
+    CHECK(w11->n_enabled == 60);
+    CHECK(srv->n_enabled == n - 3); /* deep15 P0-3 */
+    CHECK(srv->n_enabled == 76); /* deep15 P0-3 */
     CHECK(cp->n_enabled == w11->n_enabled);
     static const char *const server_only[] = {
         "win_server_role_baseline", "win_server_role_services",
         "win_server_role_hardening",
+        "win_server_dc_policy", "win_server_ldap_hardening",
+        "win_server_sysvol_guard", "win_server_priv_groups",
+        "win_server_fw_default_inbound", "win_server_audit_advanced",
+        "win_server_prohibited_apps", "win_server_service_hardening",
+        "win_server_domain_users", "win_server_dns_dhcp",
+        /* deep14 E CIS Server 专属 6 项 */
+        "win_server_cis_security_options", "win_server_cis_network_policy",
+        "win_server_cis_system_policy", "win_server_cis_components_policy",
+        "win_server_cis_audit_full", "win_server_cis_user_rights",
     };
     /* M5-A 批 B 7 项只进 win11/cp-win11，不进 windows-server；
      * win_required_software 自 deep9 P2-41 起进 windows-server。 */
@@ -286,7 +296,7 @@ static void test_templates(void)
         "smartscreen", "remote_assist", "ps_logging", "print_hardening",
         "firewall_logging", "eventlog_retention", "interactive_logon",
         "smb_signing", "lsass_ppl", "vbs_credguard", "asr_rules",
-        "bitlocker_status", "user_rights", "winrm_hardening",
+        "bitlocker_status", "winrm_hardening",
         "defender_hardening", "win_wmi_persistence", "win_ifeo_hijack",
     };
     for (int i = 0; i < n; i++) {
@@ -299,7 +309,13 @@ static void test_templates(void)
             if (strcmp(all[i].id, win_b_only[j]) == 0) is_win_b = 1;
         for (size_t j = 0; j < sizeof(win_full_only) / sizeof(win_full_only[0]); j++)
             if (strcmp(all[i].id, win_full_only[j]) == 0) is_full = 1;
-        if (is_role) {
+        int srv_excluded = strcmp(all[i].id, "win_cis_baseline") == 0 ||
+            strcmp(all[i].id, "win_audit_policy") == 0 ||
+            strcmp(all[i].id, "user_rights") == 0;
+        if (srv_excluded) {
+            CHECK(profile_has_enabled(w11, all[i].id));
+            CHECK(!profile_has_enabled(srv, all[i].id));
+        } else if (is_role) {
             CHECK(!profile_has_enabled(w11, all[i].id));
             CHECK(profile_has_enabled(srv, all[i].id));
         } else if (is_win_a || is_win_b || is_full) {
@@ -369,16 +385,16 @@ static void test_templates(void)
     /* audit-only override 共 14 条：forensics（M4-A）+ 3 项 deep 批 B（M5-C）
      * + win_scenario_baseline（全补 B 片）+ 8 项 deep 全补 D 片
      * + win_wmi_persistence（全补 F 片）。 */
-    CHECK(cp->n_ov == 14);
-    static const char *const ov_ids[14] = {
+    CHECK(cp->n_ov == 13); /* deep16 user_rights override removed */
+    static const char *const ov_ids[13] = {
         "win_forensics_files", "win_installed_apps",
         "win_service_baseline", "win_file_acl",
         "win_scenario_baseline",
         "smb_signing", "lsass_ppl", "vbs_credguard", "asr_rules",
-        "bitlocker_status", "user_rights", "winrm_hardening",
+        "bitlocker_status", "winrm_hardening",
         "defender_hardening", "win_wmi_persistence",
     };
-    for (int i = 0; i < 14; i++) {
+    for (int i = 0; i < 13; i++) {
         int found = 0;
         for (int j = 0; j < cp->n_ov; j++)
             if (strcmp(cp->ov_check[j], ov_ids[i]) == 0 &&
@@ -667,12 +683,13 @@ static void test_scenario_list(void)
     CHECK(l != NULL && strcmp(l, "Alice Chen,Bob") == 0);
     free(l);
 
-    /* EV 优先于 [scenario]；EV 为空串时回落 [scenario]。 */
+    /* deep23：[scenario] 覆盖 EV（旧 EV 优先把 baked 预声明
+     * 盖在现场 scenario 上）；scenario 未声明才回落 EV。 */
     cfg_set_sourced("profile.effective",
                     "checks.win_required_services.expected_values.required_services",
                     "Spooler", CFG_SRC_CLI);
     l = win_a_scenario_list("win_required_services", "required_services");
-    CHECK(l != NULL && strcmp(l, "Spooler") == 0);
+    CHECK(l != NULL && strcmp(l, "Spooler,Windows Remote Management") == 0);
     free(l);
     cfg_set_sourced("profile.effective",
                     "checks.win_required_services.expected_values.required_services",

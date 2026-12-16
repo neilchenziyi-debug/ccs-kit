@@ -41,6 +41,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_m1_profile: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static int file_contains(const char *path, const char *needle)
@@ -759,7 +760,8 @@ static void test_profile_override_effective(void)
     free(tf);
     spath_release(tpl);
 
-    /* 出厂模板：cp-debian/cp-mint 仍 audit-only；general-linux 同样钉死
+    /* 出厂模板：cp-debian/cp-mint 自 deep13 B 起 cp-core 放行后门 fix
+     * （audit-only 使真机 netcat/zod 永不修复）；general-linux 仍钉死
      * （M3 协调员裁决，2026-12-02：M2 时该 override 全局生效，迁移为逐
      * profile 作用域后，若底座缺省开放，后门 fix（pkill + 隔离二进制）
      * 会在 fallback 画像 general-linux 下默认进入修复候选，与 §5.5 保
@@ -767,11 +769,11 @@ static void test_profile_override_effective(void)
      * 经继承得到，自身段内亦有同值行）。 */
     setenv("CCS_AUDIT_PROFILES_DIR", "configs/profiles", 1);
     CHECK(profile_load_all(NULL, "cp-debian") == 0);
-    CHECK(fix_tier_check_enabled("persistence_cron") == 0);
-    CHECK(fix_tier_check_tier("persistence_cron") == FIX_TIER_AUDIT_ONLY);
+    CHECK(fix_tier_check_enabled("persistence_cron") == 1);
+    CHECK(fix_tier_check_tier("persistence_cron") == FIX_TIER_CP_CORE);
     CHECK(profile_load_all(NULL, "cp-mint") == 0);
-    CHECK(fix_tier_check_enabled("persistence_cron") == 0);
-    CHECK(fix_tier_check_tier("persistence_cron") == FIX_TIER_AUDIT_ONLY);
+    CHECK(fix_tier_check_enabled("persistence_cron") == 1);
+    CHECK(fix_tier_check_tier("persistence_cron") == FIX_TIER_CP_CORE);
     CHECK(profile_load_all(NULL, "general-linux") == 0);
     CHECK(fix_tier_check_enabled("persistence_cron") == 0);
     CHECK(fix_tier_check_tier("persistence_cron") == FIX_TIER_AUDIT_ONLY);
@@ -799,15 +801,20 @@ static void test_production_fix_tier_defaults_loaded(void)
     CHECK(fix_tier_check_enabled("services_strict") == 0);
     CHECK(fix_tier_check_enabled("system_hardening") == 0);
     CHECK(fix_tier_check_enabled("persistence_cron") == 0);
-    /* cp-debian：fix_tier=cp-core；危险项只在 cp-aggressive/full 开放，
-     * 当前档位下仍须为 0（persistence_cron 经 profile override audit-only）。 */
+    /* cp-debian：fix_tier=cp-core；危险加固项只在 cp-aggressive/full
+     * 开放、当前档位下仍须为 0；persistence_cron 自 deep13 B 起经
+     * profile override cp-core 放行（真机后门须可修）。 */
     CHECK(profile_load_all(NULL, "cp-debian") == 0);
     CHECK(fix_tier_check_enabled("apparmor_status") == 0);
-    CHECK(fix_tier_check_enabled("auditd_rules") == 0);
-    CHECK(fix_tier_check_enabled("aide_integrity") == 0);
+    CHECK(fix_tier_check_enabled("auditd_rules") == 1);
+    /* deep14 B：aide 安全栈回 cp-core（cp 画像 override 重开） */
+    CHECK(fix_tier_check_enabled("aide_integrity") == 1);
+    CHECK(fix_tier_check_enabled("security_tools") == 1);
+    CHECK(fix_tier_check_enabled("fail2ban") == 1);
+    CHECK(fix_tier_check_enabled("auditd_config") == 1);
     CHECK(fix_tier_check_enabled("services_strict") == 0);
-    CHECK(fix_tier_check_enabled("system_hardening") == 0);
-    CHECK(fix_tier_check_enabled("persistence_cron") == 0);
+    CHECK(fix_tier_check_enabled("system_hardening") == 1);
+    CHECK(fix_tier_check_enabled("persistence_cron") == 1);
     unsetenv("CCS_AUDIT_PROFILES_DIR");
 }
 

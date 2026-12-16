@@ -8,7 +8,7 @@
  *   win_browser_policies / win_required_software（B2 新增）
  *
  *   1. 元数据：8 个 id 均在注册表内（windows_win_b_checks 8 项 +
- *      registry_platform_all("windows") 62 项含全部 8 个）、难度 3 DEEP +
+ *      registry_platform_all("windows") 78 项含全部 8 个）、难度 3 DEEP +
  *      4 MID + 1 BASE（win_required_software）、CP 类别与 §3.7 首列一致、
  *      group/risk 与注册表一致、fix 序相对位置合理。
  *   2. 模板：win11=59 项（含 8 个批 B id）、windows-server=23 项（不含批 B
@@ -124,6 +124,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_m5_win_b: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static int contains(const char *hay, const char *needle)
@@ -254,12 +255,12 @@ static void test_metadata(void)
         CHECK(windows_win_b_checks[i].scan != NULL);
         CHECK(windows_win_b_checks[i].fix != NULL);
     }
-    /* Windows 合并表 62 项（共享 win_* 20 + Server 角色 3 + 批 A 8 + 批 B 8 + 全补 23），
+    /* Windows 合并表 78 项（共享 win_* 20 + Server 角色 3 + 批 A 8 + 批 B 8 + 全补 23），
      * 含全部 8 个批 B id；id 全局唯一。 */
     int n = 0;
     const struct check_item *all = registry_platform_all("windows", &n);
     CHECK(all != NULL);
-    CHECK(n == 62);
+    CHECK(n == 79);
     for (int i = 0; i < 8; i++) {
         int in_win = 0;
         for (int j = 0; j < n; j++)
@@ -390,13 +391,13 @@ static void test_templates(void)
     CHECK(cp->fix_tier && strcmp(cp->fix_tier, "cp-core") == 0);
     CHECK(srv->fix_tier && strcmp(srv->fix_tier, "base") == 0);
 
-    /* 启用集：Windows 合并表 62 项；win11 = 共享 20 + 批 A 8 + 批 B 8 + 全补 23 = 59 项，
-     * windows-server = 全集 62 项（deep12 B-P1-2）；cp-win11 不改启用集。 */
+    /* 启用集：Windows 合并表 78 项；win11 = 共享 20 + 批 A 8 + 批 B 8 + 全补 23 = 59 项，
+     * windows-server = 全集 78 项（deep12 B-P1-2）；cp-win11 不改启用集。 */
     int n = 0;
     CHECK(registry_platform_all("windows", &n) != NULL);
-    CHECK(n == 62);
-    CHECK(w11->n_enabled == 59);
-    CHECK(srv->n_enabled == 62); /* deep12 B-P1-2 全集 */
+    CHECK(n == 79);
+    CHECK(w11->n_enabled == 60);
+    CHECK(srv->n_enabled == 76); /* deep15 P0-3 */
     /* 批 B 8 项进 win11/cp-win11；win_required_software 自 deep9
      * P2-41 起也进 windows-server，其余 7 项不进。 */
     for (int i = 0; i < 8; i++) {
@@ -443,7 +444,7 @@ static void test_templates(void)
     /* 任务二双锁：cp-win11 的 audit-only override 共 14 条——forensics
      *（M4-A 先例）+ 3 项 deep 批 B + 全补 10 条（B 片 1 + D 片 8 + F 片 1）；
      * 作用域只在 cp-win11，win11 底座无 override（M2 全局生效教训的反例锁定）。 */
-    CHECK(cp->n_ov == 14);
+    CHECK(cp->n_ov == 13); /* deep16 */
     CHECK(w11->n_ov == 0);
     for (int i = 0; i < 3; i++) {
         v = profile_ov_val(cp, WIN_B_DEEP[i]);
@@ -484,12 +485,13 @@ static void test_fix_tier(void)
     /* 空值 EV 视同未声明。 */
     cfg_reset();
 
-    /* 逐 profile 作用域：只选中 win11 底座时 3 项 deep 不带 override，
-     * fix_enabled=1（M2 全局生效教训：override 不得漏到父模板）。 */
+    /* 逐 profile 作用域：只选中 win11 底座时 3 项 deep 不带 override。
+     * deep29 B-P2-11：危险项 base 默认关、cp-core 开放，win11
+     * 底座（base）下 fix_enabled=0、归属 cp-core。 */
     CHECK(profile_load_all(m5b_tiers_path(), "win11") == 0);
     for (int i = 0; i < 3; i++) {
-        CHECK(fix_tier_check_enabled(WIN_B_DEEP[i]) == 1);
-        CHECK(fix_tier_check_tier(WIN_B_DEEP[i]) == 0);
+        CHECK(fix_tier_check_enabled(WIN_B_DEEP[i]) == 0);
+        CHECK(fix_tier_check_tier(WIN_B_DEEP[i]) == 1);
     }
     cfg_reset();
 }
@@ -1184,12 +1186,12 @@ static void test_scenario_fallback(void)
     CHECK(l != NULL && strcmp(l, "MSEdgeHTM") == 0);
     free(l);
 
-    /* EV 优先于 [scenario]；EV 为空串时回落 [scenario]。 */
+    /* deep23：[scenario] 覆盖 EV，未声明才回落 EV。 */
     cfg_set_sourced("profile.effective",
                     "checks.win_installed_apps.expected_values.required_apps",
                     "Notepad++", CFG_SRC_CLI);
     l = win_a_scenario_list("win_installed_apps", "required_apps");
-    CHECK(l != NULL && strcmp(l, "Notepad++") == 0);
+    CHECK(l != NULL && strcmp(l, "Google Chrome,7-Zip") == 0);
     free(l);
     cfg_set_sourced("profile.effective",
                     "checks.win_installed_apps.expected_values.required_apps",
@@ -1245,7 +1247,7 @@ static void test_win_required_software(void)
     }
     win_b_free_apps(apps, na);
 
-    /* 场景清单读取：EV 优先，其次 [scenario] required_software。 */
+    /* 场景清单读取：deep23 [scenario] 覆盖 EV。 */
     cfg_reset();
     char *p = spath("scen-reqsw.conf");
     wfile(p, "[scenario]\nrequired_software = Google Chrome, 7-Zip\n");
@@ -1258,7 +1260,7 @@ static void test_win_required_software(void)
                     "checks.win_required_software.expected_values.required_software",
                     "Notepad++", CFG_SRC_CLI);
     l = win_a_scenario_list("win_required_software", "required_software");
-    CHECK(l != NULL && strcmp(l, "Notepad++") == 0);
+    CHECK(l != NULL && strcmp(l, "Google Chrome,7-Zip") == 0);
     free(l);
     cfg_reset();
 
@@ -1572,9 +1574,10 @@ static void test_dry_run_verbs(void)
             memset(&st, 0, sizeof(st));
             st.argv = avs[i];
             st.onfail = ONFAIL_ABORT;
-            CHECK(txn_queue_run_steps(t, &st, 1, 1) == 0);
+            /* deep50 B-P2-2: unknown exe path blocked */
+            CHECK(txn_queue_run_steps(t, &st, 1, 1) != 0);
         }
-        CHECK(txn_action_count(t) == 3);
+        CHECK(txn_action_count(t) == 0);
         CHECK(txn_commit(t) == 0);
         txn_free(t);
         if (r) txn_round_end(r);

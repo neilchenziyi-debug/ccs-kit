@@ -80,6 +80,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_win11_c: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static int contains(const char *hay, const char *needle)
@@ -490,7 +491,7 @@ static void test_baseline_verdict(void)
     CHECK(missing == 0);
 }
 
-/* ---- 4. 场景输入（EV 优先、[scenario] 回落） ---- */
+/* ---- 4. 场景输入（deep23 [scenario] 覆盖 EV） ---- */
 
 static void test_scenario_list_baseline(void)
 {
@@ -522,12 +523,12 @@ static void test_scenario_list_baseline(void)
     CHECK(l != NULL && strcmp(l, "Games") == 0);
     free(l);
 
-    /* EV 优先于 [scenario]；EV 为空串时回落 [scenario]。 */
+    /* deep23：[scenario] 覆盖 EV，未声明才回落 EV。 */
     cfg_set_sourced("profile.effective",
                     "checks.win_scenario_baseline.expected_values.authorized_users",
                     "Carol", CFG_SRC_CLI);
     l = win_a_scenario_list("win_scenario_baseline", "authorized_users");
-    CHECK(l != NULL && strcmp(l, "Carol") == 0);
+    CHECK(l != NULL && strcmp(l, "Alice Chen,Bob") == 0);
     free(l);
     cfg_set_sourced("profile.effective",
                     "checks.win_scenario_baseline.expected_values.authorized_users",

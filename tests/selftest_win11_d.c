@@ -77,7 +77,7 @@ static const char *const WIN_D_IDS[11] = {
 
 static void test_metadata(void)
 {
-    CHECK(windows_win_d_checks_count == 11);
+    CHECK(windows_win_d_checks_count == 12); /* deep14 G +win_cis_baseline */
     for (int i = 0; i < 11; i++) {
         CHECK(strcmp(windows_win_d_checks[i].id, WIN_D_IDS[i]) == 0);
         CHECK(windows_win_d_checks[i].scan != NULL);
@@ -165,10 +165,10 @@ static void test_parser_reg(void)
     CHECK(win_d_parse_reg_sz("", "legalnoticecaption", buf, sizeof(buf)) == -1);
     CHECK(win_d_parse_reg_sz(NULL, "legalnoticecaption", buf, sizeof(buf)) == -1);
     char tiny[4];
+    /* deep28 B-P2-1：截断不再静默成功 */
     CHECK(win_d_parse_reg_sz(
         "    legalnoticecaption    REG_SZ    Authorized use only\n",
-        "legalnoticecaption", tiny, sizeof(tiny)) == 0);
-    CHECK(strcmp(tiny, "Aut") == 0);
+        "legalnoticecaption", tiny, sizeof(tiny)) == -1);
 }
 
 static void test_parser_sc(void)
@@ -378,7 +378,7 @@ static void test_eval_print_fw_eventlog(void)
     snprintf(e.profile, sizeof(e.profile), "domain");
     snprintf(e.filename, sizeof(e.filename), "C:\\fw.log");
     e.maxsize_kb = 4096; e.log_dropped = 1; e.log_success = 0;
-    CHECK(win_d_fw_log_eval(&e, 4096) == 0);
+    CHECK(win_d_fw_log_eval(&e, 4096) == 1); /* deep14 G CIS 9.2.7 成功连接日志必开 */
     CHECK(win_d_fw_log_eval(&e, 8192) == 1);
     e.maxsize_kb = 1024;
     CHECK(win_d_fw_log_eval(&e, 4096) == 1);

@@ -48,6 +48,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_linux2: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static void vwfile(const char *abs, const char *content)
@@ -195,6 +196,7 @@ static void test_systemd_files(void)
 
 static void test_cron_perms(void)
 {
+    vwfile("/etc/systemd/system/multi-user.target.wants/cron.service", "");
     vwfile("/etc/crontab", "*/5 * * * * root /usr/bin/true\n");
     vchmod("/etc/crontab", 0666);
     vchmod("/etc/cron.d", 0777);
@@ -393,7 +395,8 @@ static void test_auditd(void)
      * FAIL；合格夹具改 syslog（旧夹具把 halt 当达标，期望过期）。 */
     vwfile("/etc/audit/auditd.conf",
            "space_left_action = email\naction_mail_acct = root\n"
-           "admin_space_left_action = syslog\nmax_log_file_action = keep_logs\n");
+           "admin_space_left_action = syslog\nmax_log_file_action = keep_logs\n"
+           "max_log_file = 32\nnum_logs = 5\nspace_left = 75\nadmin_space_left = 50\n");
     vwfile("/etc/audit/rules.d/10-base.rules", "-w /etc/passwd -p wa -k identity\n");
     vwfile("/etc/systemd/system/multi-user.target.wants/auditd.service", "");
     CHECK(scan_status(it) == F_PASS);
@@ -445,6 +448,7 @@ static void test_scanner_aide_apparmor(void)
         vchmod("/usr/bin/aide", 0755);
         vwfile("/etc/aide/aide.conf", "# aide conf\n");
         vwfile("/var/lib/aide/aide.db", "db\n");
+        vwfile("/etc/cron.daily/aide", "#!/bin/sh\n");
         CHECK(scan_status(ait) == F_PASS);
     }
     const struct check_item *pit = find_item("apparmor_status");

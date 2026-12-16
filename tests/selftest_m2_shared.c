@@ -74,6 +74,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_m2_shared: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static void vwfile(const char *abs, const char *content)
@@ -284,14 +285,13 @@ static void test_required_services(void)
     CHECK(it->risk == RISK_MED);
     CHECK(it->scan != NULL && it->fix != NULL);
 
-    /* N/A：scenario 与 profile EV 均未声明 → WARN 未验证（A-P1-5：
-     * 旧 PASS/INFO 会让关键服务停用时全绿；cp 画像已预声明 EV，
-     * 此处显式清 EV 覆盖 generic 未声明路径），fix 返回 2。 */
+    /* deep25 A-P2-1：已显式声明为空 = 空基线 PASS 明示，
+     * 不回落 EV（旧 WARN 未验证语义废止）；fix 返回 2。 */
     set_cfg("[scenario]\nrequired_services =\n"
             "[profile.effective]\n"
             "checks.required_services.expected_values.required_services =\n");
-    CHECK(scan_status(it) == F_WARN);
-    CHECK(scan_has_status(it, F_WARN, "未声明 required_services（scenario 与 profile EV 均无）"));
+    CHECK(scan_status(it) == F_PASS);
+    CHECK(scan_has_status(it, F_PASS, "已显式声明为空"));
     CHECK(it->fix(NULL) == 2);
 
     /* Positive：缺 unit → FAIL 未安装。 */
@@ -458,6 +458,8 @@ static void test_samba_shares(void)
     vwfile("/etc/samba/smb.conf",
         "[global]\n"
         "   workgroup = WORKGROUP\n"
+        "   map to guest = never\n"
+        "   restrict anonymous = 2\n"
         "[team]\n"
         "   path = /srv/team\n"
         "   valid users = @team\n"

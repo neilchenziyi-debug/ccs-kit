@@ -12,7 +12,7 @@
  *   roles 缺失时不适用、存在时可按名匹配；
  * - 真实模板：windows-server 底座与 cp-winsrv overlay 的继承链
  *   （windows-server → cp-winsrv，不继承 cp-win11）、fix_tier
- *   （base / cp-core）、启用集（windows-server 全集 62 项，win11 共享
+ *   （base / cp-core）、启用集（windows-server 全集 78 项，win11 共享
  *   20 项 + M4-A 批 A 8 项 + M5-A 批 B 8 项 + 全补 23 项 = 59 项）与 detect 继承；Server 专属期望值由 M3S-B 在 cp-winsrv
  *   填入角色检查 EV 4 条（其余 win_* 仍待 M4/M5）；
  * - fix_tier 核对：lsass_ppl / vbs_credguard / asr_rules 已由全补 D 片
@@ -431,13 +431,13 @@ static void test_template_enabled_sets(void)
      * windows-server 仍为 23 项；M5-A：合并表扩至 38 项，新增宽度批 B
      * 7 项只进 win11，windows-server 仍为 23 项；全补：合并表扩至 61 项，
      * 新增全补 23 项只进 win11，windows-server 仍为 23 项；B2：合并表
-     * 扩至 62 项，新增 win_required_software，deep9 P2-41 起进 windows-server
-     * 启用集，windows-server 为全集 62 项，deep12 B-P1-2）。win11 启用共享 20 项 + 批 A 8 项 + 批 B 8 项 + 全补
+     * 扩至 78 项，新增 win_required_software，deep9 P2-41 起进 windows-server
+     * 启用集，windows-server 为全集 78 项，deep12 B-P1-2）。win11 启用共享 20 项 + 批 A 8 项 + 批 B 8 项 + 全补
      * 23 项 = 59 项（角色检查不进 workstation 模板，设计 §3.7）。 */
     int n = 0;
     const struct check_item *all = registry_platform_all("windows", &n);
-    CHECK(n == 62);
-    CHECK(base->n_enabled == n); /* deep12 B-P1-2 全集 */
+    CHECK(n == 79);
+    CHECK(base->n_enabled == n - 3); /* deep15: 移除 win_cis_baseline/win_audit_policy/user_rights */
     static const char *const win_a_only[] = {
         "win_forensics_files", "win_media_files", "win_group_membership",
         "win_account_password_state", "win_required_services",
@@ -467,18 +467,19 @@ static void test_template_enabled_sets(void)
             if (strcmp(all[i].id, win_b_only[j]) == 0) is_win_b = 1;
         for (size_t j = 0; j < sizeof(win_full_only) / sizeof(win_full_only[0]); j++)
             if (strcmp(all[i].id, win_full_only[j]) == 0) is_full = 1;
-        if (is_win_a || is_win_b || is_full)
-            CHECK(profile_has_enabled(base, all[i].id)); /* deep12 B-P1-2 */
+        (void)is_win_a; (void)is_win_b; (void)is_full;
+        if (strcmp(all[i].id, "win_cis_baseline") == 0 ||
+            strcmp(all[i].id, "win_audit_policy") == 0 ||
+            strcmp(all[i].id, "user_rights") == 0)
+            CHECK(!profile_has_enabled(base, all[i].id));
         else
             CHECK(profile_has_enabled(base, all[i].id));
     }
     /* win11 的启用集为共享 20 项 + 批 A 8 项 + 批 B 8 项 + 全补 23 项 = 59 项：
      * 含全部 win_*，不含 3 个角色项 */
-    CHECK(w11->n_enabled == n - 3);
+    CHECK(w11->n_enabled == n - 19);
     for (int i = 0; i < base->n_enabled; i++) {
-        int is_role = strcmp(base->enabled[i], "win_server_role_baseline") == 0 ||
-                      strcmp(base->enabled[i], "win_server_role_services") == 0 ||
-                      strcmp(base->enabled[i], "win_server_role_hardening") == 0;
+        int is_role = strncmp(base->enabled[i], "win_server_", 11) == 0;
         if (is_role)
             CHECK(!profile_has_enabled(w11, base->enabled[i]));
         else
@@ -494,7 +495,7 @@ static void test_template_enabled_sets(void)
      * hardening allowed_iis_sites / allowed_app_pools 各 1 条），
      * 其余 20 项 win_* 的 Server 期望值仍待 M4/M5。 */
     CHECK(base->n_ev == 0);
-    CHECK(cp->n_ev == 11);
+    CHECK(cp->n_ev == 19); /* deep14 +8 EV */
 
     /* 场景提示：继承 M1 两条 + M3S 两条角色提示 */
     CHECK(profile_has_prompt(cp, "read_readme"));
@@ -540,7 +541,7 @@ static void test_win11_server_overlap(void)
     const struct profile *w11 = profile_find("win11");
     CHECK(w11 != NULL);
     if (!w11) return;
-    CHECK(w11->n_detect == 2 && w11->n_detect_any == 0);
+    CHECK(w11->n_detect == 3 && w11->n_detect_any == 0); /* deep36 build>=22000 */
     CHECK(w11->detect[1].kind == 2 &&
           strcmp(w11->detect[1].target, "windows.product_type") == 0 &&
           w11->detect[1].expect &&

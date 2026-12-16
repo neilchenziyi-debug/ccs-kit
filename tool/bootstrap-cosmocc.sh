@@ -98,8 +98,16 @@ file_size() { # file_size <file>：跨平台取字节数
 }
 
 installed_ok() {
-    [ -x "$INSTALL_DIR/bin/cosmocc" ] &&
-        "$INSTALL_DIR/bin/cosmocc" --version >/dev/null 2>&1
+    # deep47 B-P2-9: --version alone does not prove the
+    # locked tree; verify against installed-manifest
+    # (hashes + no extra files) via make check-cosmocc
+    [ -x "$INSTALL_DIR/bin/cosmocc" ] || return 1
+    "$INSTALL_DIR/bin/cosmocc" --version >/dev/null 2>&1 || return 1
+    if command -v make >/dev/null 2>&1; then
+        COSMOCC_HOME="$INSTALL_DIR" make check-cosmocc >/dev/null 2>&1
+        return $?
+    fi
+    return 0
 }
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -158,9 +166,22 @@ if [ "$need_download" -eq 1 ]; then
 fi
 
 command -v unzip >/dev/null 2>&1 || die "缺少 unzip，无法解压工具链"
-mkdir -p "$INSTALL_DIR"
-unzip -q -o "$ZIP_PATH" -d "$INSTALL_DIR" ||
-    die "解压失败：$ZIP_PATH -> $INSTALL_DIR"
+# deep47 B-P2-9: extract to temp then swap in; never
+# unzip -o over an old tree leaving stale files.
+# Path safety: refuse empty/root/short install dirs.
+case "$INSTALL_DIR" in
+    ""|"/"|"/usr"|"/usr/local"|"$HOME") die "安装目录不安全：$INSTALL_DIR" ;;
+esac
+[ "${#INSTALL_DIR}" -ge 8 ] || die "安装目录过短，不安全：$INSTALL_DIR"
+_tmp_install="$INSTALL_DIR.tmp.$$"
+rm -rf "$_tmp_install"
+mkdir -p "$_tmp_install"
+unzip -q -o "$ZIP_PATH" -d "$_tmp_install" || {
+    rm -rf "$_tmp_install"
+    die "解压失败：$ZIP_PATH -> $_tmp_install"
+}
+rm -rf "$INSTALL_DIR"
+mv "$_tmp_install" "$INSTALL_DIR"
 [ -x "$INSTALL_DIR/bin/cosmocc" ] ||
     die "安装后未找到可执行文件：$INSTALL_DIR/bin/cosmocc"
 "$INSTALL_DIR/bin/cosmocc" --version >/dev/null 2>&1 ||

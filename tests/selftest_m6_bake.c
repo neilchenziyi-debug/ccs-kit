@@ -68,6 +68,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_m6_bake: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 /* 文件全文是否包含 needle（文件不存在返回 0）。 */
@@ -329,6 +330,8 @@ static void test_profiles_only(void)
             "generic.conf", "general-linux.conf", "debian12.conf", "mint21.conf",
             "win11.conf", "windows-server.conf",
             "cp-mint.conf", "cp-debian.conf", "cp-win11.conf", "cp-winsrv.conf",
+        "cp-server2022.conf",
+            "cp-server2022.conf",
         };
         size_t i;
         char path[PATH_MAX];
@@ -348,6 +351,8 @@ static void test_factory_templates_schema(void)
         "generic.conf", "general-linux.conf", "debian12.conf", "mint21.conf",
         "win11.conf", "windows-server.conf",
         "cp-mint.conf", "cp-debian.conf", "cp-win11.conf", "cp-winsrv.conf",
+        "cp-server2022.conf",
+            "cp-server2022.conf",
     };
     size_t i;
     char path[PATH_MAX];
@@ -682,21 +687,21 @@ static void test_fixtier_production(void)
         const char *v = cfg_get("profile.effective", "fix_tier");
         CHECK(v && strcmp(v, "cp-core") == 0);
     }
-    /* cp-core 档：services_strict / system_hardening 未开放。 */
+    /* cp-core 档：services_strict 未开放；deep14 B 安全栈/
+     * system_hardening/auditd_rules/aide 经 cp 画像 override 回 cp-core。 */
     CHECK(fix_tier_check_enabled("services_strict") == 0);
     CHECK(fix_tier_check_tier("services_strict") == 2);
-    CHECK(fix_tier_check_enabled("system_hardening") == 0);
-    CHECK(fix_tier_check_tier("system_hardening") == 2);
-    /* full 档项在 cp-core 下关闭，归属 full。 */
+    CHECK(fix_tier_check_enabled("system_hardening") == 1);
+    CHECK(fix_tier_check_tier("system_hardening") == FIX_TIER_CP_CORE);
     CHECK(fix_tier_check_enabled("apparmor_status") == 0);
     CHECK(fix_tier_check_tier("apparmor_status") == 3);
-    CHECK(fix_tier_check_enabled("auditd_rules") == 0);
-    CHECK(fix_tier_check_tier("auditd_rules") == 3);
-    CHECK(fix_tier_check_enabled("aide_integrity") == 0);
-    CHECK(fix_tier_check_tier("aide_integrity") == 3);
-    /* persistence_cron 仍为 audit-only（general-linux 模板内 override）。 */
-    CHECK(fix_tier_check_enabled("persistence_cron") == 0);
-    CHECK(fix_tier_check_tier("persistence_cron") == FIX_TIER_AUDIT_ONLY);
+    CHECK(fix_tier_check_enabled("auditd_rules") == 1);
+    CHECK(fix_tier_check_tier("auditd_rules") == FIX_TIER_CP_CORE);
+    CHECK(fix_tier_check_enabled("aide_integrity") == 1);
+    CHECK(fix_tier_check_tier("aide_integrity") == FIX_TIER_CP_CORE);
+    /* persistence_cron 自 deep13 B 起 cp 模板 override cp-core 放行。 */
+    CHECK(fix_tier_check_enabled("persistence_cron") == 1);
+    CHECK(fix_tier_check_tier("persistence_cron") == FIX_TIER_CP_CORE);
     /* 未声明项缺省 base、启用。 */
     CHECK(fix_tier_check_enabled("users") == 1);
     CHECK(fix_tier_check_tier("users") == 0);
@@ -710,8 +715,8 @@ static void test_fixtier_production(void)
             "services_strict", "system_hardening"
         };
         static const int want[5][4] = {
-            { 0, 0, 0, 1 }, { 0, 0, 0, 1 }, { 0, 0, 0, 1 },
-            { 0, 0, 1, 1 }, { 0, 0, 1, 1 }
+            { 0, 0, 0, 1 }, { 0, 1, 1, 1 }, { 0, 1, 1, 1 },
+            { 0, 0, 1, 1 }, { 0, 1, 1, 1 }
         };
         int t, k;
         for (t = 0; t < 4; t++) {
@@ -720,9 +725,9 @@ static void test_fixtier_production(void)
             for (k = 0; k < 5; k++)
                 CHECK(fix_tier_check_enabled(ids[k]) == want[k][t]);
         }
-        /* full 档下 persistence_cron 的 audit-only override 仍压住。 */
-        CHECK(fix_tier_check_enabled("persistence_cron") == 0);
-        CHECK(fix_tier_check_tier("persistence_cron") == FIX_TIER_AUDIT_ONLY);
+        /* full 档下 persistence_cron 的 cp-core override 仍启用。 */
+        CHECK(fix_tier_check_enabled("persistence_cron") == 1);
+        CHECK(fix_tier_check_tier("persistence_cron") == FIX_TIER_CP_CORE);
     }
     /* 其余出厂 CP 模板同样可加载（状态不依赖后续断言）。 */
     CHECK(profile_load_all(NULL, "cp-mint") == 0);
@@ -730,8 +735,8 @@ static void test_fixtier_production(void)
         const char *v = cfg_get("core", "fix_tier");
         CHECK(v && strcmp(v, "cp-core") == 0);
     }
-    CHECK(fix_tier_check_enabled("persistence_cron") == 0);
-    CHECK(fix_tier_check_tier("persistence_cron") == FIX_TIER_AUDIT_ONLY);
+    CHECK(fix_tier_check_enabled("persistence_cron") == 1);
+    CHECK(fix_tier_check_tier("persistence_cron") == FIX_TIER_CP_CORE);
     CHECK(profile_load_all(NULL, "cp-win11") == 0);
     {
         const char *v = cfg_get("core", "fix_tier");

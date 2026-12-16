@@ -202,6 +202,16 @@ static void test_m1_enabled_sets(void)
     static const char *const server_only[] = {
         "win_server_role_baseline", "win_server_role_services",
         "win_server_role_hardening",
+        /* deep14 Server 专属 10 项：只进 windows-server 链 */
+        "win_server_dc_policy", "win_server_ldap_hardening",
+        "win_server_sysvol_guard", "win_server_priv_groups",
+        "win_server_fw_default_inbound", "win_server_audit_advanced",
+        "win_server_prohibited_apps", "win_server_service_hardening",
+        "win_server_domain_users", "win_server_dns_dhcp",
+        /* deep14 E CIS Server 专属 6 项 */
+        "win_server_cis_security_options", "win_server_cis_network_policy",
+        "win_server_cis_system_policy", "win_server_cis_components_policy",
+        "win_server_cis_audit_full", "win_server_cis_user_rights",
     };
     static const char *const win_a_only[] = {
         "win_forensics_files", "win_media_files", "win_group_membership",
@@ -225,8 +235,8 @@ static void test_m1_enabled_sets(void)
         "bitlocker_status", "user_rights", "winrm_hardening",
         "defender_hardening", "win_wmi_persistence", "win_ifeo_hijack",
     };
-    M1_CHECK(m1_list_count("profiles.win11", "enabled_checks") == n - 3);
-    M1_CHECK(m1_list_count("profiles.windows-server", "enabled_checks") == n);
+    M1_CHECK(m1_list_count("profiles.win11", "enabled_checks") == n - 19);
+    M1_CHECK(m1_list_count("profiles.windows-server", "enabled_checks") == n - 3); /* deep15 P0-3 */
     for (i = 0; i < n; i++) {
         int is_role = 0, is_win_a = 0, is_win_b = 0, is_full = 0;
         size_t j;
@@ -238,7 +248,13 @@ static void test_m1_enabled_sets(void)
             if (strcmp(all[i].id, win_b_only[j]) == 0) is_win_b = 1;
         for (j = 0; j < sizeof(win_full_only) / sizeof(win_full_only[0]); j++)
             if (strcmp(all[i].id, win_full_only[j]) == 0) is_full = 1;
-        if (is_role) {
+        int srv_excluded = strcmp(all[i].id, "win_cis_baseline") == 0 ||
+            strcmp(all[i].id, "win_audit_policy") == 0 ||
+            strcmp(all[i].id, "user_rights") == 0;
+        if (srv_excluded) {
+            M1_CHECK(m1_list_has("profiles.win11", "enabled_checks", all[i].id));
+            M1_CHECK(!m1_list_has("profiles.windows-server", "enabled_checks", all[i].id));
+        } else if (is_role) {
             M1_CHECK(!m1_list_has("profiles.win11", "enabled_checks", all[i].id));
             M1_CHECK(m1_list_has("profiles.windows-server", "enabled_checks", all[i].id));
         } else if (is_win_a || is_win_b || is_full) {
@@ -273,7 +289,7 @@ static void test_m1_detect(void)
     M1_CHECK(cfg_get("profiles.mint21", "detect.1.expect_regex") == NULL);
 
     M1_CHECK(m1_str_is("profiles.win11", "detect.0.on_command", "cmd /c ver"));
-    M1_CHECK(m1_str_is("profiles.win11", "detect.0.expect_contains", "10.0.2"));
+    M1_CHECK(m1_str_is("profiles.win11", "detect.0.expect_contains", "10.0."));
     /* M3S 协调员补：win11 须加 product_type == Client 约束——真实 Server
      * 2022 的 ver 亦为 10.0.20348（含 10.0.2），否则 win11 与
      * windows-server 同时命中、链长打平判歧义、回落 generic。 */

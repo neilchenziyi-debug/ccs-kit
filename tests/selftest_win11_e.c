@@ -395,7 +395,10 @@ static void test_templates(void)
     for (int i = 0; i < 8; i++) {
         if (profile_has_enabled(w11, WIN_E_IDS[i])) {
             CHECK(profile_has_enabled(cp, WIN_E_IDS[i]));
-            CHECK(profile_has_enabled(srv, WIN_E_IDS[i]));
+            if (strcmp(WIN_E_IDS[i], "user_rights") == 0)
+                CHECK(!profile_has_enabled(srv, WIN_E_IDS[i])); /* deep15 */
+            else
+                CHECK(profile_has_enabled(srv, WIN_E_IDS[i]));
         } else {
             SKIP("模板接线待协调员（win11.conf/cp-win11.conf）");
         }
@@ -489,9 +492,13 @@ static void test_fix_tier(void)
                 /* 永久 audit-only：无安全自动修复路径，档位表 base 声明禁修。 */
                 CHECK(fix_tier_check_enabled(REST[i]) == 0);
                 CHECK(fix_tier_check_tier(REST[i]) == FIX_TIER_BASE);
-            } else {
+            } else if (strcmp(REST[i], "user_rights") == 0) {
                 CHECK(fix_tier_check_enabled(REST[i]) == 1);
                 CHECK(fix_tier_check_tier(REST[i]) == 0);
+            } else {
+                /* deep29 B-P2-11：smb/winrm/defender base 关 cp-core 开 */
+                CHECK(fix_tier_check_enabled(REST[i]) == 0);
+                CHECK(fix_tier_check_tier(REST[i]) == 1);
             }
         } else {
             SKIP("注册表接线待协调员（registry.c）");
@@ -1402,13 +1409,13 @@ static void test_source_locks(void)
     /* lsass：只写 RunAsPPL=2（1 处排队），不写 1 与 RunAsPPLBoot。 */
     CHECK(src_body_has("static int fix_lsass_ppl",
                        "q_reg_dword(t, WIN_E_LSA_KEY, \"RunAsPPL\", 2)"));
-    CHECK(src_body_count("static int fix_lsass_ppl", "q_reg_dword(t") == 1);
+    CHECK(src_body_count("static int fix_lsass_ppl", "q_reg_dword(t") == 2); /* deep28 Policies 同写 */
     CHECK(!src_body_has("static int fix_lsass_ppl", "\"RunAsPPL\", 1)"));
     CHECK(!src_body_has("static int fix_lsass_ppl",
                         "q_reg_dword(t, WIN_E_LSA_KEY, \"RunAsPPLBoot\""));
     /* vbs：恰 2 处排队（VBS=1 与 LsaCfgFlags=2），不写
      * RequirePlatformSecurityFeatures（第 2 处排队在 LSA 键上）。 */
-    CHECK(src_body_count("static int fix_vbs_credguard", "q_reg_dword(t") == 2);
+    CHECK(src_body_count("static int fix_vbs_credguard", "q_reg_dword(t") == 4); /* deep28 Policies 同写 */
     CHECK(src_body_count("static int fix_vbs_credguard",
                          "q_reg_dword(t, WIN_E_DEVICEGUARD_KEY") == 1);
     CHECK(src_body_has("static int fix_vbs_credguard", "\"LsaCfgFlags\", 2)"));

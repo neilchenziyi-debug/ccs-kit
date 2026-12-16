@@ -128,6 +128,26 @@ DWORD GetFullPathNameA(LPCSTR lpFileName, DWORD nBufferLength,
  * GetSystemDirectoryW / WideCharToMultiByte）服务 D5-P1-7。
  * 真 Windows 构建用系统 windows.h，本目录绝不进生产构建 include 路径。 */
 typedef unsigned short WORD;
+DWORD GetShortPathNameA(LPCSTR lpszLongPath, LPSTR lpszShortPath,
+                        DWORD cchBuffer);
+typedef struct {
+    WORD wProcessorArchitecture;
+    WORD wReserved;
+    DWORD dwPageSize;
+    void *lpMinimumApplicationAddress;
+    void *lpMaximumApplicationAddress;
+    unsigned long dwActiveProcessorMask;
+    DWORD dwNumberOfProcessors;
+    DWORD dwProcessorType;
+    DWORD dwAllocationGranularity;
+    WORD wProcessorLevel;
+    WORD wProcessorRevision;
+} SYSTEM_INFO;
+#define PROCESSOR_ARCHITECTURE_INTEL 0
+#define PROCESSOR_ARCHITECTURE_ARM 5
+#define PROCESSOR_ARCHITECTURE_AMD64 9
+#define PROCESSOR_ARCHITECTURE_ARM64 12
+void GetNativeSystemInfo(SYSTEM_INFO *lpSystemInfo);
 typedef long LONG;
 typedef long long LONGLONG;
 typedef unsigned long ULONG;
@@ -182,6 +202,17 @@ typedef struct { DWORD LowPart; LONG HighPart; } LUID;
 #define TokenElevation 20
 #define TokenUser 1
 #define ERROR_SUCCESS 0UL
+/* deep44 A-15 registry read (ProfilesDirectory etc.) */
+typedef void *HKEY;
+typedef DWORD REGSAM;
+#define HKEY_LOCAL_MACHINE ((HKEY)(long)0x80000002L)
+#define KEY_QUERY_VALUE 0x0001UL
+#define REG_SZ 1UL
+#define REG_EXPAND_SZ 2UL
+LONG RegOpenKeyExA(HKEY, LPCSTR, DWORD, REGSAM, HKEY *);
+LONG RegQueryValueExA(HKEY, LPCSTR, LPDWORD, LPDWORD,
+                      LPBYTE, LPDWORD);
+LONG RegCloseKey(HKEY);
 #define ERROR_FILE_NOT_FOUND 2UL
 #define ERROR_PATH_NOT_FOUND 3UL
 #define ERROR_INSUFFICIENT_BUFFER 122UL

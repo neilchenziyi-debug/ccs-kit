@@ -49,6 +49,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_m1_scenario: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static void set_cfg(const char *text)
@@ -64,13 +65,9 @@ static void set_cfg(const char *text)
 /* 把 [scenario] 六键全部显式置空（空值按 cfg_get_list 计为未声明）。 */
 static void pin_all_empty(void)
 {
-    set_cfg("[scenario]\n"
-            "authorized_users =\n"
-            "admins =\n"
-            "required_services =\n"
-            "required_software =\n"
-            "prohibited_items =\n"
-            "remote_access =\n");
+    /* deep50 A-P2-1: truly undeclared (explicit empty
+     * is now a declared zero baseline, see D) */
+    set_cfg("[core]\ndestructive = false\n");
 }
 
 static int scan_status(const struct check_item *it)
@@ -174,35 +171,46 @@ void run_m1_scenario_selftests(void)
     /* 只读项：fix 返回 2（跳过）。 */
     CHECK(it->fix(NULL) == 2);
 
-    /* B：逐项声明 → 对应项变 PASS、其 WARN 消失，其余仍 WARN，全程无 FAIL。 */
+    /* B：逐项声明 → 对应项变 PASS、其 WARN 消失，其余仍 WARN，
+     * 全程无 FAIL。deep21 P1-2：remote_access 在 Linux 无
+     * 消费方，声明后 WARN 明示不生效、不计 PASS。 */
     for (int i = 0; i < 6; i++) {
         char *cfg = str_fmt("[scenario]\n%s = %s\n", KEYS[i], VALUES[i]);
         set_cfg(cfg);
         free(cfg);
-        char *pass = str_fmt("已声明：%s（%d 项）", KEYS[i], COUNTS[i]);
-        CHECK(scan_has_status(it, F_PASS, pass));
-        free(pass);
+        if (i < 5) {
+            char *pass = str_fmt("已声明：%s（%d 项", KEYS[i], COUNTS[i]);
+            CHECK(scan_has_status(it, F_PASS, pass));
+            free(pass);
+        } else {
+            CHECK(scan_has_status(it, F_WARN, "remote_access"));
+            CHECK(scan_has_status(it, F_WARN, "无消费方"));
+            CHECK(!scan_has_status(it, F_PASS, "remote_access"));
+        }
         char *warn = str_fmt("TIP：未声明 %s，", KEYS[i]);
         CHECK(!scan_has_status(it, F_WARN, warn));
         free(warn);
         CHECK(scan_count_status(it, F_FAIL) == 0);
-        CHECK(scan_count_status(it, F_PASS) == i + 1);
-        if (i < 5) CHECK(scan_status(it) == F_WARN);
+        CHECK(scan_count_status(it, F_PASS) == (i < 5 ? i + 1 : 5));
+        /* deep29 A-P2-10：已声明后未声明 TIP 降 MANUAL */
+        CHECK(scan_status(it) == F_MANUAL);
     }
 
-    /* C：六项全声明 → 总体 PASS、6 条全为 PASS、无 WARN。 */
-    CHECK(scan_status(it) == F_PASS);
-    CHECK(scan_total(it) == 6);
-    CHECK(scan_count_status(it, F_PASS) == 6);
-    CHECK(scan_count_status(it, F_WARN) == 0);
+    /* C：六项全声明 → 5 PASS + remote_access WARN（deep21）
+     * + 弱密码未声明 TIP WARN（deep24）。 */
+    CHECK(scan_status(it) == F_MANUAL);
+    CHECK(scan_total(it) == 7);
+    CHECK(scan_count_status(it, F_PASS) == 5);
+    /* deep29：弱密码 TIP 降 MANUAL，只剩 remote_access WARN */
+    CHECK(scan_count_status(it, F_WARN) == 1);
+    CHECK(scan_count_status(it, F_MANUAL) == 1);
     CHECK(scan_count_status(it, F_FAIL) == 0);
     CHECK(!scan_has_status(it, F_WARN, "TIP：未提供任何场景输入"));
 
-    /* D：声明后清空 → 该项回到 WARN、总体回 WARN，其余仍 PASS。 */
+    /* D：deep50 A-P2-1 显式空 = 已声明零基线 PASS。 */
     set_cfg("[scenario]\nauthorized_users =\n");
-    CHECK(scan_has_status(it, F_WARN, "TIP：未声明 authorized_users，场景相关基线无法判定"));
-    CHECK(!scan_has_status(it, F_PASS, "已声明：authorized_users"));
-    CHECK(scan_status(it) == F_WARN);
+    CHECK(scan_has_status(it, F_PASS, "已声明：authorized_users（显式空声明"));
+    CHECK(scan_status(it) == F_MANUAL);
     CHECK(scan_count_status(it, F_FAIL) == 0);
     CHECK(scan_count_status(it, F_PASS) == 5);
 

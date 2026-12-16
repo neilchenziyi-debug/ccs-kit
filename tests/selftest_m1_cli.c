@@ -64,6 +64,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_m1_cli: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 /* 整文件读成 NUL 结尾字符串（调用方 free；读失败返回 NULL）。 */
@@ -331,7 +332,8 @@ static void test_config_driven_overrides(void)
      * 门禁先命中（M1 协调员裁定：dismissed 是人工裁决搁置，修复会推翻它）；
      * --undismiss 后才轮到 audit-only 门禁（见下）。firewall 同时是
      * --disable 与档位未开放（cp-core）：已禁用门禁先命中（审查 P1-2：
-     * 显式禁用优先于档位原因）；纯档位未开放由 grub 覆盖。 */
+     * 显式禁用优先于档位原因）；grub 即使 override=cp-core 亦被
+     * deep23 硬锁 audit-only（只查不改，不得重开）。 */
     CHECK(ccs_cli_fix_skip("sysctl", F_FAIL, reason, sizeof(reason)) == 1);
     CHECK(strstr(reason, "overridden") != NULL);
     CHECK(ccs_cli_fix_skip("umask", F_FAIL, reason, sizeof(reason)) == 1);
@@ -343,7 +345,7 @@ static void test_config_driven_overrides(void)
     CHECK(ccs_cli_fix_skip("passwd_policy", F_FAIL, reason, sizeof(reason)) == 1);
     CHECK(strstr(reason, "已禁用") != NULL);
     CHECK(ccs_cli_fix_skip("grub", F_FAIL, reason, sizeof(reason)) == 1);
-    CHECK(strstr(reason, "cp-core") != NULL);
+    CHECK(strstr(reason, "audit-only") != NULL);
     /* 未被门禁的项：aslr_enabled（base 档位、无 override）可修复。 */
     CHECK(fix_tier_check_enabled("aslr_enabled") == 1);
     CHECK(ccs_cli_fix_skip("aslr_enabled", F_FAIL, reason, sizeof(reason)) == 0);

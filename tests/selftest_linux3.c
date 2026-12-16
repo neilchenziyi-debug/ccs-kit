@@ -51,6 +51,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_linux3: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static void vwfile(const char *abs, const char *content)
@@ -260,7 +261,7 @@ static void test_registry(void)
 {
     int n = 0;
     const struct check_item *all = registry_platform_all("linux", &n);
-    CHECK(n == 120); /* 54（首版16+扩围37+M1 scenario_baseline 1）+ 39（v1 新移植）+ 7（v2 补充，checks_v2s.c）+ 7（M2 §3.3，checks_m2.c，B2 新增 required_software）+ 7（M2 §3.4，checks_mint.c，deep9 P1-16 新增 mint_vsftpd_anon）+ 6（M3 §3.5，checks_debian.c） */
+    CHECK(n == 121); /* 54+39+8（v2 补充 7+deep14 F cis_file_access）+7+7+6，见旧注释 */
     static const char *const v1_ids[] = {
         "admins", "group_members", "uid0", "hidden_users", "root_lock",
         "kernel_modules", "umask", "mounts", "grub", "media_files",
@@ -452,7 +453,8 @@ static void test_sysctl_fake_root(void)
     vwfile("/proc/sys/net/ipv4/ip_forward", "0\n");
     vwfile("/proc/sys/kernel/randomize_va_space", "2\n");
     CHECK(scan_status(it) == F_WARN);
-    CHECK(scan_has_status(it, F_PASS, "个内核参数全部符合基线"));
+    /* deep17 P2-6：运行时合规但未持久化 = WARN，不再 PASS 汇总 */
+    CHECK(scan_has_status(it, F_WARN, "未落盘持久化"));
     CHECK(!scan_has_status(it, F_FAIL, "net.ipv4.ip_forward"));
 
     /* 反：夹具值违规 → FAIL 逐项点名（宿主真实值不得干扰）。 */
@@ -520,8 +522,8 @@ static void test_mounts(void)
         free(content);
     }
     free(p);
-    /* 已知残留：重复挂载点 bash 与 C 版均只报告不去重（见移植报告） */
-    CHECK(scan_has_status(it, F_FAIL, "挂载点重复"));
+    /* deep17 P2-7：fix 去重重复挂载点，复扫不再报重复 */
+    CHECK(!scan_has_status(it, F_FAIL, "挂载点重复"));
     vchmod("/tmp", 0755);
 }
 
@@ -534,19 +536,21 @@ static void test_grub(void)
            "GRUB_CMDLINE_LINUX_DEFAULT=\"quiet apparmor=0 audit=1\"\n");
     CHECK(scan_has_status(it, F_FAIL, "含危险项"));
     CHECK(scan_has_status(it, F_FAIL, "缺少加固项"));
-    /* fix 含 update-grub 宿主机步，只 dry 验证；复扫断言 PASS 项出现
-     * （宿主机 /proc/cmdline 若含危险项只会 WARN，不影响该断言） */
+    /* deep23：grub 只查不改。即使 enable_fix_grub=true，
+     * fix 也必须返回 2、零排队且不改文件。 */
     struct txn_round *rd = NULL;
     struct txn *t = mk_txn3(it->id, 1, &rd);
     CHECK(t != NULL);
     if (t) {
-        CHECK(it->fix(t) == 0);
+        CHECK(it->fix(t) == 2);
+        CHECK(txn_action_count(t) == 0);
         CHECK(txn_commit(t) == 0);
         txn_free(t);
     }
     txn_round_end(rd);
+    CHECK(scan_has_status(it, F_FAIL, "audit-only 只查不改"));
     vwfile("/etc/default/grub",
-           "GRUB_CMDLINE_LINUX_DEFAULT=\"quiet audit=1 slab_nomerge init_on_alloc=1 init_on_free=1 page_poison=1 vsyscall=none\"\n");
+           "GRUB_CMDLINE_LINUX_DEFAULT=\"quiet audit=1 audit_backlog_limit=8192 slab_nomerge init_on_alloc=1 init_on_free=1 page_poison=1 vsyscall=none\"\n");
     CHECK(scan_has_status(it, F_PASS, "GRUB 启动参数合规"));
 }
 
@@ -753,8 +757,10 @@ static void test_suspicious_files(void)
             "[core]\ndestructive = true\nquarantine_enabled = true\n");
     vwfile("/tmp/run.sh", "#!/bin/sh\ntrue\n");
     vwfile("/home/alice/passwords.txt", "x");
+    vwfile("/home/alice/ccs-kit/tool/bootstrap.sh", "#!/bin/sh\ntrue\n");
     CHECK(scan_has_status(it, F_FAIL, "run.sh"));
     CHECK(scan_has_status(it, F_FAIL, "passwords.txt"));
+    CHECK(!scan_has(it, "bootstrap.sh")); /* 工具自身目录排除 */
     real_fix_ok(it);
     CHECK(scan_status(it) == F_PASS);
     set_cfg("[core]\ndestructive = false\n");
@@ -827,7 +833,7 @@ static void test_autostart(void)
     set_cfg("[core]\ndestructive = true\nquarantine_enabled = true\n");
     vwfile("/home/alice/.config/autostart/evil.desktop",
            "[Desktop Entry]\nExec=/tmp/evil\n");
-    CHECK(scan_has_status(it, F_WARN, "基线外自启项"));
+    CHECK(scan_has_status(it, F_FAIL, "基线外自启项")); /* deep26: Exec /tmp 升级 FAIL */
     real_fix_ok(it);
     CHECK(scan_status(it) == F_PASS);
     set_cfg("[core]\ndestructive = false\n");
@@ -867,6 +873,24 @@ static void test_listening_ports(void)
     set_cfg("[linux.network]\nexpected_listen_ports = 99999\n");
     CHECK(scan_status(it) == F_FAIL); /* 固定夹具中基线端口必缺失 */
     set_cfg("[linux.network]\nexpected_listen_ports =\n");
+    unsetenv("CCS_TEST_LISTENING_PORTS_FIXTURE");
+    /* 实测反馈：ssh 必需服务进程 sshd 不得报未知；apache2 危险
+     * 服务在监听判 FAIL；cupsd 未声明仍 WARN。 */
+    fx = spath("ss2.fixture");
+    wfile(fx, "tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))\n"
+              "tcp LISTEN 0 128 0.0.0.0:80 0.0.0.0:* users:((\"apache2\",pid=2,fd=3))\n"
+              "tcp LISTEN 0 128 127.0.0.1:631 0.0.0.0:* users:((\"cupsd\",pid=3,fd=3))\n");
+    setenv("CCS_TEST_LISTENING_PORTS_FIXTURE", fx, 1);
+    spath_release(fx);
+    set_cfg("[scenario]\nrequired_services = ssh\n");
+    CHECK(scan_has_status(it, F_PASS, "监听 22"));
+    CHECK(!scan_has_status(it, F_WARN, "监听 22"));
+    CHECK(scan_has_status(it, F_FAIL, "危险服务在监听"));
+    CHECK(scan_has_status(it, F_WARN, "监听 631"));
+    /* deep25：空声明=显式空基线（仍算 scenario 已注入），
+     * 清理须 cfg_reset，不能靠写空值。 */
+    cfg_reset();
+    set_cfg("[core]\ndestructive = false\n");
     unsetenv("CCS_TEST_LISTENING_PORTS_FIXTURE");
 }
 
@@ -923,6 +947,27 @@ static void test_apt_sources(void)
     CHECK(scan_has_status(it, F_FAIL, "权限不为 600"));
     real_fix_ok(it);
     CHECK(!scan_has(it, "trusted=yes"));
+    /* 实测反馈：rogue 量级异常（lists 过期）降级不可靠，不逐项报 */
+    {
+        char *stub = spath("aptstub");
+        mkdir_p(stub, 0755);
+        char *ap = str_fmt("%s/apt", stub);
+        FILE *f = fopen(ap, "w");
+        fputs("#!/bin/sh\nfor i in $(seq 1 60); do echo \"pkg$i/now 1.0 amd64 [installed,local]\"; done\n", f);
+        fclose(f);
+        chmod(ap, 0755);
+        free(ap);
+        const char *old = getenv("PATH");
+        char *saved = xstrdup(old ? old : "");
+        char *np = str_fmt("%s:%s", stub, saved);
+        setenv("PATH", np, 1);
+        free(np);
+        CHECK(scan_has_status(it, F_WARN, "判定不可靠"));
+        CHECK(!scan_has(it, "rogue local）："));
+        setenv("PATH", saved, 1);
+        free(saved);
+        spath_release(stub);
+    }
     CHECK(!scan_has(it, "deb-src"));
     CHECK(!scan_has(it, "权限不为 600"));
 }
@@ -1083,7 +1128,7 @@ static void test_user_apps(void)
            "[Default Applications]\ntext/html=firefox.desktop\n");
     vwfile("/home/bob/.config/mimeapps.list",
            "[Default Applications]\ntext/html=chromium.desktop\n");
-    CHECK(scan_has_status(it, F_WARN, "默认程序与基线"));
+    CHECK(scan_has_status(it, F_WARN, "个用户的默认程序与基线"));
     struct txn_round *rd = NULL;
     struct txn *t = mk_txn3(it->id, 1, &rd);
     CHECK(t != NULL);
@@ -1151,7 +1196,7 @@ static void test_screen_lock(void)
     const struct check_item *it = find_item("screen_lock");
     CHECK(it != NULL);
     if (!it) return;
-    CHECK(scan_has_status(it, F_WARN, "未部署系统级锁屏策略"));
+    CHECK(scan_has_status(it, F_WARN, "系统级锁屏策略不合规"));
     real_fix_ok(it); /* dconf update 步沙箱内跳过 */
     CHECK(scan_status(it) == F_PASS);
 }
@@ -1480,10 +1525,10 @@ static void test_sudoers_semantics(void)
     /* 后出现者覆盖先出现者 */
     vwfile("/etc/sudoers", "Defaults use_pty\nDefaults !use_pty\nDefaults logfile=/x\n");
     CHECK(scan_has_status(it, F_FAIL, "未设置 Defaults use_pty"));
-    vwfile("/etc/sudoers", "Defaults !use_pty\nDefaults use_pty\nDefaults logfile=/x\n");
+    vwfile("/etc/sudoers", "Defaults !use_pty\nDefaults use_pty\nDefaults logfile=/x\nDefaults timestamp_timeout=15\nDefaults passwd_tries=3\n");
     CHECK(scan_status(it) == F_PASS);
     /* 一行多选项 + 行尾注释 */
-    vwfile("/etc/sudoers", "Defaults use_pty, logfile=\"/var/log/sudo.log\"   # CIS\n");
+    vwfile("/etc/sudoers", "Defaults use_pty, logfile=\"/var/log/sudo.log\", timestamp_timeout=15, passwd_tries=3   # CIS\n");
     CHECK(scan_status(it) == F_PASS);
     CHECK(fix_returns(it, 2));                  /* 已生效：不重复追加 */
     /* 作用域 Defaults 不计入全局，但要 WARN 提示人工复核 */
@@ -1495,10 +1540,11 @@ static void test_sudoers_semantics(void)
     CHECK(scan_has_status(it, F_PASS, "已设置 Defaults use_pty"));
     /* 只读 include 到的文件：无 include 指令时 sudoers.d 不生效 */
     vwfile("/etc/sudoers", "root ALL=(ALL) ALL\n");
-    vwfile("/etc/sudoers.d/90-hardening", "Defaults use_pty\nDefaults logfile=/x\n");
+    vwfile("/etc/sudoers.d/90-hardening", "Defaults use_pty\nDefaults logfile=/x\nDefaults timestamp_timeout=15\nDefaults passwd_tries=3\n");
     CHECK(scan_has_status(it, F_FAIL, "未设置 Defaults use_pty"));
     CHECK(scan_has_status(it, F_WARN, "但 /etc/sudoers 没有 @includedir"));
     /* @includedir / #includedir 两种写法都是指令（后者形似注释） */
+    vchmod("/etc/sudoers.d", 0750); /* deep14 sudoers.d 750 基线 */
     vwfile("/etc/sudoers", "root ALL=(ALL) ALL\n@includedir /etc/sudoers.d\n");
     CHECK(scan_status(it) == F_PASS);
     vwfile("/etc/sudoers", "root ALL=(ALL) ALL\n#includedir /etc/sudoers.d\n");

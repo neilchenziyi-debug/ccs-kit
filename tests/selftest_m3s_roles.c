@@ -21,7 +21,7 @@
  *   事件日志列出、icacls 过宽授权——正例与反例互换即翻转 verdict）；
  * - 难度与 CP 类别（hardening DEEP、其余 BASE；baseline Miscellaneous、
  *   services Insecure services、hardening Malware）；
- * - 真实模板：windows-server 启用全集 62 项（deep12 B-P1-2）、win11 为
+ * - 真实模板：windows-server 启用全集 78 项（deep12 B-P1-2）、win11 为
  *   共享 20 项 + M4-A 批 A 8 项 + M5-A 批 B 8 项 + 全补 23 项 = 59 项（不含角色项）、cp-winsrv EV 4 条与 override 3 条、
  *   注册表唯一守卫与 fix 序。
  *
@@ -83,6 +83,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_m3s_roles: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static void set_cfg(const char *text)
@@ -260,9 +261,10 @@ static void test_role_mapping(void)
     CHECK(svcs != NULL && n == 1 && strcmp(svcs[0], "LanmanServer") == 0);
     /* deep10 D-42：AD 不假设 DNS 必装；Print-Server 已有映射 */
     svcs = win_server_role_services("AD-Domain-Services", &n);
-    CHECK(svcs != NULL && n == 4 && strcmp(svcs[0], "NTDS") == 0 &&
+    CHECK(svcs != NULL && n == 5 && strcmp(svcs[0], "NTDS") == 0 &&
           strcmp(svcs[1], "KDC") == 0 && strcmp(svcs[2], "Netlogon") == 0 &&
-          strcmp(svcs[3], "DFSR") == 0); /* deep12 B-P1-8 补 DFSR */
+          strcmp(svcs[3], "DFSR") == 0 &&
+          strcmp(svcs[4], "KDSSVC") == 0); /* deep43 A-P2-10 补 KDSSVC */
     svcs = win_server_role_services("Print-Server", &n);
     CHECK(svcs != NULL && n == 1 && strcmp(svcs[0], "Spooler") == 0);
     svcs = win_server_role_services("No-Such-Role", &n);
@@ -356,7 +358,7 @@ static void test_role_baseline(void)
 
     /* 未声明场景 → PASS/INFO，不误判 */
     inject_roles("DNS,DHCP", "DNS,DHCP,Web-Static-Content");
-    set_cfg("[scenario]\nrequired_roles =\nprohibited_roles =\n");
+    set_cfg("[scenario]\nauthorized_users = alice\n");
     CHECK(scan_status(it) == F_PASS);
     CHECK(scan_has_status(it, F_PASS, "已安装服务器角色：DNS,DHCP"));
     CHECK(scan_has_status(it, F_PASS, "已安装服务器功能：DNS,DHCP,Web-Static-Content"));
@@ -374,13 +376,13 @@ static void test_role_baseline(void)
     CHECK(scan_has_status(it, F_FAIL, "禁止角色 DHCP 已安装"));
     CHECK(scan_has_status(it, F_PASS, "禁止角色 Telnet-Server 未安装"));
 
-    /* EV 优先于 [scenario]：EV 要求 Web-Server（未安装）→ FAIL，
-     * 即便 [scenario] 只要求已安装的 DNS */
+    /* deep27 B-P1-4：[scenario] 覆盖 EV——EV 要求 Web-Server
+     * 但当轮只声明已安装的 DNS，按 scenario 判定 PASS */
     set_cfg("[scenario]\nrequired_roles = DNS\nprohibited_roles =\n"
             "[profile.effective]\n"
             "checks.win_server_role_baseline.expected_values.required_roles = Web-Server\n");
-    CHECK(scan_has_status(it, F_FAIL, "场景必需角色 Web-Server 未安装"));
-    CHECK(scan_has_status(it, F_PASS, "场景必需角色 DNS 已安装") == 0);
+    CHECK(scan_has_status(it, F_PASS, "场景必需角色 DNS 已安装"));
+    CHECK(scan_has_status(it, F_FAIL, "场景必需角色 Web-Server 未安装") == 0);
 
     /* features 补位：FS-FileServer 只在 features 里出现，仍算已安装。
      * （先 cfg_reset：上一用例的 [profile.effective] EV 仍在合并配置里，
@@ -391,6 +393,12 @@ static void test_role_baseline(void)
     CHECK(scan_status(it) == F_PASS);
     CHECK(scan_has_status(it, F_PASS, "场景必需角色 FS-FileServer 已安装"));
 
+    /* deep19 P2-19 audit-only fix 语义：不用 txn（NULL 安全），
+     * 无 FAIL/MANUAL 返回 0；有 FAIL 返回 2。事实缺失
+     * （F_UNSUPPORTED）返回 2 见上。 */
+    CHECK(it->fix(NULL) == 0);
+    set_cfg("[scenario]\nrequired_roles =\nprohibited_roles = DNS\n");
+    CHECK(scan_status(it) == F_FAIL);
     CHECK(it->fix(NULL) == 2);
     release_facts();
     cfg_reset();
@@ -435,12 +443,13 @@ static void test_role_services(void)
                   "NTDS enabled active\n"
                   "KDC enabled active\n"
                   "Netlogon enabled active\n"
-                  "DFSR enabled active\n");
+                  "DFSR enabled active\n"
+                  "KDSSVC enabled active\n");
     CHECK(scan_status(it) == F_PASS);
     CHECK(scan_has_status(it, F_PASS, "角色 DNS 必需服务 DNS：已启用、正在运行"));
     CHECK(scan_has_status(it, F_PASS, "角色 Web-Server 必需服务 W3SVC：已启用、正在运行"));
     CHECK(scan_has_status(it, F_PASS, "角色 AD-Domain-Services 必需服务 NTDS：已启用、正在运行"));
-    CHECK(scan_count_status(it, F_PASS) == 9); /* 9 个去重后服务各一条 PASS（deep12 B-P1-8 补 DFSR） */
+    CHECK(scan_count_status(it, F_PASS) == 10); /* 10 个去重后服务（deep43 补 KDSSVC） */
     {
         struct txn_round *rd = NULL;
         struct txn *t = mk_txn(it->id, 1, &rd);
@@ -541,7 +550,7 @@ static void test_danger_exemption(void)
     set_cfg("[windows.services]\n"
             "deny_services = DNS RemoteRegistry\n"
             "business_allowlist =\n"
-            "[scenario]\nrequired_roles =\nprohibited_roles =\n");
+            "[scenario]\nauthorized_users = alice\n");
     set_svc_state("DNS enabled active\nRemoteRegistry enabled active\n");
 
     /* 角色必需服务豁免（INFO），非角色危险服务仍 FAIL */
@@ -809,10 +818,10 @@ static void test_templates(void)
     CHECK(base != NULL && cp != NULL && w11 != NULL);
     if (!base || !cp || !w11) return;
 
-    /* 注册表：Windows 合并表 62 项（共享 20 + 角色 3 + M4-A 批 A 8 + M5-A 批 B 8，B2 新增 win_required_software + 全补 23） */
+    /* 注册表：Windows 合并表 78 项（共享 20 + 角色 3 + M4-A 批 A 8 + M5-A 批 B 8，B2 新增 win_required_software + 全补 23） */
     int n = 0;
     const struct check_item *all = registry_platform_all("windows", &n);
-    CHECK(n == 62);
+    CHECK(n == 79);
     CHECK(find_item("win_server_role_baseline") != NULL);
     CHECK(find_item("win_server_role_services") != NULL);
     CHECK(find_item("win_server_role_hardening") != NULL);
@@ -821,7 +830,7 @@ static void test_templates(void)
     CHECK(registry_builtin_id_exists("win_server_role_hardening") == 1);
     CHECK(registry_check_unique_ids() == 0);
 
-    /* windows-server：启用全集 62 项（deep12 B-P1-2，含批 A/B/全补） */
+    /* windows-server：启用全集 78 项（deep12 B-P1-2，含批 A/B/全补） */
     static const char *const win_a_only[] = {
         "win_forensics_files", "win_media_files", "win_group_membership",
         "win_account_password_state", "win_required_services",
@@ -843,7 +852,7 @@ static void test_templates(void)
         "bitlocker_status", "user_rights", "winrm_hardening",
         "defender_hardening", "win_wmi_persistence", "win_ifeo_hijack",
     };
-    CHECK(base->n_enabled == n);
+    CHECK(base->n_enabled == n - 3); /* deep15 P0-3 */
     for (int i = 0; i < n; i++) {
         int is_win_a = 0, is_win_b = 0, is_full = 0;
         for (size_t j = 0; j < sizeof(win_a_only) / sizeof(win_a_only[0]); j++)
@@ -852,8 +861,11 @@ static void test_templates(void)
             if (strcmp(all[i].id, win_b_only[j]) == 0) is_win_b = 1;
         for (size_t j = 0; j < sizeof(win_full_only) / sizeof(win_full_only[0]); j++)
             if (strcmp(all[i].id, win_full_only[j]) == 0) is_full = 1;
-        if (is_win_a || is_win_b || is_full)
-            CHECK(profile_has_enabled(base, all[i].id));
+        (void)is_win_a; (void)is_win_b; (void)is_full;
+        if (strcmp(all[i].id, "win_cis_baseline") == 0 ||
+            strcmp(all[i].id, "win_audit_policy") == 0 ||
+            strcmp(all[i].id, "user_rights") == 0)
+            CHECK(!profile_has_enabled(base, all[i].id));
         else
             CHECK(profile_has_enabled(base, all[i].id));
     }
@@ -865,11 +877,9 @@ static void test_templates(void)
     CHECK(base->fix_tier && strcmp(base->fix_tier, "base") == 0);
 
     /* win11：共享 20 项 + 批 A 8 项 + 批 B 8 项 + 全补 23 项 = 59 项，不含角色项（设计 §3.7） */
-    CHECK(w11->n_enabled == n - 3);
+    CHECK(w11->n_enabled == n - 19);
     for (int i = 0; i < n; i++) {
-        int is_role = strcmp(all[i].id, "win_server_role_baseline") == 0 ||
-                      strcmp(all[i].id, "win_server_role_services") == 0 ||
-                      strcmp(all[i].id, "win_server_role_hardening") == 0;
+        int is_role = strncmp(all[i].id, "win_server_", 11) == 0;
         if (is_role)
             CHECK(!profile_has_enabled(w11, all[i].id));
         else
@@ -881,7 +891,7 @@ static void test_templates(void)
     CHECK(cp->n_enabled == base->n_enabled);
     for (int i = 0; i < base->n_enabled; i++)
         CHECK(profile_has_enabled(cp, base->enabled[i]));
-    CHECK(cp->n_ev == 11);
+    CHECK(cp->n_ev == 19); /* deep14 +8 EV */
     CHECK(profile_ev(cp, "win_server_role_baseline", "required_roles") != NULL);
     CHECK(profile_ev(cp, "win_server_role_baseline", "prohibited_roles") != NULL);
     /* 模板出厂值留空 = 未声明（空值与未设置等价） */
@@ -891,7 +901,7 @@ static void test_templates(void)
     const char *pools = profile_ev(cp, "win_server_role_hardening", "allowed_app_pools");
     CHECK(sites && strcmp(sites, "Default Web Site") == 0);
     CHECK(pools && strcmp(pools, "DefaultAppPool") == 0);
-    CHECK(cp->n_ov == 17);
+    CHECK(cp->n_ov == 22); /* deep16 -2 rights overrides */
     CHECK(profile_ov(cp, "win_server_role_baseline") &&
           strcmp(profile_ov(cp, "win_server_role_baseline"), "audit-only") == 0);
     CHECK(profile_ov(cp, "win_server_role_services") &&
