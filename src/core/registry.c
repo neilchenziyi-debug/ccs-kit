@@ -17,6 +17,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* deep29 B-P2-12：scan 中央包装——reg 采集失败（ACL/超时/
+ * 截断/类型不符）统一追加 UNSUPPORTED 点名，不按缺失假判定。 */
+int ccs_scan_item(const struct check_item *it, struct findings *out)
+{
+    win_reg_error_clear();
+    int rc = it->scan(out);
+    char rbuf[1200];
+    if (win_reg_error_take(rbuf, sizeof(rbuf)))
+        findings_add(out, F_UNSUPPORTED,
+                     "注册表采集失败（ACL 拒绝/超时/输出截断/类型不符），"
+                     "相关判定不完整，请人工核对：%s", rbuf);
+    return rc;
+}
 void findings_add(struct findings *f, int status, const char *fmt, ...)
 {
     if (f->n == f->cap) {
@@ -53,15 +66,17 @@ void findings_free(struct findings *f)
 
 int findings_status(const struct findings *f)
 {
-    int has_fail = 0, has_unsup = 0, has_warn = 0, has_disabled = 0;
+    int has_fail = 0, has_unsup = 0, has_warn = 0, has_disabled = 0, has_manual = 0;
     for (int i = 0; i < f->n; i++) {
         if (f->v[i].status == F_FAIL) has_fail = 1;
         else if (f->v[i].status == F_UNSUPPORTED) has_unsup = 1;
         else if (f->v[i].status == F_WARN) has_warn = 1;
         else if (f->v[i].status == F_DISABLED) has_disabled = 1;
+        else if (f->v[i].status == F_MANUAL) has_manual = 1;
     }
     if (has_fail) return F_FAIL;
     if (has_unsup) return F_UNSUPPORTED;
+    if (has_manual) return F_MANUAL;
     if (has_warn) return F_WARN;
     if (has_disabled) return F_DISABLED;
     return F_PASS;
@@ -330,41 +345,63 @@ static const char *const FIX_ORDER[] = {
     "permissions", "bsd_core_perms", "cron_at_permissions",
     "aslr_enabled", "coredump_disabled", "usb_storage_disabled",
     "unused_fs_modules_disabled", "default_umask",
+    /* deep20 P2-5：软件源修复提前到账户组之前——pam_lockout/
+     * pwquality 装包走守卫，apt.conf.d 危险开关未清/源坏时
+     * 第一遍被拦回滚、apt_sources 后修、补轮不重试初扫 FAIL，
+     * 靠第二遍整跑才收敛。源修复不依赖账户面，提前安全。 */
+    "apt_sources", "debian_security_sources", "mint_sources_policy", "mintupdate_policy",
     /* 账户组 */
     "passwd_policy", "pam_lockout", "pam_pwhistory", "pwquality_config",
-    "user_password_age",
+    /* deep13：pam_unix_hardening 须在 pwquality 装包（pam-auth-update
+     * 再生 common-auth 带回 nullok）之后剥 nullok+同步 profile；
+     * 旧实现不在表内走 group 兜底（全表之后），且空密码守卫拦截。 */
+    "pam_unix_hardening", "user_password_age",
     "users", "admins", "group_members", "uid0", "hidden_users", "root_lock",
     "accounts_hygiene", "nopasswd_sudo", "authorized_keys",
     "bsd_login_conf", "bsd_sshd_baseline", "bsd_accounts_baseline", "bsd_authorized_keys",
     "win_password_policy", "win_account_lockout", "win_guest_admin_accounts",
     "win_account_password_state",
     "win_account_baseline", "win_group_membership", "win_autologin",
+    "win_server_dc_policy", "win_server_priv_groups",
+    "win_server_cis_security_options", "win_server_cis_user_rights",
+    "win_server_domain_users",
     "user_rights",
     "empty_password_fields", "legacy_plus_entries", "account_inactivity_lock",
     "password_hashing_algorithm", "home_directory_perms", "home_dotfiles_perms",
     "rhosts_absent", "desktop_autologin", "shell_timeout_tmout",
     "su_wheel_restriction", "sudoers_hardening",
+    /* 软件源组已提前到账户组之前（deep20 P2-5，见上） */
     /* 服务组 */
     "services_deny", "services_strict", "required_services", "required_software", "svc_config",
+    "mta_local_only", "mint_vsftpd_anon", "samba_shares",
     "listening_ports", "prohibited_software", "mint_snap_flatpak_policy", "web_root", "autostart",
     "bsd_rc_services", "win_dangerous_services", "rsyslog_enabled",
     "win_server_role_services", "win_required_services", "win_required_software", "win_optional_features",
+    "win_server_service_hardening",
     "win_service_baseline", "win_process_listeners",
-    /* 自动更新：服务组之后 */
-    "updates", "unattended_upgrades", "linux_update_reboot", "apt_sources", "mintupdate_policy", "mint_sources_policy", "debian_security_sources", "win_auto_update",
+    /* 自动更新：服务组之后。deep13 B：软件源必须排在 updates 之前——
+     * 旧序先 apt-get update/full-upgrade 后补 sources，缺
+     * bookworm-updates/security 或含 cdrom 坏源时 update 直接失败
+     * 整项回滚，源补好后升级也不再重跑（Debian 真机安全更新/
+     * Chromium/OpenSSH 12 分全灭根因之一）。 */
+    "updates", "unattended_upgrades", "linux_update_reboot", "win_auto_update",
     "win_windows_update_scan",
     /* 网络组 */
     "firewall", "firewall_rules", "hosts", "resolv", "debian_network_stack",
-    "win_firewall_profiles", "win_smbv1_lanman",
+    "win_firewall_profiles", "win_server_fw_default_inbound",
+    "win_server_ldap_hardening", "win_server_dns_dhcp",
+    "win_server_cis_network_policy",
+    "win_smbv1_lanman",
     "win_rdp_nla", "win_llmnr_netbios", "win_shares", "win_firewall_rules",
     /* 安全组 */
-    "win_audit_policy", "win_uac", "win_defender_status", "win_defender_exclusions",
+    "win_audit_policy", "win_uac", "win_cis_baseline", "win_defender_status", "win_defender_exclusions",
     "lsass_ppl", "vbs_credguard", "asr_rules", "defender_hardening",
     "ssh_host_key_perms", "sshd", "ssh_brute",
     "security_tools", "linux_av_status", "auditd_rules", "fail2ban",
     /* 日志组 */
     "auditd_config", "journald_persistent", "logrotate_config", "log_file_permissions",
     "win_eventlog_cleared", "win_server_role_hardening",
+    "win_server_audit_advanced", "win_server_cis_audit_full",
     /* 系统余项 */
     "login_banners", "ctrl_alt_del_disabled", "time_synchronization",
     "malware_scanner_present", "aide_integrity", "apparmor_status", "debian_apparmor_enforce", "scenario_baseline", "mint_release_identity", "debian_release_identity",
@@ -376,8 +413,10 @@ static const char *const FIX_ORDER[] = {
     "client_hygiene", "chrome_policies", "firefox_policies", "user_apps",
     "default_browser", "runtimes", "screen_lock", "win_screen_lock", "win_browser_policies", "cinnamon_security", "lightdm_slick_security", "gdm3_security", "debian_desktop_session_policy",
     /* 文件组 */
-    "mounts", "mount_options", "samba_shares", "nfs_exports", "world_writable_files", "world_writable_dirs_sticky",
+    "mounts", "mount_options", "nfs_exports", "world_writable_files", "world_writable_dirs_sticky",
     "unowned_files", "media_files", "win_media_files", "win_installed_apps", "win_file_acl", "answer_files", "suspicious_files",
+    "win_server_sysvol_guard", "win_server_prohibited_apps",
+    "win_server_cis_system_policy", "win_server_cis_components_policy",
     "symlinks", "win_hosts_hijack",
     /* setuid 接近末尾 */
     "setuid",
@@ -398,6 +437,21 @@ static int group_fallback_rank(const char *group)
     return 8; /* custom 及其余 */
 }
 
+static const char *const SCAN_PARALLEL_SAFE[] = {
+    /* 纯文件读、无子进程、无全局缓存写入者；遍历类（media/
+     * suspicious/ww/setuid）共用扫描缓存，待缓存加锁后再入表。 */
+    "hosts", "resolv", "login_banners", "screen_lock", "default_browser",
+    "firefox_policies", "user_apps",
+    NULL
+};
+int registry_scan_parallel_safe(const char *id)
+{
+    if (!id) return 0;
+    for (int i = 0; SCAN_PARALLEL_SAFE[i]; i++)
+        if (strcmp(SCAN_PARALLEL_SAFE[i], id) == 0) return 1;
+    return 0;
+}
+
 int registry_fix_order_index(const char *id)
 {
     for (int i = 0; i < FIX_ORDER_N; i++)
@@ -409,6 +463,32 @@ int registry_fix_order_index(const char *id)
         if (strcmp(all[i].id, id) == 0)
             return 500 + group_fallback_rank(all[i].group) * 10;
     return 1000;
+}
+
+int ccs_second_round_eligible(const char *id, int init_status,
+                              int now_status, int attempted)
+{
+    if (!id) return 0;
+    if (now_status != F_FAIL && now_status != F_UNSUPPORTED) return 0;
+    static const char *const KEEPALIVE[] = {
+        "required_services", "group_members", "user_password_age",
+        "passwd_policy", "pam_lockout", "pam_unix_hardening",
+        "pam_pwhistory", "win_required_services",
+        "win_server_role_services", "win_dangerous_services",
+        /* deep29 A-P2-12：初扫 PASS 被后序 apt/服务动作打坏的
+         * 面同入补轮（firewall 封 required 端口、services_deny
+         * 停 required、required_software 装包改默认浏览器、
+         * lightdm 配置被包升级覆盖） */
+        "firewall", "firewall_rules", "services_deny",
+        "required_software", "default_browser",
+        "lightdm_slick_security", "desktop_autologin",
+        "svc_config", "mint_vsftpd_anon", "users", "admins",
+        NULL
+    };
+    for (int i = 0; KEEPALIVE[i]; i++)
+        if (strcmp(id, KEEPALIVE[i]) == 0) return 1;
+    if (attempted) return 0;
+    return init_status != F_FAIL && init_status != F_UNSUPPORTED;
 }
 
 const char *risk_name(int r)
@@ -429,6 +509,7 @@ const char *status_name(int s)
     case F_WARN: return "WARN";
     case F_UNSUPPORTED: return "UNSUPPORTED";
     case F_DISABLED: return "DISABLED";
+    case F_MANUAL: return "MANUAL";
     }
     return "?";
 }

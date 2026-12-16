@@ -23,11 +23,12 @@ struct id_list { struct id_status *v; int n, cap; int *index; int index_cap; };
  * 大写字面量，大小写敏感——小写 "fail" 不是合法 sev，与未知 sev
  * 一样使整份报告无效，绝不按 PASS 计（假通过方向）。rank 仅用于
  * 同 id 多条目聚合取最严重者，次序与 findings_status 一致：
- * FAIL > UNSUPPORTED > WARN > DISABLED > PASS。未知返回 -1。 */
+ * FAIL > UNSUPPORTED > MANUAL > WARN > DISABLED > PASS。未知返回 -1。 */
 static int sev_rank(const char *s)
 {
-    if (strcmp(s, "FAIL") == 0) return 4;
-    if (strcmp(s, "UNSUPPORTED") == 0) return 3;
+    if (strcmp(s, "FAIL") == 0) return 5;
+    if (strcmp(s, "UNSUPPORTED") == 0) return 4;
+    if (strcmp(s, "MANUAL") == 0) return 3; /* deep16 B-P1-2 */
     if (strcmp(s, "WARN") == 0) return 2;
     if (strcmp(s, "DISABLED") == 0) return 1;
     if (strcmp(s, "PASS") == 0) return 0;

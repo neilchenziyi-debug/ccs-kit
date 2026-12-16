@@ -47,6 +47,7 @@ void eng_result_free(EngResult *r)
     r->out = r->err = NULL;
     /* 注意：本函数会把 rc 清零——调用方须在调用 free 之前先保存退出码 */
     r->rc = 0;
+    r->truncated = 0;
 }
 
 static EngResult result_error(const char *msg)
@@ -55,6 +56,7 @@ static EngResult result_error(const char *msg)
     r.rc = -1;
     r.out = xstrdup("");
     r.err = xstrdup(msg ? msg : "engine error");
+    r.truncated = 0;
     return r;
 }
 
@@ -166,12 +168,19 @@ static int child_exec_whitelisted(const char *const *argv)
     char *path_env = str_fmt("PATH=%s", path);
     /* 白名单环境：PATH + LC_ALL=C + DEBIAN_FRONTEND=noninteractive（deep7
      * F3，固定值），另加自检模式的两个桩变量（见上注）。
-     * envp 槽位：3 固定 + 2 桩变量 + NULL。 */
-    char *envp[6];
+     * envp 槽位：4 固定 + 2 桩变量 + NULL。 */
+    char *envp[7];
     int nenv = 0;
     envp[nenv++] = path_env;
     envp[nenv++] = (char *)"LC_ALL=C";
     envp[nenv++] = (char *)"DEBIAN_FRONTEND=noninteractive";
+    /* deep18 B P1-5：needrestart 只列不重启——apt/dpkg 升级
+     * 中自动重启 sshd/Postfix/Apache 可能断连接/断服务且
+     * 时机不可控；固定 list 模式，升级后由 updates 项统一
+     * enable+is-active 验证恢复、required_services 补轮保活。
+     * 固定值行为开关（同 DEBIAN_FRONTEND 口径），父进程值
+     * 不透传。 */
+    envp[nenv++] = (char *)"NEEDRESTART_MODE=l";
     char *stub_vars[2] = { NULL, NULL };
     if (ccs_test_root_hooks_enabled()) {
         static const char *const k_stub_names[2] = {
@@ -281,13 +290,56 @@ static void close_pipe_pair(int p[2])
     if (p[1] >= 0) close(p[1]);
 }
 
-static EngResult run_argv_timeout(const char *const *argv, const char *stdin_data,
-                                  long timeout_ms)
+
+/* deep14 B：apt/dpkg 长命令进度可见——输出在捕获的同时透传 stderr，
+ * 不再整段吞掉等命令结束（真机 apt 慢时操作员看不到进度误判卡死）。
+ * 仅 allow_raise 的长预算 apt-get/apt/dpkg 步；CCS_NO_PROGRESS=1 可关。 */
+static int progress_tee_wanted(const char *const *argv, int allow_raise)
 {
-    /* D11-P1-1：单次超时 = min(调用方预算, 全局上限)，毫秒精度。 */
+    if (!allow_raise || !argv || !argv[0]) return 0;
+    const char *off = getenv("CCS_NO_PROGRESS");
+    if (off && strcmp(off, "1") == 0) return 0;
+    const char *base = strrchr(argv[0], '/');
+    base = base ? base + 1 : argv[0];
+    return strcmp(base, "apt-get") == 0 || strcmp(base, "apt") == 0 ||
+           strcmp(base, "dpkg") == 0;
+}
+
+
+/* deep35 B-P2-10：中央防线 guard hook（txn 注册）。全部
+ * eng_shell_argv/eng_shell/eng_service 漏斗执行前同查，
+ * 本体不再裸奔。bypass 深度计数仅供已预检的内部恢复。 */
+static eng_central_guard_fn g_central_guard = NULL;
+static int g_central_guard_bypass = 0;
+void eng_set_central_guard(eng_central_guard_fn fn)
+{ g_central_guard = fn; }
+void eng_central_guard_bypass_begin(void) { g_central_guard_bypass++; }
+void eng_central_guard_bypass_end(void)
+{ if (g_central_guard_bypass > 0) g_central_guard_bypass--; }
+static int central_guard_forbidden(const char *const *argv,
+                                   const char *stdin_data)
+{
+    if (!g_central_guard || g_central_guard_bypass > 0) return 0;
+    if (!argv || !argv[0]) return 0;
+    return g_central_guard(argv, stdin_data);
+}
+
+static EngResult run_argv_timeout_ex(const char *const *argv, const char *stdin_data,
+                                     long timeout_ms, int allow_raise)
+{
+    if (central_guard_forbidden(argv, stdin_data))
+        return result_error("central-guard: 拒绝执行重启/关机/切 DM/"
+                            "关键服务类命令（MANUAL）");
+    /* D11-P1-1：单次超时 = min(调用方预算, 全局上限)，毫秒精度。
+     * deep13 B allow_raise：已知长耗时操作显式预算可高于全局上限，
+     * 硬顶 3600 秒（仍不允许无上限）。 */
     long eff_timeout_ms = g_cmd_timeout_secs * 1000L;
     if (timeout_ms > 0 && timeout_ms < eff_timeout_ms)
         eff_timeout_ms = timeout_ms;
+    else if (allow_raise && timeout_ms > eff_timeout_ms) {
+        long cap_ms = 3600L * 1000L;
+        eff_timeout_ms = timeout_ms < cap_ms ? timeout_ms : cap_ms;
+    }
     int outp[2] = {-1, -1}, errp[2] = {-1, -1}, inp[2] = {-1, -1}, xpipe[2] = {-1, -1};
     if (pipe(outp) != 0 || pipe(errp) != 0 || pipe(inp) != 0 || pipe(xpipe) != 0) {
         close_pipe_pair(outp);
@@ -327,11 +379,39 @@ static EngResult run_argv_timeout(const char *const *argv, const char *stdin_dat
     close(outp[1]);
     close(errp[1]);
 
-    /* 先读 exec 状态：CLOEXEC 写端在 exec 成功后自动关闭 → 读到 EOF 即成功 */
+    /* 先读 exec 状态：CLOEXEC 写端在 exec 成功后自动关闭 → 读到 EOF 即成功。
+     * deep46 B-P2-1: poll with the same deadline/interrupt
+     * checks (child stuck pre-exec must not block forever);
+     * t_start starts here so exec phase counts. */
+    long t_start = now_ms();
     int exec_errno = 0;
-    ssize_t xr;
-    do { xr = read(xpipe[0], &exec_errno, sizeof(exec_errno)); } while (xr < 0 && errno == EINTR);
+    ssize_t xr = -2;
+    {
+        int xflags = fcntl(xpipe[0], F_GETFL);
+        if (xflags >= 0) fcntl(xpipe[0], F_SETFL, xflags | O_NONBLOCK);
+        for (;;) {
+            xr = read(xpipe[0], &exec_errno, sizeof(exec_errno));
+            if (xr >= 0) break;
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) break;
+            long remain = eff_timeout_ms - (now_ms() - t_start);
+            if (remain <= 0 || eng_interrupted()) { xr = -2; break; }
+            struct pollfd xpf = { .fd = xpipe[0], .events = POLLIN };
+            int slice = remain > 200L ? 200 : (int)remain;
+            if (poll(&xpf, 1, slice) < 0 && errno != EINTR) { xr = -2; break; }
+        }
+    }
     close(xpipe[0]);
+    if (xr == -2) {
+        /* pre-exec hang past deadline/interrupt: kill group */
+        if (kill(-pid, SIGKILL) != 0) kill(pid, SIGKILL);
+        int st2;
+        while (waitpid(pid, &st2, 0) < 0 && errno == EINTR) { }
+        close(inp[1]); close(outp[0]); close(errp[0]);
+        return result_error(eng_interrupted()
+            ? "ccs-audit: interrupted: termination requested; process group killed"
+            : "ccs-audit: timeout: command exceeded deadline before exec; process group killed");
+    }
     if (xr == (ssize_t)sizeof(exec_errno)) {
         /* exec 失败 */
         close(inp[1]); close(outp[0]); close(errp[0]);
@@ -356,8 +436,8 @@ static EngResult run_argv_timeout(const char *const *argv, const char *stdin_dat
 
     /* 执行超时（高-2）：poll 以距截止的剩余时间为超时（单次 ≤60 秒
      * 分片，循环内复查），过期置 timed_out 并跳出去终止子进程。 */
-    long t_start = now_ms();
     int timed_out = 0, interrupted = 0;
+    int tee = progress_tee_wanted(argv, allow_raise);
     /* Medium-2：每流截断旗标（capture_add 置位，收尾时写入 err 标记行）。 */
     int out_trunc = 0, err_trunc = 0;
 
@@ -378,12 +458,18 @@ static EngResult run_argv_timeout(const char *const *argv, const char *stdin_dat
         char chunk[4096];
         if (oi >= 0 && (pf[oi].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t rd = read(outp[0], chunk, sizeof(chunk));
-            if (rd > 0) capture_add(&outb, chunk, (size_t)rd, &out_trunc);
+            if (rd > 0) {
+                capture_add(&outb, chunk, (size_t)rd, &out_trunc);
+                if (tee) { fwrite(chunk, 1, (size_t)rd, stderr); fflush(stderr); }
+            }
             else if (rd == 0 || (rd < 0 && errno != EAGAIN)) { close(outp[0]); out_open = 0; }
         }
         if (ei >= 0 && (pf[ei].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t rd = read(errp[0], chunk, sizeof(chunk));
-            if (rd > 0) capture_add(&errb, chunk, (size_t)rd, &err_trunc);
+            if (rd > 0) {
+                capture_add(&errb, chunk, (size_t)rd, &err_trunc);
+                if (tee) { fwrite(chunk, 1, (size_t)rd, stderr); fflush(stderr); }
+            }
             else if (rd == 0 || (rd < 0 && errno != EAGAIN)) { close(errp[0]); err_open = 0; }
         }
         if (ii >= 0 && (pf[ii].revents & (POLLOUT | POLLERR | POLLHUP))) {
@@ -416,7 +502,18 @@ static EngResult run_argv_timeout(const char *const *argv, const char *stdin_dat
          * 返回 rc=-1，err 注明 timeout，与普通非零退出区分。 */
         if (kill(-pid, SIGTERM) != 0) kill(pid, SIGTERM);
         int gst = 0, reaped = 0;
-        long grace_end = now_ms() + 2000L;
+        /* deep19 A P1-6：apt/dpkg 类超时宽限 30 秒（dpkg
+         * maintainer script 收尾中被 SIGKILL 即 half-configured，
+         * 给它把当前包配完的机会）；其余命令 2 秒不变 */
+        long grace_ms = 2000L;
+        {
+            const char *b = argv && argv[0] ? strrchr(argv[0], '/') : NULL;
+            b = b ? b + 1 : (argv ? argv[0] : NULL);
+            if (b && (strcmp(b, "apt-get") == 0 || strcmp(b, "apt") == 0 ||
+                      strncmp(b, "dpkg", 4) == 0))
+                grace_ms = 30000L;
+        }
+        long grace_end = now_ms() + grace_ms;
         while (!reaped && now_ms() < grace_end) {
             pid_t w = waitpid(pid, &gst, WNOHANG);
             if (w == pid) { reaped = 1; break; }
@@ -444,20 +541,44 @@ static EngResult run_argv_timeout(const char *const *argv, const char *stdin_dat
             if (kill(-pid, SIGKILL) != 0) kill(pid, SIGKILL);
             while (waitpid(pid, &gst, 0) < 0 && errno == EINTR) { }
         }
+        /* deep46 B-P1-3: leader exiting in grace does not
+         * prove the group is gone - SIGTERM-ignoring
+         * grandchildren (maintainer scripts) must not
+         * survive into rollback/next apt step. Probe and
+         * SIGKILL the group, bounded wait for it to vanish. */
+        if (kill(-pid, 0) == 0) {
+            kill(-pid, SIGKILL);
+            long kill_end = now_ms() + 2000L;
+            while (now_ms() < kill_end && kill(-pid, 0) == 0) {
+                struct timespec sl = {0, 20L * 1000L * 1000L};
+                nanosleep(&sl, NULL);
+            }
+        }
         if (in_open) close(inp[1]);
         if (out_open) close(outp[0]);
         if (err_open) close(errp[0]);
         /* Medium-2：截断标记先于超时注记写入 err（超时排空同样受上限约束）。 */
         append_trunc_note(&errb, out_trunc, err_trunc);
         if (errb.len) sb_add(&errb, "\n");
-        char note[128];
+        char note[320];
         if (interrupted) snprintf(note, sizeof(note), "ccs-audit: interrupted: termination requested; process group killed");
         else snprintf(note, sizeof(note), "ccs-audit: timeout: command exceeded %ld ms; process group killed", eff_timeout_ms);
+        /* P1-6：apt/dpkg 被杀明示 half-configured 恢复路径 */
+        {
+            const char *b = argv && argv[0] ? strrchr(argv[0], '/') : NULL;
+            b = b ? b + 1 : (argv ? argv[0] : NULL);
+            if (b && (strcmp(b, "apt-get") == 0 || strcmp(b, "apt") == 0 ||
+                      strncmp(b, "dpkg", 4) == 0))
+                strncat(note, "; dpkg may be half-configured, next fix "
+                              "apt step will auto dpkg --configure -a before continuing",
+                        sizeof(note) - strlen(note) - 1);
+        }
         sb_add(&errb, note);
         EngResult r;
         r.rc = -1;
         r.out = outb.buf ? outb.buf : xstrdup("");
         r.err = errb.buf ? errb.buf : xstrdup("");
+        r.truncated = out_trunc || err_trunc;
         return r;
     }
     if (in_open) close(inp[1]);
@@ -473,12 +594,13 @@ static EngResult run_argv_timeout(const char *const *argv, const char *stdin_dat
     else r.rc = -1;
     r.out = outb.buf ? outb.buf : xstrdup("");
     r.err = errb.buf ? errb.buf : xstrdup("");
+    r.truncated = out_trunc || err_trunc;
     return r;
 }
 
 static EngResult run_argv(const char *const *argv, const char *stdin_data)
 {
-    return run_argv_timeout(argv, stdin_data, 0);
+    return run_argv_timeout_ex(argv, stdin_data, 0, 0);
 }
 
 EngResult eng_shell_argv_stdin(const char *argv[], const char *stdin_data)
@@ -490,7 +612,15 @@ EngResult eng_shell_argv_stdin(const char *argv[], const char *stdin_data)
 EngResult eng_shell_argv_timeout_ms(const char *argv[], long timeout_ms)
 {
     if (!argv || !argv[0]) return result_error("eng_shell_argv: empty argv");
-    return run_argv_timeout((const char *const *)argv, NULL, timeout_ms);
+    return run_argv_timeout_ex((const char *const *)argv, NULL, timeout_ms, 0);
+}
+
+EngResult eng_shell_argv_long(const char *argv[], const char *stdin_data,
+                              long timeout_secs)
+{
+    if (!argv || !argv[0]) return result_error("eng_shell_argv: empty argv");
+    long ms = timeout_secs > 0 ? timeout_secs * 1000L : 0;
+    return run_argv_timeout_ex((const char *const *)argv, stdin_data, ms, 1);
 }
 
 EngResult eng_shell_argv(const char *argv[])
@@ -550,9 +680,12 @@ int eng_read(const char *path, char **buf, size_t *len)
         /* 资源上限：累计超过 CCS_ENG_MAX_READ_BYTES 即失败，不把超大文件
          * 整个读入内存（M6）。 */
         if (sb.len + (size_t)rd > CCS_ENG_MAX_READ_BYTES) { bad = 1; break; }
-        sb_addn(&sb, chunk, (size_t)rd);
+        if (sb_addn(&sb, chunk, (size_t)rd) != 0) { bad = 1; break; }
     }
     close(fd);
+    /* deep17 P2-11：文本调用方（len=NULL）遇内嵌 NUL 失败关闭，
+     * 不得只解析 NUL 前缀假 PASS；二进制调用方传 len 显式取长。 */
+    if (!bad && !len && sb.buf && memchr(sb.buf, '\0', sb.len)) bad = 1;
     if (bad) { sb_free(&sb); return -1; }
     if (!sb.buf) { sb.buf = xstrdup(""); sb.cap = 1; }
     *buf = sb.buf;
@@ -1108,13 +1241,17 @@ static int eng_service_freebsd(EngSvcOp op, const char *unit, EngResult *diag)
         return 0;
     }
     case ENGSVC_RELOAD: {
-        /* FreeBSD: service <unit> reload，失败回退 restart，再回退 onerestart 等价 */
+        /* deep17 P2-5：未运行不拉起；运行中只 reload 不 restart。 */
+        const char *ast[] = {"service", clean, "status", NULL};
+        if (fb_step(ast, NULL, 0) != 0) {
+            if (diag) {
+                diag->rc = 0; diag->out = xstrdup("");
+                diag->err = xstrdup("RELOAD：服务未运行，未 reload/未拉起（配置已落盘）");
+            }
+            return 0;
+        }
         const char *a1[] = {"service", clean, "reload", NULL};
-        if (fb_step(a1, NULL, 0) == 0) return 0;
-        const char *a2[] = {"service", clean, "restart", NULL};
-        if (fb_step(a2, NULL, 0) == 0) return 0;
-        const char *a3[] = {"service", clean, "onerestart", NULL};
-        return fb_step(a3, diag, 0);
+        return fb_step(a1, diag, 0);
     }
     case ENGSVC_KILL: {
         EngResult e = result_error("eng_service: FreeBSD 无 cgroup 范围 kill 语义，KILL 不支持（请用 STOP）");
@@ -1245,9 +1382,15 @@ static int eng_service_openbsd(EngSvcOp op, const char *unit, EngResult *diag)
         return 0;
     }
     case ENGSVC_RELOAD: {
-        /* OpenBSD: rcctl reload，失败回退 restart（等价语义） */
-        if (ob_step("reload", clean, NULL, 0) == 0) return 0;
-        return ob_step("restart", clean, diag, 0);
+        /* deep17 P2-5：未运行不拉起；运行中只 reload 不 restart。 */
+        if (ob_step("check", clean, NULL, 0) != 0) {
+            if (diag) {
+                diag->rc = 0; diag->out = xstrdup("");
+                diag->err = xstrdup("RELOAD：服务未运行，未 reload/未拉起（配置已落盘）");
+            }
+            return 0;
+        }
+        return ob_step("reload", clean, diag, 0);
     }
     case ENGSVC_KILL: {
         EngResult e = result_error("eng_service: OpenBSD 无 cgroup 范围 kill 语义，KILL 不支持（请用 STOP）");
@@ -1295,21 +1438,77 @@ static int eng_service_openbsd(EngSvcOp op, const char *unit, EngResult *diag)
  * 启用词元：enabled/enabled-runtime/alias/generated/transient；
  * 禁用/非启用词元：disabled/static/indirect/not-found 与 masked* 前缀族。
  * 返回 0=启用，1=非启用/不存在，-1=白名单外（调用方按错误/不可判定处理）。 */
-static int systemd_enabled_classify(const char *out)
+int eng_systemd_unitfile_state(const char *word)
 {
-    while (*out == ' ' || *out == '\t' || *out == '\r' || *out == '\n') out++;
-    size_t n = strlen(out);
-    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t' || out[n - 1] == '\r' || out[n - 1] == '\n')) n--;
+    if (!word) return -1;
+    while (*word == ' ' || *word == '\t' || *word == '\r' ||
+           *word == '\n') word++;
+    size_t n = strlen(word);
+    while (n > 0 && (word[n - 1] == ' ' || word[n - 1] == '\t' ||
+                     word[n - 1] == '\r' || word[n - 1] == '\n'))
+        n--;
     if (n == 0 || n >= 64) return -1;
     char tok[64];
-    memcpy(tok, out, n); tok[n] = '\0';
-    /* A-P2-3：linked/linked-runtime 为已链接启用形态；bad 为
-     * unit 文件损坏，按未启用 fail-closed。 */
-    static const char *const yes[] = {"enabled", "enabled-runtime", "alias", "generated", "transient", "linked", "linked-runtime", NULL};
-    static const char *const no[] = {"disabled", "static", "indirect", "not-found", "bad", NULL};
-    for (int i = 0; yes[i]; i++) if (strcasecmp(tok, yes[i]) == 0) return 0;
-    for (int i = 0; no[i]; i++) if (strcasecmp(tok, no[i]) == 0) return 1;
-    if (strncasecmp(tok, "masked", 6) == 0 && (tok[6] == '\0' || tok[6] == '-')) return 1;
+    memcpy(tok, word, n); tok[n] = '\0';
+    /* deep40 B-P1-2: runtime-only enablement/masking is
+     * NOT persistent convergence (vanishes at reboot);
+     * masked-runtime is not persistent masking */
+    static const char *const en1[] = {
+        "enabled", "alias", "generated", "linked", NULL};
+    static const char *const en2[] = {"static", "indirect", NULL};
+    static const char *const en0[] = {
+        "disabled", "transient", NULL};
+    /* deep50 A-P1-2: enabled-runtime/linked-runtime
+     * distinct state 5 - runtime-only enablement is
+     * neither persistent enabled (1) nor disabled (0);
+     * deny-side must fail it, required-side must not
+     * pass it as persistent */
+    if (strcasecmp(tok, "enabled-runtime") == 0 ||
+        strcasecmp(tok, "linked-runtime") == 0) return 5;
+    /* deep48 B-P2: masked-runtime distinct state 4 -
+     * keepalive must unmask --runtime or MANUAL, and
+     * deny-side must not treat it as persistent mask */
+    if (strcasecmp(tok, "masked-runtime") == 0) return 4;
+    for (int i = 0; en1[i]; i++)
+        if (strcasecmp(tok, en1[i]) == 0) return 1;
+    for (int i = 0; en2[i]; i++)
+        if (strcasecmp(tok, en2[i]) == 0) return 2;
+    if (strcasecmp(tok, "masked") == 0) return 3;
+    for (int i = 0; en0[i]; i++)
+        if (strcasecmp(tok, en0[i]) == 0) return 0;
+    return -1;
+}
+int eng_systemd_active_state(const char *word)
+{
+    if (!word) return -1;
+    while (*word == ' ' || *word == '\t' || *word == '\r' ||
+           *word == '\n') word++;
+    size_t n = strlen(word);
+    while (n > 0 && (word[n - 1] == ' ' || word[n - 1] == '\t' ||
+                     word[n - 1] == '\r' || word[n - 1] == '\n'))
+        n--;
+    if (n == 0 || n >= 64) return -1;
+    char tok[64];
+    memcpy(tok, word, n); tok[n] = '\0';
+    if (strcasecmp(tok, "active") == 0) return 1;
+    static const char *const no[] = {
+        "inactive", "failed", "activating", "deactivating",
+        "reloading", NULL};
+    for (int i = 0; no[i]; i++)
+        if (strcasecmp(tok, no[i]) == 0) return 0;
+    return -1;
+}
+static int systemd_enabled_classify(const char *out)
+{
+    int st = eng_systemd_unitfile_state(out);
+    if (st == 1) return 0;
+    if (st >= 0) return 1;
+    /* not-found/bad: unit missing/broken, not enabled */
+    while (*out == ' ' || *out == '\t' || *out == '\r' ||
+           *out == '\n') out++;
+    if (strncasecmp(out, "not-found", 9) == 0 ||
+        strncasecmp(out, "bad", 3) == 0)
+        return 1;
     return -1;
 }
 
@@ -1317,13 +1516,9 @@ static int systemd_enabled_classify(const char *out)
  * masked，-1=白名单外不可判定。 */
 static int systemd_masked_classify(const char *out)
 {
-    while (*out == ' ' || *out == '\t' || *out == '\r' || *out == '\n') out++;
-    size_t n = strlen(out);
-    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t' || out[n - 1] == '\r' || out[n - 1] == '\n')) n--;
-    if (n == 0 || n >= 64) return -1;
-    char tok[64];
-    memcpy(tok, out, n); tok[n] = '\0';
-    if (strncasecmp(tok, "masked", 6) == 0 && (tok[6] == '\0' || tok[6] == '-')) return 1;
+    int st = eng_systemd_unitfile_state(out);
+    if (st == 3) return 1;
+    if (st >= 0) return 0;
     return systemd_enabled_classify(out) >= 0 ? 0 : -1;
 }
 
@@ -1347,10 +1542,26 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
         return -1;
     }
     if (op == ENGSVC_RELOAD) {
-        /* systemd: reload-or-restart —— 支持 reload 的单元走 reload，
-         * 不支持的自动 restart（systemctl 原生语义，本项目定为 RELOAD 实现） */
-        const char *rav[] = {"systemctl", "reload-or-restart", "--", unit, NULL};
-        EngResult rr = eng_shell_argv(rav);
+        /* deep17 P2-5：只 reload。未运行无操作成功（旧
+         * reload-or-restart 语义会把已停 sshd 拉起）；不支持
+         * reload 的单元失败返回，不静默 restart。 */
+        const char *iav[] = {"systemctl", "is-active", "--quiet", "--", unit, NULL};
+        EngResult ia = eng_shell_argv_long(iav, NULL, 15);
+        int active = ia.rc == 0;
+        eng_result_free(&ia);
+        if (!active) {
+            if (diag) {
+                diag->rc = 0; diag->out = xstrdup("");
+                diag->err = xstrdup("RELOAD：服务未运行，未 reload/未拉起（配置已落盘）");
+            }
+            return 0;
+        }
+        const char *rav[] = {"systemctl", "reload", "--", unit, NULL};
+        /* deep13 B + deep18 B 超时分级：start/stop/reload 180
+         * 秒（squid stop 可达一分钟），enable/disable/mask 60，
+         * 查询 15——旧全部变更 300 秒，deny 清单逐个卡死可拖
+         * 整轮数十分钟。 */
+        EngResult rr = eng_shell_argv_long(rav, NULL, 180);
         if (rr.rc == 0) { eng_result_free(&rr); return 0; }
         fill_diag(diag, &rr);
         return -1;
@@ -1380,7 +1591,10 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
     argv[2] = "--";
     argv[3] = unit;
     argv[4] = NULL;
-    EngResult r = eng_shell_argv(argv);
+    int svc_to = query ? 15
+                 : (op == ENGSVC_START || op == ENGSVC_STOP ||
+                    op == ENGSVC_KILL) ? 180 : 60;
+    EngResult r = eng_shell_argv_long(argv, NULL, svc_to);
     if (r.rc < 0) { fill_diag(diag, &r); return -1; }
     if (query) {
         if (op == ENGSVC_IS_ENABLED && r.out && *trim(r.out)) {
@@ -1389,7 +1603,14 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
             fill_diag(diag, &r);
             return -1;
         }
-        if (op == ENGSVC_IS_MASKED && r.out && *trim(r.out)) {
+        if (op == ENGSVC_IS_MASKED) {
+            /* deep38 B-P2-1：真实 is-enabled 恒打印状态词；
+             * 空输出 rc=0 不是 masked 证据（桩/异常输出），
+             * 不得误判 masked 使 deny fix 只 stop 不 disable */
+            if (!r.out || !*trim(r.out)) {
+                eng_result_free(&r);
+                return 1;
+            }
             int m = systemd_masked_classify(r.out);
             if (m >= 0) { eng_result_free(&r); return m ? 0 : 1; }
             fill_diag(diag, &r);
@@ -1691,8 +1912,800 @@ int eng_fw_rule(EngFwOp op, const char *rule)
 }
 
 /* ---- 包安装 ---- */
+/* deep20 P2-9：装包失败 stderr 摘要（守卫回调 reason 带回，
+ * 旧版 EngResult 直接 free，现场定位只能靠复扫+手工复现）。 */
+static char g_pkg_install_err[512];
+const char *eng_pkg_install_last_error(void) { return g_pkg_install_err; }
+/* deep39 B-P1-7：engine 层整轮 deadline（txn 转发武装） */
+static long g_eng_deadline_end = 0;
+void eng_set_round_deadline_end(long epoch_secs)
+{ g_eng_deadline_end = epoch_secs; }
+int eng_round_deadline_is_set(void) { return g_eng_deadline_end > 0; }
+long eng_round_deadline_remaining(void)
+{
+    if (g_eng_deadline_end <= 0) return -1;
+    return g_eng_deadline_end - (long)time(NULL);
+}
+/* 超时按剩余封顶：update 类软下限 30 秒，install 变更段
+ * 软下限 900 秒（不在 maintainer script 中途强杀）。 */
+static int eng_deadline_capped(int base, int floor_to)
+{
+    if (!eng_round_deadline_is_set()) return base;
+    long rem = eng_round_deadline_remaining();
+    long to = rem < base ? rem : base;
+    if (to < floor_to) to = floor_to;
+    return (int)to;
+}
+static void pkg_install_err_capture(const char *err)
+{
+    g_pkg_install_err[0] = '\0';
+    if (!err || !*err) return;
+    /* 优先末个 E: 行（apt 的结论行），否则首个非空行 */
+    const char *pick = NULL;
+    for (const char *p = err; *p; p++) {
+        if ((p == err || p[-1] == '\n') && p[0] == 'E' && p[1] == ':')
+            pick = p;
+    }
+    if (!pick) {
+        pick = err;
+        while (*pick == '\n' || *pick == '\r') pick++;
+    }
+    size_t len = strcspn(pick, "\r\n");
+    if (len >= sizeof(g_pkg_install_err))
+        len = sizeof(g_pkg_install_err) - 1;
+    memcpy(g_pkg_install_err, pick, len);
+    g_pkg_install_err[len] = '\0';
+}
+
+/* deep41 B-P2: shared apt lists freshness. Per-source:
+ * every parsed source host needs a lists file for that
+ * host <1h old; config newer than lists (sources,
+ * preferences, apt.conf.d) makes lists dirty. Sandbox
+ * root prefix honoured. No parseable source falls back
+ * to global newest. */
+static void apt_root_path(char *out, size_t outsz,
+                          const char *abs)
+{
+    const char *root = ccs_audit_root();
+    snprintf(out, outsz, "%s%s", root ? root : "", abs);
+}
+/* deep42 B-P1-4: host must match at a filename boundary
+ * (start or '_' before, '_' or end after); substring match
+ * let evil-deb.debian.org / deb.debian.org.evil lists fake
+ * freshness for deb.debian.org. */
+static int apt_name_host_match(const char *name,
+                               const char *host)
+{
+    size_t hl = strlen(host);
+    for (const char *p = name; (p = strstr(p, host)) != NULL;
+         p++) {
+        int before_ok = p == name || p[-1] == '_';
+        int after_ok = p[hl] == '\0' || p[hl] == '_' ||
+                       p[hl] == ':';
+        if (before_ok && after_ok) return 1;
+    }
+    return 0;
+}
+static long apt_dir_newest_suite(const char *absdir,
+                                 const char *host_substr,
+                                 const char *suite,
+                                 const char *comp,
+                                 const char *arch);
+static long apt_dir_newest(const char *absdir,
+                           const char *host_substr)
+{
+    return apt_dir_newest_suite(absdir, host_substr, NULL,
+                                NULL, NULL);
+}
+static long apt_dir_newest_suite(const char *absdir,
+                                 const char *host_substr,
+                                 const char *suite,
+                                 const char *comp,
+                                 const char *arch)
+{
+    char dir[PATH_MAX];
+    apt_root_path(dir, sizeof(dir), absdir);
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    long newest = 0, now = (long)time(NULL);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        /* deep48 B-P1-2: freshness requires _Packages;
+         * InRelease/Release alone never proves lists
+         * usable nor clears a booked failure */
+        if (!strstr(de->d_name, "_Packages"))
+            continue;
+        if (host_substr &&
+            !apt_name_host_match(de->d_name, host_substr))
+            continue;
+        if (suite && *suite) {
+            /* deep47 B-P2-2: _dists_<suite>_ boundary -
+             * bookworm must not match bookworm-updates */
+            char pat[192];
+            if (comp && *comp)
+                snprintf(pat, sizeof(pat),
+                         "_dists_%s_%s_binary-", suite, comp);
+            else
+                snprintf(pat, sizeof(pat), "_dists_%s_",
+                         suite);
+            if (!strstr(de->d_name, pat)) continue;
+            /* deep49 B-P2-1: component/arch dimension -
+             * main fresh must not mask contrib missing */
+            if (arch && *arch) {
+                char apat[96];
+                snprintf(apat, sizeof(apat),
+                         "_binary-%s_Packages", arch);
+                if (!strstr(de->d_name, apat)) continue;
+            }
+        }
+        char lp[PATH_MAX];
+        snprintf(lp, sizeof(lp), "%.3800s/%.200s", dir, de->d_name);
+        struct stat lst;
+        if (stat(lp, &lst) == 0 &&
+            (long)lst.st_mtime <= now &&
+            (long)lst.st_mtime > newest)
+            newest = (long)lst.st_mtime;
+    }
+    closedir(d);
+    return newest;
+}
+static long apt_config_newest(void)
+{
+    static const char *const files[] = {
+        "/etc/apt/sources.list", "/etc/apt/preferences",
+        "/etc/apt/apt.conf", NULL
+    };
+    static const char *const dirs[] = {
+        "/etc/apt/sources.list.d", "/etc/apt/preferences.d",
+        "/etc/apt/apt.conf.d", NULL
+    };
+    long newest = 0;
+    for (int i = 0; files[i]; i++) {
+        char p[PATH_MAX];
+        apt_root_path(p, sizeof(p), files[i]);
+        struct stat st;
+        if (stat(p, &st) == 0 && (long)st.st_mtime > newest)
+            newest = (long)st.st_mtime;
+    }
+    for (int i = 0; dirs[i]; i++) {
+        char dir[PATH_MAX];
+        apt_root_path(dir, sizeof(dir), dirs[i]);
+        DIR *d = opendir(dir);
+        if (!d) continue;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char p[PATH_MAX];
+            snprintf(p, sizeof(p), "%.3800s/%.200s", dir, de->d_name);
+            struct stat st;
+            if (stat(p, &st) == 0 &&
+                (long)st.st_mtime > newest)
+                newest = (long)st.st_mtime;
+        }
+        closedir(d);
+    }
+    return newest;
+}
+/* deep47 B-P2-2: freshness per (host, suite, source
+ * file): one fresh suite must not mask a stale/missing
+ * sibling, and a source edit must invalidate only via
+ * its own lists. file:/cdrom: entries never prove
+ * fresh (content can change without config mtime). */
+struct apt_src_entry {
+    char host[256];
+    char suite[128];
+    char comp[64];  /* deep49 B-P2-1, "" = any */
+    char arch[32];  /* deep49 B-P2-1, "" = any */
+    long src_mtime;
+    int local;
+    int flat;
+};
+static int apt_entry_add(struct apt_src_entry *ents, int *ne,
+                         int maxe, const char *host,
+                         const char *suite, const char *comp,
+                         const char *arch, long mtime,
+                         int local)
+{
+    if (strlen(host) >= 256 || strlen(suite) >= 128 ||
+        strlen(comp) >= 64 || strlen(arch) >= 32)
+        return 1; /* overflow fail-closed */
+    for (int i = 0; i < *ne; i++)
+        if (strcmp(ents[i].host, host) == 0 &&
+            strcmp(ents[i].suite, suite) == 0 &&
+            strcmp(ents[i].comp, comp) == 0 &&
+            strcmp(ents[i].arch, arch) == 0 &&
+            ents[i].local == local) {
+            if (mtime > ents[i].src_mtime)
+                ents[i].src_mtime = mtime;
+            return 0;
+        }
+    if (*ne >= maxe) return 1;
+    snprintf(ents[*ne].host, 256, "%s", host);
+    snprintf(ents[*ne].suite, 128, "%s", suite);
+    snprintf(ents[*ne].comp, 64, "%s", comp);
+    snprintf(ents[*ne].arch, 32, "%s", arch);
+    ents[*ne].src_mtime = mtime;
+    ents[*ne].local = local;
+    size_t sl = strlen(suite);
+    ents[*ne].flat = sl > 0 && suite[sl - 1] == '/';
+    (*ne)++;
+    return 0;
+}
+static int apt_uri_host(const char *uri, char *host, size_t hsz,
+                        int *local)
+{
+    *local = 0;
+    const char *sch = strstr(uri, "://");
+    if (!sch) {
+        if (strncmp(uri, "file:", 5) == 0 ||
+            strncmp(uri, "cdrom:", 6) == 0) {
+            *local = 1;
+            snprintf(host, hsz, "local");
+            return 1;
+        }
+        return 0;
+    }
+    size_t scheme_len = (size_t)(sch - uri);
+    if ((scheme_len == 4 && strncmp(uri, "file", 4) == 0) ||
+        (scheme_len == 5 && strncmp(uri, "cdrom", 5) == 0)) {
+        *local = 1;
+        snprintf(host, hsz, "local");
+        return 1;
+    }
+    const char *h = sch + 3;
+    const char *at = strchr(h, '@');
+    const char *slash = strchr(h, '/');
+    if (at && (!slash || at < slash)) h = at + 1;
+    /* deep49 B-P2-1: keep host:port (lists filenames
+     * carry it); IPv6 literal in brackets keeps the
+     * address plus optional :port, no colon truncation */
+    if (h[0] == '[') {
+        const char *rb = strchr(h, ']');
+        if (!rb || rb == h + 1) return -1;
+        size_t hl = (size_t)(rb - h - 1);
+        size_t pl = 0;
+        if (rb[1] == ':')
+            pl = strcspn(rb + 1, "/ \t\r\n");
+        if (hl + pl >= hsz) return -1;
+        memcpy(host, h + 1, hl);
+        if (pl) memcpy(host + hl, rb + 1, pl);
+        host[hl + pl] = '\0';
+        return 1;
+    }
+    size_t hl = strcspn(h, "/ \t\r\n");
+    if (hl == 0 || hl >= hsz) return -1;
+    memcpy(host, h, hl);
+    host[hl] = '\0';
+    return 1;
+}
+static int apt_collect_entries_file(const char *abs,
+                                    struct apt_src_entry *ents,
+                                    int *ne, int maxe)
+{
+    char p[PATH_MAX];
+    apt_root_path(p, sizeof(p), abs);
+    struct stat st;
+    long mtime = stat(p, &st) == 0 ? (long)st.st_mtime : 0;
+    FILE *f = fopen(p, "r");
+    if (!f) return 0;
+    int overflow = 0;
+    /* deb822 stanza accumulation (deep49 B-P2-1:
+     * Types/Components/Architectures dimensions,
+     * field names case-insensitive, Enabled value
+     * token case-insensitive) */
+    char uris[16][512];
+    char suites[16][128];
+    char comps[16][64];
+    char archs[8][32];
+    int nuri = 0, nsuite = 0, ncomp = 0, narch = 0;
+    int stanza = 0, enabled = 1, types_seen = 0;
+    int types_deb = 0;
+    int field = 0; /* 1 URIs 2 Suites 3 Comp 4 Arch 5 Types */
+    char line[4096];
+    for (;;) {
+        char *got = fgets(line, sizeof(line), f);
+        if (got && !strchr(line, '\n') && !feof(f))
+            overflow = 1; /* overlong line fail-closed */
+        int flush = !got;
+        char *q = got ? line : (char *)"";
+        while (*q == ' ' || *q == '\t') q++;
+        int indented = got && (line[0] == ' ' || line[0] == '\t');
+        if (got && (*q == '\0' || *q == '\n' || *q == '\r'))
+            flush = 1;
+        if (flush && stanza) {
+            /* Types absent defaults to deb; deb-src-only
+             * stanzas never register (no _Packages) */
+            if (enabled && (!types_seen || types_deb))
+                for (int a = 0; a < nuri; a++)
+                    for (int b = 0; b < nsuite; b++)
+                        for (int c = 0; c < (ncomp ? ncomp : 1); c++)
+                            for (int d = 0;
+                                 d < (narch ? narch : 1); d++) {
+                                char host[256];
+                                int local = 0;
+                                int r = apt_uri_host(
+                                    uris[a], host,
+                                    sizeof(host), &local);
+                                if (r < 0) overflow = 1;
+                                else if (r > 0 && apt_entry_add(
+                                             ents, ne, maxe,
+                                             host, suites[b],
+                                             ncomp ? comps[c] : "",
+                                             narch ? archs[d] : "",
+                                             mtime, local))
+                                    overflow = 1;
+                            }
+            nuri = nsuite = ncomp = narch = 0;
+            stanza = 0;
+            enabled = 1;
+            types_seen = types_deb = 0;
+            field = 0;
+        }
+        if (!got) break;
+        if (flush) continue;
+        if (*q == '#') continue;
+        if (indented && field) {
+            char *save = NULL;
+            for (char *t = strtok_r(q, " \t\r\n", &save); t;
+                 t = strtok_r(NULL, " \t\r\n", &save)) {
+                if (field == 1 && nuri < 16)
+                    snprintf(uris[nuri++], 512, "%s", t);
+                else if (field == 2 && nsuite < 16)
+                    snprintf(suites[nsuite++], 128, "%s", t);
+                else if (field == 3 && ncomp < 16)
+                    snprintf(comps[ncomp++], 64, "%s", t);
+                else if (field == 4 && narch < 8)
+                    snprintf(archs[narch++], 32, "%s", t);
+                else if (field == 5) {
+                    if (strcasecmp(t, "deb") == 0)
+                        types_deb = 1;
+                } else overflow = 1;
+            }
+            continue;
+        }
+        field = 0;
+        /* deb822 field dispatch, case-insensitive */
+        {
+            static const struct { const char *name; int f; }
+                fields[] = {
+                {"URIs:", 1}, {"URI:", 1}, {"Suites:", 2},
+                {"Suite:", 2}, {"Components:", 3},
+                {"Architectures:", 4}, {"Types:", 5},
+                {"Enabled:", 6}, {"Signed-By:", 7},
+                {NULL, 0}
+            };
+            int matched = 0;
+            for (int fi = 0; fields[fi].name; fi++) {
+                size_t fl = strlen(fields[fi].name);
+                if (strncasecmp(q, fields[fi].name, fl) != 0)
+                    continue;
+                matched = 1;
+                stanza = 1;
+                char *rest = q + fl;
+                if (fields[fi].f == 6) {
+                    char *save = NULL;
+                    char *t = strtok_r(rest, " \t\r\n",
+                                       &save);
+                    if (t && (strcasecmp(t, "no") == 0 ||
+                              strcasecmp(t, "false") == 0 ||
+                              strcmp(t, "0") == 0))
+                        enabled = 0;
+                    break;
+                }
+                if (fields[fi].f == 7) break;
+                field = fields[fi].f;
+                if (field == 5) types_seen = 1;
+                char *save = NULL;
+                for (char *t = strtok_r(rest, " \t\r\n",
+                                        &save); t;
+                     t = strtok_r(NULL, " \t\r\n", &save)) {
+                    if (field == 1 && nuri < 16)
+                        snprintf(uris[nuri++], 512, "%s", t);
+                    else if (field == 2 && nsuite < 16)
+                        snprintf(suites[nsuite++], 128,
+                                 "%s", t);
+                    else if (field == 3 && ncomp < 16)
+                        snprintf(comps[ncomp++], 64, "%s", t);
+                    else if (field == 4 && narch < 8)
+                        snprintf(archs[narch++], 32, "%s", t);
+                    else if (field == 5) {
+                        if (strcasecmp(t, "deb") == 0)
+                            types_deb = 1;
+                    } else overflow = 1;
+                }
+                break;
+            }
+            if (matched) continue;
+        }
+        /* legacy: deb [opts] URI suite comps...;
+         * deb-src never registers */
+        if (strncmp(q, "deb-src ", 8) == 0 ||
+            strncmp(q, "deb-src\t", 8) == 0)
+            continue;
+        if (strncmp(q, "deb ", 4) == 0 ||
+            strncmp(q, "deb\t", 4) == 0) {
+            char *save = NULL;
+            char *t = strtok_r(q, " \t\r\n", &save); /* deb */
+            t = strtok_r(NULL, " \t\r\n", &save);
+            char arch_opt[32] = "";
+            if (t && t[0] == '[') {
+                while (t) {
+                    char *ao = strstr(t, "arch=");
+                    if (ao) {
+                        ao += 5;
+                        size_t al = strcspn(ao, ",] \t");
+                        if (al >= sizeof(arch_opt))
+                            overflow = 1;
+                        else {
+                            memcpy(arch_opt, ao, al);
+                            arch_opt[al] = '\0';
+                        }
+                    }
+                    if (strchr(t, ']')) break;
+                    t = strtok_r(NULL, " \t\r\n", &save);
+                }
+                t = strtok_r(NULL, " \t\r\n", &save);
+            }
+            char *uri = t;
+            char *suite = uri ? strtok_r(NULL, " \t\r\n",
+                                         &save) : NULL;
+            if (uri && suite) {
+                char host[256];
+                int local = 0;
+                int r = apt_uri_host(uri, host, sizeof(host),
+                                     &local);
+                if (r < 0) overflow = 1;
+                else if (r > 0) {
+                    int any_comp = 0;
+                    char *comp;
+                    while ((comp = strtok_r(NULL, " \t\r\n",
+                                            &save)) != NULL) {
+                        any_comp = 1;
+                        if (apt_entry_add(ents, ne, maxe,
+                                          host, suite, comp,
+                                          arch_opt, mtime,
+                                          local))
+                            overflow = 1;
+                    }
+                    if (!any_comp &&
+                        apt_entry_add(ents, ne, maxe, host,
+                                      suite, "", arch_opt,
+                                      mtime, local))
+                        overflow = 1;
+                }
+            } else overflow = 1;
+        }
+    }
+    fclose(f);
+    return overflow;
+}
+static long apt_nonsource_config_newest(void)
+{
+    static const char *const files[] = {
+        "/etc/apt/preferences", "/etc/apt/apt.conf", NULL
+    };
+    static const char *const dirs[] = {
+        "/etc/apt/preferences.d", "/etc/apt/apt.conf.d", NULL
+    };
+    long newest = 0;
+    for (int i = 0; files[i]; i++) {
+        char p[PATH_MAX];
+        apt_root_path(p, sizeof(p), files[i]);
+        struct stat st;
+        if (stat(p, &st) == 0 && (long)st.st_mtime > newest)
+            newest = (long)st.st_mtime;
+    }
+    for (int i = 0; dirs[i]; i++) {
+        char dir[PATH_MAX];
+        apt_root_path(dir, sizeof(dir), dirs[i]);
+        DIR *d = opendir(dir);
+        if (!d) continue;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char p[PATH_MAX];
+            snprintf(p, sizeof(p), "%.3800s/%.200s", dir,
+                     de->d_name);
+            struct stat st;
+            if (stat(p, &st) == 0 &&
+                (long)st.st_mtime > newest)
+                newest = (long)st.st_mtime;
+        }
+        closedir(d);
+    }
+    return newest;
+}
+int eng_apt_lists_fresh(void)
+{
+    long now = (long)time(NULL);
+    long global_newest = apt_dir_newest("/var/lib/apt/lists",
+                                        NULL);
+    if (global_newest == 0) return 0;
+    static struct apt_src_entry ents[256];
+    int ne = 0;
+    int overflow = apt_collect_entries_file(
+        "/etc/apt/sources.list", ents, &ne, 256);
+    {
+        char dir[PATH_MAX];
+        apt_root_path(dir, sizeof(dir),
+                      "/etc/apt/sources.list.d");
+        DIR *d = opendir(dir);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                size_t ln = strlen(de->d_name);
+                if (!((ln > 5 &&
+                       strcmp(de->d_name + ln - 5,
+                              ".list") == 0) ||
+                      (ln > 8 &&
+                       strcmp(de->d_name + ln - 8,
+                              ".sources") == 0)))
+                    continue;
+                char abs[PATH_MAX];
+                snprintf(abs, sizeof(abs),
+                         "/etc/apt/sources.list.d/%s",
+                         de->d_name);
+                if (apt_collect_entries_file(abs, ents, &ne,
+                                             256))
+                    overflow = 1;
+            }
+            closedir(d);
+        }
+    }
+    if (overflow) return 0;
+    if (ne == 0) {
+        if (apt_config_newest() > global_newest) return 0;
+        return now - global_newest < 3600;
+    }
+    long nonsrc = apt_nonsource_config_newest();
+    for (int i = 0; i < ne; i++) {
+        if (ents[i].local) return 0;
+        long hn = apt_dir_newest_suite(
+            "/var/lib/apt/lists", ents[i].host,
+            ents[i].flat ? NULL : ents[i].suite,
+            ents[i].flat ? NULL : ents[i].comp,
+            ents[i].flat ? NULL : ents[i].arch);
+        if (hn == 0 || now - hn >= 3600) return 0;
+        if (ents[i].src_mtime > hn) return 0;
+        if (nonsrc > hn) return 0;
+    }
+    return 1;
+}
+
+/* deep40 B-P1-1: apt update once, shared so callers can
+ * update BEFORE closure simulation. Fresh lists skip.
+ * deep41 B-P1-5: failure booked once per round with
+ * reason; later callers return -1 immediately. */
+static char g_apt_update_err[512];
+const char *eng_apt_update_last_error(void)
+{ return g_apt_update_err; }
+/* deep42 B-P2-3: fingerprint apt config content; a source
+ * fix after a failed update (or config change after a
+ * successful one) invalidates the booked state. */
+
+/* deep47 B-P2-3: one file's order-independent hash
+ * (path+stat incl nsec+content capped 1MiB) */
+static unsigned long apt_file_hash(const char *path)
+{
+    unsigned long h = 1469598103934665603UL;
+    for (const char *q = path; *q; q++)
+        h = (h ^ (unsigned char)*q) * 1099511628211UL;
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        h = (h ^ (unsigned long)st.st_mode) * 1099511628211UL;
+        h = (h ^ (unsigned long)st.st_size) * 1099511628211UL;
+        h = (h ^ (unsigned long)st.st_mtime) * 1099511628211UL;
+#if defined(__linux__) || defined(__COSMOPOLITAN__)
+        h = (h ^ (unsigned long)st.st_mtim.tv_nsec) *
+            1099511628211UL;
+#endif
+    } else {
+        h = (h ^ 0x51abUL) * 1099511628211UL;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) return (h ^ 0x9e37UL) * 1099511628211UL;
+    unsigned char buf[8192];
+    size_t total = 0, rd;
+    while (total < 1048576 &&
+           (rd = fread(buf, 1, sizeof(buf), f)) > 0) {
+        for (size_t i = 0; i < rd; i++)
+            h = (h ^ buf[i]) * 1099511628211UL;
+        total += rd;
+    }
+    fclose(f);
+    return h;
+}
+static int apt_path_cmp(const void *a, const void *b)
+{
+    return strcmp((const char *)a, (const char *)b);
+}
+static unsigned long apt_config_fingerprint(void)
+{
+    static const char *const files[] = {
+        "/etc/apt/sources.list", "/etc/apt/preferences",
+        "/etc/apt/apt.conf", NULL
+    };
+    static const char *const dirs[] = {
+        "/etc/apt/sources.list.d", "/etc/apt/preferences.d",
+        "/etc/apt/apt.conf.d", NULL
+    };
+    unsigned long h = 1469598103934665603UL;
+    /* deep46 B-P2-4: collect ALL candidate paths first,
+     * sort, then cap - which 128 enter the content hash
+     * and the overflow name hash must not depend on
+     * readdir order (unchanged config, changed order
+     * must keep the fingerprint). */
+    static char all_paths[1024][PATH_MAX];
+    int nall = 0;
+    /* deep43 B-P2-3: count every entry even past the
+     * 128-path table; overflow count enters the hash so
+     * changes beyond the cap still invalidate, instead
+     * of a nondeterministic readdir subset silently
+     * freezing the fingerprint */
+    long total_entries = 0;
+    for (int i = 0; files[i]; i++) {
+        total_entries++;
+        if (nall < 1024)
+            apt_root_path(all_paths[nall++], PATH_MAX, files[i]);
+    }
+    for (int i = 0; dirs[i]; i++) {
+        char dir[PATH_MAX];
+        apt_root_path(dir, sizeof(dir), dirs[i]);
+        DIR *d = opendir(dir);
+        if (!d) continue;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            total_entries++;
+            if (nall < 1024) {
+                snprintf(all_paths[nall], PATH_MAX,
+                         "%.3800s/%.200s", dir, de->d_name);
+                nall++;
+            } else {
+                /* deep47 B-P2-3: beyond collect cap still
+                 * hashes content+stat, order-independent */
+                char fp2[PATH_MAX];
+                snprintf(fp2, sizeof(fp2), "%.3800s/%.200s",
+                         dir, de->d_name);
+                h += apt_file_hash(fp2);
+            }
+        }
+        closedir(d);
+    }
+    h = (h ^ (unsigned long)total_entries) * 1099511628211UL;
+    /* deep47 B-P2-3: qsort, hash every collected file
+     * (no 128 cap where content changes went unseen) */
+    qsort(all_paths, (size_t)nall, PATH_MAX, apt_path_cmp);
+    for (int i = 0; i < nall; i++)
+        h = (h ^ apt_file_hash(all_paths[i])) *
+            1099511628211UL;
+    return h;
+}
+int eng_apt_update_once(void)
+{
+    static int apt_update_state = 0; /* 0 untried 1 ok -1 failed */
+    static unsigned long apt_update_fp = 0;
+    static long apt_update_ok_at = 0;
+    unsigned long fp = apt_config_fingerprint();
+    if (apt_update_state != 0 && fp != apt_update_fp) {
+        apt_update_state = 0; /* source fixed/changed: retry */
+        g_apt_update_err[0] = '\0';
+    }
+    /* deep47 B-P2-3: booked success expires with the
+     * lists; booked time prevents file-repo loops */
+    if (apt_update_state > 0 && apt_update_ok_at &&
+        (long)time(NULL) - apt_update_ok_at >= 3600 &&
+        !eng_apt_lists_fresh())
+        apt_update_state = 0;
+    if (apt_update_state != 0) {
+        /* lists refreshed externally clear a booked failure */
+        if (apt_update_state < 0 && eng_apt_lists_fresh()) {
+            apt_update_state = 1;
+            apt_update_fp = fp;
+            apt_update_ok_at = (long)time(NULL);
+            return 0;
+        }
+        return apt_update_state > 0 ? 0 : -1;
+    }
+    apt_update_fp = fp;
+    if (eng_apt_lists_fresh()) {
+        apt_update_state = 1;
+        apt_update_ok_at = (long)time(NULL);
+        return 0;
+    }
+    if (eng_round_deadline_is_set() &&
+        eng_round_deadline_remaining() < 30) {
+        apt_update_state = -1;
+        snprintf(g_apt_update_err, sizeof(g_apt_update_err),
+                 "deadline 剩余 %ld 秒不足 apt-get update，"
+                 "本轮不再重试",
+                 eng_round_deadline_remaining());
+        return -1;
+    }
+    /* deep48 B-P1-2: Error-Mode=any + partial-failure
+     * output scan - W: Failed to fetch with rc=0 is
+     * NOT a successful update */
+    const char *uargv[] = {"apt-get", "update",
+                           "-o", "DPkg::Lock::Timeout=300",
+                           "-o", "APT::Update::Error-Mode=any",
+                           NULL};
+    EngResult ur = eng_shell_argv_long(
+        uargv, NULL, eng_deadline_capped(900, 30));
+    int partial = 0;
+    {
+        static const char *const pmarks[] = {
+            "Failed to fetch", "Some index files failed",
+            "W: Failed", "E: Failed", NULL
+        };
+        for (int i = 0; pmarks[i]; i++)
+            if ((ur.out && strstr(ur.out, pmarks[i])) ||
+                (ur.err && strstr(ur.err, pmarks[i])))
+                partial = 1;
+    }
+    if (ur.rc == 0 && !partial) {
+        apt_update_state = 1;
+        apt_update_ok_at = (long)time(NULL);
+        eng_result_free(&ur);
+        return 0;
+    }
+    apt_update_state = -1;
+    {
+        const char *src = ur.err && *ur.err ? ur.err : ur.out;
+        char summary[256] = "";
+        if (src) {
+            /* last E: line or first line */
+            const char *pick = src;
+            for (const char *q = src; *q; q++)
+                if ((q == src || q[-1] == '\n') &&
+                    q[0] == 'E' && q[1] == ':')
+                    pick = q;
+            size_t len = strcspn(pick, "\r\n");
+            if (len >= sizeof(summary))
+                len = sizeof(summary) - 1;
+            memcpy(summary, pick, len);
+            summary[len] = '\0';
+        }
+        snprintf(g_apt_update_err, sizeof(g_apt_update_err),
+                 "apt-get update %s rc=%d%s%s（本轮只试一次，"
+                 "后续以现有 lists 继续）",
+                 partial ? "部分失败（partial，个别源未更新）"
+                         : "失败",
+                 ur.rc, summary[0] ? ": " : "", summary);
+    }
+    eng_result_free(&ur);
+    return -1;
+}
+
+int eng_dpkg_interrupted(const char *out, const char *err,
+                         int rc)
+{
+    if (rc < 0) return 1; /* engine timeout/kill */
+    static const char *const marks[] = {
+        "dpkg was interrupted", "dpkg --configure -a",
+        "dpkg: error", "Sub-process /usr/bin/dpkg",
+        NULL
+    };
+    for (int i = 0; marks[i]; i++) {
+        if (out && strstr(out, marks[i])) return 1;
+        if (err && strstr(err, marks[i])) return 1;
+    }
+    return 0;
+}
+
 int eng_pkg_install(const char *const *pkgs, int npkgs)
 {
+    /* deep21 P2-9：入口清摘要缓冲（旧口径无包管理器/早期失败
+     * 残留上一次 E: 摘要串话到本次 reason，误导现场定位） */
+    g_pkg_install_err[0] = '\0';
+    /* deep39 B-P1-7：入口复查剩余，<300 秒不启动在线
+     * update/install（逐包重试递归同口径） */
+    if (eng_round_deadline_is_set() &&
+        eng_round_deadline_remaining() < 300) {
+        snprintf(g_pkg_install_err, sizeof(g_pkg_install_err),
+                 "deadline 剩余 %ld 秒不足装包最低预算 300 秒，未启动装包",
+                 eng_round_deadline_remaining());
+        return -1;
+    }
     const struct eng_platform *p = eng_probe();
     const char *mgr = NULL;
     const char *install_verb = NULL;
@@ -1702,24 +2715,101 @@ int eng_pkg_install(const char *const *pkgs, int npkgs)
     case PKG_PACMAN: mgr = "pacman";  install_verb = "-S"; break;
     case PKG_ZYPPER: mgr = "zypper";  install_verb = "install"; break;
     case PKG_APK:    mgr = "apk";     install_verb = "add"; break;
-    default: return -1;
+    default:
+        snprintf(g_pkg_install_err, sizeof(g_pkg_install_err),
+                 "无可用包管理器（平台包管理类型未知），未装包");
+        return -1;
     }
-    const char **argv = xmalloc(((size_t)npkgs + 5) * sizeof(char *));
+    int apt_update_failed = 0;
+    if (p->pkg == PKG_APT &&
+        eng_apt_update_once() != 0)
+        apt_update_failed = 1;
+    const char **argv = xmalloc(((size_t)npkgs + 12) * sizeof(char *));
     size_t ai = 0;
     argv[ai++] = mgr;
     argv[ai++] = install_verb;
     if (p->pkg == PKG_PACMAN) argv[ai++] = "--noconfirm";
     else if (p->pkg != PKG_APK) argv[ai++] = "-y";
+    if (p->pkg == PKG_APT) {
+        argv[ai++] = "-o"; argv[ai++] = "DPkg::Lock::Timeout=300";
+        argv[ai++] = "-o"; argv[ai++] = "Dpkg::Options::=--force-confdef";
+        argv[ai++] = "-o"; argv[ai++] = "Dpkg::Options::=--force-confold";
+    }
     argv[ai++] = "--";
     for (int i = 0; i < npkgs; i++) argv[ai++] = pkgs[i];
     argv[ai] = NULL;
     /* deep7 F3：此处原先的 setenv("DEBIAN_FRONTEND", ...) 是死代码——
      * 子进程环境恒由 child_exec_whitelisted 的白名单构造，父进程设置
      * 的变量到不了 apt-get；该变量现已固定纳入白名单（见上），故删掉。 */
-    EngResult r = eng_shell_argv(argv);
+    /* deep13 B：装包长预算（下载+解包常超 60 秒全局上限）。 */
+    EngResult r = eng_shell_argv_long(
+        argv, NULL, eng_deadline_capped(1800, 900));
     int ok = r.rc == 0;
+    /* deep41 B-P1-5: timeout-killed dpkg / interrupted
+     * dpkg state must not per-package retry without
+     * recovery (dpkg --configure -a first, txn layer) */
+    int dpkg_broken = 0;
+    if (!ok) {
+        const char *both = r.err && *r.err ? r.err : r.out;
+        /* deep42 B-P2-4: scan out AND err (marker may be on
+         * either stream; err-only scan missed stdout form) */
+        dpkg_broken = eng_dpkg_interrupted(r.out, r.err, r.rc);
+        pkg_install_err_capture(both);
+        if (dpkg_broken) {
+            char tmp[512];
+            snprintf(tmp, sizeof(tmp),
+                     "装包被超时强杀或 dpkg 中断（%s），"
+                     "不逐包重试，先 dpkg --configure -a 恢复",
+                     g_pkg_install_err[0] ? g_pkg_install_err
+                                          : "无摘要");
+            memcpy(g_pkg_install_err, tmp,
+                   sizeof(g_pkg_install_err));
+        } else if (apt_update_failed &&
+                   g_pkg_install_err[0]) {
+            char tmp[512];
+            snprintf(tmp, sizeof(tmp), "%.200s；且 %.200s",
+                     g_pkg_install_err,
+                     eng_apt_update_last_error());
+            memcpy(g_pkg_install_err, tmp,
+                   sizeof(g_pkg_install_err));
+        }
+    }
     eng_result_free(&r);
     free(argv);
+    if (!ok && npkgs > 1 && !dpkg_broken) {
+        /* deep19 A P1-2：合并装包一包坏整批失败时逐包重试，
+         * 坏包单独失败、同批其余照常装上 */
+        int any_fail = 0;
+        char last_fail[512] = "";
+        for (int i = 0; i < npkgs; i++) {
+            /* deep39 B-P1-7：逐包重试前复查剩余 */
+            if (eng_round_deadline_is_set() &&
+                eng_round_deadline_remaining() < 300) {
+                any_fail = 1;
+                snprintf(last_fail, sizeof(last_fail),
+                         "deadline 剩余 %ld 秒不足 300 秒，"
+                         "停止逐包重试",
+                         eng_round_deadline_remaining());
+                break;
+            }
+            const char *one[1] = {pkgs[i]};
+            if (eng_pkg_install(one, 1) != 0) {
+                any_fail = 1;
+                /* deep21 P2-9：只保留最后一个失败包摘要并带
+                 * 包名（先失败后成功的包序不再串话） */
+                snprintf(last_fail, sizeof(last_fail), "%.100s: %.400s",
+                         pkgs[i],
+                         g_pkg_install_err[0] ? g_pkg_install_err
+                                              : "装包失败");
+            }
+        }
+        if (any_fail)
+            memcpy(g_pkg_install_err, last_fail,
+                   sizeof(g_pkg_install_err));
+        else
+            g_pkg_install_err[0] = '\0';
+        return any_fail ? -1 : 0;
+    }
     return ok ? 0 : -1;
 }
 

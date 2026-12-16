@@ -9,15 +9,18 @@ enum risk_level { RISK_LOW = 0, RISK_MED = 1, RISK_HIGH = 2 };
 
 /* F_UNSUPPORTED = FAIL-with-reason（能力缺失/平台不支持，绝不盲目执行） */
 /* F_DISABLED = 未扫描（已禁用，见 main.c cmd_scan 合成条目；不计入 PASS）。 */
-enum finding_status { F_PASS = 0, F_FAIL = 1, F_WARN = 2, F_UNSUPPORTED = 3, F_DISABLED = 4 };
+/* F_MANUAL = 已知需人工处理（deep16 B-P1-2）：自动修复面已收敛、
+ * 剩余项只能人工（如 audit-only CIS 行）；不计失败、不使 scan/fix/auto
+ * 退出非零，汇总单列 partial/manual，避免 audit 行永计失败无法收敛。 */
+enum finding_status { F_PASS = 0, F_FAIL = 1, F_WARN = 2, F_UNSUPPORTED = 3, F_DISABLED = 4, F_MANUAL = 5 };
 
 struct finding { int status; char *detail; };
 struct findings { struct finding *v; int n, cap; };
 
 void findings_add(struct findings *f, int status, const char *fmt, ...);
 void findings_free(struct findings *f);
-/* 项总体状态：任一 FAIL→FAIL；否则任一 UNSUPPORTED→UNSUPPORTED；
- * 否则任一 WARN→WARN；否则 PASS。空 findings 视为 PASS。 */
+/* 项总体状态：FAIL > UNSUPPORTED > MANUAL > WARN > DISABLED > PASS。
+ * 空 findings 视为 PASS。MANUAL 单独存在不计失败（deep16 B-P1-2）。 */
 int findings_status(const struct findings *f);
 
 struct txn; /* 前置声明，定义在 txn.h */
@@ -38,6 +41,8 @@ struct check_item {
  * （cmd_scan / cmd_list_checks 默认路径）另以
  * registry_platform_supported() 显式 fail-closed（醒目错误 + 非零退出）；
  * 本函数返空表是第二道防线：即使某调用方漏了门禁，也跑不到 Linux 检查。 */
+/* deep29 B-P2-12 scan 中央包装（reg 采集失败追加 UNSUPPORTED） */
+int ccs_scan_item(const struct check_item *it, struct findings *out);
 const struct check_item *registry_all(int *n);
 /* registry_all 合并表当前容量（动态扩容，恒 >= 上次返回项数；
  * P2-5：不再有 256 静默截断）。供自检断言无截断。 */
@@ -57,6 +62,22 @@ int registry_is_selected(const struct check_item *it);
 /* 修复依赖序（照搬 bash 版 _auto_fix_order 的类别序：
  * 持久化守护→环境→账户→服务→网络→安全→桌面→文件）。返回序号，未知 id 靠后。 */
 int registry_fix_order_index(const char *id);
+
+/* deep18 B P1-4 补轮资格（纯函数）：终扫 FAIL/UNSUPPORTED 且
+ * （初扫非 FAIL/UNSUPPORTED 且本轮未尝试——修复副作用打坏的
+ * 初扫 PASS 项，如 admins 摘组后 group_members、新建用户后
+ * chage 同步、apt 升级后 PAM 回退）或属保活类
+ * （required_services/group_members/PAM/密码时效，幂等，
+ * 初扫 FAIL 已修又被后续项打坏亦补一轮）。只补一轮防循环，
+ * 由 main 执行器保证。attempted=本轮已尝试修复。 */
+int ccs_second_round_eligible(const char *id, int init_status,
+                              int now_status, int attempted);
+
+/* deep14 C 速度：无依赖纯只读检查的并行安全标记。引擎暂无并行
+ * 执行机制（cfg/facts/遍历缓存为进程全局，贸然多线程有竞态）；
+ * 先补齐标记供后续并行化，当前仍串行执行。标记口径保守：scan
+ * 只读文件/目录、不跑子进程、不写全局状态者才入表。 */
+int registry_scan_parallel_safe(const char *id);
 
 const char *risk_name(int r);
 const char *status_name(int s);

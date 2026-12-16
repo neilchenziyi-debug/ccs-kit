@@ -114,6 +114,100 @@ static int perm_le_str(const char *actual, const char *max)
     return 1;
 }
 
+/* deep23：custom cmd_empty 即使双门确认，也绝不执行重启/关机/
+ * 切 DM/grub 改动类 shell。只读查询（cat/grep/systemctl
+ * is-active 等）放行；含命令替换/重定向/链式执行的危险词
+ * 一律拒绝，避免借 echo 包装。 */
+static int cmd_contains_ci(const char *cmd, const char *needle)
+{
+    size_t nl = strlen(needle);
+    for (const char *p = cmd; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] &&
+               tolower((unsigned char)p[i]) ==
+                   tolower((unsigned char)needle[i]))
+            i++;
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+static int cmd_starts_with_word(const char *cmd, const char *word)
+{
+    while (*cmd == ' ' || *cmd == '\t') cmd++;
+    size_t wl = strlen(word);
+    if (strncasecmp(cmd, word, wl) != 0) return 0;
+    char c = cmd[wl];
+    return c == '\0' || c == ' ' || c == '\t' || c == '/';
+}
+static int cmd_empty_forbidden(const char *cmd)
+{
+    if (!cmd || !*cmd) return 0;
+    static const char *const danger[] = {
+        "reboot", "shutdown", "poweroff", "halt", "kexec",
+        "restart-computer", "stop-computer", "update-grub",
+        "grub-install", "grub-mkconfig", "grub2-install",
+        "grub2-mkconfig", "grub-reboot", "grub-set-default",
+        "grub-editenv", "efibootmgr", "bcdedit", "bootctl",
+        "display-manager", "default-display-manager",
+        "/boot/grub", "/boot/grub2", "/boot/efi",
+        "/etc/default/grub", "/etc/grub.d", "gdm3", "lightdm",
+        "sddm", "xdm", "lxdm", "systemctl isolate",
+        "systemctl set-default", "telinit 0", "telinit 6",
+        "init 0", "init 6",
+        /* deep33 B-P1-1 同类词表补齐 */
+        "win32shutdown", "bcdboot", "reagentc", "daemon-reexec",
+        "grub2-set-default", "grub2-editenv", "grub2-reboot",
+        "terminate-session", "terminate-user", "telinit 1",
+        "telinit 3", "telinit 5", "init 1", "init 3", "init 5",
+        NULL
+    };
+    int hit = 0;
+    for (int i = 0; danger[i]; i++)
+        if (cmd_contains_ci(cmd, danger[i])) hit = 1;
+    if (!hit) return 0;
+    /* deep33 B-P1-1：只读前缀不得链式承载第二命令。命中危险词
+     * 时整串出现任一 shell 元字符（; | & 换行 $ ` > < ( ) { }
+     * 反斜杠转义）即拒绝——cat x; reboot / echo x | shutdown /
+     * printf x & reboot 均不再借只读前缀放行。 */
+    if (strpbrk(cmd, ";|&\n\r$`><(){}") || strchr(cmd, '\\'))
+        return 1;
+    static const char *const readonly_cmds[] = {
+        "echo", "printf", "cat", "grep", "head", "tail", "ls",
+        "stat", "test", "[", "systemctl is-active",
+        "systemctl is-enabled", "systemctl status",
+        "systemctl show", "service", NULL
+    };
+    for (int i = 0; readonly_cmds[i]; i++) {
+        if (!cmd_starts_with_word(cmd, readonly_cmds[i])) continue;
+        if (strcmp(readonly_cmds[i], "service") == 0) {
+            /* deep33 B-P1-1：service 只放行恰为
+             * `service <name> status`（第三 token 恰 status
+             * 且其后无 token）；service lightdm stop 后缀
+             * 含 status 子串不再放行。 */
+            const char *p = cmd;
+            int tok = 0, ok = 0;
+            while (*p) {
+                while (*p == ' ' || *p == '\t') p++;
+                if (!*p) break;
+                const char *e = p;
+                while (*e && *e != ' ' && *e != '\t') e++;
+                tok++;
+                if (tok == 3 && (size_t)(e - p) == 6 &&
+                    strncasecmp(p, "status", 6) == 0) ok = 1;
+                if (tok > 3) ok = 0;
+                p = e;
+            }
+            if (!ok || tok != 3) continue;
+        }
+        return 0;
+    }
+    return 1;
+}
+#ifndef CCS_NO_SELFTEST
+int custom_test_cmd_empty_forbidden(const char *cmd)
+{ return cmd_empty_forbidden(cmd); }
+#endif
+
 static int sysctl_read(const char *key, char *buf, size_t n)
 {
     char path[PATH_MAX];
@@ -210,6 +304,12 @@ static int scan_spec(const struct cspec *s, struct findings *out)
                          s->cmd);
             return 0;
         }
+        if (cmd_empty_forbidden(s->cmd)) {
+            findings_add(out, F_UNSUPPORTED,
+                         "[executes shell] cmd_empty 含重启/关机/切 DM/grub 改动类动作，拒绝执行 shell（deep23 绝不重启、grub 只查不改）：%s",
+                         s->cmd);
+            return 0;
+        }
         /* 命令来自用户自己的数据文件（与 bash custom 同信任级），
          * 经 eng_shell 执行，只看 stdout（stderr 丢弃，与 bash 2>/dev/null
          * 一致）；退出码不参与判定（bash 原语义）。$() 语义：尾部换行
@@ -218,7 +318,9 @@ static int scan_spec(const struct cspec *s, struct findings *out)
         const char *o = r.out ? r.out : "";
         size_t n = strlen(o);
         while (n > 0 && o[n - 1] == '\n') n--;
-        if (n == 0) {
+        if (r.truncated && n == 0) {
+            findings_add(out, F_UNSUPPORTED, "[executes shell] 命令输出已截断，无法判定为空：%s", s->cmd);
+        } else if (n == 0) {
             findings_add(out, F_PASS, "[executes shell] 命令输出为空：%s", s->cmd);
         } else {
             char flat[121];
@@ -354,10 +456,12 @@ static int fix_spec(const struct cspec *s, struct txn *t)
         free(rp);
         return 0;
     }
-    case CT_SVC:
-        txn_queue_svc(t, ENGSVC_STOP, s->unit);
-        txn_queue_svc(t, ENGSVC_DISABLE, s->unit);
-        return 0;
+    case CT_SVC: {
+        int q = 0;
+        if (txn_queue_svc_independent(t, ENGSVC_STOP, s->unit) == 0) q++;
+        if (txn_queue_svc_independent(t, ENGSVC_DISABLE, s->unit) == 0) q++;
+        return q ? 0 : 2; /* 中央防线拒绝不假成功 */
+    }
     case CT_SYSCTL: {
         char *line = str_fmt("%s = %s", s->key, s->value);
         char *persist = rooted("/etc/sysctl.d/99-ccs-custom.conf");

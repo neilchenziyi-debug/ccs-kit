@@ -758,6 +758,7 @@ static EngResult fr_shell_argv_budget_cap(const char *argv[], long cap_ms)
         r.rc = -1;
         r.out = xstrdup("");
         r.err = xstrdup("forensics: time budget exhausted");
+        r.truncated = 0;
         return r;
     }
     long tmo = rem;
@@ -4698,7 +4699,7 @@ static int search_file(const char *path, const struct stat *st, struct search_ct
         int fl = fcntl(fd, F_GETFL);
         if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
         fsize = (long)(fst.st_size > (off_t)FR_MAX_FILE_SCAN_BYTES
-                           ? FR_MAX_FILE_SCAN_BYTES : fst.st_size);
+                           ? (off_t)FR_MAX_FILE_SCAN_BYTES : fst.st_size);
         f = fdopen(fd, "rb");
         if (!f) { close(fd); c->files_unreadable++; return 1; }
     }
@@ -4707,7 +4708,7 @@ static int search_file(const char *path, const struct stat *st, struct search_ct
     f = fopen(path, "rb");
     if (!f) { c->files_unreadable++; return 1; }
     fsize = (long)(st->st_size > (off_t)FR_MAX_FILE_SCAN_BYTES
-                       ? FR_MAX_FILE_SCAN_BYTES : st->st_size);
+                       ? (off_t)FR_MAX_FILE_SCAN_BYTES : st->st_size);
 #endif
     c->files_scanned++;
     unsigned char *data = xmalloc((size_t)(fsize > 0 ? fsize : 1));
@@ -7272,8 +7273,25 @@ int forensics_run_procs(const struct forensics_opts *o, FILE *out)
         }
         size_t exlen = strlen(rec.exe);
         if (exlen > 10 && strcmp(rec.exe + exlen - 10, " (deleted)") == 0) {
-            rec.suspect = 1;
-            strncat(rec.why, "exe-deleted ", sizeof(rec.why) - strlen(rec.why) - 1);
+            /* deep14 C：升级后常驻进程 exe deleted 是常态（包升级
+             * 替换二进制、旧进程未重启），系统路径不判 suspect，
+             * 只记 why 提示重启服务；路径可疑（tmp/home/shm/memfd）
+             * 才判 suspect，与 exe-in-tmp 同类收紧。 */
+            static const char *const sysprefix[] = {
+                "/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/",
+                "/opt/CyberPatriot/", NULL
+            };
+            int syspath = 0;
+            for (int i = 0; sysprefix[i]; i++)
+                if (starts_with(rec.exe, sysprefix[i])) syspath = 1;
+            if (syspath) {
+                strncat(rec.why, "exe-deleted-after-upgrade(restart-service) ",
+                        sizeof(rec.why) - strlen(rec.why) - 1);
+            } else {
+                rec.suspect = 1;
+                strncat(rec.why, "exe-deleted ",
+                        sizeof(rec.why) - strlen(rec.why) - 1);
+            }
         }
         if (starts_with(rec.exe, "/tmp/") || starts_with(rec.exe, "/dev/shm/")) {
             rec.suspect = 1;

@@ -251,7 +251,10 @@ static char *profile_builtin_dir_impl(int *src_out, const char *explicit_profile
     /* baked artifact 在场：磁盘模板目录不再是出厂模板来源。 */
     if (eng_exists("/zip/ccs-audit.conf")) return NULL;
     char dir[1024];
-    if (eng_self_dir(dir, sizeof(dir)) == 0) {
+    if (eng_self_dir(dir, sizeof(dir)) != 0) {
+        fprintf(stderr, "config: warning: cannot determine executable "
+                        "directory; ambient config layer skipped\n");
+    } else {
         char *p = str_fmt("%s/profiles", dir);
         if (eng_is_directory(p)) {
             if (src_out) *src_out = CFG_SRC_BUILTIN_TEMPLATE;
@@ -1497,8 +1500,15 @@ int profile_load_all(const char *explicit_config_path, const char *explicit_prof
      * 否则 CWD 里的恶意档位表仍可在 artifact 运行时改写各档启用集。
      * 其余形态（显式环境变量/exe 旁目录/原生开发）沿用既有查找序。 */
     if (!tdir && eng_exists("/zip/ccs-audit.conf")) {
-        if (eng_exists("/zip/fix_tier_defaults.conf") &&
-            cfg_load_layered("/zip/fix_tier_defaults.conf",
+        /* deep16 B-P2-8: baked form missing defaults table must
+         * fail closed, not silently default-evaluate tiers. */
+        if (!eng_exists("/zip/fix_tier_defaults.conf")) {
+            fprintf(stderr, "config: baked artifact missing embedded "
+                            "fix_tier_defaults.conf; refusing to load "
+                            "(fail-closed)\n");
+            return -1;
+        }
+        if (cfg_load_layered("/zip/fix_tier_defaults.conf",
                              CFG_SRC_BUILTIN_TEMPLATE) != 0) {
             return -1;
         }
@@ -1520,7 +1530,16 @@ int profile_load_all(const char *explicit_config_path, const char *explicit_prof
     if (tdir) {
         char **names = NULL;
         size_t nn = 0;
-        if (eng_listdir(tdir, &names, &nn) == 0) {
+        if (eng_listdir(tdir, &names, &nn) != 0) {
+            /* deep16 B-P2-8: determined template dir unreadable =
+             * fail closed, not silent template-less load. */
+            fprintf(stderr, "config: cannot list profile template dir %s; "
+                            "refusing to load (fail-closed)\n", tdir);
+            free(tdir);
+            return -1;
+        }
+        {
+            {
             for (size_t i = 0; i < nn; i++) {
                 if (!ends_with(names[i], ".conf")) continue;
                 char *path = str_fmt("%s/%s", tdir, names[i]);
@@ -1536,6 +1555,7 @@ int profile_load_all(const char *explicit_config_path, const char *explicit_prof
                 }
             }
             eng_listdir_free(names, nn);
+            }
         }
         free(tdir);
     }
@@ -1614,6 +1634,105 @@ int profile_load_all(const char *explicit_config_path, const char *explicit_prof
             return -1;
         }
         g_explicit = 1;
+        /* deep14 B P0-4：显式 --profile 与宿主身份矛盾校验。宿主被
+         * 正向识别为另一 CP 平台时拒绝（cp-mint 跑在 Debian /
+         * cp-debian 跑在 Mint / cp-win11 跑在 Server 等），防串台
+         * fix；宿主为其他发行版（开发机 Ubuntu）只警告不拦。
+         * 二次确认：CCS_ALLOW_PROFILE_MISMATCH=1。 */
+        {
+            struct fact_set *fs = facts_collect();
+            const char *id = fs ? fact_get(fs, "os_release.id") : NULL;
+            /* 外部审查 P1-2 hermetic: fake-root 自检下宿主身份
+             * 不参与画像矛盾判定（facts 已 rooted，缺 os-release
+             * 时不得回落宿主）；生产无 audit root 不受影响。 */
+            if (ccs_audit_root()) id = NULL;
+            const char *pt = fs ? fact_get(fs, "windows.product_type") : NULL;
+            const char *nm = sel->name;
+            int mismatch = 0;
+            if (id && ((strcmp(nm, "cp-mint") == 0 || strcmp(nm, "mint21") == 0) &&
+                       strcmp(id, "debian") == 0))
+                mismatch = 1;
+            if (id && ((strcmp(nm, "cp-debian") == 0 || strcmp(nm, "debian12") == 0) &&
+                       strcmp(id, "linuxmint") == 0))
+                mismatch = 1;
+            if (pt && ((strcmp(nm, "cp-win11") == 0 || strcmp(nm, "win11") == 0) &&
+                       strcmp(pt, "Server") == 0))
+                mismatch = 1;
+            if (pt && ((strcmp(nm, "cp-winsrv") == 0 ||
+                        strcmp(nm, "windows-server") == 0 ||
+                        strcmp(nm, "cp-server2022") == 0) &&
+                       strcmp(pt, "Client") == 0))
+                mismatch = 1;
+            /* deep15 P1-7 跨平台 + build 矛盾 */
+            {
+                const char *osn = fs ? fact_get(fs, "os.name") : NULL;
+                const char *bld = fs ? fact_get(fs, "windows.build") : NULL;
+                int win_prof = strstr(nm, "win") != NULL ||
+                               strstr(nm, "server2022") != NULL;
+                int lin_prof = strcmp(nm, "cp-mint") == 0 ||
+                               strcmp(nm, "cp-debian") == 0 ||
+                               strcmp(nm, "mint21") == 0 ||
+                               strcmp(nm, "debian12") == 0 ||
+                               strcmp(nm, "general-linux") == 0;
+                /* 跨 OS 显式画像只警告（预览/审计异机配置合法，
+                 * 异机 fix 由各 check UNSUPPORTED 降级）；同 OS
+                 * 身份矛盾（Mint/Debian、Client/Server、build）
+                 * 才拒绝。 */
+                if (osn && ((win_prof && strcmp(osn, "Linux") == 0) ||
+                            (lin_prof && strcmp(osn, "Windows") == 0)))
+                    fprintf_term(stderr,
+                        "profile: 警告：显式画像 %s 与宿主 OS %s 不同"
+                        "（跨平台预览，fix 将按 check 降级）\n", nm, osn);
+                if (bld && *bld && strcmp(nm, "cp-server2022") == 0 &&
+                    strcmp(bld, "20348") != 0) mismatch = 1;
+                /* deep36 A-P2：cp-win11/win11 在 Client 且
+                 * build<22000（Win10）显式画像矛盾 */
+                if (bld && *bld &&
+                    (strcmp(nm, "cp-win11") == 0 ||
+                     strcmp(nm, "win11") == 0) &&
+                    pt && strcmp(pt, "Client") == 0 &&
+                    atol(bld) > 0 && atol(bld) < 22000)
+                    mismatch = 1;
+            }
+            /* deep29 A-P2-20：同 OS 身份不符的软矛盾（cp-mint 跑
+             * Ubuntu、cp-debian 跑非 Debian Linux）：scan 预览只
+             * 警告，fix 模式须 CCS_ALLOW_PROFILE_MISMATCH=1 二次确认 */
+            if (!mismatch && id && !ccs_audit_root()) {
+                int soft = 0;
+                if ((strcmp(nm, "cp-mint") == 0 || strcmp(nm, "mint21") == 0) &&
+                    strcmp(id, "linuxmint") != 0) soft = 1;
+                if ((strcmp(nm, "cp-debian") == 0 || strcmp(nm, "debian12") == 0) &&
+                    strcmp(id, "debian") != 0) soft = 1;
+                if (soft) {
+                    const char *fm = getenv("CCS_FIX_MODE");
+                    if (fm && strcmp(fm, "1") == 0) mismatch = 1;
+                    else
+                        fprintf_term(stderr,
+                            "profile: 警告：显式画像 %s 与宿主身份 %s 不符"
+                            "（预览模式放行；fix 模式将要求 "
+                            "CCS_ALLOW_PROFILE_MISMATCH=1 确认）\n", nm, id);
+                }
+            }
+            if (mismatch) {
+                const char *ov = getenv("CCS_ALLOW_PROFILE_MISMATCH");
+                if (!(ov && strcmp(ov, "1") == 0)) {
+                    fprintf_term(stderr,
+                        "profile: 显式画像 %s 与宿主身份矛盾（os_release.id=%s"
+                        " windows.product_type=%s），拒绝加载以防串台 fix；"
+                        "确属有意请设 CCS_ALLOW_PROFILE_MISMATCH=1 后重试\n",
+                        nm, id ? id : "-", pt ? pt : "-");
+                    facts_free(fs);
+                    return -1;
+                }
+                fprintf_term(stderr,
+                    "profile: ==================================================\n"
+                    "profile: 警告：画像 %s 与宿主身份矛盾，已按 "
+                    "CCS_ALLOW_PROFILE_MISMATCH=1 放行\n"
+                    "profile: 这是环境变量绕过，fix 可能按错误平台执行！\n"
+                    "profile: ==================================================\n", nm);
+            }
+            facts_free(fs);
+        }
     } else if (g_ncands > 0) {
         /* 自动选择候选资格（新发现 2 (c)/(d)）：见 profile_auto_select_eligible
          * 与 profile_active_allowlist。generic 是零匹配回落底座，不参与
@@ -1656,7 +1775,6 @@ int profile_load_all(const char *explicit_config_path, const char *explicit_prof
             if (allow && list_has(allow, n_allow, g_cands[i].name) < 0) continue;
             arr[m++] = &g_cands[i];
         }
-        cfg_free_list(allow, n_allow);
         struct detect_select_result out;
         memset(&out, 0, sizeof(out));
         /* 事实集由本文件采集后传入（facts 子模块）；采集失败只在内存
@@ -1670,14 +1788,27 @@ int profile_load_all(const char *explicit_config_path, const char *explicit_prof
             return -1;
         }
         free(arr);
+        /* deep30 B-P2：白名单不含 generic 时零匹配/歧义回落
+         * 白名单首个存在画像，不再串台 generic（Server baked
+         * 已去 generic）；无白名单或含 generic 维持老回落。 */
+        if ((!out.selected || out.ambiguous) && allow &&
+            list_has(allow, n_allow, "generic") < 0) {
+            for (int i = 0; i < n_allow && !sel; i++)
+                sel = profile_find(allow[i]);
+            if (sel)
+                fprintf(stderr, "profile: 零匹配/歧义且白名单不含 "
+                                "generic，回落白名单画像 %s\n", sel->name);
+        }
+        cfg_free_list(allow, n_allow);
         g_det_result = out;
         g_have_det_result = 1;
         g_det_evaluated = 1;
         g_ambiguous = out.ambiguous;
         if (out.selected && !out.ambiguous) {
             sel = out.selected;
-        } else {
-            /* 零匹配或歧义均回落 generic；generic 模板不存在时为“无 profile”。 */
+        } else if (!sel) {
+            /* 零匹配或歧义回落 generic（白名单不含 generic 时
+             * 已在上回落白名单画像）；模板不存在时为“无 profile”。 */
             sel = profile_find("generic");
         }
     }
@@ -1898,6 +2029,10 @@ static void print_pred(FILE *out, const struct detect_pred *p, int hit)
 void profile_show_config(FILE *out)
 {
     fprintf_term(out, "schema_version: v3-m1\n");
+#ifndef CCS_BUILD_ID
+#define CCS_BUILD_ID "unknown"
+#endif
+    fprintf_term(out, "build_id: %s\n", CCS_BUILD_ID);
     /* P0-3：运行时 schema 校验结果进 show-config 头部（不只藏在 stderr）：
      * 严格通过、warn 告警（警告数 + strict 下将被拒绝的提示）两种形态；
      * 拒绝时加载已失败、show-config 不会运行，拒绝原因见加载期 stderr。 */
@@ -2073,6 +2208,30 @@ void profile_show_config(FILE *out)
     fprintf_term(out, "overridden: %s (source: %s)\n",
             overridden ? overridden : "(none)",
             src_name_or_dash(cfg_source_of("overrides", "overridden")));
+    /* deep28 A-P2-6：show-config 打印 scenario 声明值原文，
+     * 并明示 EV 覆盖/豁免口径（旧口径只打印 baked EV，
+     * 现场误读 scenario 未生效或豁免不存在）。 */
+    {
+        int nsk = 0;
+        char **sk = cfg_list_keys("scenario", &nsk);
+        fprintf_term(out, "scenario:\n");
+        if (!sk || nsk == 0)
+            fprintf_term(out, "  (none: 未注入 scenario，baked/profile EV 预声明生效)\n");
+        for (int i = 0; i < nsk; i++) {
+            const char *v = cfg_get("scenario", sk[i]);
+            fprintf_term(out, "  %s = ", sk[i]);
+            fprint_value_masked(out, sk[i], v ? v : "");
+            fprintf_term(out, " (source: %s)\n",
+                    src_name_or_dash(cfg_source_of("scenario", sk[i])));
+        }
+        if (sk && nsk > 0)
+            fprintf_term(out, "  note: scenario 基线覆盖 baked EV 正向声明"
+                         "（required_services/required_software/账户面）；"
+                         "baked 保护性豁免（allowed_packages/apache2/SSH "
+                         "端口）靠省略关不掉，禁用须写 prohibited_items，"
+                         "生效豁免见 scenario_baseline WARN\n");
+        cfg_free_list(sk, nsk);
+    }
 }
 
 /* ---- 与 detect / fix_tier / facts 子模块的接口假设（交接备忘） ----

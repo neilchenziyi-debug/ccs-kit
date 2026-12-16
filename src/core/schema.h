@@ -20,6 +20,7 @@
 int schema_validate_file(const char *path);
 /* deep11：最近一次校验的警告数（未知 EV/scenario/sshd 键、危险组合）。 */
 int schema_last_warnings(void);
+int schema_last_errors(void);
 /* deep11 A-P2-4：EV 键是否在消费方注册表内（含开放形态）。 */
 int schema_ev_known(const char *check, const char *key);
 /* deep11 A-P2-6：画像名合法性（[A-Za-z0-9_-]+ 且非 none）。 */
@@ -37,5 +38,8 @@ int schema_validate_loaded(const char *path);
  * 开发兼容；baked artifact 下 warn 不生效）由调用方 profile_load_all
  * 决定，本函数只做校验本身。 */
 int schema_validate_runtime(const char *path, int *n_errors_out, int *n_entries_out);
+/* deep22 P2-2：quiet=1 只计数不逐条打印（--scenario 复验去重）。 */
+int schema_validate_runtime_ex(const char *path, int *n_errors_out,
+                               int *n_entries_out, int quiet);
 
 #endif /* CCS_SCHEMA_H */

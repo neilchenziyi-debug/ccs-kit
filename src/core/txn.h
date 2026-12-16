@@ -57,6 +57,8 @@ const char *txn_round_dir(const struct txn_round *round);
 struct txn *txn_new(struct txn_round *round, const char *item_id, int dry_run);
 void txn_set_log(struct txn *t, FILE *log);
 int txn_action_count(const struct txn *t);
+/* deep29 B-P2-9：排队被拒累计与首个原因（msg_out 可为 NULL） */
+int txn_queue_failures(const struct txn *t, const char **msg_out);
 /* 本事务是否为 dry-run（fix 据此决定预览排队与真实执行的差异，如
  * 非 root 真实执行跳过 chown、dry 预览仍列出）。 */
 int txn_is_dry_run(const struct txn *t);
@@ -101,9 +103,17 @@ enum { ONFAIL_ABORT, ONFAIL_CONTINUE, ONFAIL_TRY_NEXT };
  * stdin_data 喂本步 stdin（步骤间无管道）；sensitive=含凭据，dry-run/日志强制脱敏。 */
 struct txn_step {
     const char **argv;
+    /* deep16 B-P1-1：逆操作 argv（NULL=无）。本步已执行且本项回滚时，
+     * txn 按逆序执行逆操作（如注册表写回原值/删除新建值）；逆操作
+     * 失败计入回滚失败。带逆操作的不可回滚类步不再标“不可回滚”。 */
+    const char **inverse_argv;
     const char *stdin_data;
     unsigned char onfail;
     unsigned sensitive : 1;
+    /* deep13 B：本步显式超时预算（秒，0=全局 cmd_timeout）。apt
+     * update/full-upgrade/purge 等已知长耗时步须设长预算，否则被
+     * 60 秒全局上限中途杀掉整项失败回滚。引擎硬顶 3600。 */
+    int timeout_secs;
 };
 
 /* P2-34（deep9）：静态 shell 命令串入队接口已删除（生产无调用方）；
@@ -124,12 +134,117 @@ int txn_recursive_delete_confirmed(void);
 /* PKG_INSTALL：失败语义等同 RUN_REQ。local_deb_dir 非空时在执行期展开为
  * 离线安装（枚举 *.deb → apt-get install 直传），全程在 txn 体系内。 */
 int txn_queue_pkg_install(struct txn *t, const char *const *pkgs, int npkgs, const char *local_deb_dir);
+/* deep14 B：容错装包，失败只 WARN 不回滚全批（安全栈/自动更新）。 */
+int txn_queue_pkg_install_tolerant(struct txn *t, const char *const *pkgs, int npkgs, const char *local_deb_dir);
 /* SVC/FW 语义动词：执行体调 eng_service/eng_fw_rule；dry-run 输出语义化描述。 */
 int txn_queue_svc(struct txn *t, EngSvcOp op, const char *unit);
+/* deep34：SVC 变更中央判定（回调直调 eng_service 前同查） */
+int txn_svc_op_forbidden(EngSvcOp op, const char *unit);
 int txn_queue_fw(struct txn *t, EngFwOp op, const char *rule);
 
+/* deep19 A P0-2：保活（keepalive）服务动作——ENABLE/START/UNMASK
+ * 标记为 finally + 不可逆向回滚。语义：
+ *  - 本项前序动作失败回滚后，finally 动作仍执行（apt 步失败
+ *    不得把升级中途被停掉的 required 服务留在停机状态）；
+ *  - 回滚永不逆向停止/禁用/重新 mask 本动作刚救活的服务
+ *    （回滚语义与保活目标冲突，deep19 P0-2 缺陷二）；
+ *  - keepalive 动作自身失败不中止队列、不回滚其余动作，
+ *    只使本项计失败（逐服务容错，一个坏单元不拖累同批保活）。 */
+int txn_queue_svc_keepalive(struct txn *t, EngSvcOp op, const char *unit);
+/* deep24 真机：独立提交动作（多服务禁用/多文件隔离等互不依赖
+ * 的同批动作）。自身失败只计本项 partial（txn_commit 返回 5），
+ * 不中止队列、不回滚同批已成功动作；回滚（后续非独立动作
+ * 失败触发）亦不逆向已成功的独立动作。单服务/单包失败不得
+ * 把已禁用的 apache2/vsftpd 恢复 enabled+监听（deep23 TR2：
+ * 不存在 socket 的 stop 失败整项回滚）。依赖序列（写配置+
+ * 重启校验等）不得标独立。 */
+int txn_queue_svc_independent(struct txn *t, EngSvcOp op, const char *unit);
+int txn_queue_quarantine_independent(struct txn *t, const char *path);
+/* deep25 A-P2-10：把末个已排队动作标独立/finally 必须带
+ * expected_count（排队前计数+1）校验——排队被中央拦截拒绝
+ * 时末动作是前一个，旧无参版误标会把依赖动作降级容错或
+ * 把 apt 步误标 finally 绕守卫。计数不符返回 -1 且不标。 */
+int txn_mark_last_independent(struct txn *t, int expected_count);
+/* 把末个已排队动作标为 finally（失败回滚后仍执行）且其失败
+ * 只计本项失败、不再触发二次回滚。updates 的 enable --now /
+ * is-active validate 收尾步用。expected_count 同上校验。 */
+int txn_mark_last_finally(struct txn *t, int expected_count);
+/* deep25 A-P1-1：中央拦截预检（重启/关机/切 DM/grub/DM-boot
+ * 包变更）。调用方在排守卫回调等前置动作前先预检 argv，
+ * 被拒时不得留下孤儿守卫（其 skip_next 会误伤下一动作）。
+ * 1=将被 txn_queue_run_steps 拒绝，0=可排队。 */
+int txn_step_forbidden(const char *const *argv);
+int txn_step_forbidden_stdin(const char *const *argv,
+                             const char *stdin_data);
+/* deep25 A-P1-1：撤销队尾回调动作（expected_count 校验且末
+ * 动作须为 CALLBACK 才撤销并释放 ctx）。apt 步排队失败时
+ * 回收已排的守卫回调，防孤儿守卫 skip_next 误伤下一动作。 */
+int txn_drop_last_callback(struct txn *t, int expected_count);
+
+/* deep19 A P0-1/P1-1/P1-12：执行期守卫回调动作。回调在动作
+ * 执行时（而非 fix 排队时）运行——full-upgrade 守卫排在
+ * apt-get update 之后，模拟用的是 update 之后的新 lists；
+ * purge/install 守卫同理消除排队-执行时点漂移。
+ * 返回：0=放行；1=跳过下一个动作（purge/install 单步拦截）；
+ * 2=跳过本项剩余全部非 finally 动作（full-upgrade 拦截，
+ * finally 保活照常）；-1=失败（整项失败+回滚+finally）。
+ * reason 缓冲供回调写拦截原因（日志明示）。desc 为 dry-run
+ * 清单描述。ctx 归 txn 所有，txn_free 时调 ctx_free 释放。
+ * tolerant=1 时回调返回 -1 只记 WARN 不回滚（容错装包）。 */
+typedef int (*txn_callback_fn)(void *ctx, char *reason, size_t reason_sz);
+int txn_queue_callback(struct txn *t, txn_callback_fn fn, void *ctx,
+                       void (*ctx_free)(void *), const char *desc,
+                       int tolerant);
+/* deep19 A P2-2：整轮 deadline（epoch 秒，0=关）传入 txn，
+ * apt/dpkg 步超时取 min(步预算, deadline 剩余)，deadline
+ * 已过则 apt 步不再启动（防单步跑满预算越过整轮时限）。 */
+void txn_set_round_deadline_end(long epoch_secs);
+long txn_round_deadline_remaining(void); /* -1=未设，<=0=已过 */
+int txn_round_deadline_is_set(void); /* deep35：区分未设与已过期 */
+/* deep38 B-P2-4：超时按 deadline 剩余封顶、带最小值
+ * floor_to（未设 deadline 返回 base）。audit/query/hold/
+ * 排队模拟共用，防固定超时吃穿整轮预算。 */
+int txn_deadline_capped_timeout(int base, int floor_to);
+/* deep19 A P1-6：dpkg --audit 非空时先 dpkg --configure -a
+ * 恢复（进程内一次）；沙箱根下不碰宿主。0=无需/已恢复。 */
+int txn_dpkg_recover_if_needed(struct txn *t);
+/* deep26 B-P1-5：离线装包删除集判定回调（vendor 注入，
+ * core 不依赖 vendor 保护集）。fn 返回 1=删除集坏。 */
+typedef int (*txn_pkg_removals_checker_fn)(const char *sim_out,
+    const char *const *targets, int ntargets,
+    char *bad_out, size_t bad_sz);
+void txn_set_pkg_removals_checker(txn_pkg_removals_checker_fn fn);
+/* Debian 包名合法性（防 scenario token 注入 apt 选项）。 */
+int txn_pkg_name_valid(const char *pkg);
+/* deep23 真机 P0：display manager 包判定（gdm3/lightdm/sddm
+ * 等 + 桌面元包）。fix 绝不自动安装/删除 DM 包、绝不重启、
+ * 绝不切换 DM——txn 队列中央拦截，check 层据此 audit-only。 */
+int txn_dm_pkg_forbidden(const char *pkg);
+/* 仅真实 DM 包（不含桌面元包）：apt 级联删除元包本身不切 DM，
+ * 走既有 meta 收窄口径；删真实 DM 仍硬拦。 */
+int txn_dm_actual_pkg_forbidden(const char *pkg);
+/* deep23 补充：grub/bootloader 包判定（grub、shim、systemd-boot
+ * 等）。fix 绝不自动安装/升级/删除引导包（维护脚本可重建
+ * 引导面），grub 类只查不改、人工处理。 */
+int txn_boot_pkg_forbidden(const char *pkg);
+/* dpkg-query 待配置集判定：含 DM/引导包返回 1（拒绝
+ * --configure -a）；无证据 fail-closed 返回 1。 */
+int txn_dpkg_pending_forbidden(const char *query_out);
+/* 立即执行装包（守卫回调在模拟通过后调用；离线临时源+
+ * 逐包重试语义同 PKG_INSTALL 动作）。0=全装上。 */
+int txn_pkg_install_now(const char *const *pkgs, int npkgs,
+                        const char *local_deb_dir);
+/* deep20 P2-9：同上，失败时 errbuf 带回末个 apt stderr 摘要
+ * （守卫回调 reason 用；旧版传 NULL txn，logf_ 细节全丢）。 */
+int txn_pkg_install_now_ex(const char *const *pkgs, int npkgs,
+                           const char *local_deb_dir,
+                           char *errbuf, size_t errbuf_sz);
+
 /* 提交本项动作队列。0=成功；1=动作失败、回滚成功；2=收到中断、回滚成功；
- * 3=动作失败、回滚未完全成功；4=收到中断、回滚未完全成功。
+ * 3=动作失败、回滚未完全成功；4=收到中断、回滚未完全成功；
+ * 5=已提交但保活（keepalive）/独立动作失败、未回滚（deep20 P1-1：前序动作
+ * 全部已生效，只是保活/validate 步失败，上层不得宣称“已还原”，
+ * 须计 committed 并以复扫判定 partial/failed）。
  * 3/4 时本项快照目录保留（见 txn_last_rollback_*），上层不得宣称“已还原”。
  * dry-run 时只向 log 打印动作清单，不改系统，恒返回 0。 */
 int txn_commit(struct txn *t);
@@ -137,6 +252,14 @@ int txn_commit(struct txn *t);
  *（回滚成功或无快照时 NULL；返回指针归 txn 所有，txn_free 后失效）。 */
 int txn_last_rollback_bad(const struct txn *t);
 const char *txn_last_rollback_snap_dir(const struct txn *t);
+/* deep16 B-P1-1：上次回滚中已执行但无逆操作覆盖的命令副作用数
+ *（注册表/secedit/auditpol/装包/防火墙/隔离等）。>0 时上层不得宣称
+ * “已还原本项”，只能说文件快照已还原、N 个命令副作用未回滚。 */
+int txn_last_rollback_unreversed(const struct txn *t);
+/* deep16 B-P1-1：把一条人工还原注记（如 Windows 注册表备份目录）
+ * 写进整轮 undo manifest（M 记录）；undo 时打印、不自动执行。
+ * kind/text 不得含 tab/换行/控制字符。dry-run 只列计划。 */
+int txn_queue_manifest_note(struct txn *t, const char *kind, const char *text);
 void txn_free(struct txn *t);
 
 /* undo（bash 协议）：undo <备份目录> [绝对路径...]
