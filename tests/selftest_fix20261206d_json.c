@@ -63,6 +63,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_fix20261206d_json: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static void vwfile(const char *abs, const char *content)
@@ -167,7 +168,7 @@ static int file_unchanged(const char *abs, const char *orig)
 static void test_malformed_case(const struct check_item *it, const char *content)
 {
     write_both(content);
-    CHECK(scan_has_status(it, F_WARN, "缺少 PopupBlocking"));
+    CHECK(scan_has_status(it, F_FAIL, "策略不合规"));
     CHECK(run_ff_fix(it) == 2);
     CHECK(file_unchanged(FF_PATH, content));
     CHECK(file_unchanged(FF_ESR_PATH, content));
@@ -200,7 +201,7 @@ static void test_valid(const struct check_item *it)
 {
     /* 空 policies 对象 */
     write_both("{\"policies\": {}}");
-    CHECK(scan_has_status(it, F_WARN, "缺少 PopupBlocking"));
+    CHECK(scan_has_status(it, F_FAIL, "策略不合规"));
     CHECK(run_ff_fix(it) == 0);
     CHECK(file_contains(FF_PATH, "\"PopupBlocking\":{\"Default\":true}") ||
           file_contains(FF_ESR_PATH, "\"PopupBlocking\":{\"Default\":true}"));
@@ -210,11 +211,11 @@ static void test_valid(const struct check_item *it)
           file_contains(FF_PATH, "\"PopupBlocking\":{\"Default\":true}"));
     CHECK(file_unchanged(FF_ESR_PATH, "{\"policies\": {}}") ||
           file_contains(FF_ESR_PATH, "\"PopupBlocking\":{\"Default\":true}"));
-    CHECK(scan_has_status(it, F_PASS, "已部署含 PopupBlocking 的策略"));
+    CHECK(scan_has_status(it, F_PASS, "已部署 PopupBlocking.Default=true"));
 
     /* 已有其他键：原文保留、键追加 */
     write_both("{\"policies\": {\"Homepage\": \"https://example.com\"}}");
-    CHECK(scan_has_status(it, F_WARN, "缺少 PopupBlocking"));
+    CHECK(scan_has_status(it, F_FAIL, "策略不合规"));
     CHECK(run_ff_fix(it) == 0);
     CHECK(file_contains(FF_PATH, "\"Homepage\": \"https://example.com\",\"PopupBlocking\":{\"Default\":true}") ||
           file_contains(FF_ESR_PATH, "\"Homepage\": \"https://example.com\",\"PopupBlocking\":{\"Default\":true}"));
@@ -224,12 +225,12 @@ static void test_valid(const struct check_item *it)
           file_contains(FF_PATH, "\"Homepage\": \"https://example.com\",\"PopupBlocking\""));
     CHECK(file_unchanged(FF_ESR_PATH, "{\"policies\": {\"Homepage\": \"https://example.com\"}}") ||
           file_contains(FF_ESR_PATH, "\"Homepage\": \"https://example.com\",\"PopupBlocking\""));
-    CHECK(scan_has_status(it, F_PASS, "已部署含 PopupBlocking 的策略"));
+    CHECK(scan_has_status(it, F_PASS, "已部署 PopupBlocking.Default=true"));
 
     /* 键名出现在字符串值里（标量值）：字符串原文必须保留，顶层
      * policies 正常创建。旧代码在此走 SIZE_MAX memchr 越界读。 */
     write_both("{\"note\": \"\\\"policies\\\": true\", \"other\": 1}");
-    CHECK(scan_has_status(it, F_WARN, "缺少 PopupBlocking"));
+    CHECK(scan_has_status(it, F_FAIL, "策略不合规"));
     CHECK(run_ff_fix(it) == 0);
     CHECK(file_contains(FF_PATH, "\"note\": \"\\\"policies\\\": true\"") ||
           file_contains(FF_ESR_PATH, "\"note\": \"\\\"policies\\\": true\""));
@@ -241,12 +242,12 @@ static void test_valid(const struct check_item *it)
     CHECK(file_unchanged(FF_ESR_PATH, "{\"note\": \"\\\"policies\\\": true\", \"other\": 1}") ||
           (file_contains(FF_ESR_PATH, "\"note\": \"\\\"policies\\\": true\"") &&
            file_contains(FF_ESR_PATH, "\"policies\":{\"PopupBlocking\"")));
-    CHECK(scan_has_status(it, F_PASS, "已部署含 PopupBlocking 的策略"));
+    CHECK(scan_has_status(it, F_PASS, "已部署 PopupBlocking.Default=true"));
 
     /* 键名出现在字符串值里（对象值）：旧代码把插入点写进字符串字面
      * 量、破坏原文；新代码原文保留、顶层 policies 正常创建。 */
     write_both("{\"note\": \"\\\"policies\\\": {\\\"x\\\": 1}\", \"other\": 2}");
-    CHECK(scan_has_status(it, F_WARN, "缺少 PopupBlocking"));
+    CHECK(scan_has_status(it, F_FAIL, "策略不合规"));
     CHECK(run_ff_fix(it) == 0);
     CHECK(file_contains(FF_PATH, "\"note\": \"\\\"policies\\\": {\\\"x\\\": 1}\"") ||
           file_contains(FF_ESR_PATH, "\"note\": \"\\\"policies\\\": {\\\"x\\\": 1}\""));
@@ -258,14 +259,13 @@ static void test_valid(const struct check_item *it)
     CHECK(file_unchanged(FF_ESR_PATH, "{\"note\": \"\\\"policies\\\": {\\\"x\\\": 1}\", \"other\": 2}") ||
           (file_contains(FF_ESR_PATH, "\"note\": \"\\\"policies\\\": {\\\"x\\\": 1}\"") &&
            file_contains(FF_ESR_PATH, "\"policies\":{\"PopupBlocking\"")));
-    CHECK(scan_has_status(it, F_PASS, "已部署含 PopupBlocking 的策略"));
+    CHECK(scan_has_status(it, F_PASS, "已部署 PopupBlocking.Default=true"));
 
-    /* 已有 PopupBlocking：fix 无动作、文件原样 */
+    /* deep17：PopupBlocking.Default=false 不合规，fix 修复 */
     write_both("{\"policies\": {\"PopupBlocking\": {\"Default\": false}}}");
-    CHECK(scan_has_status(it, F_PASS, "已部署含 PopupBlocking 的策略"));
-    CHECK(run_ff_fix(it) == 2);
-    CHECK(file_unchanged(FF_PATH, "{\"policies\": {\"PopupBlocking\": {\"Default\": false}}}"));
-    CHECK(file_unchanged(FF_ESR_PATH, "{\"policies\": {\"PopupBlocking\": {\"Default\": false}}}"));
+    CHECK(scan_has_status(it, F_FAIL, "策略不合规"));
+    CHECK(run_ff_fix(it) == 0);
+    CHECK(scan_has_status(it, F_PASS, "已部署 PopupBlocking.Default=true"));
 }
 
 static void setup_vroot(void)

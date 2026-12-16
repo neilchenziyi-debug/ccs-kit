@@ -76,6 +76,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_fix20261207e_txn: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static void wfile_sparse(const char *path, off_t size)
@@ -241,9 +242,10 @@ static void test_e_p0_guard_install(void)
     CHECK(txn_test_run_step_guard(t, a3b) == 0);
     char *a4[] = { "touch", "-d", "2020-01-01", touchf, NULL };
     CHECK(txn_test_run_step_guard(t, a4) == 0);
-    char *a5[] = { "chown", "--reference", reff, "root:root", dstf, NULL };
+    /* deep47: real GNU --reference form has no spec operand */
+    char *a5[] = { "chown", "--reference", reff, dstf, NULL };
     CHECK(txn_test_run_step_guard(t, a5) == 0);
-    char *a6[] = { "chmod", "--reference", reff, "755", dstf, NULL };
+    char *a6[] = { "chmod", "--reference", reff, dstf, NULL };
     CHECK(txn_test_run_step_guard(t, a6) == 0);
     char *a7[] = { "cp", "-S", ".bak", srcf, dstf, NULL };
     CHECK(txn_test_run_step_guard(t, a7) == 0);

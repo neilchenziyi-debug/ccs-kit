@@ -48,6 +48,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_fix20261212p_a: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 static void vwfile(const char *abs, const char *content)
 {
@@ -807,7 +808,7 @@ static void test_pwhistory_passwd(void)
         CHECK(!scan_has_fail(hist));
         char *c = vread("/etc/pam.d/common-password");
         CHECK(c && strstr(c, "password required pam_pwhistory.so remember=5"));
-        CHECK(c && strstr(c, "pam_pwhistory.so") < strstr(c, "pam_unix.so"));
+        { const char *a=strstr(c?c:"","pam_pwhistory.so"),*b=strstr(c?c:"","pam_unix.so"); CHECK(a&&b&&a<b); }
         free(c);
     }
     vwfile("/etc/pam.d/common-password",

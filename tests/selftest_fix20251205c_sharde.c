@@ -60,6 +60,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_fix20251205c_sharde: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17：umask 无关，防信任校验拒绝后空指针 */
 }
 
 static int findings_detail_contains(const struct findings *f, const char *needle)
@@ -76,7 +77,9 @@ static void test_cmd_empty_shell_marking(void)
     char *content = str_fmt(
         "sharde_noisy|cmd_empty|cmd=echo hello-ccs-sharde|none\n"
         "sharde_quiet|cmd_empty|cmd=true|none\n"
-        "sharde_touch|cmd_empty|cmd=touch %s|none\n", sentinel);
+        "sharde_touch|cmd_empty|cmd=touch %s|none\n"
+        "sharde_shutdown|cmd_empty|cmd=shutdown --help|none\n"
+        "sharde_grub|cmd_empty|cmd=update-grub --help|none\n", sentinel);
     wfile(cf, content);
     free(content);
 
@@ -84,10 +87,11 @@ static void test_cmd_empty_shell_marking(void)
     custom_set_cmd_empty_allowed(1);
     custom_set_cmd_empty_confirmed(1);
     CHECK(custom_load_file(cf) == 0);
-    CHECK(custom_checks_count() == 3);
+    CHECK(custom_checks_count() == 5);
 
     const struct check_item *it = registry_find("sharde_noisy");
     CHECK(it != NULL);
+    if (!it) { custom_set_cmd_empty_allowed(0); custom_set_cmd_empty_confirmed(0); return; }
     CHECK(it && it->name && strstr(it->name, "[executes shell]") != NULL);
     struct findings f1 = {0};
     it->scan(&f1);
@@ -98,6 +102,7 @@ static void test_cmd_empty_shell_marking(void)
 
     it = registry_find("sharde_quiet");
     CHECK(it != NULL);
+    if (!it) { custom_set_cmd_empty_allowed(0); custom_set_cmd_empty_confirmed(0); return; }
     CHECK(it && it->name && strstr(it->name, "[executes shell]") != NULL);
     struct findings f2 = {0};
     it->scan(&f2);
@@ -110,6 +115,7 @@ static void test_cmd_empty_shell_marking(void)
     CHECK(access(sentinel, F_OK) != 0);
     it = registry_find("sharde_touch");
     CHECK(it != NULL);
+    if (!it) { custom_set_cmd_empty_allowed(0); custom_set_cmd_empty_confirmed(0); return; }
     CHECK(it && it->name && strstr(it->name, "[executes shell]") != NULL);
     struct findings f3 = {0};
     it->scan(&f3);
@@ -125,6 +131,26 @@ static void test_cmd_empty_shell_marking(void)
     CHECK(findings_status(&f4) == F_PASS);
     findings_free(&f4);
     CHECK(access(sentinel, F_OK) == 0); /* 这次 shell 跑了 */
+
+    /* deep23：双门确认也不能执行重启/grub 类 custom shell */
+    it = registry_find("sharde_shutdown");
+    CHECK(it != NULL);
+    if (it) {
+        struct findings f5 = {0};
+        it->scan(&f5);
+        CHECK(findings_status(&f5) == F_UNSUPPORTED);
+        CHECK(findings_detail_contains(&f5, "拒绝执行 shell"));
+        findings_free(&f5);
+    }
+    it = registry_find("sharde_grub");
+    CHECK(it != NULL);
+    if (it) {
+        struct findings f6 = {0};
+        it->scan(&f6);
+        CHECK(findings_status(&f6) == F_UNSUPPORTED);
+        CHECK(findings_detail_contains(&f6, "grub 只查不改"));
+        findings_free(&f6);
+    }
 
     custom_set_cmd_empty_allowed(0);
     custom_set_cmd_empty_confirmed(0);

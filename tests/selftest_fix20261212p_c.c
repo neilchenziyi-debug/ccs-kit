@@ -35,8 +35,8 @@ static FILE *ccs_open_memstream(char **ptr, size_t *sizeloc)
 
 static int g_pass = 0, g_fail = 0, g_skip = 0;
 static char g_sandbox[1024];
-static char g_root[PATH_MAX];
-static char g_stub[PATH_MAX];
+static char g_root[PATH_MAX + 64]; /* deep20: 消 format-truncation 警告 */
+static char g_stub[PATH_MAX + 64];
 static int g_case = 0;
 static FILE *g_devnull = NULL;
 
@@ -65,6 +65,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "p_c: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 static char *rfile(const char *path)
 {
@@ -328,6 +329,11 @@ static void test_admins_groups(void)
           "root:x:0:0::/root:/bin/bash\n"
           "alice:x:1000:1000::/home/alice:/bin/bash\n"
           "bob:x:1001:27::/home/bob:/bin/bash\n");
+    wroot("/etc/shadow",
+          "root:!:19000:0:99999:7:::\n"
+          "alice:$6$salt$hash:19000:7:90:7:::\n"
+          "bob:$6$salt$hash:19000:7:90:7:::\n");
+    wroot("/etc/sudoers", "root ALL=(ALL) ALL\n%sudo ALL=(ALL) ALL\n");
     wroot("/etc/group",
           "root:x:0:\n"
           "sudo:x:27:alice\n"
@@ -388,7 +394,7 @@ static void test_vsftpd(void)
 {
     const struct check_item *it = litem("mint_vsftpd_anon");
     if (!it) return;
-    setup_case(NULL);
+    setup_case("[scenario]\nrequired_services = vsftpd\n");
     wroot("/etc/os-release", "ID=linuxmint\nVERSION_CODENAME=vera\n");
     wroot("/etc/linuxmint/info", "RELEASE=21\nCODENAME=vera\n");
     wroot("/etc/vsftpd.conf",

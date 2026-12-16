@@ -52,6 +52,7 @@ static void wfile(const char *path, const void *content, size_t len)
     if (!f) { fprintf(stderr, "p_d: cannot write %s\n", path); exit(1); }
     if (len) fwrite(content, 1, len, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 static void wtext(const char *path, const char *s) { wfile(path, s, strlen(s)); }
 
@@ -408,7 +409,8 @@ static void test_guesser(void)
     /* D-P2-4：notes.exe.bak 不进 browser_download，evil.exe 进 */
     out = GR("--pattern", "browser_download", "--limit", "10",
              "--time-budget", "30");
-    CHECK(contains(out, "evil.exe"));
+    if (have_cmd("sqlite3")) CHECK(contains(out, "evil.exe"));
+    else printf("SKIP guesser browser_download: no sqlite3\n");
     CHECK(!contains(out, "notes.exe.bak"));
     free(out);
     /* weight=0 视同停用 */
@@ -471,7 +473,11 @@ static void test_ops(void)
     wtext(spath("outside/needle-out.txt"), "x");
     CHECK(symlink("../outside", spath("opsroot/linkdir")) == 0);
     CHECK(symlink("plain.txt", spath("opsroot/link.txt")) == 0);
+#ifndef __COSMOPOLITAN__
     CHECK(mkfifo(spath("opsroot/fifo1"), 0644) == 0);
+#else
+    /* Cosmopolitan 无 mkfifo 声明：FIFO 夹具跳过（原生自检覆盖） */
+#endif
     wtext(spath("opsroot/future.txt"), "x");
     struct utimbuf ut;
     ut.actime = ut.modtime = time(NULL) + 5L * 365 * 86400;

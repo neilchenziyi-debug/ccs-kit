@@ -217,6 +217,141 @@ int fix20261212o_e_selftest_skips(void);
 void run_fix20261212p_a_selftests(void);
 int fix20261212p_a_selftest_failures(void);
 int fix20261212p_a_selftest_skips(void);
+void run_fix20261212q_c_selftests(void);
+int fix20261212q_c_selftest_failures(void);
+int fix20261212q_c_selftest_skips(void);
+void run_fix20261212r_c_selftests(void);
+int fix20261212r_c_selftest_failures(void);
+int fix20261212r_c_selftest_skips(void);
+void run_fix20261212r_d_selftests(void);
+int fix20261212r_d_selftest_failures(void);
+int fix20261212r_d_selftest_skips(void);
+void run_fix20261212r_e_selftests(void);
+int fix20261212r_e_selftest_failures(void);
+int fix20261212r_e_selftest_skips(void);
+void run_fix20261212r_g_selftests(void);
+int fix20261212r_g_selftest_failures(void);
+int fix20261212r_g_selftest_skips(void);
+void run_fix20261212s_selftests(void);
+int fix20261212s_selftest_failures(void);
+int fix20261212s_selftest_skips(void);
+void run_fix20261213t_selftests(void);
+int fix20261213t_selftest_failures(void);
+int fix20261213t_selftest_skips(void);
+void run_fix20261213u_a_selftests(void);
+int fix20261213u_a_selftest_failures(void);
+int fix20261213u_a_selftest_skips(void);
+void run_fix20261213v_a_selftests(void);
+int fix20261213v_a_selftest_failures(void);
+int fix20261213v_a_selftest_skips(void);
+void run_fix20261213v_b_selftests(void);
+int fix20261213v_b_selftest_failures(void);
+int fix20261213v_b_selftest_skips(void);
+void run_fix20261213w_b_selftests(void);
+int fix20261213w_b_selftest_failures(void);
+int fix20261213w_b_selftest_skips(void);
+void run_fix20261213w_a_selftests(void);
+int fix20261213w_a_selftest_failures(void);
+int fix20261213w_a_selftest_skips(void);
+void run_fix20261213x_a_selftests(void);
+int fix20261213x_a_selftest_failures(void);
+int fix20261213x_a_selftest_skips(void);
+void run_fix20261213y_a_selftests(void);
+int fix20261213y_a_selftest_failures(void);
+int fix20261213y_a_selftest_skips(void);
+void run_fix20261213z_a_selftests(void);
+int fix20261213z_a_selftest_failures(void);
+int fix20261213z_a_selftest_skips(void);
+void run_fix20261213aa_a_selftests(void);
+int fix20261213aa_a_selftest_failures(void);
+int fix20261213aa_a_selftest_skips(void);
+void run_fix20261214ab_a_selftests(void);
+int fix20261214ab_a_selftest_failures(void);
+int fix20261214ab_a_selftest_skips(void);
+void run_fix20261214ac_a_selftests(void);
+int fix20261214ac_a_selftest_failures(void);
+int fix20261214ac_a_selftest_skips(void);
+void run_fix20261214ad_a_selftests(void);
+int fix20261214ad_a_selftest_failures(void);
+int fix20261214ad_a_selftest_skips(void);
+void run_fix20261214ae_a_selftests(void);
+int fix20261214ae_a_selftest_failures(void);
+int fix20261214ae_a_selftest_skips(void);
+void run_fix20261214af_a_selftests(void);
+void run_fix20261214ag_a_selftests(void);
+void run_fix20261214ah_a_selftests(void);
+int fix20261214ah_a_selftest_failures(void);
+int fix20261214ah_a_selftest_skips(void);
+void run_fix20261214ai_a_selftests(void);
+int fix20261214ai_a_selftest_failures(void);
+int fix20261214ai_a_selftest_skips(void);
+void run_fix20261214aj_a_selftests(void);
+int fix20261214aj_a_selftest_failures(void);
+int fix20261214aj_a_selftest_skips(void);
+void run_fix20261214ak_a_selftests(void);
+int fix20261214ak_a_selftest_failures(void);
+int fix20261214ak_a_selftest_skips(void);
+void run_fix20261214al_a_selftests(void);
+int fix20261214al_a_selftest_failures(void);
+int fix20261214al_a_selftest_skips(void);
+void run_fix20261214am_a_selftests(void);
+int fix20261214am_a_selftest_failures(void);
+int fix20261214am_a_selftest_skips(void);
+void run_fix20261215an_a_selftests(void);
+int fix20261215an_a_selftest_failures(void);
+int fix20261215an_a_selftest_skips(void);
+void run_fix20261215ao_a_selftests(void);
+void run_fix20261215ap_a_selftests(void);
+int fix20261215ap_a_selftest_failures(void);
+int fix20261215ap_a_selftest_skips(void);
+void run_fix20261215aq_a_selftests(void);
+void run_fix20261215ar_a_selftests(void);
+int fix20261215ar_a_selftest_failures(void);
+int fix20261215ar_a_selftest_skips(void);
+void run_fix20261215as_a_selftests(void);
+int fix20261215as_a_selftest_failures(void);
+int fix20261215as_a_selftest_skips(void);
+void run_fix20261215at_a_selftests(void);
+int fix20261215at_a_selftest_failures(void);
+int fix20261215at_a_selftest_skips(void);
+void run_fix20261215au_a_selftests(void);
+int fix20261215au_a_selftest_failures(void);
+int fix20261215au_a_selftest_skips(void);
+void run_fix20261215av_a_selftests(void);
+void run_fix20261215aw_a_selftests(void);
+void run_fix20261216ax_a_selftests(void);
+void run_fix20261216ay_a_selftests(void);
+void run_fix20261216az_a_selftests(void);
+void run_fix20261216ba_a_selftests(void);
+void run_fix20261216bb_a_selftests(void);
+void run_fix20261216bc_a_selftests(void);
+void run_fix20261216bd_a_selftests(void);
+int fix20261215av_a_selftest_failures(void);
+int fix20261215aw_a_selftest_failures(void);
+int fix20261216ax_a_selftest_failures(void);
+int fix20261216ay_a_selftest_failures(void);
+int fix20261216az_a_selftest_failures(void);
+int fix20261216ba_a_selftest_failures(void);
+int fix20261216bb_a_selftest_failures(void);
+int fix20261216bc_a_selftest_failures(void);
+int fix20261216bd_a_selftest_failures(void);
+int fix20261215av_a_selftest_skips(void);
+int fix20261215aw_a_selftest_skips(void);
+int fix20261216ax_a_selftest_skips(void);
+int fix20261216ay_a_selftest_skips(void);
+int fix20261216az_a_selftest_skips(void);
+int fix20261216ba_a_selftest_skips(void);
+int fix20261216bb_a_selftest_skips(void);
+int fix20261216bc_a_selftest_skips(void);
+int fix20261216bd_a_selftest_skips(void);
+int fix20261215aq_a_selftest_failures(void);
+int fix20261215aq_a_selftest_skips(void);
+int fix20261215ao_a_selftest_failures(void);
+int fix20261215ao_a_selftest_skips(void);
+int fix20261214af_a_selftest_failures(void);
+int fix20261214ag_a_selftest_failures(void);
+int fix20261214af_a_selftest_skips(void);
+int fix20261214ag_a_selftest_skips(void);
 void run_fix20261212o_c_selftests(void);
 int fix20261212o_c_selftest_failures(void);
 int fix20261212o_c_selftest_skips(void);
@@ -256,6 +391,9 @@ int fix20261212p_b_selftest_skips(void);
 void run_fix20261212p_d_selftests(void);
 int fix20261212p_d_selftest_failures(void);
 int fix20261212p_d_selftest_skips(void);
+void run_fix20261212q_b_selftests(void);
+int fix20261212q_b_selftest_failures(void);
+int fix20261212q_b_selftest_skips(void);
 void run_win11_c_selftests(void);
 int win11_c_selftest_failures(void);
 int win11_c_selftest_skips(void);
@@ -274,6 +412,15 @@ int fix20261212o_a_selftest_skips(void);
 void run_fix20261212p_c_selftests(void);
 int fix20261212p_c_selftest_failures(void);
 int fix20261212p_c_selftest_skips(void);
+void run_fix20261212q_a_selftests(void);
+int fix20261212q_a_selftest_failures(void);
+int fix20261212q_a_selftest_skips(void);
+void run_fix20261212r_a_selftests(void);
+int fix20261212r_a_selftest_failures(void);
+int fix20261212r_a_selftest_skips(void);
+void run_fix20261212r_f_selftests(void);
+int fix20261212r_f_selftest_failures(void);
+int fix20261212r_f_selftest_skips(void);
 /* M4：compat 为 int 返回型组（无 failures 取数器），skip 取数器单列。 */
 int run_compat_selftest_skips(void);
 
@@ -407,6 +554,9 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    /* deep17 P2-12：夹具权限不受 umask 影响（umask 0007 时组可写
+     * 使 custom 信任校验拒绝载入，旧代码随后空指针 segfault）。 */
+    chmod(path, 0644);
 }
 
 static char *rfile(const char *path)
@@ -893,7 +1043,7 @@ static void test_txn_special(void)
         CHECK(txn_commit(t) != 0);
         end_txn(t, rd);
         CHECK(!fexists(q));
-        char *qdest = str_fmt("%s/quarantine%s", bd, q);
+        char *qdest = str_fmt("%s/quarantine%s.ccs-quarantined", bd, q); /* deep14 C 改名 */
         CHECK(fexists(qdest));
         free(qdest); spath_release(bd); spath_release(q);
     }
@@ -1298,13 +1448,13 @@ static void test_vendor(void)
     p = str_fmt("%s/etc/pam.d/common-password", vroot);
     wfile(p, "password requisite pam_pwquality.so retry=3\n"); free(p);
     p = str_fmt("%s/etc/passwd", vroot);
-    wfile(p, "root:x:0:0:root:/root:/bin/bash\n"); free(p);
+    wfile(p, "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:A:/home/alice:/bin/bash\n"); free(p);
     p = str_fmt("%s/etc/shadow", vroot);
-    wfile(p, "root:*:19000:0:99999:7:::\n"); chmod(p, 0644); free(p);
+    wfile(p, "root:*:19000:0:99999:7:::\nalice:$6$salt$hash:19000:7:90:7:::\n"); chmod(p, 0644); free(p);
     p = str_fmt("%s/etc/group", vroot);
-    wfile(p, "root:x:0:\n"); free(p);
+    wfile(p, "root:x:0:\nsudo:x:27:alice\n"); free(p);
     p = str_fmt("%s/etc/sudoers", vroot);
-    wfile(p, "root ALL=(ALL) ALL\nbad ALL=(ALL) NOPASSWD: ALL\n"); free(p);
+    wfile(p, "root ALL=(ALL) ALL\n%sudo ALL=(ALL) ALL\nbad ALL=(ALL) NOPASSWD: ALL\n"); free(p);
     /* A-P2-3 新口径：permissions 基线文件缺失即 FAIL（不可用=PASS 类），
      * 夹具须补齐基线全表（gshadow/crontab/sshd_config），否则 fix 后
      * 复扫因缺失永不收敛——是夹具不全，非放宽判定。 */
@@ -1470,6 +1620,10 @@ static void test_vendor_extended(void)
              "badzero:x:0:0:Bad Zero:/home/badzero:/bin/bash\n"
              "mallory:x:1001:1001:Mallory:/home/mallory:/bin/bash\n");
     free(p);
+    p = str_fmt("%s/etc/shadow", vr);
+    wfile(p, "root:$6$salt$hash:19000:0:99999:7:::\n"); free(p);
+    p = str_fmt("%s/etc/group", vr);
+    wfile(p, "root:x:0:\nsudo:x:27:\n"); free(p);
     it = registry_find("users");
     CHECK(it != NULL);
     struct findings fu = {0};
@@ -1628,7 +1782,15 @@ static void test_vendor_extended(void)
     {
         char *pwline = str_fmt("root:x:0:0:root:/root:/bin/bash\n"
                                "alice:x:%d:%d:Alice:/home/alice:/bin/bash\n",
+#ifdef _WIN32
+                               1000, 1000);
+#else
+#ifdef _WIN32
+                               1000, 1000);
+#else
                                (int)geteuid(), (int)getegid());
+#endif
+#endif
         wfile(p, pwline);
         free(pwline);
     }
@@ -1736,6 +1898,10 @@ static void test_vendor_extended(void)
      * 这类多词规则，故此处不断言规则清单项；规则增删的 argv 正确性由
      * test_engine_fw 与既有 ufw 透传路径覆盖，本项断言启用（enable）闭环。 */
     vr = vendor_root("vx_fw");
+    /* deep14 B：无 sshd 不放行 22；夹具声明 sshd 存在使 22 为关键端口 */
+    p = str_fmt("%s/etc/ssh/sshd_config", vr);
+    wfile(p, "Port 22\n");
+    free(p);
     it = registry_find("firewall_rules");
     CHECK(it != NULL);
     {
@@ -1771,7 +1937,8 @@ static void test_vendor_extended(void)
         end_txn(t, rd);
         struct findings ff2 = {0};
         it->scan(&ff2);
-        CHECK(findings_status(&ff2) == F_PASS);
+        /* deep14 C：22 已放行但未声明 SSH 必需 → WARN（不 FAIL） */
+        CHECK(findings_status(&ff2) == F_WARN);
         findings_free(&ff2);
         /* 逗号分隔规则断言（返工/任务 11）：rules 原始串按逗号切分，
          * "allow 22/tcp" 这类含空格规则必须整条保留（旧空白切分会拆散） */
@@ -1889,7 +2056,7 @@ static void test_vendor_extended(void)
         CHECK(txn_commit(t) == 0);
         end_txn(t, rd);
         fclose(ms);
-        CHECK(capbuf && strstr(capbuf, "PKG_INSTALL") && strstr(capbuf, "unattended-upgrades"));
+        CHECK(capbuf && strstr(capbuf, "apt install") && strstr(capbuf, "unattended-upgrades"));
         CHECK(capbuf && strstr(capbuf, "FS_WRITE") && strstr(capbuf, "20auto-upgrades"));
         free(capbuf);
         p = str_fmt("%s/etc/apt/apt.conf.d/20auto-upgrades", vr);
@@ -1910,10 +2077,11 @@ static void test_vendor_extended(void)
     p = str_fmt("%s/etc/shadow", vr);
     wfile(p, "root:*:19000:0:99999:7:::\n"
              "alice::19000:0:99999:7:::\n"
-             "bob:*:19000:0:99999:7:::\n");
+             "bob:$6$salt$hash:19000:0:99999:7:::\n");
     free(p);
     p = str_fmt("%s/etc/group", vr);
     wfile(p, "root:x:0:alice\n"
+             "sudo:x:27:bob\n"
              "alice:x:1000:\n");
     free(p);
     it = registry_find("accounts_hygiene");
@@ -2168,6 +2336,7 @@ static void test_custom(void)
     const struct check_item *it = registry_find("cust_banner");
     CHECK(it != NULL);
     CHECK(it && strcmp(it->group, "custom") == 0);
+    if (!it) { unsetenv("CCS_AUDIT_ROOT"); spath_release(root); return; }
     struct txn_round *rd = NULL;
     struct txn *t = NULL;
     /* file_contains 三段 */
@@ -2194,6 +2363,7 @@ static void test_custom(void)
     /* file_mode_max 三段 */
     it = registry_find("cust_mode");
     CHECK(it != NULL);
+    if (!it) { unsetenv("CCS_AUDIT_ROOT"); spath_release(root); return; }
     struct findings f3 = {0};
     it->scan(&f3);
     CHECK(findings_status(&f3) == F_FAIL);
@@ -2353,9 +2523,9 @@ static __attribute__((unused)) void test_run_guard_ln_tee(void)
         const char *ln[] = {"ln", "-sf", "/dev/null", unit, NULL};
         const char *tr[] = {"truncate", "-s", "0", log, NULL};
         const char *bad[] = {"false", NULL};
-        struct txn_step s1 = { ln, NULL, ONFAIL_ABORT, 0 };
-        struct txn_step s2 = { tr, NULL, ONFAIL_ABORT, 0 };
-        struct txn_step s3 = { bad, NULL, ONFAIL_ABORT, 0 };
+        struct txn_step s1 = { ln, NULL, NULL, ONFAIL_ABORT, 0, 0 };
+        struct txn_step s2 = { tr, NULL, NULL, ONFAIL_ABORT, 0, 0 };
+        struct txn_step s3 = { bad, NULL, NULL, ONFAIL_ABORT, 0, 0 };
         txn_queue_run_steps(t, &s1, 1, 1);
         txn_queue_run_steps(t, &s2, 1, 1);
         txn_queue_run_steps(t, &s3, 1, 1);
@@ -2460,7 +2630,7 @@ static __attribute__((unused)) void test_quarantine_cross_fs(void)
         txn_free(t);
     }
     CHECK(access(src, F_OK) != 0);                         /* 原件已删除 */
-    char *q = str_fmt("%s/quarantine%s", bk, src);
+    char *q = str_fmt("%s/quarantine%s.ccs-quarantined", bk, src); /* deep14 C */
     struct stat qs;
     CHECK(stat(q, &qs) == 0);
     CHECK(qs.st_size == orig.st_size);
@@ -2946,7 +3116,7 @@ static __attribute__((unused)) void test_ak_symlink(void)
     /* fix：跳过该用户，不写目标 */
     struct txn_round *rd = NULL;
     struct txn *t = mk_txn("vxak1", it->id, 0, NULL, &rd);
-    CHECK(it->fix(t) == 0);
+    CHECK(it->fix(t) == 2); /* deep14：无可写动作计跳过，复扫仍 FAIL */
     CHECK(txn_commit(t) == 0);
     end_txn(t, rd);
     char *c = rfile(p);
@@ -3350,6 +3520,55 @@ static const char *const k_linux_only_groups[] = {
     "fix20261212p_a",
     "fix20261212p_b",
     "fix20261212p_d",
+    "fix20261212q_a",
+    "fix20261212q_b",
+    "fix20261212q_c",
+    "fix20261212r_a",
+    "fix20261212r_c",
+    "fix20261212r_d",
+    "fix20261212r_e",
+    "fix20261212r_f",
+    "fix20261212r_g",
+    "fix20261212s",
+    "fix20261213t",
+    "fix20261213u_a",
+    "fix20261213v_a",
+    "fix20261213v_b",
+    "fix20261213w_b",
+    "fix20261213w_a",
+    "fix20261213x_a",
+    "fix20261213y_a",
+    "fix20261213z_a",
+    "fix20261213aa_a",
+    "fix20261214ab_a",
+    "fix20261214ac_a",
+    "fix20261214ad_a",
+    "fix20261214ae_a",
+    "fix20261214af_a",
+    "fix20261214ag_a",
+    "fix20261214ah_a",
+    "fix20261214ai_a",
+    "fix20261214aj_a",
+    "fix20261214ak_a",
+    "fix20261214al_a",
+    "fix20261214am_a",
+    "fix20261215an_a",
+    "fix20261215ao_a",
+    "fix20261215ap_a",
+    "fix20261215aq_a",
+    "fix20261215ar_a",
+    "fix20261215as_a",
+    "fix20261215at_a",
+    "fix20261215au_a",
+    "fix20261215av_a",
+    "fix20261215aw_a",
+    "fix20261216ax_a",
+    "fix20261216ay_a",
+    "fix20261216az_a",
+    "fix20261216ba_a",
+    "fix20261216bb_a",
+    "fix20261216bc_a",
+    "fix20261216bd_a",
     NULL
 };
 
@@ -3537,6 +3756,11 @@ int run_selftests(void)
 
 int run_selftests_mode(int mode)
 {
+#ifndef _WIN32
+    /* deep37 B-P2：入口 umask(022) 使直跑不受宿主 umask
+     * 影响（Makefile wrapper 保留同口径） */
+    umask(022);
+#endif
     /* P1-4：启动时平台能力检测（见本文件顶部注释与 tests/selftest.h）。
      * _WIN32 构建上 eng_probe() 恒返 OS_WINDOWS → mode 3，Windows 分支
      * 仍走原有编译期 SKIP-GROUP 序列，不经本分桶。 */
@@ -3576,6 +3800,7 @@ int run_selftests_mode(int mode)
         return 1;
     }
     snprintf(g_sandbox, sizeof(g_sandbox), "%s", tmpl);
+    chmod(g_sandbox, 0755); /* umask 无关 */
     g_devnull = fopen("/dev/null", "w");
     if (!g_devnull) g_devnull = stderr;
 
@@ -3881,6 +4106,9 @@ int run_selftests_mode(int mode)
     /* 2026-12-12p 分片 D：deep12 forensics/guesser/ops 回归组
      *（Linux-only，假根沙箱夹具）。runtime 组。 */
     ST_RUN(1, 0, run_fix20261212p_d_selftests(), fix20261212p_d_selftest_failures(), fix20261212p_d_selftest_skips(), "fix20261212p_d");
+    /* 2026-12-12q 分片 B：deep13 真机覆盖（UFW/更新/禁用软件/媒体/
+     * 后门/vsftpd 匿名）回归组（Linux-only，假根沙箱 + PATH 桩）。 */
+    ST_RUN(1, 0, run_fix20261212q_b_selftests(), fix20261212q_b_selftest_failures(), fix20261212q_b_selftest_skips(), "fix20261212q_b");
     ST_RUN(0, 0, run_win11_c_selftests(), win11_c_selftest_failures(), win11_c_selftest_skips(), "win11_c");
     ST_RUN(0, 0, run_win11_d_selftests(), win11_d_selftest_failures(), win11_d_selftest_skips(), "win11_d");
     ST_RUN(0, 1, run_win11_e_selftests(), win11_e_selftest_failures(), win11_e_selftest_skips(), "win11_e");
@@ -3893,10 +4121,77 @@ int run_selftests_mode(int mode)
     /* 2026-12-12p 分片 A：deep12 pam 语义簇（续行/返回码/include/
      * su_wheel/pwhistory/生效参数/AK/profile/account）回归组。 */
     ST_RUN(1, 0, run_fix20261212p_a_selftests(), fix20261212p_a_selftest_failures(), fix20261212p_a_selftest_skips(), "fix20261212p_a");
+    /* 2026-12-12q 分片 C：deep13 nullok 空密码守卫/pwquality 模块/
+     * Mint EV 口径/faillock AK 不回归（Linux-only，沙箱夹具）。 */
+    ST_RUN(1, 0, run_fix20261212q_c_selftests(), fix20261212q_c_selftest_failures(), fix20261212q_c_selftest_skips(), "fix20261212q_c");
+    /* 2026-12-12r 分片 C：deep14 桌面/媒体/banner/速度回归组。 */
+    ST_RUN(1, 0, run_fix20261212r_c_selftests(), fix20261212r_c_selftest_failures(), fix20261212r_c_selftest_skips(), "fix20261212r_c");
     /* deep11 分片 A：config/schema/profile/pack 信任边界（Linux-only，
      * source 组：pack/manifest/migrate 子进程探针用树内路径）。 */
     ST_RUN(1, 1, run_fix20261212o_a_selftests(), fix20261212o_a_selftest_failures(), fix20261212o_a_selftest_skips(), "fix20261212o_a");
     ST_RUN(2, 0, run_fix20261212p_c_selftests(), fix20261212p_c_selftest_failures(), fix20261212p_c_selftest_skips(), "fix20261212p_c");
+    /* deep13 分片 A：账户/scenario 驱动（声明删未授权/摘非管理员/
+     * 建组加成员/弱密码手动清单/防锁死/--scenario 文件）。runtime 组。 */
+    ST_RUN(1, 0, run_fix20261212q_a_selftests(), fix20261212q_a_selftest_failures(), fix20261212q_a_selftest_skips(), "fix20261212q_a");
+    /* deep14 分片 A：账户/PAM/防锁死（pwquality 挂载/uid0 四文件/
+     * 老化先重置/PASS_MIN_DAYS/sudo/root keys/GDM/ID 唯一/不串台）。 */
+    ST_RUN(1, 1, run_fix20261212r_a_selftests(), fix20261212r_a_selftest_failures(), fix20261212r_a_selftest_skips(), "fix20261212r_a");
+    /* deep14 分片 D：Server 2022 专属覆盖回归组（纯函数+画像+
+     * source-lock，runtime 组）。 */
+    ST_RUN(1, 1, run_fix20261212r_d_selftests(), fix20261212r_d_selftest_failures(), fix20261212r_d_selftest_skips(), "fix20261212r_d");
+    /* deep14 分片 E：CIS Server 2022 覆盖补齐回归组（纯判定器+
+     * 行表/画像/对照表 source-lock，source 组）。 */
+    ST_RUN(1, 1, run_fix20261212r_e_selftests(), fix20261212r_e_selftest_failures(), fix20261212r_e_selftest_skips(), "fix20261212r_e");
+    /* deep14 分片 F：CIS Debian12/Mint 覆盖（对照表行数+新检查+
+     * 平台分叉；读 repo docs/ 与源码，source 组）。 */
+    ST_RUN(1, 1, run_fix20261212r_f_selftests(), fix20261212r_f_selftest_failures(), fix20261212r_f_selftest_skips(), "fix20261212r_f");
+    /* deep14 分片 G：Win11+FreeBSD CIS 覆盖回归组（表不变量+
+     * 纯函数+画像不串台+docs source-lock）。 */
+    ST_RUN(1, 1, run_fix20261212r_g_selftests(), fix20261212r_g_selftest_failures(), fix20261212r_g_selftest_skips(), "fix20261212r_g");
+    ST_RUN(1, 1, run_fix20261212s_selftests(), fix20261212s_selftest_failures(), fix20261212s_selftest_skips(), "fix20261212s");
+    ST_RUN(1, 1, run_fix20261213t_selftests(), fix20261213t_selftest_failures(), fix20261213t_selftest_skips(), "fix20261213t");
+    ST_RUN(1, 1, run_fix20261213u_a_selftests(), fix20261213u_a_selftest_failures(), fix20261213u_a_selftest_skips(), "fix20261213u_a");
+    ST_RUN(1, 1, run_fix20261213v_a_selftests(), fix20261213v_a_selftest_failures(), fix20261213v_a_selftest_skips(), "fix20261213v_a");
+    ST_RUN(1, 1, run_fix20261213v_b_selftests(), fix20261213v_b_selftest_failures(), fix20261213v_b_selftest_skips(), "fix20261213v_b");
+    ST_RUN(1, 1, run_fix20261213w_b_selftests(), fix20261213w_b_selftest_failures(), fix20261213w_b_selftest_skips(), "fix20261213w_b");
+    ST_RUN(1, 1, run_fix20261213w_a_selftests(), fix20261213w_a_selftest_failures(), fix20261213w_a_selftest_skips(), "fix20261213w_a");
+    /* deep20 修复回归组（source 组，同 w_a 口径） */
+    ST_RUN(1, 1, run_fix20261213x_a_selftests(), fix20261213x_a_selftest_failures(), fix20261213x_a_selftest_skips(), "fix20261213x_a");
+    /* deep21 修复回归组（source 组，同 x_a 口径） */
+    ST_RUN(1, 1, run_fix20261213y_a_selftests(), fix20261213y_a_selftest_failures(), fix20261213y_a_selftest_skips(), "fix20261213y_a");
+    /* deep22 修复回归组（source 组，同 y_a 口径） */
+    ST_RUN(1, 1, run_fix20261213z_a_selftests(), fix20261213z_a_selftest_failures(), fix20261213z_a_selftest_skips(), "fix20261213z_a");
+    /* deep23 真机 P0 回归组（source 组，同 z_a 口径） */
+    ST_RUN(1, 1, run_fix20261213aa_a_selftests(), fix20261213aa_a_selftest_failures(), fix20261213aa_a_selftest_skips(), "fix20261213aa_a");
+    ST_RUN(1, 1, run_fix20261214ab_a_selftests(), fix20261214ab_a_selftest_failures(), fix20261214ab_a_selftest_skips(), "fix20261214ab_a");
+    ST_RUN(1, 1, run_fix20261214ac_a_selftests(), fix20261214ac_a_selftest_failures(), fix20261214ac_a_selftest_skips(), "fix20261214ac_a");
+    ST_RUN(1, 1, run_fix20261214ad_a_selftests(), fix20261214ad_a_selftest_failures(), fix20261214ad_a_selftest_skips(), "fix20261214ad_a");
+    ST_RUN(1, 1, run_fix20261214ae_a_selftests(), fix20261214ae_a_selftest_failures(), fix20261214ae_a_selftest_skips(), "fix20261214ae_a");
+    ST_RUN(1, 1, run_fix20261214af_a_selftests(), fix20261214af_a_selftest_failures(), fix20261214af_a_selftest_skips(), "fix20261214af_a");
+    ST_RUN(1, 1, run_fix20261214ag_a_selftests(), fix20261214ag_a_selftest_failures(), fix20261214ag_a_selftest_skips(), "fix20261214ag_a");
+    ST_RUN(1, 1, run_fix20261214ah_a_selftests(), fix20261214ah_a_selftest_failures(), fix20261214ah_a_selftest_skips(), "fix20261214ah_a");
+    ST_RUN(1, 1, run_fix20261214ai_a_selftests(), fix20261214ai_a_selftest_failures(), fix20261214ai_a_selftest_skips(), "fix20261214ai_a");
+    ST_RUN(1, 1, run_fix20261214aj_a_selftests(), fix20261214aj_a_selftest_failures(), fix20261214aj_a_selftest_skips(), "fix20261214aj_a");
+    ST_RUN(1, 1, run_fix20261214ak_a_selftests(), fix20261214ak_a_selftest_failures(), fix20261214ak_a_selftest_skips(), "fix20261214ak_a");
+    ST_RUN(1, 1, run_fix20261214al_a_selftests(), fix20261214al_a_selftest_failures(), fix20261214al_a_selftest_skips(), "fix20261214al_a");
+    ST_RUN(1, 1, run_fix20261214am_a_selftests(), fix20261214am_a_selftest_failures(), fix20261214am_a_selftest_skips(), "fix20261214am_a");
+    ST_RUN(1, 1, run_fix20261215an_a_selftests(), fix20261215an_a_selftest_failures(), fix20261215an_a_selftest_skips(), "fix20261215an_a");
+    ST_RUN(1, 1, run_fix20261215ao_a_selftests(), fix20261215ao_a_selftest_failures(), fix20261215ao_a_selftest_skips(), "fix20261215ao_a");
+    ST_RUN(1, 1, run_fix20261215ap_a_selftests(), fix20261215ap_a_selftest_failures(), fix20261215ap_a_selftest_skips(), "fix20261215ap_a");
+    ST_RUN(1, 1, run_fix20261215aq_a_selftests(), fix20261215aq_a_selftest_failures(), fix20261215aq_a_selftest_skips(), "fix20261215aq_a");
+    ST_RUN(1, 1, run_fix20261215ar_a_selftests(), fix20261215ar_a_selftest_failures(), fix20261215ar_a_selftest_skips(), "fix20261215ar_a");
+    ST_RUN(1, 1, run_fix20261215as_a_selftests(), fix20261215as_a_selftest_failures(), fix20261215as_a_selftest_skips(), "fix20261215as_a");
+    ST_RUN(1, 1, run_fix20261215at_a_selftests(), fix20261215at_a_selftest_failures(), fix20261215at_a_selftest_skips(), "fix20261215at_a");
+    ST_RUN(1, 1, run_fix20261215au_a_selftests(), fix20261215au_a_selftest_failures(), fix20261215au_a_selftest_skips(), "fix20261215au_a");
+    ST_RUN(1, 1, run_fix20261215av_a_selftests(), fix20261215av_a_selftest_failures(), fix20261215av_a_selftest_skips(), "fix20261215av_a");
+    ST_RUN(1, 1, run_fix20261215aw_a_selftests(), fix20261215aw_a_selftest_failures(), fix20261215aw_a_selftest_skips(), "fix20261215aw_a");
+    ST_RUN(1, 1, run_fix20261216ax_a_selftests(), fix20261216ax_a_selftest_failures(), fix20261216ax_a_selftest_skips(), "fix20261216ax_a");
+    ST_RUN(1, 1, run_fix20261216ay_a_selftests(), fix20261216ay_a_selftest_failures(), fix20261216ay_a_selftest_skips(), "fix20261216ay_a");
+    ST_RUN(1, 1, run_fix20261216az_a_selftests(), fix20261216az_a_selftest_failures(), fix20261216az_a_selftest_skips(), "fix20261216az_a");
+    ST_RUN(1, 1, run_fix20261216ba_a_selftests(), fix20261216ba_a_selftest_failures(), fix20261216ba_a_selftest_skips(), "fix20261216ba_a");
+    ST_RUN(1, 1, run_fix20261216bb_a_selftests(), fix20261216bb_a_selftest_failures(), fix20261216bb_a_selftest_skips(), "fix20261216bb_a");
+    ST_RUN(1, 1, run_fix20261216bc_a_selftests(), fix20261216bc_a_selftest_failures(), fix20261216bc_a_selftest_skips(), "fix20261216bc_a");
+    ST_RUN(1, 1, run_fix20261216bd_a_selftests(), fix20261216bd_a_selftest_failures(), fix20261216bd_a_selftest_skips(), "fix20261216bd_a");
 #endif
     /* M4：总行 SKIP = 主组 g_skip + 全部子组 *_selftest_skips() 之和
      * （无 skip 计数器的组恒 0；compat 整组 SKIP 计 1，见
@@ -3923,7 +4218,8 @@ int run_selftests_mode(int mode)
     if (g_groups_run == 0) {
         printf("selftest: 警告：未执行任何断言——全部 %d 组均 SKIP-GROUP 跳过，本次运行不是“通过”\n",
                g_skip_group);
-        return total_fail ? total_fail : 1;
+        return total_fail ? (total_fail > 100 ? 100 : total_fail) : 1;
     }
-    return total_fail;
+    /* deep20 P2-2：封顶 100，防 256 个 FAIL 回绕 exit 0 */
+    return total_fail > 100 ? 100 : total_fail;
 }

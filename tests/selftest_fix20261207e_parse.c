@@ -53,16 +53,21 @@
 #include "../src/core/profile.h"
 #include "../src/custom.h"
 
-/* D4-P2-04/05/06/08、S2、S3 直测：见文件头说明。改名的三个非 static
+/* D4-P2-04/05/06/08、S2、S3 直测：见文件头说明。改名的非 static
  * 符号：ccs_test_run_cap（checks.h 声明）、linux_v1_checks 表、
- * linux_v1_checks_count。 */
+ * linux_v1_checks_count、ccs_apt_conf_danger_present（deep19 A
+ * P1-7 起非 static，checks.h 声明）。 */
 #define ccs_test_run_cap ccs_test_run_cap__e_parse_test
 #define linux_v1_checks linux_v1_checks__e_parse_test
 #define linux_v1_checks_count linux_v1_checks_count__e_parse_test
+#define ccs_apt_conf_danger_present ccs_apt_conf_danger_present__e_parse_test
+#define ccs_sshd_akf_bad ccs_sshd_akf_bad__e_parse_test
 #include "../src/vendor/linux/checks_v1.c"
 #undef ccs_test_run_cap
 #undef linux_v1_checks
 #undef linux_v1_checks_count
+#undef ccs_apt_conf_danger_present
+#undef ccs_sshd_akf_bad
 
 static int g_pass = 0, g_fail = 0, g_skip = 0;
 static char g_sandbox[PATH_MAX];
@@ -89,6 +94,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_fix20261207e_parse: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 /* 写 total 字节、每行 linelen 字节（末字节 '\n'）的 '#' 注释行；
@@ -115,6 +121,7 @@ static void wfile_lines(const char *path, size_t total, size_t linelen)
     }
     free(line);
     fclose(f);
+    chmod(path, 0644);
 }
 
 static char *rfile(const char *path)

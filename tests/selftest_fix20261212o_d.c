@@ -52,6 +52,7 @@ static void wfile(const char *path, const void *content, size_t len)
     if (!f) { fprintf(stderr, "o_d: cannot write %s\n", path); exit(1); }
     if (len) fwrite(content, 1, len, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 static void wtext(const char *path, const char *s) { wfile(path, s, strlen(s)); }
 

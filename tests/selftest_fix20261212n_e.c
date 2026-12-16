@@ -291,7 +291,7 @@ static void test_server(void)
 {
     int n = 0;
     const char *const *svcs = win_server_role_services("AD-Domain-Services", &n);
-    CHECK(svcs != NULL && n == 4); /* deep12 B-P1-8 补 DFSR */
+    CHECK(svcs != NULL && n == 5); /* deep43 A-P2-10 补 KDSSVC */
     svcs = win_server_role_services("Web-Ftp-Server", &n);
     CHECK(svcs != NULL && n == 1 && strcmp(svcs[0], "FTPSVC") == 0);
     svcs = win_server_role_services("Print-Services", &n);

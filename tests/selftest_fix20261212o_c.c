@@ -26,8 +26,8 @@
 
 static int g_pass = 0, g_fail = 0, g_skip = 0;
 static char g_sandbox[1024];
-static char g_root[PATH_MAX];
-static char g_stub[PATH_MAX];
+static char g_root[PATH_MAX + 64]; /* deep20: 消 format-truncation 警告 */
+static char g_stub[PATH_MAX + 64];
 static int g_case = 0;
 
 #define CHECK(cond) do { \
@@ -376,7 +376,7 @@ static void test_sshd(void)
     char *c = rroot("/etc/ssh/sshd_config");
     CHECK(c && strstr(c, "PermitRootLogin no") != NULL);
     /* 全局键须出现在 Match 之前 */
-    CHECK(c && strstr(c, "PermitRootLogin no") < strstr(c, "Match User"));
+    { const char *a=strstr(c?c:"","PermitRootLogin no"),*b=strstr(c?c:"","Match User"); CHECK(a&&b&&a<b); }
     free(c);
     f = scan_id("bsd_sshd_baseline");
     CHECK(count_status(&f, F_FAIL) == 0);
@@ -725,7 +725,9 @@ static void test_accounts(void)
           "bob:*:1005:1005:Bob2:/home/bob2:/bin/sh\n"
           "svc999:*:999:999:Svc:/nonexistent:/bin/sh\n"
           "portsvc:*:1001:1001:Port:/nonexistent:/usr/sbin/nologin\n");
-    wroot("/etc/group", "wheel:*:0:root,bob\n");
+    /* deep14 G：组表完整性判定要求主组齐全，夹具补齐各主组 */
+    wroot("/etc/group", "wheel:*:0:root,bob\nbob:*:1002:\n"
+          "bob2:*:1005:\nsvc999:*:999:\nportsvc:*:1001:\n");
     wroot("/etc/master.passwd",
           "root:$6$s$h:0:0::0:0:root:/root:/bin/csh\n"
           "bob:$6$s$h:1002:1002::0:0:Bob:/home/bob:/bin/sh\n");

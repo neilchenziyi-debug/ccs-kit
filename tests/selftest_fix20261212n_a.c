@@ -68,6 +68,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_fix20261212n_a: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 static void vwfile(const char *abs, const char *content)
 {
@@ -560,7 +561,7 @@ static void test_cp_mint_template(void)
         return;
     }
     CHECK(strstr(c, "checks.passwd_policy.expected_values.minlen = 10") != NULL);
-    CHECK(strstr(c, "PASS_MIN_DAYS = 7") == NULL);
+    CHECK(strstr(c, "PASS_MIN_DAYS = 7") != NULL); /* deep14 正式轮 CP=7 */
     CHECK(strstr(c, "net.ipv4.ip_forward") == NULL);
     CHECK(strstr(c, "checks.permissions.expected_values./etc/shadow") == NULL);
     CHECK(strstr(c, "Update-Package-Lists") == NULL);

@@ -48,6 +48,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_fix20261212m_b: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 static void vwfile(const char *abs, const char *content)
 {
@@ -393,6 +394,7 @@ static void test_v3_crlf(void)
     write_mint21();
     vwfile("/etc/apt/sources.list.d/official-package-repositories.list",
            "deb http://packages.linuxmint.com victoria main upstream import backport\r\n"
+           "deb http://archive.ubuntu.com/ubuntu jammy main restricted universe multiverse\r\n"
            "deb http://archive.ubuntu.com/ubuntu jammy-updates main\r\n"
            "deb http://security.ubuntu.com/ubuntu jammy-security main\r\n");
     CHECK(scan_status(mint) == F_PASS);
@@ -547,7 +549,9 @@ static void test_v5_lookalike(void)
     vwfile("/etc/apt/sources.list.d/official-package-repositories.list", c);
     free(c);
     CHECK(!scan_has(mint, "仿冒"));
-    CHECK(scan_status(mint) == F_PASS);
+    /* deep31 A-P2-7：合法镜像不报仿冒，但非官方 host 镜像记 WARN */
+    CHECK(scan_has_status(mint, F_WARN, "非官方 host 镜像"));
+    CHECK(scan_status(mint) == F_WARN);
 }
 
 

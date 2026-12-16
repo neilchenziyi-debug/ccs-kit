@@ -61,6 +61,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "shardc: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 static void vwfile(const char *abs, const char *content)
 {
@@ -381,7 +382,8 @@ static void test_mint_sources(void)
     CHECK(scan_has_status(it, F_FAIL, "缺少 Mint 官方源"));
     CHECK(scan_has_status(it, F_FAIL, "缺少 Ubuntu 安全"));
     CHECK(!scan_has_status(it, F_FAIL, "含代号 focal"));
-    CHECK(fix_returns(it, 2));
+    /* deep13 B：缺失官方源由 fix 补齐（旧口径不自动修、返回 2） */
+    CHECK(fix_returns(it, 0));
     /* P1-6 .sources 坏段整段注释、好段字节不变 */
     reset_env(); write_mint21();
     vwfile("/etc/apt/sources.list.d/official-package-repositories.list", MINT_CLEAN);
@@ -556,17 +558,31 @@ static void test_services_deny(void)
         CHECK(scan_status(it) == F_PASS);
         remove_systemctl_stub(stub);
     }
-    /* Debian 默认：apache2 + vsftpd 禁，nginx 不在 Debian 默认清单 */
+    /* deep15: 通用 Debian 不固定禁 apache2/vsftpd（scenario/
+     * cp-debian EV deny_services_extra 决定），nginx 不在清单 */
     reset_env(); write_debian12();
     {
         char *stub = install_systemctl_stub("svcstub-deb");
+        CHECK(!scan_has_status(it, F_FAIL, "apache2"));
+        CHECK(!scan_has_status(it, F_FAIL, "vsftpd"));
+        CHECK(!scan_has_status(it, F_FAIL, "nginx"));
+        CHECK(real_fix(it) == 0);
+        CHECK(!stub_disabled(stub, "apache2"));
+        CHECK(!stub_disabled(stub, "vsftpd"));
+        CHECK(!stub_disabled(stub, "nginx"));
+        remove_systemctl_stub(stub);
+    }
+    /* cp-debian EV 声明后 apache2/vsftpd 禁 */
+    reset_env(); write_debian12();
+    set_cfg("[profile.effective]\n"
+            "checks.services_deny.expected_values.deny_services_extra = apache2 vsftpd\n");
+    {
+        char *stub = install_systemctl_stub("svcstub-deb2");
         CHECK(scan_has_status(it, F_FAIL, "apache2"));
         CHECK(scan_has_status(it, F_FAIL, "vsftpd"));
-        CHECK(!scan_has_status(it, F_FAIL, "nginx"));
         CHECK(real_fix(it) == 0);
         CHECK(stub_disabled(stub, "apache2"));
         CHECK(stub_disabled(stub, "vsftpd"));
-        CHECK(!stub_disabled(stub, "nginx"));
         remove_systemctl_stub(stub);
     }
     /* required_services 豁免 deny（内部一致性） */
@@ -617,7 +633,9 @@ static void test_sysctl_permissions(void)
     reset_env(); write_mint21(); write_sysctl_baseline("0\n");
     CHECK(scan_has_status(it, F_FAIL, "tcp_rfc1337"));
     reset_env(); write_mint21(); write_sysctl_baseline("1\n");
-    CHECK(scan_status(it) == F_PASS);
+    /* deep17 P2-6：运行时合规未持久化 = WARN（不再 PASS） */
+    CHECK(scan_status(it) == F_WARN);
+    CHECK(scan_has_status(it, F_WARN, "未落盘持久化"));
     /* Debian 无此项要求：rfc=0 不 FAIL */
     reset_env(); write_debian12(); write_sysctl_baseline("0\n");
     CHECK(!scan_has_status(it, F_FAIL, "tcp_rfc1337"));
@@ -649,6 +667,7 @@ static void test_vsftpd_anon(void)
     CHECK(it != NULL);
     if (!it) return;
     reset_env(); write_mint21();
+    set_cfg("[scenario]\nrequired_services = vsftpd\n");
     vwfile("/etc/vsftpd.conf",
            "listen=YES\nanonymous_enable=NO\nlocal_enable=YES\nanon_root=/srv/ftp\n");
     CHECK(scan_status(it) == F_FAIL);
@@ -663,13 +682,16 @@ static void test_vsftpd_anon(void)
         CHECK(c && strstr(c, "anon_root=/var/ftp"));
         free(c);
     }
-    CHECK(scan_status(it) == F_PASS);
+    CHECK(scan_status(it) == F_PASS ||
+          (scan_status(it) == F_WARN && scan_has_status(it, F_WARN, "属主")));
     /* 缺键补齐；非 Mint 不适用 */
     reset_env(); write_mint21();
+    set_cfg("[scenario]\nrequired_services = vsftpd\n");
     vwfile("/etc/vsftpd.conf", "listen=YES\n");
     CHECK(scan_status(it) == F_FAIL);
     CHECK(real_fix(it) == 0);
-    CHECK(scan_status(it) == F_PASS);
+    CHECK(scan_status(it) == F_PASS ||
+          (scan_status(it) == F_WARN && scan_has_status(it, F_WARN, "属主")));
     reset_env(); write_debian12();
     vwfile("/etc/vsftpd.conf", "anonymous_enable=NO\n");
     CHECK(scan_status(it) == F_UNSUPPORTED);

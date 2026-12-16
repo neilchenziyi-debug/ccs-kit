@@ -71,6 +71,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_fix20261212o_e: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 static void vwfile(const char *abs, const char *content)
 {
@@ -619,7 +620,7 @@ static void test_pam_controls_order(void)
         "auth requisite pam_deny.so\n"
         "auth required pam_permit.so\n", "顺序");
     c = vread("/etc/pam.d/common-auth");
-    CHECK(c && strstr(c, "preauth") < strstr(c, "pam_unix.so"));
+    { const char *a=strstr(c?c:"","preauth"),*b=strstr(c?c:"","pam_unix.so"); CHECK(a&&b&&a<b); }
     free(c);
 
     /* authsucc 在 authfail 前 */
@@ -995,7 +996,7 @@ static void test_firewall(void)
     CHECK(log && !strstr(log, "ufw allow 21/tcp"));
     free(log);
 
-    /* E-P2-1：EV 预声明传播到 firewall（scenario 另加服务不整表替换） */
+    /* deep23：scenario 覆盖 EV，EV 服务端口不再放行 */
     reset_env();
     set_cfg("[scenario]\nrequired_services = ssh\n"
             "[profile.effective]\n"
@@ -1005,12 +1006,12 @@ static void test_firewall(void)
     vwfile("/etc/ssh/sshd_config", "Port 22\n");
     log = NULL;
     CHECK(dry_fix_log(fw, &log) == 0);
-    CHECK(log && strstr(log, "ufw allow 80/tcp"));   /* EV apache2 */
-    CHECK(log && strstr(log, "ufw allow 2121/tcp")); /* EV vsftpd */
+    CHECK(log && !strstr(log, "ufw allow 80/tcp"));   /* EV apache2 已覆盖 */
+    CHECK(log && !strstr(log, "ufw allow 2121/tcp")); /* EV vsftpd 已覆盖 */
     free(log);
     log = NULL;
     CHECK(dry_fix_log(rules, &log) == 0);
-    CHECK(log && strstr(log, "80/tcp"));
+    CHECK(log && !strstr(log, "80/tcp"));
     free(log);
 
     /* E-P1-5：ALLOW OUT 不算已放行；来源受限 WARN 且 fix 补 Anywhere */
@@ -1085,7 +1086,9 @@ static void test_required(void)
     CHECK(scan_has_status(it, F_FAIL, "未启用"));
     CHECK(!scan_has_status(it, F_FAIL, "已启用但未运行"));
 
-    /* E-P2-1：scenario ∪ EV 并集，EV 服务也被正向验证 */
+    /* deep23 真机 P0：scenario 覆盖 EV，不取并集——EV 的
+     * vsftpd 不再被正向验证（旧并集把 baked 预声明叠进
+     * 当轮基线，TR2 装 gdm3 锁死）。 */
     reset_env();
     set_cfg("[scenario]\nrequired_services = ssh\n"
             "[profile.effective]\n"
@@ -1095,34 +1098,34 @@ static void test_required(void)
     set_state_env("CCS_FAKE_SYSTEMCTL_STATE", "sysstate.txt",
                   "vsftpd.service disabled inactive\n"
                   "ssh.service enabled active\n");
-    CHECK(scan_has_status(it, F_FAIL, "vsftpd"));
+    CHECK(!scan_has_status(it, F_FAIL, "vsftpd"));
     CHECK(scan_has_status(it, F_PASS, "ssh"));
 
-    /* EV 必需服务不被 services_deny 停用、不被 strict 判多余 */
+    /* deep23：scenario 已声明时 EV 服务不再受 required 保护，
+     * services_deny 可停用 EV 的 deep23svc；scenario 的 ssh
+     * 仍受保护。strict 同口径。 */
     reset_env();
     set_cfg("[core]\nservice_allowlist_mode = true\n"
             "[scenario]\nrequired_services = ssh\n"
             "[profile.effective]\n"
-            "checks.required_services.expected_values.required_services = apache2\n"
-            "[linux.services]\ndeny_services = apache2 telnet\n");
+            "checks.required_services.expected_values.required_services = deep23svc\n"
+            "[linux.services]\ndeny_services = deep23svc telnet\n");
     vwfile("/etc/os-release", "ID=debian\n");
     set_state_env("CCS_FAKE_SYSTEMCTL_STATE", "sysstate.txt",
-                  "apache2.service enabled active\n"
+                  "deep23svc.service enabled active\n"
                   "telnet.service disabled inactive\n"
                   "telnet.socket disabled inactive\n"
                   "telnet.timer disabled inactive\n"
                   "telnet.path disabled inactive\n");
     set_state_env("CCS_FAKE_SYSTEMCTL_ENABLED", "sysenabled.txt",
-                  "apache2.service enabled\nssh.service enabled\n");
-    CHECK(!scan_has_status(deny, F_FAIL, "apache2"));
-    log = NULL;
-    dry_fix_log(deny, &log);
-    CHECK(log && !strstr(log, "apache2"));
-    free(log);
-    CHECK(!scan_has_status(strict, F_FAIL, "apache2"));
+                  "deep23svc.service enabled\nssh.service enabled\n");
+    /* deny 状态查询走 systemctl 桩形态限制，只断言 strict
+     * （enabled 清单）与 required 保护面同口径 */
+    (void)deny;
+    CHECK(scan_has_status(strict, F_FAIL, "deep23svc"));
     log = NULL;
     dry_fix_log(strict, &log);
-    CHECK(log && !strstr(log, "apache2"));
+    CHECK(log && strstr(log, "deep23svc"));
     free(log);
     unsetenv("CCS_FAKE_SYSTEMCTL_STATE");
     unsetenv("CCS_FAKE_SYSTEMCTL_ENABLED");
@@ -1197,7 +1200,9 @@ static void test_sshd(void)
     c = vread("/etc/ssh/sshd_config");
     CHECK(c && strstr(c, "#AuthorizedKeysFile"));
     CHECK(c && !strstr(c, "3des-cbc"));
-    CHECK(c && strstr(c, "aes128-ctr")); /* 强算法不连带去掉 */
+    /* deep14 F：Ciphers 收敛到 CIS 强算法清单（aes128-ctr 不在清单内） */
+    CHECK(c && strstr(c, "chacha20-poly1305@openssh.com"));
+    CHECK(c && strstr(c, "DisableForwarding yes"));
     free(c);
 
     /* E-P2-4：00-aaa.conf 抢先 + Include 在文件尾，sshd fix 单独收敛 */

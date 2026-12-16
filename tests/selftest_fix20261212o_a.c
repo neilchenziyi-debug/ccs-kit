@@ -55,6 +55,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_fix20261212o_a: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static int g_seq = 0;
@@ -142,8 +143,8 @@ static void test_schema_semantics(void)
     CHECK(schema_of("[profiles.p]\nchecks.passwd_policy.expected_values.minlen_typo = 12\n") == 0);
     CHECK(schema_last_warnings() >= 1);
     CHECK(schema_of("[profiles.p]\nchecks.passwd_policy.expected_values.minlen = 12abc\n") != 0);
-    CHECK(schema_of("[scenario]\nrequired_servicez = ssh\n") == 0);
-    CHECK(schema_last_warnings() >= 1);
+    /* deep17：近似拼写未知键 = schema 错误 */
+    CHECK(schema_of("[scenario]\nrequired_servicez = ssh\n") != 0);
     CHECK(schema_of("[linux.ssh]\nsshd_PermitRootLogn = no\n") == 0);
     CHECK(schema_last_warnings() >= 1);
     CHECK(schema_of("[checks.users]\ndifficulty = deep\n") != 0);
@@ -365,11 +366,12 @@ static void test_tools(void)
         " art=os.path.join(sand,'a.com')\n"
         " with zipfile.ZipFile(art,'w') as z:\n"
         "  [z.writestr(n,c) for n,c in entries]\n"
-        " env=dict(os.environ,CP_ARTIFACT=art,CP_CONFIG=cfg,CP_LABEL='x',"
-        "COSMOCC_VERSION='x',SCHEMA_VERSION='v',CP_MF_SOURCE_COMMIT='a',"
-        "CP_MF_SOURCE_DIRTY='clean',CP_MF_SOURCE_TREE_SHA256='x',"
+        " env=dict(os.environ,CP_ARTIFACT=art,CP_CONFIG=cfg,CP_LABEL='cp-artifact',"
+        "COSMOCC_VERSION='4.0.2',SCHEMA_VERSION='v3-m1',CP_MF_SOURCE_COMMIT='abcdef1',"
+        "CP_MF_SOURCE_DIRTY='clean',CP_MF_SOURCE_TREE_SHA256='b'*64,"
+        "CP_MF_FULL_BUILD_INPUT_SHA256='a'*64,"
         "CP_MF_BUILD_HOST='h',CP_MF_COMPILER_VERSION='c',"
-        "CP_MF_BUILT_AT_UTC='t',CP_MF_CI_RUN_ID='l',CP_MF_SELFTEST_SUMMARY='s')\n"
+        "CP_MF_BUILT_AT_UTC='2026-12-15T00:00:00Z',CP_MF_CI_RUN_ID='local',CP_MF_SELFTEST_SUMMARY='s',CP_MF_ARTIFACT_SELFTEST_RC='0')\n"
         " return subprocess.run(['python3',os.path.join(tree,'tools/cp-manifest-json.py')],"
         "env=env,capture_output=True).returncode\n"
         "good=open(cfg).read()\n"
@@ -413,8 +415,8 @@ static void test_purge_stale(void)
     char *cmd = str_fmt(
         "cd '%s' && mkdir -p profiles && printf x > ccs-audit.cp && "
         "printf x > profiles/old.conf && printf x > profiles/generic.conf && "
-        "printf x > unrelated.bin && "
-        "zip -q '%s' ccs-audit.cp profiles/old.conf profiles/generic.conf unrelated.bin",
+        "printf x > unrelated.zzz && "
+        "zip -q '%s' ccs-audit.cp profiles/old.conf profiles/generic.conf unrelated.zzz",
         g_sandbox, zip);
     if (run_shell(cmd) != 0) {
         g_skip++;
@@ -429,7 +431,7 @@ static void test_purge_stale(void)
     CHECK(count_zip_entries(zip, "ccs-audit.cp") == 0);
     CHECK(count_zip_entries(zip, "profiles/old.conf") == 0);
     CHECK(count_zip_entries(zip, "profiles/generic.conf") == 1);
-    CHECK(count_zip_entries(zip, "unrelated.bin") == 1);
+    CHECK(count_zip_entries(zip, "unrelated.zzz") == 1);
     spath_release(zip);
 }
 

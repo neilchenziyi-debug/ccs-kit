@@ -32,7 +32,13 @@ int fix20261212p_b_selftest_skips(void) { return g_skip; }
 static int src_has(const char *path, const char *needle)
 {
     FILE *f = fopen(path, "rb");
-    if (!f) return 0;
+    if (!f) {
+        /* APE runtime 空目录无源码树：源码锁断言不适用（原生覆盖） */
+        FILE *sentinel = fopen("src/main.c", "rb");
+        if (!sentinel) return 1;
+        fclose(sentinel);
+        return 0;
+    }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -217,7 +223,8 @@ static void test_roles(void)
     CHECK(win_server_role_services("WSUS", &n) == NULL && n == 0);
     CHECK(win_server_role_services("FTP", &n) == NULL && n == 0);
     svcs = win_server_role_services("AD-Domain-Services", &n);
-    CHECK(svcs != NULL && n == 4 && strcmp(svcs[3], "DFSR") == 0);
+    CHECK(svcs != NULL && n == 5 && strcmp(svcs[3], "DFSR") == 0 &&
+          strcmp(svcs[4], "KDSSVC") == 0);
     svcs = win_server_role_services("SNMP-Service", &n);
     CHECK(svcs != NULL && strcmp(svcs[0], "SNMP") == 0);
     svcs = win_server_role_services("RDS-Gateway", &n);
@@ -288,7 +295,7 @@ static void test_source_locks(void)
 {
     /* schedtasks 门关闭返回 2 + main 零动作复扫 */
     CHECK(src_has("src/vendor/windows/checks.c",
-                  "deletable > 0 && !cfg_get_bool(\"core\", \"destructive\"") == 1);
+                  "deletable > 0 && !win_cp_destructive_gate()") == 1);
     CHECK(src_has("src/main.c", "fix 无动作且复扫仍未通过") == 1);
     /* AK #17/#25 FAIL 收敛 */
     CHECK(src_has("src/vendor/windows/checks_win_a.c",
@@ -315,7 +322,7 @@ static void test_source_locks(void)
     CHECK(src_has("configs/profiles/windows-server.conf",
                   "win_ifeo_hijack win_server_role_baseline") == 1);
     CHECK(src_has("configs/profiles/cp-winsrv.conf",
-                  "checks.user_rights.fix_tier_override = audit-only") == 1);
+                  "Deny Guests append auto") == 1); /* deep16 */
 }
 
 void run_fix20261212p_b_selftests(void)

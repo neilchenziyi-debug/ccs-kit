@@ -80,6 +80,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_fix20251205_high1: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 /* 写文件并指定确切 mode（wfile 的默认 mode 受 umask 影响，不够精确）。 */

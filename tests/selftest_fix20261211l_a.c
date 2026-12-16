@@ -170,8 +170,9 @@ static void test_cli_semantics(void)
                    2, "users", "本平台不适用"));
     CHECK(cli_case(self, "auto --only users,win_defender_status --dry-run --yes",
                    2, "auto：初扫完成", "本平台不适用"));
-    /* 对照：纯本机 scope 正常退出 0 */
-    CHECK(cli_case(self, "fix --only users --dry-run --yes", 0, NULL, NULL));
+    /* 对照：纯本机 scope；users WARN 被跳过 dry-run 退出 3
+     * （deep21 P2-1 与 scan 同口径，旧口径 0） */
+    CHECK(cli_case(self, "fix --only users --dry-run --yes", 3, NULL, NULL));
 
     /* P1-2：--platform 仅 list-checks */
     CHECK(cli_case(self, "scan --platform windows --only users --json",
@@ -184,9 +185,11 @@ static void test_cli_semantics(void)
 
     /* P2-1：--show-config 在 fix/auto 生效（打印生效配置） */
     CHECK(cli_case(self, "fix --show-config --only users --dry-run --yes",
-                   0, "selected_profile", NULL));
+                   3, "selected_profile", NULL));
+    /* deep22 P2-1：auto dry-run WARN 剩余与 fix/scan 同口径 rc=3
+     * （旧期望 0 即审查报告指出的不一致） */
     CHECK(cli_case(self, "auto --show-config --only users --dry-run --yes",
-                   0, "selected_profile", NULL));
+                   3, "selected_profile", NULL));
 
     /* P2-2：给错子命令的专属选项报错，不静默忽略 */
     CHECK(cli_case(self, "scan --validate-only --only users --json",

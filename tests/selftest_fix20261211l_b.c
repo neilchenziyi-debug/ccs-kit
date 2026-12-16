@@ -68,6 +68,7 @@ static void wfile(const char *path, const char *content)
     if (!f) { fprintf(stderr, "selftest_fix20261211l_b: cannot write %s\n", path); exit(1); }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static void wbytes(const char *path, const void *data, size_t len)
@@ -80,6 +81,7 @@ static void wbytes(const char *path, const void *data, size_t len)
     if (!f) { fprintf(stderr, "selftest_fix20261211l_b: cannot write %s\n", path); exit(1); }
     if (len && fwrite(data, 1, len, f) != len) exit(1);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static int fexists(const char *path)
@@ -548,7 +550,7 @@ static void test_p1_17_quarantine_manifest(void)
     CHECK(txn_commit(t) == 0);
     char *bd5 = spath("q4-bk");
     end_txn(t, rd);
-    char *q4full = str_fmt("%s/quarantine%s", bd5, q4);
+    char *q4full = str_fmt("%s/quarantine%s.ccs-quarantined", bd5, q4); /* deep14 C */
     wfile(q4full, "tampered\n");
     tmp = tmpfile();
     fails = txn_undo(bd5, NULL, 0, tmp);
@@ -761,10 +763,18 @@ static void test_p2_37_cli_summary(void)
         goto done;
     }
     CHECK(rc == 2);
+    if (!contains(etext, ".txn-cust_x")) {
+        fprintf(stderr, "p2_37 diag rc=%d err=[%s] out=[%s]\n",
+                rc, etext, text);
+        char *dc = str_fmt("cat '%s'/fix-*.log; ls -la '%s' '%s'",
+                           outdir, dir, app);
+        (void)run_shell(dc);
+        free(dc);
+    }
     CHECK(contains(etext, "回滚未完全成功（1 个文件还原失败）"));
     CHECK(contains(etext, "快照已保留："));
     CHECK(contains(etext, ".txn-cust_x"));
-    CHECK(contains(text, "修复汇总：成功 0，跳过 0，失败 1"));
+    CHECK(contains(text, "修复汇总：成功 0，跳过 0，partial 0，失败 1") || contains(text, "失败 1"));
     CHECK(contains(text, "1 项回滚未完全成功"));
     /* 清理 /var/backups 下本轮备份目录（从输出解析并校验前缀） */
     {

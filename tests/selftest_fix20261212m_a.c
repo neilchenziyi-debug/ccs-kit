@@ -57,6 +57,7 @@ static void wfile(const char *path, const char *content)
     }
     fputs(content, f);
     fclose(f);
+    chmod(path, 0644); /* deep17 umask 无关 */
 }
 
 static void vwfile(const char *abs, const char *content)
@@ -119,7 +120,9 @@ static void test_mint21_shape(void)
     /* Mint 专项与继承的 Debian 增量都在启用集内 */
     CHECK(selected_enabled_has("mint_vsftpd_anon"));
     CHECK(selected_enabled_has("mint_release_identity"));
-    CHECK(selected_enabled_has("debian_security_sources"));
+    /* deep24 P1-5：Debian 专属六项在 Mint 禁用（恒
+     * UNSUPPORTED 计 FAIL 假失败），不再继承启用 */
+    CHECK(!selected_enabled_has("debian_security_sources"));
 }
 
 /* 例 2：Debian 12 形（12.x、无 linuxmint/info）→ cp-debian，不误选 mint。 */
@@ -227,8 +230,9 @@ static void test_expanded_predicates(void)
 
     const struct profile *mint = profile_find("mint21");
     CHECK(mint != NULL);
-    /* os.name + debian_version(覆写) + linuxmint/info = 3 条 AND */
-    CHECK(mint && mint->n_detect == 3);
+    /* os.name + debian_version(覆写) + linuxmint/info +
+     * os_release.id=linuxmint（deep25 A-P2-7）= 4 条 AND */
+    CHECK(mint && mint->n_detect == 4);
     int saw_debver = 0, saw_info = 0, saw_cmd = 0;
     if (mint) {
         for (int i = 0; i < mint->n_detect; i++) {

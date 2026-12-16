@@ -202,7 +202,7 @@ static void test_registry_windows(void)
     CHECK(strcmp(eng_os_name(eng_probe()->os), "Windows") == 0);
     (void)registry_platform_all("windows", &wn);
     (void)custom_checks_items(&cn);
-    CHECK(wn == 62); /* B2 新增 win_required_software 后 Windows 62 项 */
+    CHECK(wn == 79); /* B2 新增 win_required_software 后 Windows 79 项 */
     CHECK(registry_all(&n) != NULL && n == wn + cn);
     CHECK(registry_find("win_password_policy") != NULL);
     CHECK(registry_find("users") == NULL);
@@ -230,7 +230,7 @@ static void test_explicit_platform_tables_unaffected(void)
         if (strcmp(tab[i].id, "bsd_cron_persistence") == 0) found_bsd = 1;
     CHECK(found_bsd == 1);
     tab = registry_platform_all("windows", &n);
-    CHECK(tab != NULL && n == 62);
+    CHECK(tab != NULL && n == 79);
     for (int i = 0; i < n; i++)
         if (strcmp(tab[i].id, "win_password_policy") == 0) found_win = 1;
     CHECK(found_win == 1);
@@ -388,7 +388,7 @@ static void test_windows_host_no_engine(void)
     CHECK(registry_find("users") == NULL);
     /* 指名表不受影响（list-checks --platform windows 仍可列指名表）。
      * 61 → 62：B2（deep8）新增 win_required_software。 */
-    CHECK(registry_platform_all("windows", &n) != NULL && n == 62);
+    CHECK(registry_platform_all("windows", &n) != NULL && n == 79);
     restore_probe();
     CHECK(eng_probe()->os == OS_LINUX);
     CHECK(eng_probe()->host_windows_no_engine == 0);

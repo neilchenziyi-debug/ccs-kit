@@ -148,14 +148,20 @@ static inline int ccs_test_sandbox_mkdtemp(char *buf, size_t cap,
     const char *td;
     struct stat st;
     parent[0] = '\0';
-    if (geteuid() != 0) {
-        td = getenv("TMPDIR");
-        if (td && td[0] == '/' && !ccs_test_path_user_controlled(td) &&
-            lstat(td, &st) == 0 && S_ISDIR(st.st_mode) &&
-            st.st_uid == geteuid() && !(st.st_mode & 0022) &&
-            access(td, W_OK | X_OK) == 0)
-            snprintf(parent, sizeof(parent), "%s", td);
-        if (!parent[0] && getcwd(parent, sizeof(parent)) &&
+    /* deep37 B-P2：尊重 TMPDIR 为沙箱根（root 亦然）——
+     * 绝对路径、lstat 为目录非 symlink、可写、属主
+     * euid 或 root、非组/他人可写（sticky 目录如 /tmp
+     * 例外）；不满足回落旧口径。宿主 TMPDIR 指向慢盘/
+     * noexec 时自检不再恒落 /tmp 误判。 */
+    td = getenv("TMPDIR");
+    if (td && td[0] == '/' &&
+        lstat(td, &st) == 0 && S_ISDIR(st.st_mode) &&
+        (st.st_uid == geteuid() || st.st_uid == 0) &&
+        (!(st.st_mode & 0022) || (st.st_mode & S_ISVTX)) &&
+        access(td, W_OK | X_OK) == 0)
+        snprintf(parent, sizeof(parent), "%s", td);
+    if (!parent[0] && geteuid() != 0) {
+        if (getcwd(parent, sizeof(parent)) &&
             (ccs_test_path_user_controlled(parent) ||
              access(parent, W_OK | X_OK) != 0))
             parent[0] = '\0';
@@ -163,7 +169,10 @@ static inline int ccs_test_sandbox_mkdtemp(char *buf, size_t cap,
     if (!parent[0]) snprintf(parent, sizeof(parent), "/tmp");
     if (snprintf(buf, cap, "%s/%s-XXXXXX", parent, name) >= (int)cap)
         return -1;
-    return mkdtemp(buf) ? 0 : -1;
+    if (!mkdtemp(buf)) return -1;
+    /* deep37 B-P2：夹具显式 chmod 不受宿主 umask 影响 */
+    chmod(buf, 0755);
+    return 0;
 }
 #else /* _WIN32：同名 helper 的保守实现（集成修复：调用方 selftest.c/
  * parse/ape/fixture 未做平台守卫，F 片原守卫使 _WIN32 形态隐式声明；
