@@ -26,10 +26,12 @@
 # 见下）与 tests/selftest_fix20261209j_win.c:53（struct stat
 # include 缺失，疑似真实 MinGW 同样报错，deep9 已修）。
 #
-# INFO 集（只报告、不计入 exit 码）：仅 src/vendor/linux/checks.c
-# ——局部变量 unix 与宿主 gcc 预定义宏 unix 冲突（真实 MinGW 不
-# 预定义 unix，生产代码合法）；勿为“全绿”改生产代码。其余全部
-# 文件均为 GATED：任一 FAIL 脚本 exit 1。新增.c 文件只要进
+# INFO 集为空（run #20 起）：checks.c 曾因宿主 gcc 预定义宏 unix
+# 与局部变量 unix 冲突被 INFO 豁免，结果变量 near 被真实
+# windows.h 对象式宏展开的错误漏到 CI 才爆。现编译加 -Uunix
+# （真实 MinGW 不预定义 unix），checks.c 回到 GATED；桩头
+# windows.h 同步复刻 near/far/min/max 等宏污染。全部文件
+# GATED：任一 FAIL 脚本 exit 1。新增.c 文件只要进
 # Makefile 的 SRC/M1_TEST_SRC 即自动进门禁，无须改本脚本；
 # 若新文件因桩头缺口过不了，先补桩头，确属桩头问题才可加 INFO
 # 并在此注明原因。
@@ -55,7 +57,7 @@ M1_N=$(awk '/^M1_TEST_SRC =/ {flag=1} flag {for(i=1;i<=NF;i++) if($i ~ /\.c$/) n
 TOTAL_N=$(echo "$FILES" | grep -c '\.c$')
 echo "win32-syntax-check: Makefile SRC=$SRC_N M1_TEST_SRC=$M1_N unique=$TOTAL_N"
 
-INFO="src/vendor/linux/checks.c"
+INFO=""  # run #20 教训：checks.c 曾因 unix 宏被 INFO 豁免，near 宏污染漏到 CI；现 -Uunix 后全门禁
 
 # 回归（CI run #19）：手工重声明 CRT 函数缺 dllimport 会被真实
 # MinGW -Werror=attributes 拦下（forensics.c _ftelli64）。src 内
@@ -78,6 +80,19 @@ exit 1
 fi
 echo "win32-syntax-check: manual CRT redeclaration gate PASS"
 
+# 回归（CI run #20）：near/far 是 windows.h 对象式空宏，作标识符
+# 在真实 MinGW 必炸（checks.c 两处 near）。桩头已复刻宏、含
+# windows.h 的文件会被编译门禁抓；此 grep 门禁覆盖暂未 include
+# windows.h 的文件，防将来 include 后爆。字符串/注释中的 near
+# （forensics 词表）放行：只拦无引号且非注释行的命中。
+near_bad=$(grep -rnwE 'near|far' src --include='*.c' --include='*.h' | grep -v '"' | grep -vE ':[[:space:]]*(\*|//|/\*)' || true)
+if [ -n "$near_bad" ]; then
+echo "FAIL near/far identifier (windows.h macro, CI run #20 regression):"
+echo "$near_bad"
+exit 1
+fi
+echo "win32-syntax-check: near/far identifier gate PASS"
+
 fail=0
 gated_total=0
 gated_pass=0
@@ -87,7 +102,7 @@ for f in $FILES; do
 case " $INFO " in
 *" $f "*)
 info_total=$((info_total + 1))
-if $CC -fsyntax-only -D_WIN32 -DCCS_WIN32STUB -DCCS_SELFTEST_BUILD -Wall -Wextra -Wpedantic -Werror $INCLUDES "$f" > /dev/null 2>&1; then
+if $CC -fsyntax-only -Uunix -D_WIN32 -DCCS_WIN32STUB -DCCS_SELFTEST_BUILD -Wall -Wextra -Wpedantic -Werror $INCLUDES "$f" > /dev/null 2>&1; then
 echo "PASS $f (informational)"
 else
 echo "FAIL $f (informational; known stub gap, see script header)"
@@ -95,7 +110,7 @@ fi
 ;;
 *)
 gated_total=$((gated_total + 1))
-if $CC -fsyntax-only -D_WIN32 -DCCS_WIN32STUB -DCCS_SELFTEST_BUILD -Wall -Wextra -Wpedantic -Werror $INCLUDES "$f" 2>&1; then
+if $CC -fsyntax-only -Uunix -D_WIN32 -DCCS_WIN32STUB -DCCS_SELFTEST_BUILD -Wall -Wextra -Wpedantic -Werror $INCLUDES "$f" 2>&1; then
 echo "PASS $f"
 gated_pass=$((gated_pass + 1))
 else
@@ -118,7 +133,7 @@ case " $INFO " in
 *" $f "*) continue ;;
 esac
 obj_total=$((obj_total + 1))
-if $CC -c -O2 -D_WIN32 -DCCS_WIN32STUB -DCCS_SELFTEST_BUILD -Wall -Wextra -Wpedantic -Werror $INCLUDES "$f" -o /tmp/ccs-win32stub-check.o 2>&1; then
+if $CC -c -O2 -Uunix -D_WIN32 -DCCS_WIN32STUB -DCCS_SELFTEST_BUILD -Wall -Wextra -Wpedantic -Werror $INCLUDES "$f" -o /tmp/ccs-win32stub-check.o 2>&1; then
 obj_pass=$((obj_pass + 1))
 else
 echo "FAIL $f (object compile pass)"

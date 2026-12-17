@@ -7934,14 +7934,14 @@ static int scan_users(struct findings *out)
                         "期望用户名 %s 不合法（标识字符集外），fix 不会创建，请对照 ReadMe 修正拼写",
                         expected[i]);
                 else {
-                    const char *near = NULL;
+                    const char *near_name = NULL;
                     for (int j = 0; j < pw.n; j++)
                         if (name_edit_distance_1(expected[i], pw.v[j].name))
-                            near = pw.v[j].name;
-                    if (near)
+                            near_name = pw.v[j].name;
+                    if (near_name)
                         findings_add(out, F_WARN,
                             "期望用户 %s 与现存用户 %s 仅差一字符，疑似 authorized_users 拼错：fix 将拒绝创建 %s，请对照 ReadMe 核对",
-                            expected[i], near, expected[i]);
+                            expected[i], near_name, expected[i]);
                     else
                         findings_add(out, F_WARN,
                             "fix 将创建缺失期望用户 %s（useradd -m）：请先对照 ReadMe 核对拼写无误",
@@ -8091,15 +8091,15 @@ static int fix_users(struct txn *t)
             if (!found && scenario_ident_ok(expected[i])) {
                 /* deep16 A-P1-1 拼错刹车：与现存用户差一字符者拒绝
                  * 创建（疑似拼错），skip_reason 明示；其余缺失照常建。 */
-                const char *near = NULL;
+                const char *near_name = NULL;
                 for (int j = 0; j < pw.n; j++)
                     if (name_edit_distance_1(expected[i], pw.v[j].name))
-                        near = pw.v[j].name;
-                if (near) {
+                        near_name = pw.v[j].name;
+                if (near_name) {
                     char msg[256];
                     snprintf(msg, sizeof(msg),
                         "期望用户 %s 与现存用户 %s 仅差一字符，疑似 authorized_users 拼错，已拒绝创建（MANUAL：对照 ReadMe 核对）",
-                        expected[i], near);
+                        expected[i], near_name);
                     ccs_fix_skip_reason_set(msg);
                     continue;
                 }

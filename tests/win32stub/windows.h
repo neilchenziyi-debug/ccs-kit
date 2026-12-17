@@ -24,6 +24,26 @@ typedef const char *LPCSTR;
 
 #define TRUE 1
 #define FALSE 0
+/* 真实 windows.h（windef.h/wingdi.h）的宏污染，桩头必须复刻，
+ * 否则本地门禁放行、CI MinGW 才爆（run #20：checks.c 变量 near
+ * 被展开成空，expected expression before ')'）。near/far/IN/OUT/
+ * OPTIONAL/CONST/VOID/ERROR 是对象式宏，作标识符必炸；min/max
+ * 是函数式宏，min(/max( 调用必炸（字段名 .min 安全）。
+ * 生产代码不得用这些名字作标识符/函数名。 */
+#define near
+#define far
+#define NEAR
+#define FAR
+#define IN
+#define OUT
+#define OPTIONAL
+#define CONST const
+#define VOID void
+#define ERROR 0
+#ifndef NOMINMAX
+#define min(a, b) (((a) < (b)) ? (a) : (b))
+#define max(a, b) (((a) > (b)) ? (a) : (b))
+#endif
 #define INVALID_HANDLE_VALUE ((HANDLE)(long)-1)
 #define INVALID_FILE_ATTRIBUTES ((DWORD)0xFFFFFFFFUL)
 #define FILE_ATTRIBUTE_READONLY 0x00000001UL

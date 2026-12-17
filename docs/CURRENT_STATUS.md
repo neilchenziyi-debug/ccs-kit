@@ -1,4 +1,8 @@
-# 当前权威状态（2026-12-16 deep52 + CI windows _ftelli64 重声明修复口径）
+# 当前权威状态（2026-12-16 deep52 + CI windows near 宏修复口径）
+
+## CI windows job near 宏修复（2026-12-16bi，未真机）
+- CI run #20 死在 checks.c:8102 变量 near 被 windows.h 对象式空宏展开。根因：桩头未复刻宏污染 + checks.c 被 INFO 豁免。两处 near 改名 near_name；桩头补 near/far/min/max 等宏；win32-syntax-check 加 -Uunix、INFO 清空（178/178 gated、45/45 object）、near/far 标识符门禁。clang windows-gnu LLP64 全 SRC 收集 0 error，残余 warning 全为 glibc 头噪声。细节 docs/fix-report-2026-12-16bi.md。
+- 门禁：gcc CI 同款 -Werror 0 警告；串行 selftest FAIL 0 / SKIP 20。真实 MinGW 以推送后 CI 为准；链接步从未跑到，为下一类风险。
 
 ## CI windows job _ftelli64 重声明修复（2026-12-16bh，未真机）
 - CI run #19 windows job 死在 forensics.c:60 手工声明 _ftelli64 缺 dllimport（-Werror=attributes）。同类全扫生产代码仅此两处手工 CRT 重声明，收进 CCS_WIN32STUB 守卫、真实 MinGW 靠 stdio.h；win32-syntax-check 新增块外重声明门禁。细节 docs/fix-report-2026-12-16bh.md。
