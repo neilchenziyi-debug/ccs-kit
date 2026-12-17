@@ -486,7 +486,11 @@ void ccs_selftest_note_skip_group(void) { g_skip_group++; }
     } else if (cond) { g_pass++; printf("PASS %s:%d\n", __func__, __LINE__); } \
     else { g_fail++; printf("FAIL %s:%d  (%s)\n", __func__, __LINE__, #cond); } \
 } while (0)
-static char g_sandbox[PATH_MAX];
+/* MinGW PATH_MAX=260，而 Windows 分支 tmpl[1024]（%TEMP% 派生）：
+ * g_sandbox 随 PATH_MAX 缩水后 snprintf 截断被 MSYS2 gcc 16
+ * -Wformat-truncation + -Werror 拦下（CI run #25）；Linux 上
+ * tmpl[PATH_MAX]=4096 反之。取两者较大值，两边都不截断。 */
+static char g_sandbox[PATH_MAX < 1024 ? 1024 : PATH_MAX];
 static FILE *g_devnull = NULL;
 
 /* ---- spath() 返回值登记表（2026-12-09，ASan LSan 分片 B） ----

@@ -38,6 +38,13 @@
 #ifndef S_ISVTX
 #define S_ISVTX 01000
 #endif
+/* MinGW PATH_MAX=260（MAX_PATH），Linux 路径缓冲随之缩水后，
+ * %.500s/%.3800s 等按 Linux 4096 设计的 snprintf 在 MSYS2
+ * gcc 16 -Wformat-truncation 下被 -Werror 拦下（CI run #25
+ * windows 原生构建步，本地 gcc-mingw 13 不报）。本文件路径
+ * 一律 Linux 语义，缓冲定宽不小于 4096；Linux 上 PATH_MAX
+ * 本为 4096，行为不变。 */
+#define CCS_LINUX_PATH_BUF (PATH_MAX < 4096 ? 4096 : PATH_MAX)
 #include <dirent.h>
 #include <fcntl.h>
 #include <time.h>
@@ -2703,7 +2710,7 @@ static int shell_login_ok(const char *shell, const char *user,
             if (tgt[0] == '/') {
                 snprintf(cur, sizeof(cur), "%s", tgt);
             } else {
-                char dir[PATH_MAX];
+                char dir[CCS_LINUX_PATH_BUF];
                 snprintf(dir, sizeof(dir), "%s", cur);
                 char *sl = strrchr(dir, '/');
                 if (sl) *sl = '\0'; else snprintf(dir, sizeof(dir), ".");
@@ -4062,15 +4069,15 @@ static uint64_t sudoers_fp_file(const char *abs, int depth,
                 inc = q + 9;
             }
             if (!inc) continue;
-            char incbuf[PATH_MAX];
+            char incbuf[CCS_LINUX_PATH_BUF];
             if (!sudoers_include_target(inc, incbuf,
                                         sizeof(incbuf)))
                 continue;
-            char ipath[PATH_MAX];
+            char ipath[CCS_LINUX_PATH_BUF];
             if (incbuf[0] == '/')
                 snprintf(ipath, sizeof(ipath), "%s", incbuf);
             else {
-                char dir[PATH_MAX];
+                char dir[CCS_LINUX_PATH_BUF];
                 snprintf(dir, sizeof(dir), "%s", abs);
                 char *slash = strrchr(dir, '/');
                 if (slash) *slash = '\0';
@@ -4085,7 +4092,7 @@ static uint64_t sudoers_fp_file(const char *abs, int depth,
                 size_t nn = 0;
                 if (eng_listdir(RP(ipath), &names, &nn) == 0) {
                     for (size_t k = 0; k < nn; k++) {
-                        char child[PATH_MAX];
+                        char child[CCS_LINUX_PATH_BUF];
                         snprintf(child, sizeof(child),
                                  "%.3800s/%.200s", ipath, names[k]);
                         h ^= sudoers_fp_file(
@@ -4349,7 +4356,7 @@ static void faillock_scan_file(const char *path, struct faillock_eff *fe,
             inc = incbuf;
         }
         if (inc) {
-            char tpath[PATH_MAX];
+            char tpath[CCS_LINUX_PATH_BUF];
             if (inc[0] == '/')
                 snprintf(tpath, sizeof(tpath), "%s", inc);
             else
@@ -6051,7 +6058,7 @@ static int pam_stack_denied_rec2(const char *path, const char *type,
     memset(out, 0, sizeof(*out));
     if (depth > 8) { out->denied = 1; return 1; }
     for (int i = 0; i < n_visited; i++) {
-        char key[PATH_MAX];
+        char key[CCS_LINUX_PATH_BUF];
         snprintf(key, sizeof(key), "%s|%s", path, type);
         if (strcmp(visited[i], key) == 0) {
             out->denied = 1;
@@ -6088,7 +6095,7 @@ static int pam_stack_denied_rec2(const char *path, const char *type,
                     bad = 1;
                     continue;
                 }
-                char tpath[PATH_MAX];
+                char tpath[CCS_LINUX_PATH_BUF];
                 if (target[0] == '/')
                     snprintf(tpath, sizeof(tpath), "%s", target);
                 else
@@ -6116,7 +6123,7 @@ static int pam_stack_denied_rec2(const char *path, const char *type,
         if (strcmp(pl.control, "include") == 0 ||
             strcmp(pl.control, "substack") == 0) {
             int is_sub = strcmp(pl.control, "substack") == 0;
-            char tpath[PATH_MAX];
+            char tpath[CCS_LINUX_PATH_BUF];
             if (pl.module[0] == '/')
                 snprintf(tpath, sizeof(tpath), "%s", pl.module);
             else

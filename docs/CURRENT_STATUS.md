@@ -1,4 +1,8 @@
-# 当前权威状态（2026-12-16 deep52 + CI windows 本地 MinGW 复现修复口径）
+# 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
+
+## CI windows job run #25 根因修复（2026-12-16bk，未推送/未真机）
+- run #25 windows 原生构建步 33 秒 exit 2。根因不是 82d8009 猜的死存储/S_ISUID：MSYS2 mingw64 现为 gcc 16.2.0 + mingw-w64 headers 14，MinGW PATH_MAX=260 使按 Linux 4096 设计的 char[PATH_MAX] 路径缓冲缩水，linux/checks.c 5 处 + selftest.c 1 处 snprintf 被 gcc16 -Wformat-truncation + -Werror 拦下（本地 gcc-mingw 13/clang 23 均不报）。用 Arch mingw-w64-gcc 16.2.0 + MSYS2 headers/crt 14 sysroot 本地复现 45 TU 一次收齐后修复：checks.c 新增 CCS_LINUX_PATH_BUF 定宽 ≥4096（9 处），selftest.c g_sandbox 取 max(PATH_MAX,1024)。细节 docs/fix-report-2026-12-16bk.md。
+- 门禁：gcc16.2+MSYS2 headers14 CI 同款 CFLAGS 45 TU 0 警告、全量 make gcc 链接 rc=0、production -static rc=0 0 警告 PE32+；本地 MinGW13 全量 rc=0；Linux gcc -Werror 0 警告，串行 selftest PASS 59256 / FAIL 0 / SKIP 20；win32 桩头 gated 178/178、object 45/45。待推送（批准卡须用户点）；windows 后续步与真机自动修复仍未验证，windows-sanitizers/linux selftest 红为另因。
 
 ## CI windows job 本地真 MinGW 复现修复（2026-12-16bj，未真机）
 - CI run #21 windows job 仍红 step 6。本机装 gcc-mingw-w64-x86-64（13-win32），CI 同款 CFLAGS make -k 一次收齐：编译层 S_ISUID 未声明、getegid 隐式声明；链接层 9 符号（PE 弱定义跨 TU 链接不上 ccs_walk 系列/ccs_pkg_installed、eng_systemd 状态词解析在 posix.c 整体不编译、getxattr 无符号）。修复：util.h 补 S_ISUID/GID/VTX + getegid 映射（compat ccs_getegid）、CCS_WEAK 条件化（Windows 强符号）、systemd 纯解析移 winutil.c、ccs_getxattr Windows ENOSYS 分支、win32-syntax-check 裸 weak 门禁。细节 docs/fix-report-2026-12-16bj.md。
