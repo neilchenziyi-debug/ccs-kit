@@ -10532,7 +10532,7 @@ static int scan_persistence_systemd(struct findings *out)
     for (size_t i = 0; i < h.weak.n && i < 20; i++)
         findings_add(out, F_WARN, "systemd 管理员单元清单（非包路径/Exec 指向非系统目录/弱标记，人工核对，required 声明可豁免）：%s", h.weak.v[i]);
     if (h.weak.n > 20)
-        findings_add(out, F_WARN, "systemd 管理员单元清单另有 %zu 项未展开", h.weak.n - 20);
+        findings_add(out, F_WARN, "systemd 管理员单元清单另有 %llu 项未展开", (unsigned long long)(h.weak.n - 20));
     if (!h.strong.n && !h.critical.n && !h.weak.n)
         findings_add(out, F_PASS, "未发现可疑 systemd 持久化单元（系统/用户/drop-in/generator 面已查）");
     else if (!h.strong.n && !h.critical.n)

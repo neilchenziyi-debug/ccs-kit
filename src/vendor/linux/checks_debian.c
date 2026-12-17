@@ -1209,7 +1209,7 @@ static int scan_debian_security_sources(struct findings *out)
             if (i) sb_add(&sb, "、");
             sb_add(&sb, st.custom_mirrors.v[i]);
         }
-        if (st.custom_mirrors.n > shown) sb_addf(&sb, " 等 %zu 个", st.custom_mirrors.n);
+        if (st.custom_mirrors.n > shown) sb_addf(&sb, " 等 %llu 个", (unsigned long long)st.custom_mirrors.n);
         findings_add(out, F_PASS, "用户自定义镜像已保留（不修改）：%s", sb.buf ? sb.buf : "");
         sb_free(&sb);
     }
