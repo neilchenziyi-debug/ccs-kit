@@ -1,4 +1,8 @@
-# 当前权威状态（2026-12-16 deep52 + CI windows near 宏修复口径）
+# 当前权威状态（2026-12-16 deep52 + CI windows 本地 MinGW 复现修复口径）
+
+## CI windows job 本地真 MinGW 复现修复（2026-12-16bj，未真机）
+- CI run #21 windows job 仍红 step 6。本机装 gcc-mingw-w64-x86-64（13-win32），CI 同款 CFLAGS make -k 一次收齐：编译层 S_ISUID 未声明、getegid 隐式声明；链接层 9 符号（PE 弱定义跨 TU 链接不上 ccs_walk 系列/ccs_pkg_installed、eng_systemd 状态词解析在 posix.c 整体不编译、getxattr 无符号）。修复：util.h 补 S_ISUID/GID/VTX + getegid 映射（compat ccs_getegid）、CCS_WEAK 条件化（Windows 强符号）、systemd 纯解析移 winutil.c、ccs_getxattr Windows ENOSYS 分支、win32-syntax-check 裸 weak 门禁。细节 docs/fix-report-2026-12-16bj.md。
+- 门禁：本地 MinGW make gcc 编译+链接 rc=0 出 ccs-audit.exe，make production -static rc=0 0 警告出 PE32+ ccs-audit-prod.exe；Linux gcc -Werror 0 警告；串行 selftest PASS 59265 / FAIL 0 / SKIP 20；win32 桩头 gated 178/178、object 45/45。CI 为 MSYS2 MinGW，后续步（Windows selftest/cli-smoke/list-checks/冒烟/artifact）从未跑到，以推送后 CI 为准。
 
 ## CI windows job near 宏修复（2026-12-16bi，未真机）
 - CI run #20 死在 checks.c:8102 变量 near 被 windows.h 对象式空宏展开。根因：桩头未复刻宏污染 + checks.c 被 INFO 豁免。两处 near 改名 near_name；桩头补 near/far/min/max 等宏；win32-syntax-check 加 -Uunix、INFO 清空（178/178 gated、45/45 object）、near/far 标识符门禁。clang windows-gnu LLP64 全 SRC 收集 0 error，残余 warning 全为 glibc 头噪声。细节 docs/fix-report-2026-12-16bi.md。

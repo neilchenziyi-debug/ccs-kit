@@ -13944,7 +13944,13 @@ static int perm_group_bad(const char *path, unsigned cur, long gid,
 static ssize_t ccs_getxattr(const char *path, const char *name,
                             void *buf, size_t sz)
 {
-#if defined(SYS_getxattr)
+#if defined(_WIN32)
+    /* Windows 无 POSIX xattr：诚实失败，调用方按无 ACL/capability
+     * 处理（Linux 检查在 Windows 宿主上不执行，仅供链接完整）。 */
+    (void)path; (void)name; (void)buf; (void)sz;
+    errno = ENOSYS;
+    return -1;
+#elif defined(SYS_getxattr)
     return (ssize_t)syscall(SYS_getxattr, path, name, buf, sz);
 #elif defined(__COSMOPOLITAN__)
     /* cosmocc 无 SYS_getxattr 宏：Linux 号 x86_64=191 aarch64=8 */

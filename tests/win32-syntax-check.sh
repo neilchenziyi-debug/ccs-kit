@@ -93,6 +93,18 @@ exit 1
 fi
 echo "win32-syntax-check: near/far identifier gate PASS"
 
+# 回归（CI run #21，本地真 MinGW 复现）：PE/MinGW 弱定义跨 TU
+# 引用链接不上（ccs_walk 系列/ccs_pkg_installed undefined）。
+# src 内禁止裸 __attribute__((weak))，一律 CCS_WEAK（util.h：
+# 真实 Windows 强符号、其余 weak）。util.h 本身定义处放行。
+weak_bad=$(grep -rn '__attribute__((weak))' src --include='*.c' --include='*.h' | grep -v '^src/util.h:' || true)
+if [ -n "$weak_bad" ]; then
+echo "FAIL raw weak attribute outside util.h (CI run #21 regression, use CCS_WEAK):"
+echo "$weak_bad"
+exit 1
+fi
+echo "win32-syntax-check: raw weak attribute gate PASS"
+
 fail=0
 gated_total=0
 gated_pass=0

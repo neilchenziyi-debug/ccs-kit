@@ -1195,6 +1195,7 @@ int ccs_win_is_reparse_point(const char *path)
  * 夹具在 Windows 构建下编译/链接（linux2/linux3 组在 Windows 上不
  * 执行，见 tests/selftest.c 的 SKIP-GROUP 记账）。 */
 int ccs_getgid(void) { return win_user_rid(); }
+int ccs_getegid(void) { return win_user_rid(); }
 
 /* ---- open_memstream 等价实现（临时文件背板） ---- */
 struct ccs_ms_entry {

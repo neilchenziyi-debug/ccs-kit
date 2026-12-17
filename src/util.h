@@ -51,11 +51,25 @@
 #define getuid ccs_getuid
 #define geteuid ccs_geteuid
 #define getgid ccs_getgid
+#define getegid ccs_getegid
 #define chown ccs_chown
 #define symlink ccs_symlink
 #define readlink ccs_readlink
 #define lstat(p, st) stat(p, st)
 #define S_ISLNK(m) (0)
+/* MinGW sys/stat.h 不定义 setuid/setgid/sticky 位（CI run #21
+ * checks.c:4217 S_ISUID 未声明）；补 POSIX 八进制值。Windows
+ * st_mode 永不带这些位，判定恒假、诚实不伪造；Linux 检查代码
+ * 在 Windows 宿主上不执行（注册表选表隔离）。 */
+#ifndef S_ISUID
+#define S_ISUID 04000
+#endif
+#ifndef S_ISGID
+#define S_ISGID 02000
+#endif
+#ifndef S_ISVTX
+#define S_ISVTX 01000
+#endif
 #endif /* CCS_WIN32STUB */
 #endif
 
@@ -67,6 +81,18 @@ char *xstrdup(const char *s);
 void ccs_dry_run_set(int on);
 int ccs_dry_run_active(void);
 char *xstrndup(const char *s, size_t n);
+/* 弱符号：ELF/cosmo 下 weak 定义/声明；PE/MinGW 的 weak 定义生成
+ * .weak.<name> 别名、跨 TU 引用链接不上（CI run #21 本地 MinGW
+ * 复现：ccs_walk 系列/ccs_pkg_installed undefined reference），故
+ * 真实 Windows 构建用强符号（全树每符号仅一处定义，无重名风险；
+ * 桩头检查在 Linux 宿主上仍走 weak 原口径）。 */
+#if defined(_WIN32) && !defined(CCS_WIN32STUB)
+#define CCS_WEAK
+#define CCS_HAVE_WEAK 0
+#else
+#define CCS_WEAK __attribute__((weak))
+#define CCS_HAVE_WEAK 1
+#endif
 #if defined(__GNUC__)
 #define CCS_FMT_ATTR(a, b) __attribute__((format(printf, a, b)))
 #else

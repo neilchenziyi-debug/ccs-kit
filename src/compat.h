@@ -105,6 +105,7 @@ char *ccs_mkdtemp(char *tpl);
 int ccs_getuid(void);
 int ccs_geteuid(void);
 int ccs_getgid(void);
+int ccs_getegid(void);
 int ccs_chown(const char *path, int uid, int gid);
 int ccs_symlink(const char *target, const char *linkpath);
 long ccs_readlink(const char *path, char *buf, size_t bufsz);
