@@ -25,6 +25,19 @@
 #include <errno.h>
 #include <strings.h>
 #include <sys/stat.h>
+/* MinGW sys/stat.h 可能不定义 setuid 位（本地 gcc-mingw 13 未定义，
+ * CI run #21 checks.c S_ISUID 未声明）；在 sys/stat.h 之后补，避免
+ * util.h 先定义与新版 MinGW 头文件重定义冲突。Windows st_mode
+ * 永不带此位，判定恒假。 */
+#ifndef S_ISUID
+#define S_ISUID 04000
+#endif
+#ifndef S_ISGID
+#define S_ISGID 02000
+#endif
+#ifndef S_ISVTX
+#define S_ISVTX 01000
+#endif
 #include <dirent.h>
 #include <fcntl.h>
 #include <time.h>

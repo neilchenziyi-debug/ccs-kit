@@ -57,19 +57,6 @@
 #define readlink ccs_readlink
 #define lstat(p, st) stat(p, st)
 #define S_ISLNK(m) (0)
-/* MinGW sys/stat.h 不定义 setuid/setgid/sticky 位（CI run #21
- * checks.c:4217 S_ISUID 未声明）；补 POSIX 八进制值。Windows
- * st_mode 永不带这些位，判定恒假、诚实不伪造；Linux 检查代码
- * 在 Windows 宿主上不执行（注册表选表隔离）。 */
-#ifndef S_ISUID
-#define S_ISUID 04000
-#endif
-#ifndef S_ISGID
-#define S_ISGID 02000
-#endif
-#ifndef S_ISVTX
-#define S_ISVTX 01000
-#endif
 #endif /* CCS_WIN32STUB */
 #endif
 
