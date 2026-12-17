@@ -326,8 +326,8 @@ static void test_locks(void)
     lock_req("collector/vm-test-collect.ps1", "媒体扫描未扫根");
     lock_req("collector/vm-test-collect.ps1", "Cleanup-SensitiveTemp\n    $script:Completed");
     lock_req("collector/vm-test-collect.ps1", "Protected Users");
-    lock_req("src/engine/posix.c", "enabled-runtime");
-    lock_req("src/engine/posix.c", "masked-runtime is not persistent");
+    lock_req("src/engine/winutil.c", "enabled-runtime");
+    lock_req("src/engine/winutil.c", "masked-runtime is not persistent");
     lock_req("src/engine/posix.c", "eng_apt_update_once");
     lock_req("src/core/txn.c", "update before simulate");
     lock_req("src/vendor/linux/checks_m2.c", "eng_apt_update_once();");

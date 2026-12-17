@@ -269,9 +269,9 @@ static long g_walk_epoch_gen_fwd(void);
 static struct strvec g_pkg_table = {0};
 static int g_pkg_table_loaded = 0;
 static int g_pkg_query_failed = 0;
-__attribute__((weak)) int ccs_pkg_query_failed(void) { return g_pkg_query_failed; }
+CCS_WEAK int ccs_pkg_query_failed(void) { return g_pkg_query_failed; }
 static long g_pkg_epoch_seen = -1;
-__attribute__((weak)) int ccs_pkg_installed(const char *pkg)
+CCS_WEAK int ccs_pkg_installed(const char *pkg)
 {
     if (ccs_walk_cache_active()) {
         if (g_pkg_epoch_seen != g_walk_epoch_gen_fwd()) {
@@ -787,9 +787,9 @@ static void v1_walk_rec(const char *orig, int depth, int maxdepth,
  * 同 prune 的重复遍历在 epoch 内只走一次；epoch 外（fix/复扫/单测
  * 直调）行为与旧版逐字一致，绝不读陈旧清单。缓存条目深拷贝进出，
  * 调用方仍按 v1_hits_free 释放自己的副本。 */
-__attribute__((weak)) int ccs_g_walk_epoch = 0;
-__attribute__((weak)) long ccs_g_walk_epoch_gen = 0;
-__attribute__((weak)) long ccs_g_walk_count = 0;
+CCS_WEAK int ccs_g_walk_epoch = 0;
+CCS_WEAK long ccs_g_walk_epoch_gen = 0;
+CCS_WEAK long ccs_g_walk_count = 0;
 #define g_walk_epoch ccs_g_walk_epoch
 #define g_walk_epoch_gen ccs_g_walk_epoch_gen
 #define g_walk_count ccs_g_walk_count
@@ -799,14 +799,14 @@ struct v1_walk_cache_ent { char *key; struct v1_hits hits;
      * cap 均不小于请求时复用，旧键含深度/cap 致 /home 深度
      * 4/5/6/不限各走一遍） */
     char *base; int maxdepth; int cap; char *prune_key; };
-__attribute__((weak)) struct v1_walk_cache_ent *ccs_g_walk_cache = NULL;
-__attribute__((weak)) int ccs_g_walk_cache_n = 0, ccs_g_walk_cache_cap = 0;
+CCS_WEAK struct v1_walk_cache_ent *ccs_g_walk_cache = NULL;
+CCS_WEAK int ccs_g_walk_cache_n = 0, ccs_g_walk_cache_cap = 0;
 #define g_walk_cache ccs_g_walk_cache
 #define g_walk_cache_n ccs_g_walk_cache_n
 #define g_walk_cache_cap ccs_g_walk_cache_cap
 
 static long g_walk_epoch_gen_fwd(void) { return g_walk_epoch_gen; }
-__attribute__((weak)) void ccs_walk_cache_begin(void)
+CCS_WEAK void ccs_walk_cache_begin(void)
 {
     for (int i = 0; i < g_walk_cache_n; i++) {
         free(g_walk_cache[i].key);
@@ -818,16 +818,16 @@ __attribute__((weak)) void ccs_walk_cache_begin(void)
     g_walk_epoch = 1;
     g_walk_epoch_gen++;
 }
-__attribute__((weak)) void ccs_walk_cache_end(void)
+CCS_WEAK void ccs_walk_cache_end(void)
 {
     ccs_walk_cache_begin();
     g_walk_epoch = 0;
 }
-__attribute__((weak)) int ccs_walk_cache_active(void) { return g_walk_epoch; }
-__attribute__((weak)) long ccs_walk_count(void) { return g_walk_count; }
-__attribute__((weak)) long ccs_walk_epoch_gen(void) { return g_walk_epoch_gen; }
-__attribute__((weak)) void ccs_walk_count_reset(void) { g_walk_count = 0; }
-__attribute__((weak)) void ccs_walk_count_inc(void) { g_walk_count++; }
+CCS_WEAK int ccs_walk_cache_active(void) { return g_walk_epoch; }
+CCS_WEAK long ccs_walk_count(void) { return g_walk_count; }
+CCS_WEAK long ccs_walk_epoch_gen(void) { return g_walk_epoch_gen; }
+CCS_WEAK void ccs_walk_count_reset(void) { g_walk_count = 0; }
+CCS_WEAK void ccs_walk_count_inc(void) { g_walk_count++; }
 
 static char *v1_walk_key(const char *base, int maxdepth, char **prune,
                          int nprune, int cap)

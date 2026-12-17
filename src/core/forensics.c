@@ -112,7 +112,16 @@ static char *ccs_strptime(const char *s, const char *fmt, struct tm *tmv)
 /* 期望值读取统一入口（M2-D 提供）。弱符号：链接期缺失时退化为 NULL，
  * 本模块只在 users 的授权用户比对里调用，调用前判空。 */
 extern const char *profile_expected_value(const char *check_id, const char *key)
-    __attribute__((weak));
+    CCS_WEAK;
+/* 强符号构建（Windows）下函数地址判空恒真触发 -Werror=address；
+ * 弱符号构建保留链接期缺失退化 NULL 的判空。 */
+static const char *fr_profile_expected(const char *check_id, const char *key)
+{
+#if CCS_HAVE_WEAK
+    if (!profile_expected_value) return NULL;
+#endif
+    return profile_expected_value(check_id, key);
+}
 
 #ifndef _WIN32
 /* main.c 的逐段 nofollow 路径检查（D4-P2-12/13）：任一分量为符号链接、
@@ -3717,9 +3726,8 @@ static int forensics_run_users_win(const struct forensics_opts *o, FILE *out)
     (void)o;
     int shown = 0;
     fprintf_term(out, "users：Windows 账户与登录侦查（只读）\n");
-    const char *expected = NULL;
-    if (profile_expected_value)
-        expected = profile_expected_value("scenario_baseline", "expected_users");
+    const char *expected =
+        fr_profile_expected("scenario_baseline", "expected_users");
     struct fr_expected_users eu;
     fr_expected_parse(expected, &eu);
 
@@ -3861,9 +3869,8 @@ int forensics_run_users(const struct forensics_opts *o, FILE *out)
     /* /etc/passwd：ccs_split_colon 保留空字段（空 GECOS 不错位）。 */
     char *pwpath = fr_rooted("/etc/passwd");
     char *pwbuf = NULL;
-    const char *expected = NULL;
-    if (profile_expected_value)
-        expected = profile_expected_value("scenario_baseline", "expected_users");
+    const char *expected =
+        fr_profile_expected("scenario_baseline", "expected_users");
     struct fr_expected_users eu;
     fr_expected_parse(expected, &eu);
     if (fr_read_text(pwpath, &pwbuf, NULL, NULL) == 0) {

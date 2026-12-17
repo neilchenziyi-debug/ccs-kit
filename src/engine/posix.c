@@ -1435,70 +1435,9 @@ static int eng_service_openbsd(EngSvcOp op, const char *unit, EngResult *diag)
     }
 }
 
-/* v2 §3.2：systemctl is-enabled 按 stdout 状态词白名单判定。
- * 启用词元：enabled/enabled-runtime/alias/generated/transient；
- * 禁用/非启用词元：disabled/static/indirect/not-found 与 masked* 前缀族。
- * 返回 0=启用，1=非启用/不存在，-1=白名单外（调用方按错误/不可判定处理）。 */
-int eng_systemd_unitfile_state(const char *word)
-{
-    if (!word) return -1;
-    while (*word == ' ' || *word == '\t' || *word == '\r' ||
-           *word == '\n') word++;
-    size_t n = strlen(word);
-    while (n > 0 && (word[n - 1] == ' ' || word[n - 1] == '\t' ||
-                     word[n - 1] == '\r' || word[n - 1] == '\n'))
-        n--;
-    if (n == 0 || n >= 64) return -1;
-    char tok[64];
-    memcpy(tok, word, n); tok[n] = '\0';
-    /* deep40 B-P1-2: runtime-only enablement/masking is
-     * NOT persistent convergence (vanishes at reboot);
-     * masked-runtime is not persistent masking */
-    static const char *const en1[] = {
-        "enabled", "alias", "generated", "linked", NULL};
-    static const char *const en2[] = {"static", "indirect", NULL};
-    static const char *const en0[] = {
-        "disabled", "transient", NULL};
-    /* deep50 A-P1-2: enabled-runtime/linked-runtime
-     * distinct state 5 - runtime-only enablement is
-     * neither persistent enabled (1) nor disabled (0);
-     * deny-side must fail it, required-side must not
-     * pass it as persistent */
-    if (strcasecmp(tok, "enabled-runtime") == 0 ||
-        strcasecmp(tok, "linked-runtime") == 0) return 5;
-    /* deep48 B-P2: masked-runtime distinct state 4 -
-     * keepalive must unmask --runtime or MANUAL, and
-     * deny-side must not treat it as persistent mask */
-    if (strcasecmp(tok, "masked-runtime") == 0) return 4;
-    for (int i = 0; en1[i]; i++)
-        if (strcasecmp(tok, en1[i]) == 0) return 1;
-    for (int i = 0; en2[i]; i++)
-        if (strcasecmp(tok, en2[i]) == 0) return 2;
-    if (strcasecmp(tok, "masked") == 0) return 3;
-    for (int i = 0; en0[i]; i++)
-        if (strcasecmp(tok, en0[i]) == 0) return 0;
-    return -1;
-}
-int eng_systemd_active_state(const char *word)
-{
-    if (!word) return -1;
-    while (*word == ' ' || *word == '\t' || *word == '\r' ||
-           *word == '\n') word++;
-    size_t n = strlen(word);
-    while (n > 0 && (word[n - 1] == ' ' || word[n - 1] == '\t' ||
-                     word[n - 1] == '\r' || word[n - 1] == '\n'))
-        n--;
-    if (n == 0 || n >= 64) return -1;
-    char tok[64];
-    memcpy(tok, word, n); tok[n] = '\0';
-    if (strcasecmp(tok, "active") == 0) return 1;
-    static const char *const no[] = {
-        "inactive", "failed", "activating", "deactivating",
-        "reloading", NULL};
-    for (int i = 0; no[i]; i++)
-        if (strcasecmp(tok, no[i]) == 0) return 0;
-    return -1;
-}
+/* eng_systemd_unitfile_state/eng_systemd_active_state 纯状态词解析
+ * 已移至 winutil.c（全平台编译）：txn/checks_m2 在 Windows 构建下
+ * 也引用，本文件整体不编译会致链接缺符号（CI run #21 本地复现）。 */
 static int systemd_enabled_classify(const char *out)
 {
     int st = eng_systemd_unitfile_state(out);
