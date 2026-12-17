@@ -56,7 +56,6 @@ const struct guesser_pattern_def *guesser_patterns(int *n_out)
 /* ---- config 覆写（权重与停用；完整 schema 声明留给 M6） ---- */
 
 static int g_cfg_loaded = 0;
-static int g_cfg_broken = 0;
 
 /* P2-6 同类：配置解析失败 fail-closed——清空部分条目，权重/停用
  * 回落默认，不让坏了一半的配置按一半生效。 */
@@ -66,7 +65,6 @@ static void gr_ensure_config(void)
     g_cfg_loaded = 1;
     if (cfg_load_default_search(NULL) < 0) {
         cfg_reset();
-        g_cfg_broken = 1;
         fprintf(stderr, "guesser：配置文件解析失败，已清空部分条目，"
                         "权重/停用回落默认（fail-closed）\n");
     }
@@ -1191,7 +1189,6 @@ static void gr_print_text(FILE *out, const struct guesser_pattern_def *defs,
 
 static int g_collect_truncated = 0; /* P2-22(d)：500 上限截断 */
 static int g_limit_truncated = 0;   /* D-P2-2：每 pattern limit 截断 */
-static int g_budget_exceeded = 0;   /* D11-P2-1：JSON 内标记 */
 static long g_dropped_entries = 0;  /* D11-P1-7：条目表丢弃 */
 
 static void gr_print_json(FILE *out, const struct guesser_pattern_def *defs,
@@ -1406,7 +1403,6 @@ int guesser_run(const struct guesser_opts *o, FILE *out)
     /* D4-P1-11 + B-P1-5：预算 flag 先读（finish 会清）；JSON 模式
      * 进 budget_exceeded 字段且提示走 stderr，stdout 保纯 JSON。 */
     int budget_exceeded = forensics_budget_expired();
-    g_budget_exceeded = budget_exceeded;
     double budget_sec = forensics_budget_seconds();
     if (o->json) gr_print_json(out, defs, ndefs, lists, o->pattern,
                                budget_exceeded);

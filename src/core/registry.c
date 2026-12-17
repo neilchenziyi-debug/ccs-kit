@@ -244,7 +244,6 @@ const struct check_item *registry_platform_all(const char *plat, int *n)
 
 static struct check_item *g_combined = NULL;
 static int g_combined_cap = 0;
-static int g_combined_n = -1;
 
 /* 当前 combined 表容量（供自检断言容量 >= 实际项数、无截断）。 */
 int registry_all_capacity(void)
@@ -266,7 +265,6 @@ const struct check_item *registry_all(int *n)
     const struct eng_platform *p = eng_probe();
     if (p->os == OS_OTHER) {
         registry_grow(&g_combined, &g_combined_cap, 1);
-        g_combined_n = 0;
         if (n) *n = 0;
         return g_combined;
     }
@@ -286,7 +284,6 @@ const struct check_item *registry_all(int *n)
     int m = 0;
     for (int i = 0; i < bn; i++) g_combined[m++] = base[i];
     for (int i = 0; i < cn; i++) g_combined[m++] = cust[i];
-    g_combined_n = m;
     if (n) *n = m;
     return g_combined;
 }

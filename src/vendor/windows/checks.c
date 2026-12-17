@@ -3614,7 +3614,6 @@ static int scan_win_defender_exclusions(struct findings *out)
     }
     int na = 0;
     char **allow = load_defender_allowlist(&na);
-    int bad = 0;
     for (int i = 0; i < el.n; i++) {
         if (allow && cfg_list_has_substr(allow, na, el.v[i].value)) {
             findings_add(out, F_PASS, "Defender 排除项在允许清单内：%s %s", el.v[i].kind, el.v[i].value);
@@ -3622,7 +3621,6 @@ static int scan_win_defender_exclusions(struct findings *out)
         }
         findings_add(out, F_FAIL, "Defender 排除项：%s = %s（排除目录/进程是常见后门落点）",
                      el.v[i].kind, el.v[i].value);
-        bad++;
     }
     if (el.n == 0) findings_add(out, F_PASS, "Defender 无任何排除项");
     cfg_free_list(allow, na);
