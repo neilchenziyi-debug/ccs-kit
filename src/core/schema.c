@@ -63,7 +63,8 @@ static const char *g_schema_path;
  * 加载但必须可见；计数供自检与调用方读取。 */
 int schema_last_warnings(void) { return g_schema_warns; }
 int schema_last_errors(void) { return g_schema_errs; }
-static void schema_warn(const char *section, const char *key, const char *fmt, ...);
+static void schema_warn(const char *section, const char *key, const char *fmt, ...) CCS_FMT_ATTR(3, 4);
+static void schema_err(const char *section, const char *key, const char *fmt, ...) CCS_FMT_ATTR(3, 4);
 
 static void schema_err(const char *section, const char *key, const char *fmt, ...)
 {
@@ -1183,8 +1184,8 @@ static void validate_scenario_value(const char *key, const char *value)
     for (int i = 0; i < n; i++)
         if (strlen(tok[i]) > 128) {
             schema_warn("scenario", key,
-                        "单项过长（%zu 字符 >128）：%.40s…，消费方缓冲"
-                        "截断可能变成另一名字，请核对", strlen(tok[i]), tok[i]);
+                        "单项过长（%llu 字符 >128）：%.40s…，消费方缓冲"
+                        "截断可能变成另一名字，请核对", (unsigned long long)strlen(tok[i]), tok[i]);
             break;
         }
     /* deep22 P1-3：账户类键标识符校验，非法整单拒绝（不开

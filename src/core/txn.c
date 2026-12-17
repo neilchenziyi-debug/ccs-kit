@@ -104,8 +104,8 @@ static int txn_diag_enabled(void)
 static void txn_diag(const char *site, const char *path, int err)
 {
     if (!txn_diag_enabled()) return;
-    fprintf(stderr, "txn-diag: %s path_len=%zu errno=%d (%s)\n",
-            site, path ? strlen(path) : 0, err, err ? strerror(err) : "ok");
+    fprintf(stderr, "txn-diag: %s path_len=%llu errno=%d (%s)\n",
+            site, (unsigned long long)(path ? strlen(path) : 0), err, err ? strerror(err) : "ok");
 }
 
 enum verb {
@@ -844,6 +844,7 @@ static int txn_fault_at(const char *name, int idx1)
 }
 
 /* ---------- 基础辅助 ---------- */
+static void logf_(struct txn *t, const char *fmt, ...) CCS_FMT_ATTR(2, 3);
 static void logf_(struct txn *t, const char *fmt, ...)
 {
     FILE *f = t ? t->log : NULL;
@@ -18291,7 +18292,7 @@ static char *action_desc(const struct action *a)
     switch (a->verb) {
     case V_FS_SET: sb_addf(&sb, "FS_SET %s: %s", a->path, a->line); break;
     case V_FS_APPEND: sb_addf(&sb, "FS_APPEND %s: %s", a->path, a->line); break;
-    case V_FS_WRITE: sb_addf(&sb, "FS_WRITE %s（%zu 字节）", a->path, a->text ? strlen(a->text) : 0); break;
+    case V_FS_WRITE: sb_addf(&sb, "FS_WRITE %s（%llu 字节）", a->path, (unsigned long long)(a->text ? strlen(a->text) : 0)); break;
     case V_FS_COMMENT: sb_addf(&sb, "FS_COMMENT %s ~ /%s/", a->path, a->pattern); break;
     case V_FS_INSERT_BEFORE: sb_addf(&sb, "FS_INSERT_BEFORE %s ~ /%s/: %s", a->path, a->pattern, a->line); break;
     case V_FS_INSERT_AFTER: sb_addf(&sb, "FS_INSERT_AFTER %s ~ /%s/: %s", a->path, a->pattern, a->line); break;

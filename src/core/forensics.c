@@ -5140,8 +5140,8 @@ static void startup_print_file(FILE *out, const char *label, const char *rooted,
         char linebuf[FR_STARTUP_MAX_LINE_BYTES + 64];
         size_t tlen = strlen(t);
         if (tlen > FR_STARTUP_MAX_LINE_BYTES)
-            snprintf(linebuf, sizeof(linebuf), "%.*s...[行截断：原长 %zu 字节]",
-                     FR_STARTUP_MAX_LINE_BYTES, t, tlen);
+            snprintf(linebuf, sizeof(linebuf), "%.*s...[行截断：原长 %llu 字节]",
+                     FR_STARTUP_MAX_LINE_BYTES, t, (unsigned long long)tlen);
         else
             snprintf(linebuf, sizeof(linebuf), "%s", t);
         g_startup_bytes += (long)strlen(linebuf) + 64;
@@ -5177,8 +5177,8 @@ static void startup_list_dir(FILE *out, const char *label, const char *rooted_di
     size_t n = 0;
     if (eng_listdir(rooted_dir, &names, &n) != 0) return;
     if (n > FR_STARTUP_MAX_DIR_ENTRIES) {
-        fprintf_term(out, "  [%s] %s 目录条目 %zu 超过上限 %d，"
-                     "只列前 %d 条（部分结果）\n", label, rooted_dir, n,
+        fprintf_term(out, "  [%s] %s 目录条目 %llu 超过上限 %d，"
+                     "只列前 %d 条（部分结果）\n", label, rooted_dir, (unsigned long long)n,
                      FR_STARTUP_MAX_DIR_ENTRIES,
                      FR_STARTUP_MAX_DIR_ENTRIES);
         /* 建议14：截断只限遍历，free 须用原始条目数防泄漏。 */
@@ -5229,8 +5229,8 @@ static void startup_systemd_dir(FILE *out, const char *rooted_dir)
     if (eng_listdir(rooted_dir, &names, &n) != 0) return;
     size_t n_all = n;
     if (n > FR_STARTUP_MAX_DIR_ENTRIES) {
-        fprintf_term(out, "  [systemd] %s 目录条目 %zu 超过上限 %d，"
-                     "只列前 %d 条（部分结果）\n", rooted_dir, n,
+        fprintf_term(out, "  [systemd] %s 目录条目 %llu 超过上限 %d，"
+                     "只列前 %d 条（部分结果）\n", rooted_dir, (unsigned long long)n,
                      FR_STARTUP_MAX_DIR_ENTRIES,
                      FR_STARTUP_MAX_DIR_ENTRIES);
         n = FR_STARTUP_MAX_DIR_ENTRIES;
@@ -7352,9 +7352,9 @@ int forensics_run_procs(const struct forensics_opts *o, FILE *out)
         }
         shown++;
     }
-    fprintf_term(out, "procs：共 %zu 个进程（可疑 %d 个），列出 %d 个"
+    fprintf_term(out, "procs：共 %llu 个进程（可疑 %d 个），列出 %d 个"
                  "（上限 %ld，suspect 优先）%s\n",
-            nrec, nsuspect, shown, limit,
+            (unsigned long long)nrec, nsuspect, shown, limit,
             (size_t)shown < nrec ? "——已截断（部分结果）" : "");
     if (scan_trunc)
         fprintf_term(out, "procs：进程扫描达 20000 上限，后续未扫（部分结果）\n");
@@ -7799,9 +7799,9 @@ static void browser_chrome_profile(FILE *out, const char *hist_path,
             shown_ext++;
         }
         if (n > shown_ext)
-            fprintf_term(out, "  [%s] user=%s profile=%s 扩展目录共 %zu 个，"
-                         "只列 %zu 个（部分结果）\n",
-                    browser, user, profile, n, shown_ext);
+            fprintf_term(out, "  [%s] user=%s profile=%s 扩展目录共 %llu 个，"
+                         "只列 %llu 个（部分结果）\n",
+                    browser, user, profile, (unsigned long long)n, (unsigned long long)shown_ext);
         eng_listdir_free(names, n);
     }
     free(ext);
@@ -8481,8 +8481,8 @@ int forensics_run_decode(const struct forensics_opts *o, FILE *out)
         fprintf_term(out, "decode：需要输入（用法：forensics decode <编码串> 或 forensics decode --file <路径>）\n");
         return -1;
     }
-    fprintf_term(out, "decode：输入位置=%s 输入长度=%zu（纯内存变换，不写文件）\n",
-            loc, strlen(input));
+    fprintf_term(out, "decode：输入位置=%s 输入长度=%llu（纯内存变换，不写文件）\n",
+            loc, (unsigned long long)strlen(input));
     char *plain = NULL, *chain = NULL;
     double conf = 0;
     int rc = forensics_decode_best(input, &plain, &chain, &conf);

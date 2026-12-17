@@ -504,8 +504,8 @@ static int cfg_parse_stream(FILE *f, const char *path, int source,
             *close = '\0';
             const char *sname = trim(t + 1);
             if (strlen(sname) >= sizeof(section)) {
-                fprintf(stderr, "config: %s:%d: 段名过长（上限 %zu 字符）\n",
-                        path, lineno, sizeof(section) - 1);
+                fprintf(stderr, "config: %s:%d: 段名过长（上限 %llu 字符）\n",
+                        path, lineno, (unsigned long long)(sizeof(section) - 1));
                 rc = -1; break;
             }
             snprintf(section, sizeof(section), "%s", sname);

@@ -295,19 +295,19 @@ static char *make_nested(size_t n, const char *inner, int balanced)
 static void run_depth_case(size_t n, const char *inner, int balanced, int want_err)
 {
     char *pat = make_nested(n, inner, balanced);
-    if (!pat) { g_fail++; printf("FAIL compat-depth oom n=%zu\n", n); return; }
+    if (!pat) { g_fail++; printf("FAIL compat-depth oom n=%llu\n", (unsigned long long)n); return; }
     ccs_regex_t re;
     int cr = ccs_regcomp(&re, pat, REG_EXTENDED);
     if (want_err) {
         if (cr != 0) g_pass++;
-        else { g_fail++; printf("FAIL compat-depth want-err n=%zu inner=%s balanced=%d\n", n, inner, balanced); ccs_regfree(&re); }
+        else { g_fail++; printf("FAIL compat-depth want-err n=%llu inner=%s balanced=%d\n", (unsigned long long)n, inner, balanced); ccs_regfree(&re); }
     } else {
-        if (cr != 0) { g_fail++; printf("FAIL compat-depth comp n=%zu rc=%d\n", n, cr); }
+        if (cr != 0) { g_fail++; printf("FAIL compat-depth comp n=%llu rc=%d\n", (unsigned long long)n, cr); }
         else {
             ccs_regmatch_t m;
             int mr = ccs_regexec(&re, "a", 1, &m, 0);
             if (mr == 0 && m.rm_so == 0 && m.rm_eo == 1) g_pass++;
-            else { g_fail++; printf("FAIL compat-depth match n=%zu mr=%d\n", n, mr); }
+            else { g_fail++; printf("FAIL compat-depth match n=%llu mr=%d\n", (unsigned long long)n, mr); }
             ccs_regfree(&re);
         }
     }
@@ -345,7 +345,7 @@ static void run_flat_literal_case(size_t n, int want_match)
 {
     char *pat = make_repeat_char('x', n);
     char *sub = make_repeat_char('x', n);
-    if (!pat || !sub) { g_fail++; printf("FAIL compat-flat oom n=%zu\n", n); free(pat); free(sub); return; }
+    if (!pat || !sub) { g_fail++; printf("FAIL compat-flat oom n=%llu\n", (unsigned long long)n); free(pat); free(sub); return; }
     if (!want_match) sub[n - 1] = 'y';   /* 仅 4999 连 x，5000 字面量无处匹配 */
     struct rcase tc = { pat, sub, EX, 0, want_match, 0, (long)n };
     run_rcase(&tc);
@@ -357,7 +357,7 @@ static void run_flat_alt_case(size_t n)
 {
     size_t len = 2 * n - 1;   /* "x|x|x|..."：n 个分支 */
     char *pat = malloc(len + 1);
-    if (!pat) { g_fail++; printf("FAIL compat-flat-alt oom n=%zu\n", n); return; }
+    if (!pat) { g_fail++; printf("FAIL compat-flat-alt oom n=%llu\n", (unsigned long long)n); return; }
     for (size_t i = 0; i < n; i++) { pat[2 * i] = 'x'; if (i + 1 < n) pat[2 * i + 1] = '|'; }
     pat[len] = '\0';
     struct rcase tc = { pat, "x", EX, 0, 1, 0, 1 };
@@ -368,7 +368,7 @@ static void run_flat_alt_case(size_t n)
 static void run_flat_star_case(size_t n)
 {
     char *pat = malloc(n + 2);
-    if (!pat) { g_fail++; printf("FAIL compat-flat-star oom n=%zu\n", n); return; }
+    if (!pat) { g_fail++; printf("FAIL compat-flat-star oom n=%llu\n", (unsigned long long)n); return; }
     pat[0] = 'a';
     memset(pat + 1, '*', n);
     pat[n + 1] = '\0';
@@ -380,7 +380,7 @@ static void run_flat_star_case(size_t n)
 static void run_flat_error_case(size_t n)
 {
     char *pat = malloc(n + 2);
-    if (!pat) { g_fail++; printf("FAIL compat-flat-err oom n=%zu\n", n); return; }
+    if (!pat) { g_fail++; printf("FAIL compat-flat-err oom n=%llu\n", (unsigned long long)n); return; }
     memset(pat, 'x', n);
     pat[n] = '(';
     pat[n + 1] = '\0';
@@ -393,7 +393,7 @@ static void run_rep_long_case(size_t n)
 {
     char *pat = malloc(n + 6);
     char *sub = make_repeat_char('x', 2 * n);
-    if (!pat || !sub) { g_fail++; printf("FAIL compat-rep-long oom n=%zu\n", n); free(pat); free(sub); return; }
+    if (!pat || !sub) { g_fail++; printf("FAIL compat-rep-long oom n=%llu\n", (unsigned long long)n); free(pat); free(sub); return; }
     pat[0] = '(';
     memset(pat + 1, 'x', n);
     memcpy(pat + 1 + n, "){2}", 5);
@@ -491,6 +491,20 @@ int run_compat_selftests(void)
         if (((uint64_t)0xdeadbeefull << 32) == 0xdeadbeef00000000ull)
             g_pass++;
         else { g_fail++; printf("FAIL compat-llp64 shift\n"); }
+        /* CI run #17：MinGW format(printf) 按 ms_printf 查格式，
+         * %zu 不受支持（txn.c:18294 sb_addf 三元实参被拦）；
+         * size_t 打印一律 %llu + (unsigned long long) 强转，
+         * 三元 strlen?:0 亦然。 */
+        {
+            const char *txt = "abcd";
+            char b2[32];
+            snprintf(b2, sizeof(b2), "%llu/%llu",
+                     (unsigned long long)(txt ? strlen(txt) : 0),
+                     (unsigned long long)((const char *)NULL
+                                          ? strlen(txt) : 0));
+            if (strcmp(b2, "4/0") == 0) g_pass++;
+            else { g_fail++; printf("FAIL compat-llp64 fmt-size %s\n", b2); }
+        }
     }
     printf("compat selftest: %d/%d PASS", g_pass, g_pass + g_fail);
     if (g_fail) printf("，%d FAIL", g_fail);

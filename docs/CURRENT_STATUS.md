@@ -1,4 +1,8 @@
-# 当前权威状态（2026-12-16 deep52 + CI windows LLP64 修复口径）
+# 当前权威状态（2026-12-16 deep52 + CI windows %zu 格式修复口径）
+
+## CI windows job %zu 格式修复（2026-12-16bg，未真机）
+- CI run #17 windows job 死在 txn.c:18294 sb_addf %zu：MinGW format(printf) 按 ms_printf 检查不认 %z。双审查全扫 22 处 %zu 全改 %llu+(unsigned long long) 强转，schema_warn/schema_err/logf_ 补 format 属性。细节 docs/fix-report-2026-12-16bg.md。
+- 门禁：gcc CI 同款 -Werror 0 警告；串行 selftest FAIL 0 / SKIP 20。真实 MinGW 以推送后 CI 为准。
 
 ## CI windows job LLP64 修复（2026-12-16bf，未真机）
 - CI run #13 windows job 死在 guesser.c:151 64 位常量赋 32 位 unsigned long 溢出。双审查同类全扫：哈希/指纹 uint64_t、util %z/%t va_arg、DWORD 高位误 PASS 守卫+无符号写回、预算/timespan/ISO/winutil/bsd 溢出、GlobalFlag、RecordID/seq/uid/gid long long、大日志 64 位 seek、PS 转义格式串 UB、format 属性。细节 docs/fix-report-2026-12-16bf.md。
