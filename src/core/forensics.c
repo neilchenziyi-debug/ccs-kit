@@ -54,10 +54,14 @@
 #endif
 
 #ifdef _WIN32
-/* LLP64：大日志尾部读取需 64 位 seek（MinGW stdio 在严格模式下
- * 可能不声明，显式声明与 CRT 签名一致）。 */
+/* LLP64：大日志尾部读取需 64 位 seek。真实 MinGW 的 <stdio.h>
+ * 已带 dllimport 声明 _fseeki64/_ftelli64（CI run #19 实证），
+ * 手工重声明缺 dllimport 会被 -Werror=attributes 拦下，故真实
+ * 构建一律靠头文件；仅桩头检查（glibc 头无此二函数）补声明。 */
+#ifdef CCS_WIN32STUB
 int _fseeki64(FILE *stream, long long offset, int origin);
 long long _ftelli64(FILE *stream);
+#endif
 /* F1 deep7：MinGW 缺失件的本文件内最小补齐（Linux 行为一点不变；
  * 模式照 custom.c/ops.c 的 getline 与 txn.c 的 uid_t）。
  *  - getline：compat 的 ccs_getline 等价实现（声明经 util.h→compat.h）。

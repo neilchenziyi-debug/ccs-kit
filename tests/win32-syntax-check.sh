@@ -57,6 +57,27 @@ echo "win32-syntax-check: Makefile SRC=$SRC_N M1_TEST_SRC=$M1_N unique=$TOTAL_N"
 
 INFO="src/vendor/linux/checks.c"
 
+# 回归（CI run #19）：手工重声明 CRT 函数缺 dllimport 会被真实
+# MinGW -Werror=attributes 拦下（forensics.c _ftelli64）。src 内
+# 下列 CRT 函数的声明行只允许出现在 #ifdef CCS_WIN32STUB 块内
+# （桩头补声明）；真实构建一律靠 MinGW 头文件。
+CRT_DECL_RE='^[[:space:]]*(extern[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*[[:space:]*]+)+_(fseeki64|ftelli64|stat64|stati64|wstat64|lseeki64|filelengthi64|open|close|read|write|lseek|access|unlink|mkdir|rmdir|getcwd|chdir|stricmp|strnicmp|strdup|fileno|isatty|setmode|commit|getpid|pipe|dup|dup2|popen|pclose|tzset|mkgmtime|gmtime64|localtime64|time64|chsize|chmod|utime|findfirst|findnext)[[:space:]]*\('
+export CRT_DECL_RE
+crt_bad=$(for f in $(find src -name '*.c' -o -name '*.h' | sort); do
+awk -v file="$f" '
+  BEGIN { re = ENVIRON["CRT_DECL_RE"] }
+  /^#[[:space:]]*ifdef[[:space:]]+CCS_WIN32STUB/ { stub=1; next }
+  stub && /^#[[:space:]]*endif/ { stub=0; next }
+  !stub && $0 ~ re { print file ":" FNR ": " $0 }
+' "$f"
+done)
+if [ -n "$crt_bad" ]; then
+echo "FAIL manual CRT redeclaration outside CCS_WIN32STUB (CI run #19 regression):"
+echo "$crt_bad"
+exit 1
+fi
+echo "win32-syntax-check: manual CRT redeclaration gate PASS"
+
 fail=0
 gated_total=0
 gated_pass=0

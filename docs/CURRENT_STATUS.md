@@ -1,4 +1,8 @@
-# 当前权威状态（2026-12-16 deep52 + CI windows %zu 格式修复口径）
+# 当前权威状态（2026-12-16 deep52 + CI windows _ftelli64 重声明修复口径）
+
+## CI windows job _ftelli64 重声明修复（2026-12-16bh，未真机）
+- CI run #19 windows job 死在 forensics.c:60 手工声明 _ftelli64 缺 dllimport（-Werror=attributes）。同类全扫生产代码仅此两处手工 CRT 重声明，收进 CCS_WIN32STUB 守卫、真实 MinGW 靠 stdio.h；win32-syntax-check 新增块外重声明门禁。细节 docs/fix-report-2026-12-16bh.md。
+- 门禁：gcc CI 同款 -Werror 0 警告；串行 selftest FAIL 0 / SKIP 20；win32 桩头 gated 177/177。真实 MinGW 以推送后 CI 为准。
 
 ## CI windows job %zu 格式修复（2026-12-16bg，未真机）
 - CI run #17 windows job 死在 txn.c:18294 sb_addf %zu：MinGW format(printf) 按 ms_printf 检查不认 %z。双审查全扫 22 处 %zu 全改 %llu+(unsigned long long) 强转，schema_warn/schema_err/logf_ 补 format 属性。细节 docs/fix-report-2026-12-16bg.md。
