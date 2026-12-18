@@ -1,6 +1,10 @@
 # 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
 
-## CI windows selftest run #27 修复（2026-12-17bm，待推送）
+## CI windows selftest 34 FAIL 根因修复（2026-12-18bn，待推送）
+- run #28/#30 exit 34，探针 4de9846 注解钉死：manifest 追加 errno=22。真因：摘要文件经 ccs_fopen_nofollow 的 fopen "wbx" 独占创建，CI MINGW64 链 msvcrt.dll 不认 C11 'x' 模式字符恒 EINVAL（Wine msvcrt 支持故本地测不出）。全树仅 3 处 wbx（util/forensics/main），统一改 open(O_EXCL|_O_BINARY)+fdopen("wb")；win32-syntax-check 加 fopen 模式 x/e 门禁；探针注解保留。细节 docs/fix-report-2026-12-18bn.md。
+- 门禁：win32 桩头 178/178+45/45；Linux 构建 0 警告、串行 selftest FAIL 0/SKIP 20；MinGW13 全量 rc=0 0 警告；Wine 余 FAIL 7 与上轮逐项相同（全桩伪影），txn 组零 FAIL。待推送批准卡；CI production/冒烟/artifact 与真机自动修复未验证。
+
+## CI windows selftest run #27 修复（2026-12-17bm，已推送 run #28）
 - run #27 selftest 完整跑完 exit 45：主 FAIL 34 + winengine 11，compat 222/222。主组 34 按「changed 的 FS 动作提交失败」模型逐条枚举精确吻合；post-transform 路径全扫加固：ccs_rename_replace（MoveFileEx 清只读+退避重试+Win32 诊断，atomic_write 与 pack 共用）、_chmod 移到 close 后、快照入口路径规范化（相对绝对化/8.3 还原长名）、ccs_win_temp_dir 不再回落 "."、快照/manifest/forensics/main 二进制模式同扫、Windows nofollow 不再降级。winengine：findstr/ping/不存在 exe 改 System32 绝对路径+自检成对 guard bypass（不扩生产白名单）、cmd 重定向拆 token、want_n 对齐 scan 构造（uac 9/firewall 7/autologin 下限）、掩码补 WARN。细节 docs/fix-report-2026-12-17bm.md。
 - 门禁：Linux gcc -Werror 0 警告、串行 selftest FAIL 0；MinGW13 全量+production -static rc=0；gcc16.2+MSYS2 sysroot 全量 rc=0 0 警告；win32 桩头 178/178+45/45；Wine 总 FAIL 7 全桩伪影逐项有据。待推送批准卡（主聊发起）；CI 后续步 production/冒烟/artifact 与真机自动修复未验证。
 

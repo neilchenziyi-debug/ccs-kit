@@ -50,6 +50,7 @@
 #ifndef _WIN32
 #include <sys/wait.h>
 #else
+#include <io.h> /* _O_BINARY */
 #include <windows.h>
 #endif
 
@@ -8744,7 +8745,7 @@ static FILE *fr_open_output_nofollow(const char *path, FILE *out, int force)
     return f;
 #else
     /* Windows：禁止重解析点（符号链接/junction）；已存在文件默认拒绝
-     * 覆盖；--force 时先 remove 再 "wx" 独占创建——remove 只删该名字，
+     * 覆盖；--force 时先 remove 再 O_EXCL 独占创建——remove 只删该名字，
      * 硬链接另一端内容不受影响（fopen("w") 原地截断会销毁硬链接目标，
      * 故不用）。敏感目标 denylist 为 POSIX 口径，此处不适用。 */
     if (!path || !*path) {
@@ -8765,7 +8766,11 @@ static FILE *fr_open_output_nofollow(const char *path, FILE *out, int force)
         fprintf_term(out, "report：无法写入输出路径（不能移除已存在文件）：%s\n", path);
         return NULL;
     }
-    FILE *f = fopen(path, "wbx");
+    /* open(O_EXCL)+fdopen，不用 fopen "wbx"：msvcrt fopen 不认
+     * 'x' 模式字符恒 EINVAL（CI run #30 根因，见 util.c 同注）。 */
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | _O_BINARY, 0600);
+    FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+    if (!f && fd >= 0) { close(fd); remove(path); }
     if (!f) fprintf_term(out, "report：无法写入输出路径：%s\n", path);
     return f;
 #endif

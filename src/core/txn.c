@@ -1217,7 +1217,7 @@ static int copy_file_bytes(const char *src, const char *dst)
     if (eng_read(src, &data, &len) != 0) return -1;
     ensure_parent_dir(dst, 0700);
     /* P2-8（deep9）：裸 fopen("wb") 跟随重解析点。改 ccs_fopen_nofollow
-     *（重解析点预检 + remove 后 "wx" 独占重建，硬链接另一端不受影响）。 */
+     *（重解析点预检 + remove 后 O_EXCL 独占重建，硬链接另一端不受影响）。 */
     FILE *f = ccs_fopen_nofollow(dst, 0);
     if (!f) { free(data); return -1; }
     int bad = 0;

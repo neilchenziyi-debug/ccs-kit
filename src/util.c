@@ -1121,8 +1121,8 @@ int fputs_term_line(FILE *out, const char *s)
  * 0600；打开后 fstat 纵深复验（常规文件且 nlink==1），不符则关闭并删
  * 掉刚建文件。返回 FILE* 或 NULL（errno 置位：EEXIST=已存在，
  * ELOOP=符号链接）。
- * Windows：重解析点预检 + excl=1 时 "wx" 独占创建；excl=0 时 remove
- * 后 "wx" 重建（remove 只删该名字，硬链接另一端不受影响）。 */
+ * Windows：重解析点预检 + excl=1 时 O_EXCL 独占创建；excl=0 时 remove
+ * 后 O_EXCL 重建（remove 只删该名字，硬链接另一端不受影响）。 */
 FILE *ccs_fopen_nofollow(const char *path, int excl)
 {
     if (!path || !*path) { errno = EINVAL; return NULL; }
@@ -1160,10 +1160,17 @@ FILE *ccs_fopen_nofollow(const char *path, int excl)
         if (excl) { errno = EEXIST; return NULL; }
         if (remove(path) != 0) return NULL;
     }
-    /* "wbx"：二进制模式——文本模式会把 LF 转 CRLF，manifest 摘要/
-     * 快照镜像的字节与哈希口径随之漂移（CI run #27 同类全扫）。 */
-    FILE *f = fopen(path, "wbx");
-    if (!f && errno == 0) errno = EEXIST;
+    /* 独占创建走 open(O_EXCL)+fdopen("wb")，不用 fopen "wbx"：
+     * CI 的 MINGW64 链 msvcrt.dll，其 fopen 不认 C11 的 'x' 模式
+     * 字符、恒 EINVAL（gnulib fopen 可移植性表：mingw with MSVCRT
+     * 不支持 'x'；Wine 的 msvcrt 支持，故 Wine 自检测不出）。
+     * manifest 摘要文件经此打开，run #28/#30 的 34 FAIL 即此因：
+     * 摘要写失败→manifest 追加整体失败→快照回滚。_O_BINARY：
+     * 文本模式会把 LF 转 CRLF，摘要/镜像字节与哈希口径漂移。 */
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | _O_BINARY, 0600);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { int e = errno; _close(fd); remove(path); errno = e; }
     return f;
 #endif
 }

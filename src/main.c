@@ -15,6 +15,8 @@
 #include <fcntl.h>
 #endif
 #ifdef _WIN32
+#include <fcntl.h> /* O_EXCL 独占创建 */
+#include <io.h> /* _O_BINARY */
 #include <windows.h>
 #endif
 #ifndef _WIN32
@@ -4391,7 +4393,9 @@ static int cmd_init_config(const char *path)
         return 1;
     }
 #else
-    /* Windows：重解析点预检 + "wx" 独占创建（已存在即失败）。 */
+    /* Windows：重解析点预检 + O_EXCL 独占创建（已存在即失败）。
+     * 不用 fopen "wbx"：msvcrt fopen 不认 'x' 恒 EINVAL（CI run
+     * #30 根因，见 util.c ccs_fopen_nofollow 同注）。 */
     DWORD attr = GetFileAttributesA(target);
     if (attr != INVALID_FILE_ATTRIBUTES) {
         if (attr & FILE_ATTRIBUTE_REPARSE_POINT)
@@ -4400,7 +4404,9 @@ static int cmd_init_config(const char *path)
             fprintf_term_line(stderr, "init-config：%s 已存在，不覆盖\n", target);
         return 1;
     }
-    FILE *f = fopen(target, "wbx");
+    int fd = open(target, O_WRONLY | O_CREAT | O_EXCL | _O_BINARY, 0600);
+    FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+    if (!f && fd >= 0) { close(fd); remove(target); }
     if (!f) {
         fprintf_term_line(stderr, "init-config：无法写入 %s\n", target);
         return 1;

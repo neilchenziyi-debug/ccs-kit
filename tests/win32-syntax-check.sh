@@ -105,6 +105,20 @@ exit 1
 fi
 echo "win32-syntax-check: raw weak attribute gate PASS"
 
+# 回归（CI run #28/#30，探针 annotation 钉死）：CI MINGW64 链
+# msvcrt.dll，其 fopen 不认 C11 'x'/'e' 模式字符、恒 EINVAL；
+# Wine msvcrt 支持，故本地 Wine 自检测不出。manifest 摘要经
+# ccs_fopen_nofollow("wbx") 打开失败→追加整体失败→34 FAIL。
+# src/tests 内禁止 fopen/fdopen 模式串含 x/e，独占创建一律
+# open(O_EXCL|_O_BINARY)+fdopen("wb")。注释行放行。
+mode_bad=$(grep -rnE '(fopen|fdopen)\([^)]*"[rwa][a-z+]*[xe][a-z+]*"' src tests --include='*.c' --include='*.h' | grep -vE ':[[:space:]]*(\*|//|/\*)' || true)
+if [ -n "$mode_bad" ]; then
+echo "FAIL fopen mode x/e (msvcrt EINVAL, CI run #30 regression, use open O_EXCL+fdopen):"
+echo "$mode_bad"
+exit 1
+fi
+echo "win32-syntax-check: fopen mode x/e gate PASS"
+
 fail=0
 gated_total=0
 gated_pass=0
