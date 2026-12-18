@@ -1,6 +1,10 @@
 # 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
 
-## CI windows selftest 34 FAIL 根因修复（2026-12-18bn，待推送）
+## CI windows CLI 冒烟 exit 1 修复（2026-12-18bo，待推送）
+- run #31 selftest 绿（b6ffc78 生效），CLI 冒烟步 exit 1。MinGW+Wine 复现：48 项恰 2 FAIL——root_lock 两用例期望写死 rc=0，Windows 上 Linux 检查项显式 --only 合成 FAIL「本平台不适用」scan rc=2（产品口径无误，脚本未平台感知）。cli-smoke.sh 改 uname 平台感知期望 + JSON 含 root_lock 条目断言（防 --opt=value 解析失败被 rc2 掩盖）+ GHA ::error 失败名单注解；ci-list-checks.sh 同加注解（Wine PASS）。细节 docs/fix-report-2026-12-18bo.md。
+- 门禁：Wine 冒烟 rc=0 48 项全 ok；Linux CI CFLAGS 构建 rc=0、冒烟/list-checks 过。待推送批准卡；CI list-checks/production/artifact 与真机自动修复未验证。
+
+## CI windows selftest 34 FAIL 根因修复（2026-12-18bn，已推送 run #31 selftest 绿）
 - run #28/#30 exit 34，探针 4de9846 注解钉死：manifest 追加 errno=22。真因：摘要文件经 ccs_fopen_nofollow 的 fopen "wbx" 独占创建，CI MINGW64 链 msvcrt.dll 不认 C11 'x' 模式字符恒 EINVAL（Wine msvcrt 支持故本地测不出）。全树仅 3 处 wbx（util/forensics/main），统一改 open(O_EXCL|_O_BINARY)+fdopen("wb")；win32-syntax-check 加 fopen 模式 x/e 门禁；探针注解保留。细节 docs/fix-report-2026-12-18bn.md。
 - 门禁：win32 桩头 178/178+45/45；Linux 构建 0 警告、串行 selftest FAIL 0/SKIP 20；MinGW13 全量 rc=0 0 警告；Wine 余 FAIL 7 与上轮逐项相同（全桩伪影），txn 组零 FAIL。待推送批准卡；CI production/冒烟/artifact 与真机自动修复未验证。
 

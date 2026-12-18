@@ -16,6 +16,7 @@ set -e
 BIN="${1:-./ccs-audit}"
 
 fail=0
+FAILS=""
 check_platform() {
     plat="$1"; shift
     out="$("$BIN" list-checks --platform "$plat")"
@@ -25,13 +26,13 @@ check_platform() {
     dups="$(printf '%s\n' "$out" | awk 'NR>1 && $1 != "共" {print $1}' | sort | uniq -d)"
     if [ -n "$dups" ]; then
         echo "ci-list-checks: FAIL $plat 重复 id: $dups" >&2
-        fail=1
+        fail=1; FAILS="$FAILS; $plat 重复 id: $dups"
     fi
     # (A) 关键 id 集合。
     for id in "$@"; do
         if ! printf '%s\n' "$out" | grep -q "^$id "; then
             echo "ci-list-checks: FAIL $plat 缺关键 id $id" >&2
-            fail=1
+            fail=1; FAILS="$FAILS; $plat 缺关键 id $id"
         fi
     done
 }
@@ -42,6 +43,10 @@ check_platform bsd bsd_sysctl bsd_cron_persistence bsd_sshd_baseline
 
 if [ "$fail" -ne 0 ]; then
     echo "ci-list-checks: FAIL" >&2
+    # CI 日志正文公开不可读：失败名单经 ::error 注解带出。
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+        printf '::error title=ci-list-checks::FAIL:%s\n' "$FAILS"
+    fi
     exit 1
 fi
 echo "ci-list-checks: PASS"

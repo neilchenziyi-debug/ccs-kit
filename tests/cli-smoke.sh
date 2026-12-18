@@ -12,8 +12,32 @@ trap 'rm -rf "$T"' EXIT
 trap 'rm -rf "$T"; exit 130' INT
 trap 'rm -rf "$T"; exit 143' TERM
 fail=0
+FAILS=""
 ok() { echo "ok   $1"; }
-bad() { echo "FAIL $1"; fail=1; }
+bad() { echo "FAIL $1"; fail=1; FAILS="$FAILS; $1"; }
+# Windows（MSYS2/MinGW/Cygwin）上 root_lock/sysctl 等 Linux 检查项被
+# 显式 --only 时合成 FAIL「本平台不适用」（main.c 口径，故意为之），
+# scan 退出 2 而非 Linux 的 0（run #31 windows CLI 冒烟 exit 1 真因：
+# 两处 root_lock 用例期望写死 0）。CCS_SMOKE_WINDOWS=1 供 Wine 复现
+# 时手动声明（uname 仍报 Linux）。
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) SMOKE_WINDOWS=1 ;;
+    *) SMOKE_WINDOWS=0 ;;
+esac
+[ "${CCS_SMOKE_WINDOWS:-}" = 1 ] && SMOKE_WINDOWS=1
+ROOT_LOCK_RC=0
+[ "$SMOKE_WINDOWS" = 1 ] && ROOT_LOCK_RC=2
+# root_lock scan 用例：除退出码外还断言 JSON 含 root_lock 条目，
+# 防 Windows 上 --opt=value 解析失败（rc 同为 2）被期望值掩盖。
+expect_root_lock_scan() { # 名称 scan参数...（不含 --json/--quiet）
+    name=$1; shift
+    out=$("$BIN" "$@" --json --quiet 2>/dev/null </dev/null); rc=$?
+    if [ "$rc" = "$ROOT_LOCK_RC" ] && printf '%s' "$out" | grep -q '"id": "root_lock"'; then
+        ok "$name (rc=$rc)"
+    else
+        bad "$name (rc=$rc, 期望 $ROOT_LOCK_RC 且 JSON 含 root_lock)"
+    fi
+}
 expect_rc() { # 名称 期望rc 命令...
     name=$1; want=$2; shift 2
     "$@" >/dev/null 2>&1 </dev/null; rc=$?
@@ -44,7 +68,7 @@ expect_rc "空 --custom-checks"      2 "$BIN" scan --custom-checks ""
 expect_rc "未知选项"                2 "$BIN" scan --bogus
 expect_rc "值吞已知选项"            2 "$BIN" scan --config --json
 expect_rc "缺值"                    2 "$BIN" scan --only
-expect_rc "--opt=value"             0 "$BIN" scan --only=root_lock --quiet
+expect_root_lock_scan "--opt=value" scan --only=root_lock
 expect_rc "scan -h"                 0 "$BIN" scan -h
 expect_rc "--version 不吞 bogus"    2 "$BIN" scan --version --bogus
 expect_rc "--version 带多余参数"    2 "$BIN" --version extra
@@ -61,7 +85,7 @@ expect_rc "forensics limit 溢出"    2 "$BIN" forensics users --limit 999999999
 expect_rc "guesser limit 0"         2 "$BIN" guesser --limit 0
 expect_rc "recent 24abc"            2 "$BIN" recent 24abc
 expect_rc "recent 0"                2 "$BIN" recent 0 .
-expect_rc "子目录显式 profile"      0 "$BIN" scan --profile cp-debian --only root_lock --quiet
+expect_root_lock_scan "子目录显式 profile" scan --profile cp-debian --only root_lock
 # 重复 --only 取并集（两项都扫）
 "$BIN" scan --json --quiet --only sysctl --only root_lock >union.json 2>/dev/null </dev/null
 if command -v python3 >/dev/null 2>&1; then
@@ -107,4 +131,9 @@ mkdir hij && cd hij && ln -s /tmp ccs-audit-out
 [ "$rc" != 0 ] && [ "$rc" != 2 ] && ok "输出目录为符号链接 → 拒绝 (rc=$rc)" || bad "输出目录符号链接未被拒绝 (rc=$rc)"
 cd "$T"
 rm -rf "$T"
+# CI 日志正文公开不可读：失败名单经 ::error 注解带出（同 selftest
+# 探针口径），下轮红可直接读 annotations，不靠 exit code 猜。
+if [ "$fail" != 0 ] && [ "${GITHUB_ACTIONS:-}" = true ]; then
+    printf '::error title=cli-smoke::FAIL:%s\n' "$FAILS"
+fi
 exit $fail
