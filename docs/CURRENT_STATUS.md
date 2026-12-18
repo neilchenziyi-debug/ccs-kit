@@ -1,6 +1,9 @@
 # 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
 
-## CI windows CLI 冒烟 exit 1 修复（2026-12-18bo，待推送）
+## CI windows CLI 冒烟 2 FAIL 修复（2026-12-18bp，待推送）
+- run #32 构建/selftest 绿，冒烟 48 项恰 2 FAIL：--help 写 /dev/full rc=0（MSYS2 无 ENOSPC 语义）、输出目录符号链接未被拒绝 rc=2（MSYS2 ln -s 默认复制语义建真目录）。产品无误（重解析点检查 Wine 实证拒绝 rc=1）。cli-smoke.sh：/dev/full 用例 Windows 明示跳过、Linux 覆盖；链接用例 Windows 改 mklink /J 真 junction。门禁 Wine/Linux 冒烟均 rc=0 48 ok。细节 docs/fix-report-2026-12-18bp.md。待推送；list-checks/production/artifact 与真机未验证。
+
+## CI windows CLI 冒烟 exit 1 修复（2026-12-18bo，已推送 run #32）
 - run #31 selftest 绿（b6ffc78 生效），CLI 冒烟步 exit 1。MinGW+Wine 复现：48 项恰 2 FAIL——root_lock 两用例期望写死 rc=0，Windows 上 Linux 检查项显式 --only 合成 FAIL「本平台不适用」scan rc=2（产品口径无误，脚本未平台感知）。cli-smoke.sh 改 uname 平台感知期望 + JSON 含 root_lock 条目断言（防 --opt=value 解析失败被 rc2 掩盖）+ GHA ::error 失败名单注解；ci-list-checks.sh 同加注解（Wine PASS）。细节 docs/fix-report-2026-12-18bo.md。
 - 门禁：Wine 冒烟 rc=0 48 项全 ok；Linux CI CFLAGS 构建 rc=0、冒烟/list-checks 过。待推送批准卡；CI list-checks/production/artifact 与真机自动修复未验证。
 

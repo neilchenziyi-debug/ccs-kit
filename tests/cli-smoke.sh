@@ -118,15 +118,36 @@ echo old > exist.json
 [ "$rc" = 1 ] && ! grep -q "机读 JSON 已写入" fr.out \
     && ok "report 写失败 rc=1 且不报已写入" || bad "report 写失败 rc=$rc"
 cd "$T"
-# stdout 写失败不假成功
-"$BIN" --help > /dev/full 2>/dev/null; rc=$?
-[ "$rc" != 0 ] && ok "--help 写 /dev/full 非零 (rc=$rc)" || bad "--help 写 /dev/full rc=0"
+# stdout 写失败不假成功。MSYS2 的 /dev/full 无 ENOSPC 设备语义
+#（重定向写成功、rc=0，run #32 实测），Windows 上无等价满盘设备，
+# 跳过并明示；fflush/ferror 检查为跨平台同一代码路径，Linux job
+# 的本用例继续覆盖，不假装 Windows 测过。
+if [ "$SMOKE_WINDOWS" = 1 ]; then
+    ok "--help 写 /dev/full 跳过（MSYS2 无 ENOSPC 语义，Linux 覆盖）"
+else
+    "$BIN" --help > /dev/full 2>/dev/null; rc=$?
+    [ "$rc" != 0 ] && ok "--help 写 /dev/full 非零 (rc=$rc)" || bad "--help 写 /dev/full rc=0"
+fi
 # diff-scan 比 msg
 printf '[{"id":"a","sev":"FAIL","msg":"x"}]' > d1.json
 printf '[{"id":"a","sev":"FAIL","msg":"y"}]' > d2.json
 expect_rc "diff-scan msg 变化"      1 "$BIN" diff-scan d1.json d2.json
-# 输出目录被符号链接劫持时必须拒绝（不得跟随）
-mkdir hij && cd hij && ln -s /tmp ccs-audit-out
+# 输出目录被符号链接劫持时必须拒绝（不得跟随）。MSYS2 默认
+# winsymlinks 为复制语义，ln -s 建出的是真目录副本而非链接，
+# 产品无从拒绝、scan 正常跑完 rc=2（run #32 实测）；Windows 上
+# 改用 mklink /J 建真 junction（重解析点，免特权），产品
+# ensure_out_dir 的 FILE_ATTRIBUTE_REPARSE_POINT 检查应拒绝。
+# MSYS2_ARG_CONV_EXCL 防 MSYS2 把 /c、/J 转成 Windows 路径。
+mkdir hij hij-target && cd hij
+if [ "$SMOKE_WINDOWS" = 1 ] && command -v cmd.exe >/dev/null 2>&1 \
+        && command -v cygpath >/dev/null 2>&1; then
+    MSYS2_ARG_CONV_EXCL='*' cmd.exe /c mklink /J ccs-audit-out \
+        "$(cygpath -w "$T/hij-target")" >/dev/null 2>&1
+fi
+# mklink 不可用/失败时退回 ln -s（Wine 复现环境无 cmd.exe/cygpath，
+# Wine 把 Unix 符号链接映射为重解析点，产品同样拒绝）；真 Windows
+# 上若 mklink 失败且 ln -s 只建副本，下面的 rc 断言仍会 FAIL，不掩盖。
+[ -e ccs-audit-out ] || ln -s "$T/hij-target" ccs-audit-out
 "$BIN" scan --only sysctl --quiet >/dev/null 2>&1 </dev/null; rc=$?
 [ "$rc" != 0 ] && [ "$rc" != 2 ] && ok "输出目录为符号链接 → 拒绝 (rc=$rc)" || bad "输出目录符号链接未被拒绝 (rc=$rc)"
 cd "$T"
