@@ -1030,9 +1030,9 @@ static int atomic_write_impl(const char *path, const char *data, size_t len, int
         off += (size_t)w;
     }
 #ifdef _WIN32
-    /* MSVCRT 无 fchmod：对刚建的临时文件按路径 _chmod（只有只读位：
-     * mode 含属主写位 → 可写，否则只读，是 Windows 侧的诚实等价） */
-    if (!bad && _chmod(tmpl, (mode & 0200) ? (_S_IREAD | _S_IWRITE) : _S_IREAD) != 0) bad = 1;
+    /* MSVCRT 无 fchmod：_chmod 按路径改只读位，须在 close(fd) 之后
+     * 做（文件仍打开时 SetFileAttributes 语义不稳，CI run #27
+     * changed 动作全挂的候选点之一）；见下方 close 后分支。 */
 #else
     if (!bad && have_old_stat) {
         /* deep48 B-P2: chown/chmod first, xattr copy
@@ -1074,6 +1074,14 @@ static int atomic_write_impl(const char *path, const char *data, size_t len, int
 #endif
     if (!bad && fsync(fd) != 0) bad = 1;
     if (close(fd) != 0) bad = 1;
+#ifdef _WIN32
+    /* close 后再 _chmod 临时文件（只有只读位：mode 含属主写位 →
+     * 可写，否则只读，是 Windows 侧的诚实等价）。 */
+    if (!bad && _chmod(tmpl, (mode & 0200) ? (_S_IREAD | _S_IWRITE) : _S_IREAD) != 0) {
+        txn_diag("atomic_write/chmod", target, errno);
+        bad = 1;
+    }
+#endif
     if (bad) { unlink(tmpl); return -1; }
 #ifndef _WIN32
     /* nofollow：rename 前复核目标仍非符号链接。即使复核与 rename 之间
@@ -1091,10 +1099,18 @@ static int atomic_write_impl(const char *path, const char *data, size_t len, int
 #endif
 #ifdef _WIN32
     /* MSVCRT 的 rename 不覆盖已存在目标（EEXIST），与 POSIX 语义不同：
-     * 用 MoveFileExA 的 REPLACE_EXISTING 才是等价的原子替换。 */
-    if (!MoveFileExA(tmpl, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        unlink(tmpl);
-        return -1;
+     * ccs_rename_replace 走 MoveFileExA REPLACE_EXISTING，目标只读/
+     * 被 Defender 扫描占用时清只读 + 退避重试（CI run #27）。 */
+    {
+        unsigned long win_err = 0;
+        if (ccs_rename_replace_ex(tmpl, target, &win_err) != 0) {
+            txn_diag("atomic_write/rename", target, errno);
+            if (txn_diag_enabled())
+                fprintf(stderr, "txn-diag: atomic_write/rename win_err=%lu\n",
+                        win_err);
+            unlink(tmpl);
+            return -1;
+        }
     }
 #else
     if (rename(tmpl, target) != 0) { txn_diag("atomic_write/rename", target, errno); unlink(tmpl); return -1; }
@@ -1125,26 +1141,19 @@ static int atomic_write(const char *path, const char *data, size_t len)
 
 /* 严格原子写（不跟随符号链接）：用于用户可控命名空间的文件重写。
  * 目标是符号链接时拒绝执行（-1），调用方不得降级为跟随写。
- * Windows 模型不解析符号链接（见 atomic_write_impl 注释），直接沿用 atomic_write。 */
+ * Windows 走 impl 的 follow=0 分支（重解析点预检 + 写前复核，
+ * D4-P2-30），不再降级为 follow=1 的 atomic_write。 */
 static int atomic_write_nofollow(const char *path, const char *data, size_t len)
 {
-#ifdef _WIN32
-    return atomic_write(path, data, len);
-#else
     return atomic_write_impl(path, data, len, 0, 0);
-#endif
 }
 
 /* 不跟随 + 强制模式写：新建与既有文件一律按 mode 落盘（审查 P1，
- * 弱密码记录 0600）。mode 为 0 时等同 atomic_write_nofollow。 */
+ * 弱密码记录 0600）。mode 为 0 时等同 atomic_write_nofollow。
+ * Windows 的 mode 只表达只读位（ACL 语义不在此模型内）。 */
 static int atomic_write_nofollow_mode(const char *path, const char *data, size_t len, mode_t mode)
 {
-#ifdef _WIN32
-    (void)mode;
-    return atomic_write(path, data, len);
-#else
     return atomic_write_impl(path, data, len, 0, mode);
-#endif
 }
 
 /* 不跟随符号链接读文件（exec_fs 的 nofollow 分支用）：O_NOFOLLOW 打开，
@@ -1196,6 +1205,8 @@ static void ensure_parent_dir(const char *path, mode_t mode)
 {
     char *dir = xstrdup(path);
     char *slash = strrchr(dir, '/');
+    char *bslash = strrchr(dir, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
     if (slash) { *slash = '\0'; mkdir_p(dir, mode); }
     free(dir);
 }
@@ -1253,7 +1264,9 @@ static int copy_file_bytes_checked(const char *src, const char *dst, const struc
      * O_TRUNC 跟随重解析点/硬链接原地截断。 */
     if (ccs_win_is_reparse_point(dst) == 1) { free(data); return -1; }
     unlink(dst);
-    int out = open(dst, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    /* O_BINARY：文本模式 write 把 LF 转 CRLF，镜像字节与 e.sha256
+     * （按原文算）不一致，Windows 回滚/undo 的 SHA 校验恒失败。 */
+    int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | _O_BINARY, 0600);
     if (out < 0) { free(data); return -1; }
     int bad = 0;
     for (size_t off = 0; off < len; ) {
@@ -2051,7 +2064,7 @@ static int manifest_write_digest_hex(const char *backup_dir, const char *hex)
     char *dp = str_fmt("%s/.manifest.sha256", backup_dir);
     char *tmp = str_fmt("%s/.manifest.sha256.XXXXXX", backup_dir);
     int tfd = mkstemp(tmp);
-    FILE *f = tfd >= 0 ? fdopen(tfd, "w") : NULL;
+    FILE *f = tfd >= 0 ? fdopen(tfd, "wb") : NULL;
     if (!f) {
         if (tfd >= 0) close(tfd);
         unlink(tmp);
@@ -2166,7 +2179,7 @@ static int round_manifest_append_line(struct txn_round *r, const char *line_in)
 #ifdef _WIN32
         /* P2-8：manifest 是重解析点时拒绝读写（不跟随）。 */
         if (ccs_win_is_reparse_point(mp) == 1) { free(mp); return -1; }
-        FILE *rf = fopen(mp, "r");
+        FILE *rf = fopen(mp, "rb");
         char h[16] = {0};
         ok = rf && fgets(h, sizeof(h), rf) && strcmp(h, "V\t2\n") == 0;
         if (rf) fclose(rf);
@@ -2188,12 +2201,14 @@ static int round_manifest_append_line(struct txn_round *r, const char *line_in)
     if (ccs_win_is_reparse_point(mp) == 1) { free(mp); return -1; }
 #endif
 #ifdef _WIN32
-    FILE *f = fopen(mp, "a");
+    /* "ab"：文本模式写 CRLF 与增量摘要的 LF 口径漂移，undo 摘要
+     * 校验恒不一致、行尾 \r 还污染路径字段（CI run #27 同扫）。 */
+    FILE *f = fopen(mp, "ab");
 #else
     /* POSIX 同口径：O_NOFOLLOW 追加打开，预置符号链接 manifest
      * 不得被跟随写（旧 fopen("a") 会跟随）。 */
     int mfd = open(mp, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
-    FILE *f = mfd >= 0 ? fdopen(mfd, "a") : NULL;
+    FILE *f = mfd >= 0 ? fdopen(mfd, "ab") : NULL;
     if (!f && mfd >= 0) close(mfd);
 #endif
     free(mp);
@@ -2295,12 +2310,50 @@ static int round_manifest_append(struct txn_round *r, const struct snap_entry *e
     return rc;
 }
 
+#ifdef _WIN32
+/* Windows 路径规范化：相对路径经 GetFullPathNameA 绝对化、8.3 短名
+ * 分量（RUNNER~1 类）经 GetLongPathNameA 还原长名，再过
+ * txn_path_safe。目标尚不存在（N 记录）时对父目录取长名再拼回
+ * 末分量。失败返回 NULL，调用方按非规范路径拒绝（fail-closed）。
+ * CI run #27：沙箱路径形态若含相对/短名分量，changed 动作会在
+ * 快照入口被整批拒绝，症状与原子写失败不可区分。 */
+static char *win_canonicalize_path(const char *path)
+{
+    char full[CCS_TXN_PATH_MAX];
+    DWORD n = GetFullPathNameA(path, sizeof(full), full, NULL);
+    if (n == 0 || n >= sizeof(full)) return NULL;
+    char lng[CCS_TXN_PATH_MAX];
+    n = GetLongPathNameA(full, lng, sizeof(lng));
+    if (n > 0 && n < sizeof(lng)) return xstrdup(lng);
+    /* 目标不存在：父目录长名 + 末分量 */
+    char *dir = xstrdup(full);
+    char *slash = strrchr(dir, '\\');
+    char *fslash = strrchr(dir, '/');
+    if (fslash && (!slash || fslash > slash)) slash = fslash;
+    if (!slash || slash == dir) { free(dir); return xstrdup(full); }
+    *slash = '\0';
+    const char *base = slash + 1;
+    n = GetLongPathNameA(dir, lng, sizeof(lng));
+    char *out = (n > 0 && n < sizeof(lng))
+                    ? str_fmt("%s\\%s", lng, base)
+                    : xstrdup(full);
+    free(dir);
+    return out;
+}
+#endif
+
 /* 同时登记本项快照与整轮快照（整轮只记首次，undo 用） */
 static int ensure_snapshots(struct txn *t, const char *path)
 {
     /* C-P1-1：入口统一词法规范化消 "." 分量后再校验/登记，
      * manifest 与去重只见规范形。 */
     char *np = path ? normalize_abs_path(path) : NULL;
+#ifdef _WIN32
+    if (np && !txn_path_safe(np)) {
+        char *canon = win_canonicalize_path(np);
+        if (canon) { free(np); np = canon; }
+    }
+#endif
     if (!np || !txn_path_safe(np)) {
         logf_(t, "  [snapshot] 拒绝非规范路径（须绝对、无 ..、无空分量/控制字符）：%s\n", path ? path : "(null)");
         free(np);
@@ -21514,7 +21567,7 @@ static int undo_read_digest(const char *backup_dir, char hex[65])
     int rc = -1;
     if (txn_trusted_file_ok(dp, &st)) {
 #ifdef _WIN32
-        FILE *f = ccs_win_is_reparse_point(dp) == 1 ? NULL : fopen(dp, "r");
+        FILE *f = ccs_win_is_reparse_point(dp) == 1 ? NULL : fopen(dp, "rb");
         if (f) {
             char line[128];
             if (fgets(line, sizeof(line), f)) {

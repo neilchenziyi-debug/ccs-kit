@@ -4204,7 +4204,7 @@ static int cmd_pack(const struct options *opt)
         FILE *mf = NULL;
         if (pack_mkdtemp("ccs-marker", mtmpl, sizeof(mtmpl)) != 0) { fprintf_term(stderr, "pack：mkdtemp 失败\n"); unlink(workp); return 1; }
         tmpmark = str_fmt("%s/ccs-audit.cp", mtmpl);
-        mf = fopen(tmpmark, "w");
+        mf = fopen(tmpmark, "wb");
         if (!mf) { fprintf_term(stderr, "pack：无法写标记临时文件\n"); free(tmpmark); rm_rf(mtmpl); unlink(workp); return 1; }
         fprintf(mf,
                 "ccs-audit-cp-triage-marker v1\n"
@@ -4251,7 +4251,7 @@ static int cmd_pack(const struct options *opt)
      * 非常规文件，拒绝并删临时文件，目标原样不动；rename 本身对常规
      * 文件是原子替换，不跟随符号链接。 */
     if (pack_check_out_target_nofollow(outp) != 0) { unlink(workp); return 1; }
-    if (rename(workp, outp) != 0) {
+    if (ccs_rename_replace(workp, outp) != 0) {
         fprintf_term_line(stderr, "pack：rename 临时文件到输出失败：%s\n", outp);
         unlink(workp);
         return 1;
@@ -4384,7 +4384,7 @@ static int cmd_init_config(const char *path)
         }
         return 1;
     }
-    FILE *f = fdopen(fd, "w");
+    FILE *f = fdopen(fd, "wb");
     if (!f) {
         close(fd);
         fprintf_term_line(stderr, "init-config：无法写入 %s\n", target);
@@ -4400,7 +4400,7 @@ static int cmd_init_config(const char *path)
             fprintf_term_line(stderr, "init-config：%s 已存在，不覆盖\n", target);
         return 1;
     }
-    FILE *f = fopen(target, "wx");
+    FILE *f = fopen(target, "wbx");
     if (!f) {
         fprintf_term_line(stderr, "init-config：无法写入 %s\n", target);
         return 1;

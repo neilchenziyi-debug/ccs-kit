@@ -1145,7 +1145,7 @@ FILE *ccs_fopen_nofollow(const char *path, int excl)
         errno = EEXIST;
         return NULL;
     }
-    FILE *f = fdopen(fd, "w");
+    FILE *f = fdopen(fd, "wb");
     /* deep6 N5：fdopen 失败时删掉刚创建的文件（旧实现只 close(fd)，
      * 遗留一个 0600 空文件）。保留 fdopen 的 errno。 */
     if (!f) { int e = errno; close(fd); unlink(path); errno = e; }
@@ -1160,10 +1160,59 @@ FILE *ccs_fopen_nofollow(const char *path, int excl)
         if (excl) { errno = EEXIST; return NULL; }
         if (remove(path) != 0) return NULL;
     }
-    FILE *f = fopen(path, "wx");
+    /* "wbx"：二进制模式——文本模式会把 LF 转 CRLF，manifest 摘要/
+     * 快照镜像的字节与哈希口径随之漂移（CI run #27 同类全扫）。 */
+    FILE *f = fopen(path, "wbx");
     if (!f && errno == 0) errno = EEXIST;
     return f;
 #endif
+}
+
+/* 原子替换 rename（见 util.h）：Windows 走 MoveFileExA
+ * REPLACE_EXISTING，目标只读/被扫描占用时清只读 + 退避重试。 */
+int ccs_rename_replace_ex(const char *src, const char *dst,
+                          unsigned long *win_err_out)
+{
+    if (win_err_out) *win_err_out = 0;
+    if (!src || !dst || !*src || !*dst) { errno = EINVAL; return -1; }
+#ifndef _WIN32
+    return rename(src, dst);
+#else
+    DWORD err = 0;
+    for (int attempt = 0; attempt < 50; attempt++) {
+        if (MoveFileExA(src, dst,
+                        MOVEFILE_REPLACE_EXISTING |
+                        MOVEFILE_WRITE_THROUGH))
+            return 0;
+        err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED &&
+            err != ERROR_SHARING_VIOLATION &&
+            err != ERROR_LOCK_VIOLATION)
+            break;
+        /* 目标只读属性会让 REPLACE_EXISTING 直接 ACCESS_DENIED；
+         * 修复动作本就意图改写该文件，清只读后重试（替换失败时
+         * 原文件内容仍在，仅只读位被清，属可接受残余）。 */
+        DWORD attr = GetFileAttributesA(dst);
+        if (attr != INVALID_FILE_ATTRIBUTES &&
+            (attr & FILE_ATTRIBUTE_READONLY))
+            SetFileAttributesA(dst, attr & ~FILE_ATTRIBUTE_READONLY);
+        Sleep(100); /* Defender 实时扫描占用通常为短暂窗口 */
+    }
+    if (win_err_out) *win_err_out = (unsigned long)err;
+    errno = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND
+                ? ENOENT
+            : err == ERROR_ACCESS_DENIED ||
+                      err == ERROR_SHARING_VIOLATION ||
+                      err == ERROR_LOCK_VIOLATION
+                ? EACCES
+                : EIO;
+    return -1;
+#endif
+}
+
+int ccs_rename_replace(const char *src, const char *dst)
+{
+    return ccs_rename_replace_ex(src, dst, NULL);
 }
 
 /* ---- SSH authorized_keys 解析与白名单判定 ---- */

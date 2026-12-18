@@ -22,9 +22,11 @@
  *
  * Wine 预跑说明（本地交叉编译后用 Wine 9.0 预跑，CI windows job
  * 为最终验收）：Wine 的 sc.exe 桩不实现 1060 退出码约定且无真实
- * 服务数据库，powershell.exe 是无输出桩——第 2 组的服务断言与
- * eng_shell 的输出断言在 Wine 下会失败，属已知桩伪影，不为迁就
- * Wine 改动真实 Windows 语义断言。 */
+ * 服务数据库，powershell.exe 是无输出桩，netsh 桩无策略行——
+ * 第 2 组的服务断言、eng_shell 的输出断言、firewall 精确条数
+ * （Wine 5 vs 真机 7）在 Wine 下会失败，属已知桩伪影，不为迁就
+ * Wine 改动真实 Windows 语义断言。findstr/ping/不存在 exe 走
+ * System32 绝对路径（裸名不在引擎白名单内，CI run #27）。 */
 #include "selftest_winengine.h"
 
 #ifdef _WIN32
@@ -52,6 +54,19 @@ static int has_sub(const char *hay, const char *needle)
     return hay && needle && strstr(hay, needle) != NULL;
 }
 
+/* System32 绝对路径：findstr/ping 不在引擎裸名白名单内（deep9
+ * P1-3 fail-closed，CI run #27 真机必挂 5 条），自检改走绝对路径
+ * 而非扩生产白名单。buf 须由调用方持有至 argv 用完。 */
+static const char *sys32_path(char *buf, size_t cap, const char *exe)
+{
+    char dir[MAX_PATH];
+    UINT n = GetSystemDirectoryA(dir, sizeof(dir));
+    if (n == 0 || n >= sizeof(dir)) return exe;
+    if (strlen(dir) + 1 + strlen(exe) + 1 > cap) return exe;
+    snprintf(buf, cap, "%.200s\\%.32s", dir, exe);
+    return buf;
+}
+
 /* ================= 1. 引擎执行语义 ================= */
 static void test_win_engine_exec(void)
 {
@@ -72,24 +87,47 @@ static void test_win_engine_exec(void)
     CHECK(has_sub(r.out, "ccs-probe-42"));
     eng_result_free(&r);
 
-    /* stderr 分离捕获：重定向令牌只出现在 err，不得漏进 out */
-    const char *av_err[] = {"cmd.exe", "/c", "echo ccs-err-42 1>&2", NULL};
+    /* stderr 分离捕获：重定向令牌只出现在 err，不得漏进 out。
+     * argv 拆 token 形态不依赖 cmd /c 引号剥除细则。 */
+    const char *av_err[] = {"cmd.exe", "/c", "echo", "ccs-err-42", "1>&2", NULL};
     r = eng_shell_argv(av_err);
     CHECK(r.rc == 0);
     CHECK(has_sub(r.err, "ccs-err-42"));
     CHECK(!has_sub(r.out, "ccs-err-42"));
     eng_result_free(&r);
 
-    /* 不存在的可执行文件：引擎层失败形态 rc=-1，err 指明 CreateProcess */
-    const char *av_noent[] = {"ccs-no-such-exe-42.exe", NULL};
+    /* 不存在的可执行文件：引擎层失败形态 rc=-1，err 指明
+     * CreateProcess。须用 System32 绝对路径——裸名会被白名单
+     * 拒绝、根本进不了 CreateProcess（CI run #27）。 */
+    char noent_path[MAX_PATH];
+    const char *av_noent[] = {
+        sys32_path(noent_path, sizeof(noent_path),
+                   "ccs-no-such-exe-42.exe"),
+        NULL};
+    /* findstr/ping/不存在 exe 不在 central-guard 已知安全表内
+     * （未知命令 fail-closed 是产品语义）；本组测的是引擎执行
+     * 语义，固定 argv 成对 bypass，guard 本身另有自检覆盖。 */
+    eng_central_guard_bypass_begin();
     r = eng_shell_argv(av_noent);
+    eng_central_guard_bypass_end();
+    if (r.rc != -1 || !has_sub(r.err, "CreateProcess"))
+        printf("DIAG noent path=%s rc=%d err=[%s]\n", noent_path, r.rc,
+               r.err ? r.err : "(null)");
     CHECK(r.rc == -1);
     CHECK(has_sub(r.err, "CreateProcess"));
     eng_result_free(&r);
 
     /* stdin 载荷：findstr 只回显命中行，未命中行不得出现在 out */
-    const char *av_fs[] = {"findstr.exe", "ccs-stdin-42", NULL};
+    char fs_path[MAX_PATH];
+    const char *av_fs[] = {
+        sys32_path(fs_path, sizeof(fs_path), "findstr.exe"),
+        "ccs-stdin-42", NULL};
+    eng_central_guard_bypass_begin();
     r = eng_shell_argv_stdin(av_fs, "alpha\nbeta ccs-stdin-42 gamma\nomega\n");
+    eng_central_guard_bypass_end();
+    if (r.rc != 0 || !has_sub(r.out, "ccs-stdin-42"))
+        printf("DIAG findstr path=%s rc=%d out=[%s] err=[%s]\n", fs_path,
+               r.rc, r.out ? r.out : "(null)", r.err ? r.err : "(null)");
     CHECK(r.rc == 0);
     CHECK(has_sub(r.out, "ccs-stdin-42"));
     CHECK(!has_sub(r.out, "omega"));
@@ -108,9 +146,14 @@ static void test_win_engine_exec(void)
      * 远小于载荷全长（被杀而非自然退出），且确实等到了超时点附近
      * （不是启动即失败）。测后 eng_set_cmd_timeout(0) 回落默认 60。 */
     eng_set_cmd_timeout(2);
-    const char *av_ping[] = {"ping.exe", "-n", "31", "127.0.0.1", NULL};
+    char ping_path[MAX_PATH];
+    const char *av_ping[] = {
+        sys32_path(ping_path, sizeof(ping_path), "ping.exe"),
+        "-n", "31", "127.0.0.1", NULL};
     ULONGLONG t0 = GetTickCount64();
+    eng_central_guard_bypass_begin();
     r = eng_shell_argv(av_ping);
+    eng_central_guard_bypass_end();
     ULONGLONG dt = GetTickCount64() - t0;
     eng_set_cmd_timeout(0);
     CHECK(r.rc == -1);
@@ -207,7 +250,8 @@ static void pin_config(void)
 /* 执行一项检查的 scan 并断言结构：注册表可选中、scan 返回 0、
  * findings 至少 1 条且每条 detail 非空、总体状态合法且落在
  * status_mask 允许集合内；want_n>0 时另断言精确条数（该项在
- * 钉死配置下构造确定，如 autologin 恒 2 条：两项注册表判定）。 */
+ * 钉死配置下构造确定），want_n<0 时断言下限 -want_n（条数随
+ * 宿主状态在小范围内变，如 autologin 3-4 条）。 */
 static void check_one(const char *id, int want_n, unsigned status_mask)
 {
     const struct check_item *it = registry_find(id);
@@ -224,6 +268,7 @@ static void check_one(const char *id, int want_n, unsigned status_mask)
     int st = findings_status(&f);
     CHECK(st >= F_PASS && st <= F_UNSUPPORTED && (status_mask & ST_BIT(st)) != 0);
     if (want_n > 0) CHECK(f.n == want_n);
+    else if (want_n < 0) CHECK(f.n >= -want_n);
     /* 逐项留痕：CI 日志可直接点名每项检查真实执行后的条数与状态 */
     printf("RUN win-check %s: findings=%d status=%d\n", id, f.n, st);
     findings_free(&f);
@@ -236,8 +281,12 @@ static void test_win_checks_e2e(void)
     unsetenv("CCS_AUDIT_ROOT");
     pin_config();
 
-    /* 注册表/文件类：构造条数确定，状态集合按各 scan 分支推导 */
-    check_one("win_autologin", 2, ST_BIT(F_PASS) | ST_BIT(F_FAIL));
+    /* 注册表/文件类：构造条数确定，状态集合按各 scan 分支推导。
+     * autologin 恒 3 条（AutoAdminLogon/ForceAutoLogon/
+     * DefaultPassword）+ DefaultUserName 存在时 +1 条 INFO，
+     * 故下限 3；查询未知合法产 WARN，掩码含之（CI run #27）。 */
+    check_one("win_autologin", -3,
+              ST_BIT(F_PASS) | ST_BIT(F_FAIL) | ST_BIT(F_WARN));
     check_one("win_smbv1_lanman", 3,
               ST_BIT(F_PASS) | ST_BIT(F_FAIL) | ST_BIT(F_WARN));
     check_one("win_auto_update", 2,
@@ -253,8 +302,12 @@ static void test_win_checks_e2e(void)
      * 但 finding 条数不再随接口数变） */
     check_one("win_llmnr_netbios", 0,
               ST_BIT(F_PASS) | ST_BIT(F_FAIL) | ST_BIT(F_WARN));
-    check_one("win_uac", 3, ST_ALL);
-    check_one("win_firewall_profiles", 3, ST_ALL);
+    /* uac 构造恒 9 条（4 项具名值 + uac_tab 五项，缺失也产一条）；
+     * firewall 在 en-US runner 上恒 7 条（三 profile + private/
+     * public 各入站默认与通知两条，netsh 策略行可解析时）——
+     * Wine netsh 桩解析失败只有 5 条，属桩伪影（CI run #27）。 */
+    check_one("win_uac", 9, ST_ALL);
+    check_one("win_firewall_profiles", 7, ST_ALL);
     check_one("win_eventlog_cleared", 2, ST_ALL);
     /* baseline 在钉死配置下短路：无基线名单 → 单条 PASS 即返回，
      * 不枚举宿主账户，条数恒 1（与宿主账户集无关） */
@@ -263,7 +316,9 @@ static void test_win_checks_e2e(void)
      * F_UNSUPPORTED（读不到才 UNSUPPORTED，属环境异常） */
     check_one("win_hosts_hijack", 0,
               ST_BIT(F_PASS) | ST_BIT(F_FAIL) | ST_BIT(F_WARN));
-    check_one("win_runkeys_persistence", 0, ST_BIT(F_PASS) | ST_BIT(F_FAIL));
+    /* runkeys 合法产 WARN（弱信号落点/HKCU 归属不一致），掩码含之 */
+    check_one("win_runkeys_persistence", 0,
+              ST_BIT(F_PASS) | ST_BIT(F_FAIL) | ST_BIT(F_WARN));
 
     /* 工具枚举/策略类：失败分支落 F_UNSUPPORTED、成功分支逐项产出，
      * 条数随宿主状态变，只断言结构与状态合法 */

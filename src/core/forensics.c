@@ -8739,7 +8739,7 @@ static FILE *fr_open_output_nofollow(const char *path, FILE *out, int force)
         return NULL;
     }
     close(pfd);
-    FILE *f = fdopen(fd, "w");
+    FILE *f = fdopen(fd, "wb");
     if (!f) close(fd);
     return f;
 #else
@@ -8765,7 +8765,7 @@ static FILE *fr_open_output_nofollow(const char *path, FILE *out, int force)
         fprintf_term(out, "report：无法写入输出路径（不能移除已存在文件）：%s\n", path);
         return NULL;
     }
-    FILE *f = fopen(path, "wx");
+    FILE *f = fopen(path, "wbx");
     if (!f) fprintf_term(out, "report：无法写入输出路径：%s\n", path);
     return f;
 #endif

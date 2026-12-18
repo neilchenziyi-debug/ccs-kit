@@ -187,6 +187,8 @@ static void test_d4_helpers(void)
         char dir[512];
         char td[256];
         if (ccs_win_temp_dir(td, sizeof(td)) != 0) return;
+        /* 临时目录须盘符/UNC 绝对，不得回落 "."（CI run #27） */
+        CHECK_INT(ccs_win_drive_abs_path(td), 1);
         snprintf(dir, sizeof(dir), "%s/ccs-win-d4-XXXXXX", td);
 #else
         char dir[] = "/tmp/ccs-win-d4-XXXXXX";

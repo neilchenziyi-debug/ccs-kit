@@ -107,8 +107,9 @@ static inline int ccs_win_drive_abs_path(const char *p)
 long ccs_getline(char **lineptr, size_t *n, FILE *stream);
 /* 可用临时目录（无尾斜杠，盘根 C:\ 除外）：依次验 TMP/TEMP env、
  * GetTempPathA、%USERPROFILE%\AppData\Local\Temp、%SystemRoot%\Temp，
- * 每候选须盘符/UNC 绝对且目录真实存在；全败回落 "."。GetTempPathA
- * 本身只回读 env 不验存在，故不能单独用。0=成功，-1=buf 太小。 */
+ * 每候选须盘符/UNC 绝对且目录真实存在（MSYS2 /c/... 形先译盘符）；
+ * 全败返回 -1（不回落 "."，相对路径会毒化快照登记）。GetTempPathA
+ * 本身只回读 env 不验存在，故不能单独用。0=成功，-1=无可用目录。 */
 int ccs_win_temp_dir(char *buf, size_t cap);
 /* open_memstream 等价实现（selftest 捕获输出用）：以临时文件为背板，
  * ccs_fclose 时把内容读入 *bufp（malloc，NUL 结尾）并置 *sizep，

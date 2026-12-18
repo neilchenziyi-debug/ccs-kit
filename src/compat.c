@@ -1062,6 +1062,20 @@ void ccs_regfree(ccs_regex_t *preg)
 
 static int win_temp_candidate(char *buf, size_t cap, const char *cand)
 {
+    /* MSYS2 形态 /c/Users/... 译成 C:/Users/... 再验（原生进程
+     * 读到的 USERPROFILE/TEMP 可能已被 MSYS2 转成 POSIX 形）。 */
+    char xlated[MAX_PATH];
+    if (cand && cand[0] == '/' &&
+        ((cand[1] >= 'a' && cand[1] <= 'z') ||
+         (cand[1] >= 'A' && cand[1] <= 'Z')) &&
+        (cand[2] == '/' || cand[2] == '\0') &&
+        strlen(cand) + 2 < sizeof(xlated)) {
+        xlated[0] = cand[1];
+        xlated[1] = ':';
+        strcpy(xlated + 2, cand + 2);
+        if (!xlated[2]) strcpy(xlated + 2, "/");
+        cand = xlated;
+    }
     if (!ccs_win_drive_abs_path(cand)) return -1;
     DWORD a = GetFileAttributesA(cand);
     if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY))
@@ -1097,9 +1111,10 @@ int ccs_win_temp_dir(char *buf, size_t cap)
             if (win_temp_candidate(buf, cap, cand) == 0) return 0;
         }
     }
-    buf[0] = '.';
-    buf[1] = '\0';
-    return 0;
+    /* 不回落 "."：相对路径会让 selftest 沙箱/快照登记整体被
+     * txn_path_safe 拒绝且症状远离根因（CI run #27 候选根因）。
+     * 无可用临时目录即诚实失败，调用方各自 fail-hard/降级。 */
+    return -1;
 }
 
 long ccs_getline(char **lineptr, size_t *n, FILE *stream)

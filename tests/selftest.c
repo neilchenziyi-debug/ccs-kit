@@ -831,6 +831,22 @@ static void test_txn_fs(void)
     CHECK(c && strstr(c, "minlen=14") && !strstr(c, "minlen=20")); /* 前缀已存在 → 不追加 */
     free(c);
     spath_release(tf);
+
+    /* ccs_rename_replace 覆盖已存在目标（含只读目标）：Windows CRT
+     * rename 在目标已存在时失败，须走 MoveFileEx REPLACE_EXISTING
+     * + 清只读（CI run #27 changed 动作全挂回归）。 */
+    char *rdst = spath("rename-dst.conf");
+    char *rsrc = spath("rename-src.conf");
+    wfile(rdst, "old\n");
+    chmod(rdst, 0444);
+    wfile(rsrc, "new\n");
+    CHECK(ccs_rename_replace(rsrc, rdst) == 0);
+    c = rfile(rdst);
+    CHECK(c && strcmp(c, "new\n") == 0);
+    free(c);
+    chmod(rdst, 0644);
+    spath_release(rdst);
+    spath_release(rsrc);
 }
 
 /* ================= txn 失败语义 / 回滚 / 步骤链 ================= */
@@ -3822,7 +3838,12 @@ int run_selftests_mode(int mode)
     }
     snprintf(g_sandbox, sizeof(g_sandbox), "%s", tmpl);
     chmod(g_sandbox, 0755); /* umask 无关 */
-    g_devnull = fopen("/dev/null", "w");
+#ifdef _WIN32
+    /* 沙箱实际形态留痕：CI 日志可直接核对盘符/短名/相对形态
+     * （CI run #27 定位时日志尾无此信息，只能计数反推）。 */
+    printf("selftest: sandbox=%s\n", g_sandbox);
+#endif
+    g_devnull = fopen("/dev/null", "wb");
     if (!g_devnull) g_devnull = stderr;
 
 #ifdef _WIN32

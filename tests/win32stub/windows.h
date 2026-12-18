@@ -131,6 +131,10 @@ BOOL GetExitCodeProcess(HANDLE hProcess, DWORD *lpExitCode);
 void Sleep(DWORD dwMilliseconds);
 DWORD GetModuleFileNameA(LPVOID hModule, LPSTR lpFilename, DWORD nSize);
 DWORD GetFileAttributesA(LPCSTR lpFileName);
+BOOL SetFileAttributesA(LPCSTR lpFileName, DWORD dwFileAttributes);
+DWORD GetLongPathNameA(LPCSTR lpszShortPath, LPSTR lpszLongPath,
+                       DWORD cchBuffer);
+UINT GetSystemDirectoryA(LPSTR lpBuffer, UINT uSize);
 HANDLE FindFirstFileA(LPCSTR lpFileName, WIN32_FIND_DATAA *lpFindFileData);
 BOOL FindNextFileA(HANDLE hFindFile, WIN32_FIND_DATAA *lpFindFileData);
 BOOL FindClose(HANDLE hFindFile);
@@ -236,6 +240,9 @@ LONG RegCloseKey(HKEY);
 #define ERROR_FILE_NOT_FOUND 2UL
 #define ERROR_PATH_NOT_FOUND 3UL
 #define ERROR_INSUFFICIENT_BUFFER 122UL
+#define ERROR_ACCESS_DENIED 5UL
+#define ERROR_SHARING_VIOLATION 32UL
+#define ERROR_LOCK_VIOLATION 33UL
 #define SE_FILE_OBJECT 1UL
 #define OWNER_SECURITY_INFORMATION 0x00000001UL
 #define DACL_SECURITY_INFORMATION 0x00000004UL

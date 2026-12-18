@@ -28,6 +28,9 @@
 #ifndef _O_RDWR
 #define _O_RDWR 0x0002
 #endif
+#ifndef _O_BINARY
+#define _O_BINARY 0x8000
+#endif
 
 int _chmod(const char *path, int mode);
 int _commit(int fd);

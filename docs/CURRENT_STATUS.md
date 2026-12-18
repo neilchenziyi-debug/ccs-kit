@@ -1,6 +1,10 @@
 # 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
 
-## CI windows selftest 修复（2026-12-16bl，待推送）
+## CI windows selftest run #27 修复（2026-12-17bm，待推送）
+- run #27 selftest 完整跑完 exit 45：主 FAIL 34 + winengine 11，compat 222/222。主组 34 按「changed 的 FS 动作提交失败」模型逐条枚举精确吻合；post-transform 路径全扫加固：ccs_rename_replace（MoveFileEx 清只读+退避重试+Win32 诊断，atomic_write 与 pack 共用）、_chmod 移到 close 后、快照入口路径规范化（相对绝对化/8.3 还原长名）、ccs_win_temp_dir 不再回落 "."、快照/manifest/forensics/main 二进制模式同扫、Windows nofollow 不再降级。winengine：findstr/ping/不存在 exe 改 System32 绝对路径+自检成对 guard bypass（不扩生产白名单）、cmd 重定向拆 token、want_n 对齐 scan 构造（uac 9/firewall 7/autologin 下限）、掩码补 WARN。细节 docs/fix-report-2026-12-17bm.md。
+- 门禁：Linux gcc -Werror 0 警告、串行 selftest FAIL 0；MinGW13 全量+production -static rc=0；gcc16.2+MSYS2 sysroot 全量 rc=0 0 警告；win32 桩头 178/178+45/45；Wine 总 FAIL 7 全桩伪影逐项有据。待推送批准卡（主聊发起）；CI 后续步 production/冒烟/artifact 与真机自动修复未验证。
+
+## CI windows selftest 修复（2026-12-16bl，已推送，run #27 已出结果）
 - run #26 编译步过、selftest 同秒失败。本地 MinGW+Wine TEMP=/tmp 复现两层：MSYS2 TEMP POSIX 形态使沙箱 mkdtemp 失败；修后 custom 文件被提权 ACL 信任闸门拒绝、test_custom_v1 空指针崩。修复：ccs_win_temp_dir 中央验盘符/UNC+目录存在（全部临时目录调用点同扫）、selftest stdout 无缓冲、test hooks 豁免属主/ACL（重解析/目录硬拒绝不豁免）、判空守卫、POSIX mode 段 Windows SKIP。细节 docs/fix-report-2026-12-16bl.md。
 - 门禁：Linux gcc -Werror 0 警告、串行 selftest FAIL 0、compat 222/222、win32 桩头 178/178+45/45、本地 MinGW rc=0、Wine 跑完不崩（余 16 FAIL 全 Wine 桩伪影）。待推送批准卡；CI 后续步与真机自动修复未验证。
 

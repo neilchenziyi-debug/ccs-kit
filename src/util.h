@@ -243,6 +243,18 @@ int fputs_term_line(FILE *out, const char *s);
  * 新文件 0600。返回 FILE* 或 NULL（errno：EEXIST=已存在，ELOOP=符号链接）。 */
 FILE *ccs_fopen_nofollow(const char *path, int excl);
 
+/* 原子替换 rename：POSIX rename(2) 本就覆盖已存在目标；Windows CRT
+ * rename 在目标已存在时失败（EEXIST），须走 MoveFileExA
+ * REPLACE_EXISTING 才是等价语义（CI run #27：changed 的 FS 动作在
+ * 真 Windows 全挂、Wine 靠 Unix rename 全过）。Windows 侧对
+ * ERROR_ACCESS_DENIED / SHARING_VIOLATION / LOCK_VIOLATION（目标只读
+ * 或被 Defender 实时扫描短暂占用）清只读属性后短退避重试；最终失败
+ * errno 按 Win32 错误映射，*win_err_out（可 NULL）带原始
+ * GetLastError 供诊断。成功 0，失败 -1。 */
+int ccs_rename_replace_ex(const char *src, const char *dst,
+                          unsigned long *win_err_out);
+int ccs_rename_replace(const char *src, const char *dst);
+
 /* SSH authorized_keys 行解析与白名单判定（key 指纹匹配，替代子串匹配）：
  * 行格式为 [options] keytype base64 [comment]，options 可含带空格的
  * 引号值；白名单只匹配完整 key blob 或其 MD5 指纹，注释永不参与判定。
