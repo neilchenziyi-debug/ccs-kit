@@ -6,6 +6,7 @@
 #include "selftest.h"
 
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -484,7 +485,8 @@ void ccs_selftest_note_skip_group(void) { g_skip_group++; }
     if (!T_LINUX_COMPILE || eng_probe()->os != OS_LINUX) { \
         g_skip++; printf("SKIP %s:%d (non-Linux)\n", __func__, __LINE__); \
     } else if (cond) { g_pass++; printf("PASS %s:%d\n", __func__, __LINE__); } \
-    else { g_fail++; printf("FAIL %s:%d  (%s)\n", __func__, __LINE__, #cond); } \
+    else { g_fail++; printf("FAIL %s:%d  (%s)\n", __func__, __LINE__, #cond); \
+           ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "(%s)", #cond); } \
 } while (0)
 /* MinGW PATH_MAX=260，而 Windows 分支 tmpl[1024]（%TEMP% 派生）：
  * g_sandbox 随 PATH_MAX 缩水后 snprintf 截断被 MSYS2 gcc 16
@@ -536,9 +538,159 @@ void spath_free_all(void)
     g_spath_cap = 0;
 }
 
+/* ---- GitHub Actions FAIL 注解登记表（声明见 tests/selftest.h） ----
+ * 仅 GITHUB_ACTIONS 存在时收集；发射在 run_selftests_mode 汇总后，
+ * atexit 兜底覆盖夹具 exit(1) 早退（segfault 仍丢尾部，固有限制）。
+ * 注解只用 ::error::消息 形态（无 property，免 :/, 转义）；
+ * 消息内 %→%25、CR→%0D、LF→%0A，条目以 %0A 连接渲染多行。
+ * 每条注解转义后 ≤3400 字符、最多 8 条（每步约 10 条上限留余量）；
+ * 条目 func:line 本体永不截断，detail 截断，溢出末条注明 +N more。 */
+struct gha_fail_entry { char *text; int n; };
+static struct gha_fail_entry *g_gha_entries = NULL;
+static size_t g_gha_len = 0, g_gha_cap = 0;
+static int g_gha_recorded = 0;
+static int g_gha_emitted = 0;
+static const char *g_gha_context = NULL;
+static char *g_gha_probe = NULL;
+
+static int gha_active(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("GITHUB_ACTIONS");
+        cached = (e && *e) ? 1 : 0;
+    }
+    return cached;
+}
+
+void ccs_selftest_fail_context(const char *ctx) { g_gha_context = ctx; }
+
+void ccs_selftest_record_failf(const char *file, const char *func, int line,
+                               const char *fmt, ...)
+{
+    if (!gha_active()) return;
+    char detail[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(detail, sizeof(detail), fmt ? fmt : "", ap);
+    va_end(ap);
+    const char *base = file ? file : "?";
+    const char *slash = strrchr(base, '/');
+    const char *bslash = strrchr(base, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+    if (slash) base = slash + 1;
+    char *text = g_gha_context
+        ? str_fmt("%s:%s:%d [%s] %s", base, func ? func : "?", line,
+                  g_gha_context, detail)
+        : str_fmt("%s:%s:%d %s", base, func ? func : "?", line, detail);
+    g_gha_recorded++;
+    for (size_t i = 0; i < g_gha_len; i++) {
+        if (strcmp(g_gha_entries[i].text, text) == 0) {
+            g_gha_entries[i].n++;
+            free(text);
+            return;
+        }
+    }
+    if (g_gha_len == g_gha_cap) {
+        size_t ncap = g_gha_cap ? g_gha_cap * 2 : 64;
+        struct gha_fail_entry *nt = realloc(g_gha_entries,
+                                            ncap * sizeof(*nt));
+        if (!nt) { free(text); return; }
+        g_gha_entries = nt;
+        g_gha_cap = ncap;
+    }
+    g_gha_entries[g_gha_len].text = text;
+    g_gha_entries[g_gha_len].n = 1;
+    g_gha_len++;
+}
+
+static void gha_set_probe(char *text) { free(g_gha_probe); g_gha_probe = text; }
+
+/* 转义后追加到 sbuf：%→%25、CR→%0D、LF→%0A（顺序：先 %）。 */
+static void gha_escape_add(struct sbuf *sb, const char *s)
+{
+    for (const char *p = s ? s : ""; *p; p++) {
+        if (*p == '%') sb_add(sb, "%25");
+        else if (*p == '\r') sb_add(sb, "%0D");
+        else if (*p == '\n') sb_add(sb, "%0A");
+        else sb_addn(sb, p, 1);
+    }
+}
+
+static void gha_emit_annotations(int total_fail, int main_fail, int sub_fail)
+{
+    if (!gha_active() || g_gha_emitted) return;
+    if (total_fail <= 0 && g_gha_recorded <= 0) return;
+    g_gha_emitted = 1;
+    struct sbuf cur;
+    sb_init(&cur);
+    char cwd[1024];
+    if (!getcwd(cwd, sizeof(cwd))) snprintf(cwd, sizeof(cwd), "(getcwd failed)");
+    char *head = str_fmt("selftest FAIL total=%d recorded=%d main=%d sub=%d "
+                         "sandbox=%s TEMP=%s TMP=%s USERPROFILE=%s HOME=%s cwd=%s",
+                         total_fail, g_gha_recorded, main_fail, sub_fail,
+                         g_sandbox,
+                         getenv("TEMP") ? getenv("TEMP") : "(unset)",
+                         getenv("TMP") ? getenv("TMP") : "(unset)",
+                         getenv("USERPROFILE") ? getenv("USERPROFILE") : "(unset)",
+                         getenv("HOME") ? getenv("HOME") : "(unset)",
+                         cwd);
+    gha_escape_add(&cur, head);
+    free(head);
+    if (g_gha_probe) {
+        sb_add(&cur, "%0A");
+        gha_escape_add(&cur, g_gha_probe);
+    }
+    int emitted = 0;
+    size_t i = 0;
+    for (;;) {
+        int last_slot = (emitted == 7);
+        while (i < g_gha_len) {
+            struct sbuf one;
+            sb_init(&one);
+            gha_escape_add(&one, g_gha_entries[i].text);
+            if (g_gha_entries[i].n > 1) {
+                char *xn = str_fmt(" x%d", g_gha_entries[i].n);
+                gha_escape_add(&one, xn);
+                free(xn);
+            }
+            size_t need = (cur.len ? 3 : 0) + one.len;
+            if (cur.len + need > 3400 && cur.len > 0) {
+                sb_free(&one);
+                break;
+            }
+            if (cur.len) sb_add(&cur, "%0A");
+            sb_addn(&cur, one.buf, one.len);
+            sb_free(&one);
+            i++;
+        }
+        if (last_slot && i < g_gha_len) {
+            char *more = str_fmt("%%0A+%llu more FAIL entries not shown",
+                                 (unsigned long long)(g_gha_len - i));
+            sb_add(&cur, more);
+            free(more);
+            i = g_gha_len;
+        }
+        printf("::error::%s\n", cur.buf ? cur.buf : "");
+        emitted++;
+        sb_free(&cur);
+        sb_init(&cur);
+        if (i >= g_gha_len || emitted >= 8) break;
+    }
+    sb_free(&cur);
+    fflush(stdout);
+}
+
+static void gha_atexit_emit(void)
+{
+    if (g_gha_recorded > 0)
+        gha_emit_annotations(g_gha_recorded, -1, -1);
+}
+
 #define CHECK(cond) do { \
     if (cond) { g_pass++; printf("PASS %s:%d\n", __func__, __LINE__); } \
-    else { g_fail++; printf("FAIL %s:%d  (%s)\n", __func__, __LINE__, #cond); } \
+    else { g_fail++; printf("FAIL %s:%d  (%s)\n", __func__, __LINE__, #cond); \
+           ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "(%s)", #cond); } \
 } while (0)
 
 static char *spath(const char *rel)
@@ -588,6 +740,46 @@ static void end_txn(struct txn *t, struct txn_round *r)
 {
     txn_free(t);
     txn_round_end(r);
+}
+
+/* GHA 诊断探针（仅 GITHUB_ACTIONS 且主组有 FAIL 时跑，不计断言）：
+ * 重演一条 changed FS_SET + 一条新建 FS_WRITE，捕获 txn 日志全文
+ * 进注解——[snapshot] 拒绝/快照失败 errno/原子写失败 errno 直接
+ * 公开可见，不再靠 exit code 猜失败点（run #27/#28 教训）。 */
+static void gha_probe_changed_fs(void)
+{
+    if (!gha_active()) return;
+    char *f = spath("gha-probe.conf");
+    wfile(f, "KEY old\nOTHER x\n");
+    char *capbuf = NULL; size_t caplen = 0;
+    FILE *ms = open_memstream(&capbuf, &caplen);
+    struct txn_round *rd = NULL;
+    struct txn *t = mk_txn("gha-probe-bk", "item", 0, ms, &rd);
+    int qrc = t ? txn_queue_fs_set(t, f, "KEY", "KEY new") : -99;
+    int crc = t ? txn_commit(t) : -99;
+    int e1 = errno;
+    if (t) end_txn(t, rd);
+    char *c = rfile(f);
+    int content_ok = (c && strstr(c, "KEY new\n") != NULL);
+    free(c);
+    char *nf = spath("gha-probe-new.conf");
+    t = mk_txn("gha-probe-bk2", "item", 0, ms, &rd);
+    int qrc2 = t ? txn_queue_fs_write(t, nf, "brand new\n") : -99;
+    int crc2 = t ? txn_commit(t) : -99;
+    int e2 = errno;
+    if (t) end_txn(t, rd);
+    int new_ok = fexists(nf);
+    if (ms) fclose(ms);
+    char *probe = str_fmt("probe fs_set queue=%d commit=%d errno=%d content_ok=%d; "
+                          "fs_write_new queue=%d commit=%d errno=%d exists=%d; "
+                          "txn_log=[%s]",
+                          qrc, crc, e1, content_ok,
+                          qrc2, crc2, e2, new_ok,
+                          capbuf ? capbuf : "(null)");
+    free(capbuf);
+    spath_release(f);
+    spath_release(nf);
+    gha_set_probe(probe);
 }
 
 /* ================= engine 原语边界（§9） ================= */
@@ -3790,6 +3982,11 @@ int run_selftests_mode(int mode)
     /* stdout 无缓冲：CI 管道下全缓冲会吞掉崩溃前的 PASS/FAIL 行，
      * 使启动段崩溃看起来零输出（run #26）。selftest 输出量可接受。 */
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (gha_active()) {
+        /* CI 注解诊断：atexit 兜底发射 + txn 失败站点 stderr 留痕 */
+        atexit(gha_atexit_emit);
+        setenv("CCS_AUDIT_TXN_DIAG", "1", 0);
+    }
 #ifndef _WIN32
     /* deep37 B-P2：入口 umask(022) 使直跑不受宿主 umask
      * 影响（Makefile wrapper 保留同口径） */
@@ -3944,6 +4141,7 @@ int run_selftests_mode(int mode)
     }
 #endif
 
+    if (g_fail) gha_probe_changed_fs();
     printf("selftest: %d/%d PASS", g_pass, g_pass + g_fail);
     if (g_fail) printf("，%d FAIL", g_fail);
     if (g_skip) printf("，%d SKIP", g_skip);
@@ -4247,6 +4445,7 @@ int run_selftests_mode(int mode)
     int total_skip = g_skip + sub_skip;
     printf("selftest 总计：主 FAIL %d + 扩围/win/compat/M1/M2 FAIL %d = %d，SKIP %d，SKIP-GROUP %d 组\n",
            g_fail, sub_fail, total_fail, total_skip, g_skip_group);
+    gha_emit_annotations(total_fail, g_fail, sub_fail);
     rm_rf(g_sandbox);
     if (g_devnull != stderr) fclose(g_devnull);
     /* 分片 B：释放全部仍登记的 spath() 结果（见 tests/selftest.h 注释）。

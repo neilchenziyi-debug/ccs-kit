@@ -2362,13 +2362,18 @@ static int ensure_snapshots(struct txn *t, const char *path)
     int before = t->round->nsnaps;
     int rc = -1;
     if (snapshot_into(t->round->backup_dir, &t->round->snaps, &t->round->nsnaps,
-                      &t->round->capsnaps, &t->round->snapset, np) != 0)
+                      &t->round->capsnaps, &t->round->snapset, np) != 0) {
+        logf_(t, "  [snapshot] 整轮快照失败 stage=round-copy path=%s errno=%d (%s)\n",
+              np, errno, strerror(errno));
         goto done;
+    }
     if (t->round->nsnaps > before) {
         /* deep46 B-P1-1: append first, register after;
          * failure rolls the vec entry back so a retry in
          * the same round re-snapshots and re-appends */
         if (round_manifest_append(t->round, &t->round->snaps[t->round->nsnaps - 1]) != 0) {
+            logf_(t, "  [snapshot] manifest 追加失败 stage=manifest path=%s errno=%d (%s)\n",
+                  np, errno, strerror(errno));
             snapvec_pop_last(&t->round->snaps, &t->round->nsnaps);
             goto done;
         }
@@ -2377,8 +2382,11 @@ static int ensure_snapshots(struct txn *t, const char *path)
     {
         int b2 = t->nsnaps;
         if (snapshot_into(t->snap_dir, &t->snaps, &t->nsnaps, &t->capsnaps,
-                          &t->snapset, np) != 0)
+                          &t->snapset, np) != 0) {
+            logf_(t, "  [snapshot] 本项快照失败 stage=item-copy path=%s errno=%d (%s)\n",
+                  np, errno, strerror(errno));
             goto done;
+        }
         if (t->nsnaps > b2) txn_snapset_add(&t->snapset, 0, np);
     }
     rc = 0;

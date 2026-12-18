@@ -28,6 +28,7 @@
  * Wine 改动真实 Windows 语义断言。findstr/ping/不存在 exe 走
  * System32 绝对路径（裸名不在引擎白名单内，CI run #27）。 */
 #include "selftest_winengine.h"
+#include "selftest.h"
 
 #ifdef _WIN32
 
@@ -46,7 +47,8 @@ static int g_pass = 0, g_fail = 0;
 
 #define CHECK(cond) do { \
     if (cond) { g_pass++; printf("PASS %s:%d\n", __func__, __LINE__); } \
-    else { g_fail++; printf("FAIL %s:%d  (%s)\n", __func__, __LINE__, #cond); } \
+    else { g_fail++; printf("FAIL %s:%d  (%s)\n", __func__, __LINE__, #cond); \
+           ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "(%s)", #cond); } \
 } while (0)
 
 static int has_sub(const char *hay, const char *needle)
@@ -254,9 +256,10 @@ static void pin_config(void)
  * 宿主状态在小范围内变，如 autologin 3-4 条）。 */
 static void check_one(const char *id, int want_n, unsigned status_mask)
 {
+    ccs_selftest_fail_context(id);
     const struct check_item *it = registry_find(id);
     CHECK(it != NULL);
-    if (!it) return;
+    if (!it) { ccs_selftest_fail_context(NULL); return; }
     struct findings f = {0};
     int rc = it->scan(&f);
     CHECK(rc == 0);
@@ -272,6 +275,7 @@ static void check_one(const char *id, int want_n, unsigned status_mask)
     /* 逐项留痕：CI 日志可直接点名每项检查真实执行后的条数与状态 */
     printf("RUN win-check %s: findings=%d status=%d\n", id, f.n, st);
     findings_free(&f);
+    ccs_selftest_fail_context(NULL);
 }
 
 static void test_win_checks_e2e(void)

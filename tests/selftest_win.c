@@ -4,6 +4,7 @@
  * D4 helpers 用例（test_d4_helpers）读 /dev/urandom 并在 /tmp 建临时
  * 目录做符号链接判定，仍无 Windows 接触。 */
 #include "selftest_win.h"
+#include "selftest.h"
 #include "../src/engine/winutil.h"
 #include "../src/util.h"
 
@@ -22,6 +23,9 @@ static int g_pass = 0, g_fail = 0;
         g_fail++; \
         printf("FAIL %s:%d  got=[%s] want=[%s]\n", __func__, __LINE__, \
                got_ ? got_ : "(null)", (want)); \
+        ccs_selftest_record_failf(__FILE__, __func__, __LINE__, \
+                                  "got=[%s] want=[%s]", \
+                                  got_ ? got_ : "(null)", (want)); \
     } \
     free(got_); \
 } while (0)
@@ -65,6 +69,8 @@ static void test_quote(void)
         g_fail++; \
         printf("FAIL %s:%d  got=[%s] want=[%s]\n", __func__, __LINE__, \
                (got), (want)); \
+        ccs_selftest_record_failf(__FILE__, __func__, __LINE__, \
+                                  "got=[%s] want=[%s]", (got), (want)); \
     } \
 } while (0)
 
@@ -75,6 +81,8 @@ static void test_quote(void)
         g_fail++; \
         printf("FAIL %s:%d  got=%ld want=%ld\n", __func__, __LINE__, \
                got_, (long)(want)); \
+        ccs_selftest_record_failf(__FILE__, __func__, __LINE__, \
+                                  "got=%ld want=%ld", got_, (long)(want)); \
     } \
 } while (0)
 

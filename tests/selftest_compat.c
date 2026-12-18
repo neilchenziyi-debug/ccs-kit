@@ -11,6 +11,7 @@
  * 副本）链接进自检——普通构建的 compat.c 仍是空 TU，产品行为不变。
  * 其余直接编译 SRC 的构建（cosmo / bsd-native）本组打印 SKIP。 */
 #include "selftest_compat.h"
+#include "selftest.h"
 
 #include <inttypes.h>
 #include <stdint.h>
@@ -39,11 +40,11 @@ static void run_rcase(const struct rcase *tc)
     int cr = ccs_regcomp(&re, tc->pat, tc->flags);
     if (tc->comp_err) {
         if (cr != 0) g_pass++;
-        else { g_fail++; printf("FAIL compat-regex comp-want-err pat=%s\n", tc->pat); ccs_regfree(&re); }
+        else { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-regex comp-want-err pat=%s\n", tc->pat); ccs_regfree(&re); }
         return;
     }
     if (cr != 0) {
-        g_fail++;
+        g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat");
         printf("FAIL compat-regex comp pat=%s rc=%d\n", tc->pat, cr);
         return;
     }
@@ -54,7 +55,7 @@ static void run_rcase(const struct rcase *tc)
                        : (mr != 0);
     if (ok) g_pass++;
     else {
-        g_fail++;
+        g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat");
         printf("FAIL compat-regex pat=%s text=%s want=%s [%ld,%ld) got=%s [%ld,%ld)\n",
                tc->pat, tc->text, tc->match ? "match" : "nomatch", tc->so, tc->eo,
                mr ? "nomatch" : "match", mr ? -1L : (long)m.rm_so, mr ? -1L : (long)m.rm_eo);
@@ -222,7 +223,7 @@ static void run_big_case(const char *pat, const char *unit, long reps)
 {
     size_t ul = strlen(unit);
     char *buf = malloc(ul * (size_t)reps + 1);
-    if (!buf) { g_fail++; printf("FAIL compat-regex big oom pat=%s\n", pat); return; }
+    if (!buf) { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-regex big oom pat=%s\n", pat); return; }
     for (long i = 0; i < reps; i++) memcpy(buf + (size_t)i * ul, unit, ul);
     buf[ul * (size_t)reps] = '\0';
     struct rcase tc = { pat, buf, EX, 0, 1, 0, (long)(ul * (size_t)reps) };
@@ -265,10 +266,10 @@ static void run_frag_oom_cases(void)
     int cr = ccs_regcomp(&re, "(a|b)c", REG_EXTENDED);
     ccs_compat_frag_budget = -1;
     if (cr != 0) g_pass++;
-    else { g_fail++; printf("FAIL compat-frag-oom: want comp err, got ok\n"); ccs_regfree(&re); }
+    else { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-frag-oom: want comp err, got ok\n"); ccs_regfree(&re); }
     cr = ccs_regcomp(&re, "(a|b)c", REG_EXTENDED);
     if (cr == 0) { g_pass++; ccs_regfree(&re); }
-    else { g_fail++; printf("FAIL compat-frag-oom: recovery comp rc=%d\n", cr); }
+    else { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-frag-oom: recovery comp rc=%d\n", cr); }
 }
 #endif
 
@@ -295,19 +296,19 @@ static char *make_nested(size_t n, const char *inner, int balanced)
 static void run_depth_case(size_t n, const char *inner, int balanced, int want_err)
 {
     char *pat = make_nested(n, inner, balanced);
-    if (!pat) { g_fail++; printf("FAIL compat-depth oom n=%llu\n", (unsigned long long)n); return; }
+    if (!pat) { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-depth oom n=%llu\n", (unsigned long long)n); return; }
     ccs_regex_t re;
     int cr = ccs_regcomp(&re, pat, REG_EXTENDED);
     if (want_err) {
         if (cr != 0) g_pass++;
-        else { g_fail++; printf("FAIL compat-depth want-err n=%llu inner=%s balanced=%d\n", (unsigned long long)n, inner, balanced); ccs_regfree(&re); }
+        else { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-depth want-err n=%llu inner=%s balanced=%d\n", (unsigned long long)n, inner, balanced); ccs_regfree(&re); }
     } else {
-        if (cr != 0) { g_fail++; printf("FAIL compat-depth comp n=%llu rc=%d\n", (unsigned long long)n, cr); }
+        if (cr != 0) { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-depth comp n=%llu rc=%d\n", (unsigned long long)n, cr); }
         else {
             ccs_regmatch_t m;
             int mr = ccs_regexec(&re, "a", 1, &m, 0);
             if (mr == 0 && m.rm_so == 0 && m.rm_eo == 1) g_pass++;
-            else { g_fail++; printf("FAIL compat-depth match n=%llu mr=%d\n", (unsigned long long)n, mr); }
+            else { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-depth match n=%llu mr=%d\n", (unsigned long long)n, mr); }
             ccs_regfree(&re);
         }
     }
@@ -345,7 +346,7 @@ static void run_flat_literal_case(size_t n, int want_match)
 {
     char *pat = make_repeat_char('x', n);
     char *sub = make_repeat_char('x', n);
-    if (!pat || !sub) { g_fail++; printf("FAIL compat-flat oom n=%llu\n", (unsigned long long)n); free(pat); free(sub); return; }
+    if (!pat || !sub) { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-flat oom n=%llu\n", (unsigned long long)n); free(pat); free(sub); return; }
     if (!want_match) sub[n - 1] = 'y';   /* 仅 4999 连 x，5000 字面量无处匹配 */
     struct rcase tc = { pat, sub, EX, 0, want_match, 0, (long)n };
     run_rcase(&tc);
@@ -357,7 +358,7 @@ static void run_flat_alt_case(size_t n)
 {
     size_t len = 2 * n - 1;   /* "x|x|x|..."：n 个分支 */
     char *pat = malloc(len + 1);
-    if (!pat) { g_fail++; printf("FAIL compat-flat-alt oom n=%llu\n", (unsigned long long)n); return; }
+    if (!pat) { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-flat-alt oom n=%llu\n", (unsigned long long)n); return; }
     for (size_t i = 0; i < n; i++) { pat[2 * i] = 'x'; if (i + 1 < n) pat[2 * i + 1] = '|'; }
     pat[len] = '\0';
     struct rcase tc = { pat, "x", EX, 0, 1, 0, 1 };
@@ -368,7 +369,7 @@ static void run_flat_alt_case(size_t n)
 static void run_flat_star_case(size_t n)
 {
     char *pat = malloc(n + 2);
-    if (!pat) { g_fail++; printf("FAIL compat-flat-star oom n=%llu\n", (unsigned long long)n); return; }
+    if (!pat) { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-flat-star oom n=%llu\n", (unsigned long long)n); return; }
     pat[0] = 'a';
     memset(pat + 1, '*', n);
     pat[n + 1] = '\0';
@@ -380,7 +381,7 @@ static void run_flat_star_case(size_t n)
 static void run_flat_error_case(size_t n)
 {
     char *pat = malloc(n + 2);
-    if (!pat) { g_fail++; printf("FAIL compat-flat-err oom n=%llu\n", (unsigned long long)n); return; }
+    if (!pat) { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-flat-err oom n=%llu\n", (unsigned long long)n); return; }
     memset(pat, 'x', n);
     pat[n] = '(';
     pat[n + 1] = '\0';
@@ -393,7 +394,7 @@ static void run_rep_long_case(size_t n)
 {
     char *pat = malloc(n + 6);
     char *sub = make_repeat_char('x', 2 * n);
-    if (!pat || !sub) { g_fail++; printf("FAIL compat-rep-long oom n=%llu\n", (unsigned long long)n); free(pat); free(sub); return; }
+    if (!pat || !sub) { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-rep-long oom n=%llu\n", (unsigned long long)n); free(pat); free(sub); return; }
     pat[0] = '(';
     memset(pat + 1, 'x', n);
     memcpy(pat + 1 + n, "){2}", 5);
@@ -430,7 +431,7 @@ int run_compat_selftests(void)
         int r = ccs_fnmatch(k_fn_cases[i].pat, k_fn_cases[i].str, 0);
         if ((r == 0) == (k_fn_cases[i].match != 0)) g_pass++;
         else {
-            g_fail++;
+            g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat");
             printf("FAIL compat-fnmatch pat=%s str=%s want=%s got=%s\n",
                    k_fn_cases[i].pat, k_fn_cases[i].str,
                    k_fn_cases[i].match ? "match" : "nomatch", r ? "nomatch" : "match");
@@ -457,14 +458,14 @@ int run_compat_selftests(void)
             long off = r ? (long)(r - k_sc[i].h) : -1;
             if (off == k_sc[i].off) g_pass++;
             else {
-                g_fail++;
+                g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat");
                 printf("FAIL compat-strcasestr h=%s n=%s want=%ld got=%ld\n",
                        k_sc[i].h, k_sc[i].n, k_sc[i].off, off);
             }
         }
         if (ccs_strcasestr(NULL, "a") == NULL && ccs_strcasestr("a", NULL) == NULL)
             g_pass++;
-        else { g_fail++; printf("FAIL compat-strcasestr NULL\n"); }
+        else { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-strcasestr NULL\n"); }
     }
 #endif
     /* LLP64（CI run #13：guesser.c seed 常量 ul 在 Windows
@@ -481,16 +482,16 @@ int run_compat_selftests(void)
             (0x9e3779b97f4a7c15ull >> 32) == 0x9e3779b9ull &&
             h == 0x6cd53dd3a3028c95ull)
             g_pass++;
-        else { g_fail++; printf("FAIL compat-llp64 hash\n"); }
+        else { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-llp64 hash\n"); }
         char buf[32];
         int nw = snprintf(buf, sizeof(buf), "%" PRIu64,
                           (uint64_t)0x9e3779b97f4a7c15ull);
         if (nw == 20 && strcmp(buf, "11400714819323198485") == 0)
             g_pass++;
-        else { g_fail++; printf("FAIL compat-llp64 PRIu64 %s\n", buf); }
+        else { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-llp64 PRIu64 %s\n", buf); }
         if (((uint64_t)0xdeadbeefull << 32) == 0xdeadbeef00000000ull)
             g_pass++;
-        else { g_fail++; printf("FAIL compat-llp64 shift\n"); }
+        else { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-llp64 shift\n"); }
         /* CI run #17：MinGW format(printf) 按 ms_printf 查格式，
          * %zu 不受支持（txn.c:18294 sb_addf 三元实参被拦）；
          * size_t 打印一律 %llu + (unsigned long long) 强转，
@@ -503,7 +504,7 @@ int run_compat_selftests(void)
                      (unsigned long long)((const char *)NULL
                                           ? strlen(txt) : 0));
             if (strcmp(b2, "4/0") == 0) g_pass++;
-            else { g_fail++; printf("FAIL compat-llp64 fmt-size %s\n", b2); }
+            else { g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat"); printf("FAIL compat-llp64 fmt-size %s\n", b2); }
         }
     }
     /* CI run #26：MSYS2 TEMP=/tmp POSIX 形态使 selftest mkdtemp 同秒
@@ -517,7 +518,7 @@ int run_compat_selftests(void)
         for (size_t i = 0; i < sizeof(k_tp) / sizeof(k_tp[0]); i++) {
             if (ccs_win_drive_abs_path(k_tp[i].p) == k_tp[i].ok) g_pass++;
             else {
-                g_fail++;
+                g_fail++; ccs_selftest_record_failf(__FILE__, __func__, __LINE__, "compat");
                 printf("FAIL compat-win-temp-path p=%s want=%d\n",
                        k_tp[i].p ? k_tp[i].p : "(null)", k_tp[i].ok);
             }

@@ -51,6 +51,17 @@ int run_selftests_mode(int mode);
  * 一致（桩只在 _WIN32 构建上编译进，POSIX 构建不受影响）。 */
 void ccs_selftest_note_skip_group(void);
 
+/* ---- GitHub Actions FAIL 注解登记（CI run #27/#28 教训） ----
+ * CI 日志正文公开不可见（须 admin），annotations 是唯一公开通道；
+ * 此前 FAIL 名只活在打印瞬间，连续两轮只能按 exit code 计数猜根因。
+ * 各组 FAIL 产生点同步登记（实现 tests/selftest.c）；仅当
+ * GITHUB_ACTIONS 环境变量存在时收集并在汇总后以 ::error:: 注解
+ * 发射（全部 FAIL 名压缩进少数几条，防每步约 10 条上限截断），
+ * 本地运行零分配、输出逐字不变。 */
+void ccs_selftest_record_failf(const char *file, const char *func, int line,
+                               const char *fmt, ...);
+void ccs_selftest_fail_context(const char *ctx); /* NULL 清除 */
+
 /* ---- spath() 返回值登记表（2026-12-09，ASan LSan 分片 B） ----
  * 各测试文件的 static spath() 返回 str_fmt() 分配的堆字符串，983 处调
  * 用点基本都不 free，默认 ASan 下 LSan 报 128 块 / 5786 字节泄漏（最大
