@@ -91,8 +91,25 @@ extern int ccs_compat_frag_budget;
 #endif
 #endif
 
+/* Windows 盘符/UNC 绝对路径判定（纯函数，全平台可测）：MSYS2 shell
+ * 可能把 TEMP/TMP 设成 POSIX 形态 /tmp，原生进程拿到字面 /tmp 后
+ * _mkdir 落到当前盘 \tmp\... 而失败（CI run #26 selftest 同秒 exit 1
+ * 疑似此因）。相对路径、/tmp、\tmp 均判否；C:\、C:/、\\srv\share 判是。 */
+static inline int ccs_win_drive_abs_path(const char *p)
+{
+    if (!p) return 0;
+    if (p[0] == '\\' && p[1] == '\\' && p[2]) return 1; /* UNC */
+    return ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+           p[1] == ':' && (p[2] == '\\' || p[2] == '/');
+}
+
 #ifdef _WIN32
 long ccs_getline(char **lineptr, size_t *n, FILE *stream);
+/* 可用临时目录（无尾斜杠，盘根 C:\ 除外）：依次验 TMP/TEMP env、
+ * GetTempPathA、%USERPROFILE%\AppData\Local\Temp、%SystemRoot%\Temp，
+ * 每候选须盘符/UNC 绝对且目录真实存在；全败回落 "."。GetTempPathA
+ * 本身只回读 env 不验存在，故不能单独用。0=成功，-1=buf 太小。 */
+int ccs_win_temp_dir(char *buf, size_t cap);
 /* open_memstream 等价实现（selftest 捕获输出用）：以临时文件为背板，
  * ccs_fclose 时把内容读入 *bufp（malloc，NUL 结尾）并置 *sizep，
  * 与 POSIX open_memstream + fclose 的可观察语义一致；对未登记的

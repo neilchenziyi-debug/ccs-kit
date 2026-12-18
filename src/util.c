@@ -334,11 +334,11 @@ int ccs_instance_lock(void)
 {
     char dir[MAX_PATH], path[MAX_PATH], user[128];
     DWORD ulen = sizeof(user);
-    if (!GetTempPathA(sizeof(dir), dir)) return -1;
+    if (ccs_win_temp_dir(dir, sizeof(dir)) != 0) return -1;
     if (!GetUserNameA(user, &ulen)) snprintf(user, sizeof(user), "user");
     for (char *p = user; *p; p++)
         if (*p == '\\' || *p == '/') *p = '_';
-    if (snprintf(path, sizeof(path), "%sccs-audit-%s.lock", dir, user) >= (int)sizeof(path))
+    if (snprintf(path, sizeof(path), "%s\\ccs-audit-%s.lock", dir, user) >= (int)sizeof(path))
         return -1;
     HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,

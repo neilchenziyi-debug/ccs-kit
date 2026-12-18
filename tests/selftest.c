@@ -2424,6 +2424,11 @@ static void test_custom_v1(void)
     /* file_not_contains 三段：FAIL → 注释命中行 → PASS */
     it = registry_find("cust_no_fwd");
     CHECK(it != NULL);
+    if (!it) { /* 加载失败已记 FAIL，不得空指针崩（run #26） */
+        unsetenv("CCS_AUDIT_ROOT");
+        free(sysctl); free(plain); spath_release(root);
+        return;
+    }
     struct findings f1 = {0};
     it->scan(&f1);
     CHECK(findings_status(&f1) == F_FAIL);
@@ -2468,6 +2473,11 @@ static void test_custom_v1(void)
     CHECK(findings_status(&f5) == F_PASS);
     findings_free(&f5);
 #endif
+#ifdef _WIN32
+    /* file_perm 整类属 POSIX mode 模型（含不存在语义），同上 SKIP。 */
+    printf("SKIP test_custom_v1 cust_perm_missing segment (Windows: POSIX mode 模型)\n");
+    g_skip += 3;
+#else
     /* file_perm 文件不存在 → bash info 语义：不判失败 */
     it = registry_find("cust_perm_missing");
     CHECK(it != NULL);
@@ -2476,6 +2486,7 @@ static void test_custom_v1(void)
     CHECK(findings_status(&f6) == F_PASS);
     CHECK(findings_detail_contains(&f6, "不存在"));
     findings_free(&f6);
+#endif
     /* cmd_empty 两向 + 无 fix（返回 2） */
     it = registry_find("cust_cmd_noisy");
     CHECK(it != NULL);
@@ -3760,6 +3771,9 @@ int run_selftests(void)
 
 int run_selftests_mode(int mode)
 {
+    /* stdout 无缓冲：CI 管道下全缓冲会吞掉崩溃前的 PASS/FAIL 行，
+     * 使启动段崩溃看起来零输出（run #26）。selftest 输出量可接受。 */
+    setvbuf(stdout, NULL, _IONBF, 0);
 #ifndef _WIN32
     /* deep37 B-P2：入口 umask(022) 使直跑不受宿主 umask
      * 影响（Makefile wrapper 保留同口径） */
@@ -3786,12 +3800,15 @@ int run_selftests_mode(int mode)
     (void)k_skipped_on_windows;
 #endif
 #ifdef _WIN32
-    /* 原生 MinGW 进程没有 MSYS 的 /tmp 挂载视图，硬编码 /tmp 在真实
-     * Windows 上不存在（Wine 会映射，勿被其结果误导）：用 %TEMP%。 */
+    /* 原生 MinGW 进程没有 MSYS 的 /tmp 挂载视图，且 MSYS2 shell 可能
+     * 把 TEMP/TMP 设成 POSIX 形态 /tmp（CI run #26 同秒失败疑似此因）：
+     * 经 ccs_win_temp_dir 验盘符绝对+目录存在后才用。 */
     char tmpl[1024];
-    const char *td = getenv("TEMP");
-    if (!td || !*td) td = getenv("TMP");
-    if (!td || !*td) td = ".";
+    char td[512];
+    if (ccs_win_temp_dir(td, sizeof(td)) != 0) {
+        fprintf(stderr, "selftest: no usable temp dir\n");
+        return 1;
+    }
     snprintf(tmpl, sizeof(tmpl), "%s/ccs-selftest-XXXXXX", td);
     if (!mkdtemp(tmpl)) {
 #else

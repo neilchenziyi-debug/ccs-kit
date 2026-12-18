@@ -506,6 +506,23 @@ int run_compat_selftests(void)
             else { g_fail++; printf("FAIL compat-llp64 fmt-size %s\n", b2); }
         }
     }
+    /* CI run #26：MSYS2 TEMP=/tmp POSIX 形态使 selftest mkdtemp 同秒
+     * 失败。盘符/UNC 绝对判定：/tmp、\tmp、相对、C:相对 判否。 */
+    {
+        static const struct { const char *p; int ok; } k_tp[] = {
+            { "/tmp", 0 }, { "\\tmp", 0 }, { "tmp", 0 }, { "C:tmp", 0 },
+            { "", 0 }, { NULL, 0 }, { "C:\\Users\\x\\AppData\\Local\\Temp", 1 },
+            { "c:/temp", 1 }, { "\\\\srv\\share\\temp", 1 }, { "1:\\temp", 0 },
+        };
+        for (size_t i = 0; i < sizeof(k_tp) / sizeof(k_tp[0]); i++) {
+            if (ccs_win_drive_abs_path(k_tp[i].p) == k_tp[i].ok) g_pass++;
+            else {
+                g_fail++;
+                printf("FAIL compat-win-temp-path p=%s want=%d\n",
+                       k_tp[i].p ? k_tp[i].p : "(null)", k_tp[i].ok);
+            }
+        }
+    }
     printf("compat selftest: %d/%d PASS", g_pass, g_pass + g_fail);
     if (g_fail) printf("，%d FAIL", g_fail);
     printf("\n");

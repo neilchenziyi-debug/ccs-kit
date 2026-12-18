@@ -183,8 +183,15 @@ static void test_d4_helpers(void)
     CHECK_INT(ccs_random_hex(h1, 130), -1); /* 超上限拒绝 */
     /* 重解析点判定：普通文件 0、符号链接 1、不存在 -1 */
     {
+#ifdef _WIN32
+        char dir[512];
+        char td[256];
+        if (ccs_win_temp_dir(td, sizeof(td)) != 0) return;
+        snprintf(dir, sizeof(dir), "%s/ccs-win-d4-XXXXXX", td);
+#else
         char dir[] = "/tmp/ccs-win-d4-XXXXXX";
-        char fpath[256], lpath[256];
+#endif
+        char fpath[768], lpath[768];
         char *d = mkdtemp(dir);
         FILE *f;
         CHECK_INT(d != NULL, 1);
@@ -194,8 +201,14 @@ static void test_d4_helpers(void)
         f = fopen(fpath, "w");
         if (f) { fputs("x", f); fclose(f); }
         CHECK_INT(ccs_path_is_reparse_point(fpath), 0);
+#ifdef _WIN32
+        /* ccs_symlink 在 Windows 诚实失败（无 POSIX 链接语义），
+         * 重解析点真判定留 junction 真机场景，此处只验普通/不存在。 */
+        printf("SKIP test_d4_helpers symlink reparse (Windows: ccs_symlink 诚实失败)\n");
+#else
         CHECK_INT(symlink("f.txt", lpath), 0);
         CHECK_INT(ccs_path_is_reparse_point(lpath), 1);
+#endif
         CHECK_INT(ccs_path_is_reparse_point("/tmp/ccs-win-d4-no-such-file-xyz"), -1);
         CHECK_INT(ccs_path_is_reparse_point(NULL), -1);
         unlink(lpath);

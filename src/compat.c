@@ -1060,6 +1060,48 @@ void ccs_regfree(ccs_regex_t *preg)
 #include <wincrypt.h> /* CryptGenRandom（D4-P1-7 ccs_win_random_bytes） */
 #include <stdint.h> /* SIZE_MAX：ccs_getline 扩容守卫（D4-P2-09） */
 
+static int win_temp_candidate(char *buf, size_t cap, const char *cand)
+{
+    if (!ccs_win_drive_abs_path(cand)) return -1;
+    DWORD a = GetFileAttributesA(cand);
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY))
+        return -1;
+    size_t len = strlen(cand);
+    while (len > 3 && (cand[len - 1] == '\\' || cand[len - 1] == '/')) len--;
+    if (len + 1 > cap) return -1;
+    memcpy(buf, cand, len);
+    buf[len] = '\0';
+    return 0;
+}
+
+int ccs_win_temp_dir(char *buf, size_t cap)
+{
+    if (!buf || cap < 2) return -1;
+    char cand[MAX_PATH];
+    const char *env_names[] = { "TMP", "TEMP" };
+    for (size_t i = 0; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        const char *v = getenv(env_names[i]);
+        if (v && *v && win_temp_candidate(buf, cap, v) == 0) return 0;
+    }
+    if (GetTempPathA(sizeof(cand), cand) &&
+        win_temp_candidate(buf, cap, cand) == 0) return 0;
+    const char *up = getenv("USERPROFILE");
+    if (up && *up &&
+        snprintf(cand, sizeof(cand), "%s\\AppData\\Local\\Temp", up) <
+            (int)sizeof(cand) &&
+        win_temp_candidate(buf, cap, cand) == 0) return 0;
+    if (GetWindowsDirectoryA(cand, sizeof(cand))) {
+        size_t len = strlen(cand);
+        if (len + 6 < sizeof(cand)) {
+            memcpy(cand + len, "\\Temp", 6);
+            if (win_temp_candidate(buf, cap, cand) == 0) return 0;
+        }
+    }
+    buf[0] = '.';
+    buf[1] = '\0';
+    return 0;
+}
+
 long ccs_getline(char **lineptr, size_t *n, FILE *stream)
 {
     if (!lineptr || !n || !stream) return -1;
@@ -1213,7 +1255,7 @@ FILE *ccs_open_memstream(char **bufp, size_t *sizep)
     *bufp = NULL;
     *sizep = 0;
     char dir[MAX_PATH];
-    if (!GetTempPathA(sizeof(dir), dir)) return NULL;
+    if (ccs_win_temp_dir(dir, sizeof(dir)) != 0) return NULL;
     char path[MAX_PATH];
     if (!GetTempFileNameA(dir, "ccs", 0, path)) return NULL;
     FILE *f = fopen(path, "w+b");

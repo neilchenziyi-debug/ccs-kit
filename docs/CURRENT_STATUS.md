@@ -1,5 +1,9 @@
 # 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
 
+## CI windows selftest 修复（2026-12-16bl，待推送）
+- run #26 编译步过、selftest 同秒失败。本地 MinGW+Wine TEMP=/tmp 复现两层：MSYS2 TEMP POSIX 形态使沙箱 mkdtemp 失败；修后 custom 文件被提权 ACL 信任闸门拒绝、test_custom_v1 空指针崩。修复：ccs_win_temp_dir 中央验盘符/UNC+目录存在（全部临时目录调用点同扫）、selftest stdout 无缓冲、test hooks 豁免属主/ACL（重解析/目录硬拒绝不豁免）、判空守卫、POSIX mode 段 Windows SKIP。细节 docs/fix-report-2026-12-16bl.md。
+- 门禁：Linux gcc -Werror 0 警告、串行 selftest FAIL 0、compat 222/222、win32 桩头 178/178+45/45、本地 MinGW rc=0、Wine 跑完不崩（余 16 FAIL 全 Wine 桩伪影）。待推送批准卡；CI 后续步与真机自动修复未验证。
+
 ## CI windows job run #25 根因修复（2026-12-16bk，未推送/未真机）
 - run #25 windows 原生构建步 33 秒 exit 2。根因不是 82d8009 猜的死存储/S_ISUID：MSYS2 mingw64 现为 gcc 16.2.0 + mingw-w64 headers 14，MinGW PATH_MAX=260 使按 Linux 4096 设计的 char[PATH_MAX] 路径缓冲缩水，linux/checks.c 5 处 + selftest.c 1 处 snprintf 被 gcc16 -Wformat-truncation + -Werror 拦下（本地 gcc-mingw 13/clang 23 均不报）。用 Arch mingw-w64-gcc 16.2.0 + MSYS2 headers/crt 14 sysroot 本地复现 45 TU 一次收齐后修复：checks.c 新增 CCS_LINUX_PATH_BUF 定宽 ≥4096（9 处），selftest.c g_sandbox 取 max(PATH_MAX,1024)。细节 docs/fix-report-2026-12-16bk.md。
 - 门禁：gcc16.2+MSYS2 headers14 CI 同款 CFLAGS 45 TU 0 警告、全量 make gcc 链接 rc=0、production -static rc=0 0 警告 PE32+；本地 MinGW13 全量 rc=0；Linux gcc -Werror 0 警告，串行 selftest PASS 59256 / FAIL 0 / SKIP 20；win32 桩头 gated 178/178、object 45/45。待推送（批准卡须用户点）；windows 后续步与真机自动修复仍未验证，windows-sanitizers/linux selftest 红为另因。

@@ -305,6 +305,7 @@ typedef BOOL (WINAPI *PHANDLER_ROUTINE)(DWORD);
 DWORD GetLastError(void);
 DWORD GetEnvironmentVariableA(LPCSTR lpName, LPSTR lpBuffer, DWORD nSize);
 DWORD GetTempPathA(DWORD nBufferLength, LPSTR lpBuffer);
+UINT GetWindowsDirectoryA(LPSTR lpBuffer, UINT uSize);
 HANDLE CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
                    SECURITY_ATTRIBUTES *lpSecurityAttributes,
                    DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes,

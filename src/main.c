@@ -3744,13 +3744,10 @@ int pack_mkdtemp(const char *prefix, char *buf, size_t cap)
             base = td;
     }
 #else
-    /* deep49: pack staging only; require absolute
-     * drive path, never a relative/planted TEMP */
-    const char *td = getenv("TMPDIR");
-    if (!td || !*td) td = getenv("TEMP");
-    if (td && isalpha((unsigned char)td[0]) && td[1] == ':' &&
-        td[2] == '\\')
-        base = td;
+    /* pack staging only; ccs_win_temp_dir 验盘符/UNC 绝对+目录存在，
+     * POSIX 形态 TEMP（MSYS2 /tmp）与相对路径一律不用。 */
+    char tdbuf[512];
+    if (ccs_win_temp_dir(tdbuf, sizeof(tdbuf)) == 0) base = tdbuf;
     else base = ".";
 #endif
     int n = snprintf(buf, cap, "%s/%s-XXXXXX", base, prefix);

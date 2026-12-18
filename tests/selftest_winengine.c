@@ -160,10 +160,11 @@ static void test_win_engine_service(void)
 static void pin_config(void)
 {
     char path[1024];
-    DWORD n = GetTempPathA((DWORD)sizeof(path), path);
-    CHECK(n > 0 && n < (DWORD)sizeof(path) - 64);
-    if (n == 0 || n >= (DWORD)sizeof(path) - 64) return;
-    snprintf(path + n, sizeof(path) - n, "ccs-wineng-pin-%lu.conf",
+    char dir[512];
+    int trc = ccs_win_temp_dir(dir, sizeof(dir));
+    CHECK(trc == 0);
+    if (trc != 0) return;
+    snprintf(path, sizeof(path), "%s\\ccs-wineng-pin-%lu.conf", dir,
              (unsigned long)GetCurrentProcessId());
     FILE *f = fopen(path, "wb");
     CHECK(f != NULL);
