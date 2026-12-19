@@ -310,6 +310,14 @@ static void test_b5_cwd_threshold(void)
         CHECK(profile_selected_name() != NULL);
         CHECK(strcmp(profile_selected_name(), "zz-evil") != 0);
         CHECK(!eff_disabled_has("users"));
+#ifdef __COSMOPOLITAN__
+    } else if (1) {
+        /* run #37 APE 未 baked：CWD 回退被移除，无模板可选，
+         * 加载成功但无选中画像，zz-evil 的 disabled 不生效。 */
+        CHECK(profile_load_all(NULL, NULL) == 0);
+        CHECK(profile_selected_name() == NULL);
+        CHECK(!eff_disabled_has("users"));
+#endif
     } else if (geteuid() == 0) {
         CHECK(profile_load_all(NULL, NULL) == -1);
     } else {
@@ -353,6 +361,15 @@ static void test_b5_show_config_threshold(void)
     { struct stat st; baked = (stat("/zip/ccs-audit.conf", &st) == 0); }
     char *argv[] = { self, "show-config", NULL };
     CHECK(run_child_capture(argv, evil, NULL, &out, &rc) == 0);
+#ifdef __COSMOPOLITAN__
+    if (!baked) {
+        /* run #37 APE 未 baked：同上，(none) 且不 fail-closed。 */
+        CHECK(rc == 0);
+        CHECK(out && strstr(out, "selected_profile: (none)") != NULL);
+        CHECK(out && strstr(out, "selected_profile: zz-evil") == NULL);
+        CHECK(out && strstr(out, "fail-closed") == NULL);
+    } else
+#endif
     if (!baked) {
         /* 门槛定义（B5）：root → fail-closed（rc!=0）；非 root →
          * 回落 generic（rc==0），zz-evil 不得被选中，候选行明示 CWD

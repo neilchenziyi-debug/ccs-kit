@@ -311,9 +311,24 @@ static void test_p1_2_cwd_template(void)
     /* root 自动选择：原生 fail-closed（rc!=0），且 users 不被禁用——拒绝
      * 消息须点名 fail-closed。baked 则走 baked 画像（见下）。 */
     int baked = trust_is_baked();
+    /* run #37 APE 未 baked：profile.c 对 APE 直接移除 CWD 回退，
+     * 模板只能来自 /zip/env/显式 config——恶意 CWD 画像整目录被
+     * 忽略，自动选择无画像 (none)、显式 zz-evil 找不到。旧断言只
+     * 分 native/baked，APE 未 baked 被误当 native（linux job APE
+     * selftest 首跑暴露，10 FAIL 全此同类）。 */
+#ifdef __COSMOPOLITAN__
+    int ape_unbaked = !baked;
+#else
+    int ape_unbaked = 0;
+#endif
     char *argv1[] = { self, "show-config", NULL };
     CHECK(run_child_capture(argv1, evil, 0, NULL, &out, &rc) == 0);
-    if (!baked) {
+    if (ape_unbaked) {
+        CHECK(rc == 0);
+        CHECK(out && strstr(out, "selected_profile: (none)") != NULL);
+        CHECK(out && strstr(out, "selected_profile: zz-evil") == NULL);
+        CHECK(out && strstr(out, "fail-closed") == NULL);
+    } else if (!baked) {
         if (geteuid() == 0) {
             CHECK(rc != 0);
             CHECK(out && strstr(out, "fail-closed") != NULL);
@@ -343,7 +358,10 @@ static void test_p1_2_cwd_template(void)
      * 在 allowed_profiles 内，显式指定亦失败。 */
     char *argv2[] = { self, "show-config", "--profile", "zz-evil", NULL };
     CHECK(run_child_capture(argv2, evil, 0, NULL, &out, &rc) == 0);
-    if (!baked) {
+    if (ape_unbaked) {
+        CHECK(rc != 0);
+        CHECK(out && strstr(out, "selected_profile: zz-evil") == NULL);
+    } else if (!baked) {
         CHECK(rc == 0);
         CHECK(out && strstr(out, "selected_profile: zz-evil") != NULL);
         CHECK(out && strstr(out, "effective_disabled_checks: users") != NULL);
@@ -383,6 +401,10 @@ static void test_p1_2_cwd_template(void)
     CHECK(run_child_capture(argv3, evil, 1, nobody_env, &out, &rc) == 0);
     if (rc == 127) {
         SKIP("nobody exec/setuid unavailable in this environment");
+    } else if (ape_unbaked) {
+        CHECK(rc == 0);
+        CHECK(out && strstr(out, "selected_profile: (none)") != NULL);
+        CHECK(out && strstr(out, "selected_profile: zz-evil") == NULL);
     } else if (!baked) {
         CHECK(rc == 0);
         CHECK(out && strstr(out, "selected_profile: generic") != NULL);

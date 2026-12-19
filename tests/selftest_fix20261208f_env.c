@@ -393,6 +393,17 @@ static void test_p1_1_cwd_message_no_env_pointer(void)
      * --config 出路。baked 下 CWD 画像直接被忽略、走 baked 画像（见下）。 */
     int baked = env_is_baked();
     CHECK(run_child_capture(argv, evil, 0, NULL, &out, &rc) == 0);
+#ifdef __COSMOPOLITAN__
+    if (!baked) {
+        /* run #37 APE 未 baked：CWD 回退被移除，恶意 CWD 整目录忽略，
+         * 自动选择 (none)，不 fail-closed（同 trust 组口径）。 */
+        CHECK(rc == 0);
+        CHECK(out && strstr(out, "selected_profile: (none)") != NULL);
+        CHECK(out && strstr(out, "selected_profile: zz-evil") == NULL);
+        CHECK(out && strstr(out, "fail-closed") == NULL);
+        CHECK(out && strstr(out, "CCS_AUDIT_PROFILES_DIR") == NULL);
+    } else
+#endif
     if (!baked) {
         if (geteuid() == 0) {
             CHECK(rc != 0);

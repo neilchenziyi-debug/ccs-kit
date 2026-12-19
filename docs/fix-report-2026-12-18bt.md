@@ -60,3 +60,27 @@ dist/ccs-audit-cp-server2022.com 与 dist/manifest-server2022.json。
   nobody 两 root_lock 用例 rc=3 通过，无 sanitizer 报错。
 - manifest 校验片段本地假 dist 双 manifest 实跑 rc=0。
 - CI 新 run 结果见 CURRENT_STATUS 本轮条目（推送后回填）。
+
+## run #37（8316329）与 APE 未 baked 同类
+
+推送后 run #37：macos/windows/windows-sanitizers/sanitizers 绿
+（sanitizers 冒烟修复 CI 实证），linux 原生 selftest FAIL 0 +
+cli-smoke 两 root_lock 用例 rc=3 ok（faillock/冒烟修复 CI 实证），
+但 APE selftest 步新红 10 FAIL——此前 linux 在原生 selftest 步
+先死、APE 步从未跑到，属被遮蔽的既有红：test_p1_2_cwd_template /
+test_p1_1_cwd_message_no_env_pointer / test_b5_cwd_threshold /
+test_b5_show_config_threshold 断言只分 native/baked 两形态，
+APE 未 baked（make cosmo 无 /zip）被误当 native。产品口径
+profile.c 对 APE 直接移除 CWD 回退（模板只能来自 /zip/env/显式
+config），恶意 CWD 整目录忽略：自动选择 (none)、显式 zz-evil
+找不到、不 fail-closed——比 native 非 root 回落 generic 更严，
+不是产品 bug。三测试文件补 APE 未 baked 分支按此断言
+（trust/env/b5），native 与 -D__COSMOPOLITAN__ 语法检查均过；
+APE 实跑待下一 run。
+
+artifact job 双 manifest 校验 CI 实证通过，attestation 步新红：
+`Failed to persist attestation: Resource not accessible by
+integration`——job permissions 缺 attestations: write（只有
+contents: read + id-token: write），补齐。run #37 终局：
+macos/windows/windows-sanitizers/sanitizers 绿，linux（APE
+10 FAIL）/artifact（attestation 权限）红，均已修待下一 run。
