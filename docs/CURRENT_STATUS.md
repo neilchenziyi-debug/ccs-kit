@@ -1,5 +1,8 @@
 # 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
 
+## Win11 92/100 fix5 残余修复（2026-12-19bv，待 CI/真机）
+- 新 exe fix5 后仍 92，wyatt/darius 特权+Deny Guests 未动。诊断：holder ctx 脚本括号错位（多一个 }，else 无主）致采集恒 rc=-1；secedit 改写 switch 子句无分隔拼接真机解析脆弱。修复：ctx 括号修正；fix_user_rights 改 hashtable 模式（$revoke 逐条 ';'、Unicode 字节读写、secedit.exe /quiet、备份先导出校验）。门禁 make gcc rc=0、selftest FAIL 0/SKIP 20、win32 178/178+45/45。细节 docs/fix-report-2026-12-19bv.md。预期新 exe 92→100，待真机。
+
 ## Win11 92/100 残余 2 项修复（2026-12-19bu，待 CI/真机）
 - 真机新 exe 89→92（LimitBlank +3），剩 darius/SeTakeOwnership、wyatt/SeSecurity 两特权 8 分仍 MANUAL；fix4 汇总完整进程已结束，慢因每项单独 PowerShell+重复采集。修复：schema EV 注册表补两键消警告；holder ctx ADMIN fallback/嵌套展开、SVC 非系统账户过滤去重、ctx 进程缓存、ctx 失败诊断 finding；scenario authorized_users 非 admins/operator 裸名兜底自动收回（server 同扫）。细节 docs/fix-report-2026-12-19bu.md。预期新 exe 92→100，待真机。
 

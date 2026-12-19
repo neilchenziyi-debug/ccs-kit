@@ -1489,18 +1489,26 @@ static void test_source_locks(void)
     CHECK(!src_body_has("static int fix_bitlocker_status", "q_reg"));
     CHECK(!src_body_has("static int fix_bitlocker_status", "q_ps"));
     CHECK(!src_body_has("static int fix_bitlocker_status", "q_argv"));
-    /* user_rights：先备份（Copy-Item）后改写（Set-Content），再 configure；
-     * 仅 USER_RIGHTS 区；失败即中止。 */
+    /* user_rights：先导出备份后 hashtable 改写，再 configure；
+     * 仅 USER_RIGHTS 区；失败即中止。92pts fix5 回归：switch
+     * 子句无分隔拼接真机解析失败，禁止 switch 生成；holder
+     * ctx 脚本括号错位致采集恒 rc=-1，锁正确嵌套。 */
     CHECK(src_body_index("static int fix_user_rights",
-                         "Copy-Item $cfg $bak") >= 0);
+                         "secedit.exe /export /cfg $bak") >= 0);
     CHECK(src_body_index("static int fix_user_rights",
-                         "Copy-Item $cfg $bak") <
+                         "secedit.exe /export /cfg $bak") <
           src_body_index("static int fix_user_rights",
-                         "Set-Content $cfg -Encoding unicode"));
+                         "WriteAllText($cfg"));
     CHECK(src_body_index("static int fix_user_rights",
-                         "Set-Content $cfg -Encoding unicode") <
+                         "WriteAllText($cfg") <
           src_body_index("static int fix_user_rights",
-                         "secedit /configure /db $db"));
+                         "secedit.exe /configure /db $db"));
+    CHECK(!src_body_has("static int fix_user_rights", "switch($n)"));
+    CHECK(src_body_has("static int fix_user_rights", "$revoke=@{};"));
+    CHECK(src_body_has("int win_e_collect_holder_ctx",
+                       "catch{}}};"));
+    CHECK(!src_body_has("int win_e_collect_holder_ctx",
+                        "catch{}}}};"));
     CHECK(src_body_has("static int fix_user_rights", "USER_RIGHTS"));
     CHECK(src_body_has("static int fix_user_rights", "$ErrorActionPreference='Stop'"));
     /* winrm：只删 HTTP 监听器（精确 selector），不碰 HTTPS。 */

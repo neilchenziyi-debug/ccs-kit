@@ -968,7 +968,7 @@ int win_e_collect_holder_ctx(struct win_e_holder_ctx *ctx)
         "if($null -ne $ms){foreach($m in $ms){"
         "'ADMIN='+(ccsE $m.Name)+'|'+$m.ObjectClass+'|'+$m.SID.Value;"
         "if($m.ObjectClass -eq 'Group'){try{Get-LocalGroupMember -SID $m.SID.Value -ErrorAction Stop|"
-        "ForEach-Object{'ADMIN='+(ccsE $_.Name)+'|'+$_.ObjectClass+'|'+$_.SID.Value}}catch{}}}};"
+        "ForEach-Object{'ADMIN='+(ccsE $_.Name)+'|'+$_.ObjectClass+'|'+$_.SID.Value}}catch{}}};"
         "'ADMIN_OK=1'}else{'ADMIN_ERR=1'};"
         "try{Get-LocalUser -ErrorAction Stop|"
         "ForEach-Object{'USER='+(ccsE $_.Name)+'|'+$_.SID.Value};"
@@ -2493,25 +2493,22 @@ static int fix_user_rights(struct txn *t)
         win_e_free_privileges(privs, n);
         return 1;
     }
+    /* 92pts fix5: switch 子句无分隔拼接在真机 PowerShell 解析
+     * 失败（整步未执行，Deny Guests 亦未追加）；改 server 已用
+     * 的 hashtable 模式：$revoke 赋值逐条 ';' 分隔，Unicode
+     * 字节读写，secedit.exe /quiet。 */
     struct sbuf sb;
     sb_init(&sb);
     sb_add(&sb, "$ErrorActionPreference='Stop';");
     sb_addf(&sb, "$cfg=\"$env:TEMP\\ccs-secedit-%s.inf\";$bak=\"$env:TEMP\\ccs-secedit-%s.bak.inf\";$db=\"$env:TEMP\\ccs-secedit-%s.sdb\";", rnd, rnd, rnd);
-    sb_add(&sb, "if(Test-Path $cfg){throw 'secedit cfg path already exists: '+$cfg};");
-    sb_add(&sb, "secedit /export /cfg $cfg /areas USER_RIGHTS | Out-Null; if($LASTEXITCODE -ne 0){throw 'secedit export failed'};");
-    sb_add(&sb, "if(([System.IO.File]::GetAttributes($cfg) -band [System.IO.FileAttributes]::ReparsePoint)){throw 'secedit cfg is a reparse point: '+$cfg};");
-    sb_add(&sb, "if(Test-Path $bak){throw 'secedit backup path already exists: '+$bak};");
-    sb_add(&sb, "Copy-Item $cfg $bak;");
+    sb_add(&sb, "if((Test-Path $cfg) -or (Test-Path $bak) -or (Test-Path $db)){throw 'secedit cfg/bak/db path already exists'};");
+    sb_add(&sb, "secedit.exe /export /cfg $bak /areas USER_RIGHTS /quiet|Out-Null;if($LASTEXITCODE -ne 0){throw 'secedit export failed'};");
     sb_add(&sb, "if(([System.IO.File]::GetAttributes($bak) -band [System.IO.FileAttributes]::ReparsePoint)){throw 'secedit backup is a reparse point: '+$bak};");
-    sb_add(&sb, "$lines=Get-Content $cfg; $inPriv=$false; $out=@();");
-    sb_add(&sb, "foreach($l in $lines){");
-    sb_add(&sb, "if($l -match '^\\[Privilege Rights\\]'){ $inPriv=$true; $out+=$l; continue };");
-    sb_add(&sb, "if($l -match '^\\['){ $inPriv=$false; $out+=$l; continue };");
-    sb_add(&sb, "if($inPriv -and ($l -match '^([^=]+?)\\s*=')){ $n=$Matches[1].Trim(); switch($n){");
+    sb_add(&sb, "$b=[IO.File]::ReadAllBytes($bak);$t=[Text.Encoding]::Unicode.GetString($b);");
+    sb_add(&sb, "if($t -notmatch 'Privilege Rights'){throw 'secedit backup unparseable'};");
+    sb_add(&sb, "$revoke=@{};");
     /* deep10 D-32 + 89pts：只改写有可摘持有者的权限，保留
-     * 合法/豁免/不可自动摘（管理员/组/服务/域/未知）持有者。
-     * 旧口径 Deny 追加路径也会经 win_e_filter_holders 顺带摘掉
-     * 全部违规者（绕过双门），现逐持有者判定。 */
+     * 合法/豁免/不可自动摘（管理员/组/服务/域/未知）持有者。 */
     for (int i = 0; WIN_E_PRIV_DEFAULTS[i].priv; i++) {
         const struct win_e_privilege *rec = NULL;
         for (int j = 0; j < n; j++)
@@ -2537,36 +2534,36 @@ static int fix_user_rights(struct txn *t)
         free(allowed);
         if (!removed) { sb_free(&kept); continue; }
         char *esc = ps_sq_escape(kept.buf ? kept.buf : "");
-        sb_addf(&sb, "'%s' { $out+='%s = %s'; continue }",
-                WIN_E_PRIV_DEFAULTS[i].priv, WIN_E_PRIV_DEFAULTS[i].priv, esc);
+        sb_addf(&sb, "$revoke['%s']='%s';",
+                WIN_E_PRIV_DEFAULTS[i].priv, esc);
         free(esc);
         sb_free(&kept);
     }
     win_e_free_holder_ctx(&hctx);
     win_e_free_privileges(privs, n);
-    sb_add(&sb, "default { $out+=$l } }} else { $out+=$l } };");
-    /* deep16 Deny Guests append-only second pass (never removes). */
-    sb_add(&sb, "$deny=@('SeDenyNetworkLogonRight','SeDenyBatchLogonRight',"
-                "'SeDenyServiceLogonRight','SeDenyInteractiveLogonRight',"
-                "'SeDenyRemoteInteractiveLogonRight');$seen=@{};$out2=@();"
-                "$inPriv=$false;"
-                "foreach($l in $out){"
-                "if($l -match '^\\[Privilege Rights\\]'){$inPriv=$true;$out2+=$l;continue};"
-                "if($l -match '^\\['){if($inPriv){foreach($d in $deny){"
-                "if(-not $seen[$d]){$out2+=($d+' = *S-1-5-32-546')}}};"
-                "$inPriv=$false;$out2+=$l;continue};"
-                "if($inPriv -and $l -match '^\\s*(SeDeny\\w+)\\s*=\\s*(.*)$'){"
-                "$n=$Matches[1];$cur=$Matches[2].Trim();$seen[$n]=$true;"
-                "if($cur -notmatch 'S-1-5-32-546'){"
-                "if($cur){$cur=$cur+',*S-1-5-32-546'}else{$cur='*S-1-5-32-546'}};"
-                "$out2+=($n+' = '+$cur);continue};"
-                "$out2+=$l};"
-                "if($inPriv){foreach($d in $deny){"
-                "if(-not $seen[$d]){$out2+=($d+' = *S-1-5-32-546')}}};"
-                "$out=$out2;");
-    sb_add(&sb, "$out | Set-Content $cfg -Encoding unicode;");
-    sb_add(&sb, "if(Test-Path $db){throw 'secedit db path already exists: '+$db};");
-    sb_add(&sb, "secedit /configure /db $db /cfg $cfg /areas USER_RIGHTS | Out-Null; if($LASTEXITCODE -ne 0){throw 'secedit configure failed'};");
+    sb_add(&sb,
+        "$deny=@('SeDenyNetworkLogonRight','SeDenyBatchLogonRight',"
+        "'SeDenyServiceLogonRight','SeDenyInteractiveLogonRight',"
+        "'SeDenyRemoteInteractiveLogonRight');"
+        "$lines=$t -split '`r?`n';$in=$false;$out=@();$seen=@{};"
+        "foreach($l in $lines){"
+        "if($l -match '^\\[Privilege Rights\\]'){$in=$true;$out+=$l;continue};"
+        "if($l -match '^\\['){if($in){foreach($d in $deny){"
+        "if(-not $seen[$d]){$out+=($d+' = *S-1-5-32-546')}}};"
+        "$in=$false;$out+=$l;continue};"
+        "if($in -and $l -match '^\\s*(Se\\w+)\\s*=\\s*(.*)$'){"
+        "$n=$Matches[1];$cur=$Matches[2].Trim();"
+        "if($revoke.ContainsKey($n)){$out+=($n+' = '+$revoke[$n]);continue};"
+        "if($deny -contains $n){$seen[$n]=$true;"
+        "if($cur -notmatch 'S-1-5-32-546'){"
+        "if($cur){$cur=$cur+',*S-1-5-32-546'}else{$cur='*S-1-5-32-546'}};"
+        "$out+=($n+' = '+$cur);continue}};"
+        "$out+=$l};"
+        "if($in){foreach($d in $deny){"
+        "if(-not $seen[$d]){$out+=($d+' = *S-1-5-32-546')}}};"
+        "[IO.File]::WriteAllText($cfg,($out -join '`r`n'),[Text.Encoding]::Unicode);"
+        "secedit.exe /configure /db $db /cfg $cfg /areas USER_RIGHTS /quiet|Out-Null;"
+        "if($LASTEXITCODE -ne 0){throw 'secedit configure failed'};");
     q_ps(t, sb.buf, 1);
     sb_free(&sb);
     {
