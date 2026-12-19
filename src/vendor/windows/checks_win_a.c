@@ -1913,6 +1913,21 @@ static int win_a_is_operator(const char *name)
     const char *op = ccs_scenario_operator_user();
     return op && name && strcasecmp(op, name) == 0;
 }
+/* Win11 89pts 残余修复：强制下次登录改密默认关。CP 镜像账户密码
+ * 年龄普遍数百天（真机 473 天），全员 PasswordExpired 不得分（年龄
+ * 面非计分项，89 分残余只有 LimitBlankPasswordUse），却让每个授权
+ * 账户下次登录被迫改密、可能打断场景/计分登录。须显式开门才执行：
+ * EV win_account_password_state.force_expire_aged=1 或
+ * [windows.password] force_expire_aged=true。operator 恒豁免。 */
+static int win_a_force_expire_aged(void)
+{
+    const char *ev = profile_expected_value(
+        "win_account_password_state", "force_expire_aged");
+    if (ev && *ev)
+        return strcasecmp(ev, "1") == 0 || strcasecmp(ev, "true") == 0 ||
+               strcasecmp(ev, "yes") == 0 || strcasecmp(ev, "on") == 0;
+    return cfg_get_bool("windows.password", "force_expire_aged", 0);
+}
 static int scan_win_account_password_state(struct findings *out)
 {
     if (!win_a_is_windows()) {
@@ -1953,9 +1968,25 @@ static int scan_win_account_password_state(struct findings *out)
     int nallow = 0;
     char **allow = cfg_get_list("windows.accounts", "never_expire_allowlist", &nallow);
     int ndisabled = 0;
+    int force_expire = win_a_force_expire_aged();
     for (int i = 0; i < n; i++) {
         if (!users[i].enabled) { ndisabled++; continue; }
         int bad = 0;
+        /* operator（自动登录账号）密码面全豁免：不要求密码、
+         * 永不过期、超期/未设置都只提示，fix 一律不动（旧口径
+         * 只豁免超期，passwordreq/never_expires 仍判 FAIL 且
+         * fix 会改 operator，与红线不一致）。 */
+        if (win_a_is_operator(users[i].name)) {
+            findings_add(out, F_PASS,
+                         "INFO：operator 账户 %s 密码状态按场景声明豁免"
+                         "（PasswordRequired=%s，永不过期=%s，年龄 %ld 天），"
+                         "fix 不动其密码面",
+                         users[i].name,
+                         users[i].password_required ? "True" : "False",
+                         users[i].never_expires ? "True" : "False",
+                         users[i].last_set_days);
+            continue;
+        }
         if (!users[i].password_required) {
             findings_add(out, F_FAIL,
                          "账户 %s 未要求密码（PasswordRequired=False，可空密码登录）",
@@ -1974,25 +2005,28 @@ static int scan_win_account_password_state(struct findings *out)
                 bad = 1;
             }
         }
-        if (users[i].last_set_days < 0) {
-            findings_add(out, F_FAIL,
-                         "账户 %s 密码从未设置或年龄未知（PasswordLastSet 为空）",
-                         users[i].name);
-            bad = 1;
-        } else if (users[i].last_set_days > max_age) {
-            if (win_a_is_operator(users[i].name))
-                /* operator（自动登录账号）密码不许动：超期只提示，
-                 * 绝不强制改密（ReadMe 红线，Win11 真机复核）。 */
-                findings_add(out, F_PASS,
-                             "INFO：operator 账户 %s 密码年龄 %ld 天超上限 %ld 天，"
-                             "按场景声明豁免强制改密",
-                             users[i].name, users[i].last_set_days, max_age);
-            else {
+        if (users[i].last_set_days < 0 || users[i].last_set_days > max_age) {
+            if (force_expire) {
                 findings_add(out, F_FAIL,
-                             "账户 %s 密码年龄 %ld 天，超过上限 %ld 天",
-                             users[i].name, users[i].last_set_days, max_age);
+                             "账户 %s 密码%s（年龄 %ld 天，上限 %ld 天；"
+                             "force_expire_aged 已开，fix 将强制下次登录改密）",
+                             users[i].name,
+                             users[i].last_set_days < 0
+                                 ? "从未设置或年龄未知" : "超期",
+                             users[i].last_set_days, max_age);
                 bad = 1;
-            }
+            } else
+                /* 默认不开强制改密：只 WARN 提示，不判 FAIL
+                 * 触发无谓 fix（见 win_a_force_expire_aged）。 */
+                findings_add(out, F_WARN,
+                             "账户 %s 密码%s（年龄 %ld 天，上限 %ld 天）；"
+                             "MANUAL：人工改密，或显式开 EV "
+                             "win_account_password_state.force_expire_aged=1 "
+                             "后 fix 强制下次登录改密（默认关，防全员被迫改密）",
+                             users[i].name,
+                             users[i].last_set_days < 0
+                                 ? "从未设置或年龄未知" : "超期",
+                             users[i].last_set_days, max_age);
         }
         if (!bad)
             findings_add(out, F_PASS,
@@ -2012,11 +2046,11 @@ static int scan_win_account_password_state(struct findings *out)
 static int fix_win_account_password_state(struct txn *t)
 {
     if (!win_a_is_windows()) return 2;
-    if (win_server_host_is_dc() == 1) return 2; /* DC 无本地账户 */
-    struct win_a_user *users = NULL;
-    int n = 0;
-    if (collect_local_users(&users, &n) != 0) return 1;
     int queued = 0;
+    /* LimitBlankPasswordUse 恒修且最先排队：与账户枚举成败、
+     * DC 身份无关（DC 同样适用）。旧口径枚举失败/DC 早退在
+     * 写注册表之前，真机靠 --exclude 整项排除防强制改密时
+     * 这一分也连带丢掉（89/100 残余之一）。 */
     long v;
     if (!(reg_query_dword("HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa",
                           "LimitBlankPasswordUse", &v) == 0 && v == 1)) {
@@ -2024,14 +2058,34 @@ static int fix_win_account_password_state(struct txn *t)
                     "LimitBlankPasswordUse", 1);
         queued = 1;
     }
+    if (win_server_host_is_dc() == 1) {
+        /* DC 无本地账户，账户面跳过；LimitBlank 已排队。 */
+        if (!queued)
+            ccs_fix_skip_reason_set(
+                "DC 无本地账户，账户密码面跳过（LimitBlankPasswordUse 已达标）");
+        return queued ? 0 : 2;
+    }
+    struct win_a_user *users = NULL;
+    int n = 0;
+    if (collect_local_users(&users, &n) != 0) {
+        if (queued) {
+            ccs_fix_skip_reason_set(
+                "partial: LimitBlankPasswordUse=1 已排队；本地账户枚举失败，"
+                "账户密码面未修（MANUAL 复核）");
+            return 0;
+        }
+        return 1;
+    }
     int nallow = 0;
     char **allow = cfg_get_list("windows.accounts", "never_expire_allowlist", &nallow);
     long max_age = win_a_expected_int("win_account_password_state",
                                       "max_password_age_days",
                                       "windows.password", "pass_max_age_days",
                                       365);
+    int force_expire = win_a_force_expire_aged();
     for (int i = 0; i < n; i++) {
         if (!users[i].enabled) continue;
+        if (win_a_is_operator(users[i].name)) continue;
         if (!users[i].password_required) {
             const char *av[5];
             av[0] = "net.exe"; av[1] = "user"; av[2] = users[i].name;
@@ -2039,7 +2093,7 @@ static int fix_win_account_password_state(struct txn *t)
             q_argv(t, av, 1, ONFAIL_ABORT);
             queued = 1;
         }
-        if (users[i].never_expires && !win_a_is_operator(users[i].name) &&
+        if (users[i].never_expires &&
             !(allow && cfg_list_has(allow, nallow, users[i].name))) {
             char *esc = ps_sq_escape(users[i].name);
             char *script = str_fmt("Set-LocalUser -Name '%s' -PasswordNeverExpires $false",
@@ -2051,7 +2105,9 @@ static int fix_win_account_password_state(struct txn *t)
         }
         /* 密码超期/从未设置：强制下次登录改密（WinNT PasswordExpired），
          * 不自动写入统一密码；批量改密请人工操作。 */
-        if (!win_a_is_operator(users[i].name) &&
+        /* force_expire_aged explicit gate only (default off);
+         * operator already skipped above. */
+        if (force_expire &&
             (users[i].last_set_days < 0 || users[i].last_set_days > max_age)) {
             char *esc = ps_sq_escape(users[i].name);
             char *script = str_fmt(

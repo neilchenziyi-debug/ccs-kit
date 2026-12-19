@@ -891,7 +891,7 @@ static void test_templates(void)
     CHECK(cp->n_enabled == base->n_enabled);
     for (int i = 0; i < base->n_enabled; i++)
         CHECK(profile_has_enabled(cp, base->enabled[i]));
-    CHECK(cp->n_ev == 19); /* deep14 +8 EV */
+    CHECK(cp->n_ev == 19); /* deep14 +8 EV (cp-winsrv) */
     CHECK(profile_ev(cp, "win_server_role_baseline", "required_roles") != NULL);
     CHECK(profile_ev(cp, "win_server_role_baseline", "prohibited_roles") != NULL);
     /* 模板出厂值留空 = 未声明（空值与未设置等价） */

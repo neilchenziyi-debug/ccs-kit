@@ -409,7 +409,7 @@ static void test_templates(void)
     /* cp-win11 的 69 条 EV：25 条有值，44 条为空值声明（空 = 未声明）。
      * 批 B 13 条（全部场景驱动，留空）计入；此处只断言 13 条批 B EV
      * 与新增的 win_required_software EV。 */
-    CHECK(cp->n_ev == 69);
+    CHECK(cp->n_ev == 71); /* 89pts +2 EV */
     const char *v;
     v = profile_ev_val(cp, "win_installed_apps", "required_apps");
     CHECK(v != NULL && strcmp(v, "") == 0);

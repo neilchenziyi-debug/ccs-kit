@@ -44,6 +44,7 @@
 #include "checks_server.h"
 #include "checks_win_a.h"
 #include "checks_win_b.h"
+#include "checks_win_e.h"
 #include "../../config.h"
 #include "../../core/facts.h"
 #include "../../core/profile.h"
@@ -5428,6 +5429,56 @@ static int holders_has_sid(const char *holders, const char *sid)
     return 0;
 }
 
+extern const char *ccs_scenario_operator_user(void);
+/* CIS rights 违规持有者分类：mode0 行中不在允许集、非豁免的
+ * 持有者计数；其中可自动收回（本地普通用户，画像
+ * auto_revoke_nonadmin 开门）计数写入 *removable_out，
+ * 保留持有者 CSV（malloc'd）写入 *kept_out（可为 NULL）。 */
+static int cis_rights_violations(const char *holders_csv,
+                                 const char *allowed_csv,
+                                 int auto_gate,
+                                 const struct win_e_holder_ctx *ctx,
+                                 int ctx_ok, int *removable_out,
+                                 char **kept_out)
+{
+    struct strvec holders = {0}, allowed = {0};
+    cis_csv_tokens(holders_csv, &holders);
+    cis_csv_tokens(allowed_csv, &allowed);
+    struct sbuf kept;
+    sb_init(&kept);
+    int bad = 0, removable = 0, kept_n = 0;
+    for (size_t j = 0; j < holders.n; j++) {
+        const char *h = holders.v[j];
+        int ok = 0;
+        for (size_t i = 0; i < allowed.n; i++)
+            if (strcasecmp(rights_normalize(h),
+                           rights_normalize(allowed.v[i])) == 0)
+                ok = 1;
+        if (!ok && win_e_holder_exempt(h)) ok = 1;
+        int rem = 0;
+        if (!ok) {
+            bad++;
+            if (auto_gate && ctx_ok &&
+                win_e_holder_auto_revocable(
+                    h, ctx, ccs_scenario_operator_user())) {
+                rem = 1;
+                removable++;
+            }
+        }
+        if (!rem) {
+            if (kept_n) sb_add(&kept, ",");
+            sb_add(&kept, h);
+            kept_n++;
+        }
+    }
+    sv_free(&holders);
+    sv_free(&allowed);
+    if (removable_out) *removable_out = removable;
+    if (kept_out) *kept_out = kept.buf ? kept.buf : xstrdup("");
+    else sb_free(&kept);
+    return bad;
+}
+
 static int scan_win_server_cis_rights(struct findings *out)
 {
     int dc = win_server_host_is_dc();
@@ -5440,6 +5491,10 @@ static int scan_win_server_cis_rights(struct findings *out)
         eng_result_free(&r);
         return 0;
     }
+    int auto_gate = win_e_auto_revoke_enabled("win_server_cis_user_rights");
+    struct win_e_holder_ctx hctx;
+    memset(&hctx, 0, sizeof(hctx));
+    int ctx_ok = auto_gate && win_e_collect_holder_ctx(&hctx) == 0;
     for (int i = 0; CIS_RIGHT_ROWS[i].cis; i++) {
         const struct cis_right_row *row = &CIS_RIGHT_ROWS[i];
         int ap = cis_scope_applies(row->scope, dc);
@@ -5490,6 +5545,13 @@ static int scan_win_server_cis_rights(struct findings *out)
         }
         int v = win_server_cis_rights_verdict(
             holders ? holders : "", row->allowed, row->mode);
+        int removable = 0;
+        int violations = row->mode == 0
+            ? cis_rights_violations(holders ? holders : "", row->allowed,
+                                    auto_gate, &hctx, ctx_ok,
+                                    &removable, NULL)
+            : 0;
+        if (row->mode == 0 && violations == 0) v = 0;
         if (v == 0) {
             char hbuf[2048];
             win_server_sid_annotate(holders ? holders : "", hbuf, sizeof(hbuf));
@@ -5504,7 +5566,19 @@ static int scan_win_server_cis_rights(struct findings *out)
                          "（fix 备份后追加 *S-1-5-32-546，不移除）",
                          row->cis, row->privilege,
                          holders ? holders : "");
-        else {
+        else if (row->mode == 0 && removable > 0) {
+            char hbuf[2048], abuf[1024];
+            win_server_sid_annotate(holders ? holders : "", hbuf, sizeof(hbuf));
+            win_server_sid_annotate(row->allowed, abuf, sizeof(abuf));
+            findings_add(out, F_FAIL,
+                         "CIS %s %s 持有者 [%s] 不符合 CIS 允许集 [%s]；"
+                         "其中 %d 个基线外本地普通用户 fix 备份后自动收回"
+                         "（画像 auto_revoke_nonadmin）%s",
+                         row->cis, row->privilege, hbuf, abuf, removable,
+                         removable < violations
+                             ? "，其余管理员/组/服务/域/未知持有者 MANUAL"
+                             : "");
+        } else {
             /* deep19 P2-18：SID 附名字，手动改组策略不用逐个翻译 */
             char hbuf[2048], abuf[1024];
             win_server_sid_annotate(holders ? holders : "", hbuf, sizeof(hbuf));
@@ -5518,16 +5592,17 @@ static int scan_win_server_cis_rights(struct findings *out)
         }
         free(holders);
     }
+    win_e_free_holder_ctx(&hctx);
     eng_result_free(&r);
     return 0;
 }
 
 static int fix_win_server_cis_rights(struct txn *t)
 {
-    /* deep16: append-only Deny Guests. Export first (deterministic
-     * backup + manifest note), append *S-1-5-32-546 (plus scope
-     * SIDs when creating absent line), never remove holders.
-     * Remaining rights stay MANUAL via partial reason. */
+    /* deep16 Deny Guests append-only + 89pts 同类：非 Deny 行
+     * 基线外本地普通用户持有者在画像 auto_revoke_nonadmin 开门
+     * 时自动收回（管理员/组/服务/域/未知不摘，MANUAL）。
+     * Export first (backup + manifest note). */
     int dc = win_server_host_is_dc();
     EngResult r = run_ps_static(cis_rights_script());
     if (r.rc != 0 || !r.out || r.truncated ||
@@ -5537,8 +5612,13 @@ static int fix_win_server_cis_rights(struct txn *t)
             "partial: secedit USER_RIGHTS unreadable; no blind write (MANUAL)");
         return 2;
     }
-    struct sbuf want;
+    int auto_gate = win_e_auto_revoke_enabled("win_server_cis_user_rights");
+    struct win_e_holder_ctx hctx;
+    memset(&hctx, 0, sizeof(hctx));
+    int ctx_ok = auto_gate && win_e_collect_holder_ctx(&hctx) == 0;
+    struct sbuf want, revoke;
     sb_init(&want);
+    sb_init(&revoke);
     int need = 0, manual_bad = 0;
     for (int i = 0; CIS_RIGHT_ROWS[i].cis; i++) {
         const struct cis_right_row *row = &CIS_RIGHT_ROWS[i];
@@ -5568,22 +5648,38 @@ static int fix_win_server_cis_rights(struct txn *t)
                            holders ? holders : "", row->allowed,
                            row->mode) != 0)
                 manual_bad++;
-        } else if (!found ||
-                   win_server_cis_rights_verdict(
-                       holders ? holders : "", row->allowed,
-                       row->mode) != 0)
+        } else if (!found)
             manual_bad++;
+        else {
+            int removable = 0;
+            char *kept = NULL;
+            int violations = cis_rights_violations(
+                holders ? holders : "", row->allowed, auto_gate,
+                &hctx, ctx_ok, &removable, &kept);
+            if (removable > 0) {
+                need++;
+                char *esc = ps_sq_escape_s(kept ? kept : "");
+                sb_addf(&revoke, "$revoke['%s']='%s';",
+                        row->privilege, esc);
+                free(esc);
+            }
+            if (violations > removable) manual_bad++;
+            free(kept);
+        }
         free(holders);
     }
+    win_e_free_holder_ctx(&hctx);
     eng_result_free(&r);
     if (manual_bad)
         ccs_fix_skip_reason_set(
-            "partial: non-Deny user rights remain MANUAL (see scan)");
+            "partial: some user-rights holders remain MANUAL "
+            "(admin/group/service/domain/unknown, see scan)");
     /* deep36 A-P2：全达标 0；MANUAL 剩余无排队 2 */
-    if (!need) { sb_free(&want); return manual_bad ? 2 : 0; }
+    if (!need) { sb_free(&want); sb_free(&revoke); return manual_bad ? 2 : 0; }
     /* deep43 A-P2-12: DC/unknown user-rights via GPO only */
     if (dc != 0) {
         sb_free(&want);
+        sb_free(&revoke);
         ccs_fix_skip_reason_set(
             "MANUAL: DC/unknown identity, secedit USER_RIGHTS "
             "not configured locally; set Deny rights via "
@@ -5596,6 +5692,7 @@ static int fix_win_server_cis_rights(struct txn *t)
     if (!tmp || ccs_random_hex(rnd, 24) != 0) {
         free(tmp);
         sb_free(&want);
+        sb_free(&revoke);
         ccs_fix_skip_reason_set(
             "MANUAL: secedit backup temp dir unavailable "
             "(USERPROFILE invalid), not configuring blind");
@@ -5617,9 +5714,11 @@ static int fix_win_server_cis_rights(struct txn *t)
                  "$b=[IO.File]::ReadAllBytes($bak);"
                  "$t=[Text.Encoding]::Unicode.GetString($b);"
                  "if($t -notmatch 'Privilege Rights'){throw 'secedit backup unparseable'};"
-                 "$want=@{};", ebak);
+                 "$want=@{};$revoke=@{};", ebak);
     sb_add(&sb, want.buf ? want.buf : "");
     sb_free(&want);
+    sb_add(&sb, revoke.buf ? revoke.buf : "");
+    sb_free(&revoke);
     sb_add(&sb,
         "$lines=$t -split '`r?`n';$in=$false;$out=@();$seen=@{};"
         "foreach($l in $lines){"
@@ -5629,6 +5728,7 @@ static int fix_win_server_cis_rights(struct txn *t)
         "$out+=($k+' = '+$sids)}}};$in=$false;$out+=$l;continue};"
         "if($in -and $l -match '^\\s*(Se\\w+)\\s*=\\s*(.*)$'){"
         "$n=$Matches[1];$cur=$Matches[2].Trim();"
+        "if($revoke.ContainsKey($n)){$out+=($n+' = '+$revoke[$n]);continue};"
         "if($want.ContainsKey($n)){$seen[$n]=$true;"
         "if($cur -notmatch 'S-1-5-32-546'){"
         "if($cur){$cur=$cur+',*S-1-5-32-546'}else{$cur='*S-1-5-32-546'}};"

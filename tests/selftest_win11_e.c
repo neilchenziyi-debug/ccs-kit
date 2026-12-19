@@ -652,6 +652,64 @@ static void test_parser_secedit(void)
     CHECK(win_e_holder_allowed("SeShutdownPrivilege", "*S-1-5-32-544") == 0);
     CHECK(win_e_holder_allowed(NULL, "*S-1-5-32-544") == 0);
     CHECK(win_e_holder_allowed("SeDebugPrivilege", NULL) == 0);
+    /* 89pts auto-revoke classifier: only resolved local
+     * non-admin users are revocable. */
+    {
+        struct win_e_holder_ctx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.admins = "ethan|User|S-1-5-21-1-2-3-1001;"
+                     "Administrator|User|S-1-5-21-1-2-3-500";
+        ctx.users = "ethan|S-1-5-21-1-2-3-1001;"
+                    "wyatt|S-1-5-21-1-2-3-1002;"
+                    "darius|S-1-5-21-1-2-3-1003;"
+                    "chowe|S-1-5-21-1-2-3-1004;"
+                    "svc_backup|S-1-5-21-1-2-3-1005;"
+                    "Administrator|S-1-5-21-1-2-3-500";
+        ctx.groups = "Backup Operators|S-1-5-32-551;"
+                     "wyatt|S-1-5-21-1-2-3-2001";
+        ctx.services = "LocalSystem;NT AUTHORITY\\NETWORK SERVICE;"
+                       ".\\svc_backup";
+        ctx.computer = "WIN11-PC";
+        /* wyatt is also a group name in this fixture: group
+         * collision must block; darius plain user revocable. */
+        CHECK(win_e_holder_auto_revocable(
+                  "*S-1-5-21-1-2-3-1003", &ctx, "chowe") == 1);
+        CHECK(win_e_holder_auto_revocable("darius", &ctx, "chowe") == 1);
+        CHECK(win_e_holder_auto_revocable(
+                  "WIN11-PC\\darius", &ctx, "chowe") == 1);
+        CHECK(win_e_holder_auto_revocable(
+                  "*S-1-5-21-1-2-3-1002", &ctx, "chowe") == 0);
+        CHECK(win_e_holder_auto_revocable(
+                  "*S-1-5-21-1-2-3-1001", &ctx, "chowe") == 0);
+        CHECK(win_e_holder_auto_revocable("ethan", &ctx, "chowe") == 0);
+        CHECK(win_e_holder_auto_revocable(
+                  "*S-1-5-21-1-2-3-1004", &ctx, "chowe") == 0);
+        CHECK(win_e_holder_auto_revocable(
+                  "*S-1-5-21-1-2-3-1005", &ctx, "chowe") == 0);
+        CHECK(win_e_holder_auto_revocable(
+                  "*S-1-5-21-1-2-3-500", &ctx, "chowe") == 0);
+        CHECK(win_e_holder_auto_revocable(
+                  "*S-1-5-32-544", &ctx, "chowe") == 0);
+        CHECK(win_e_holder_auto_revocable(
+                  "*S-1-5-18", &ctx, "chowe") == 0);
+        CHECK(win_e_holder_auto_revocable(
+                  "NT SERVICE\\WdiServiceHost", &ctx, "chowe") == 0);
+        CHECK(win_e_holder_auto_revocable(
+                  "DOMAIN\\darius", &ctx, "chowe") == 0);
+        CHECK(win_e_holder_auto_revocable(
+                  "*S-1-5-21-9-9-9-1003", &ctx, "chowe") == 0);
+        CHECK(win_e_holder_auto_revocable(NULL, &ctx, "chowe") == 0);
+        CHECK(win_e_holder_auto_revocable("darius", NULL, "chowe") == 0);
+        ctx.groups = "Backup Operators|S-1-5-32-551";
+        CHECK(win_e_holder_auto_revocable(
+                  "*S-1-5-21-1-2-3-1002", &ctx, "chowe") == 1);
+        /* Nested admin group: membership unprovable, nobody
+         * auto-revoked. */
+        ctx.admins = "ethan|User|S-1-5-21-1-2-3-1001;"
+                     "Domain Admins|Group|S-1-5-21-1-2-3-512";
+        CHECK(win_e_holder_auto_revocable(
+                  "*S-1-5-21-1-2-3-1002", &ctx, "chowe") == 0);
+    }
 }
 
 static void test_parser_winrm(void)

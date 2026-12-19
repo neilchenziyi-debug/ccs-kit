@@ -185,6 +185,26 @@ char *win_e_filter_holders(char **holders, int n_holders,
                            const char *allowed_csv,
                            const char *exempt_csv);
 
+/* 基线外持有者自动收回（cp 画像 EV auto_revoke_nonadmin=1 或
+ * [windows.userrights] auto_revoke_nonadmin=true 时开门）：只摘
+ * 已解析为本地普通用户的持有者；管理员/组/服务账户/系统虚拟
+ * SID/域账户/operator/未知主体不自动摘。ctx 清单为 ';' 分隔、
+ * '|' 分字段：admins=名|类|SID，users/groups=名|SID，
+ * services=登录账户名。 */
+struct win_e_holder_ctx {
+    char *admins;
+    char *users;
+    char *groups;
+    char *services;
+    char *computer;
+};
+int win_e_auto_revoke_enabled(const char *check_id);
+int win_e_collect_holder_ctx(struct win_e_holder_ctx *ctx);
+void win_e_free_holder_ctx(struct win_e_holder_ctx *ctx);
+int win_e_holder_auto_revocable(const char *holder,
+                                const struct win_e_holder_ctx *ctx,
+                                const char *operator_name);
+
 /* ---- WinRM（结构化行解析 + 策略/监听器判定） ---- */
 
 /* WinRM 监听器记录：行格式（Get-WSManInstance 结构化输出）

@@ -495,7 +495,7 @@ static void test_template_enabled_sets(void)
      * hardening allowed_iis_sites / allowed_app_pools 各 1 条），
      * 其余 20 项 win_* 的 Server 期望值仍待 M4/M5。 */
     CHECK(base->n_ev == 0);
-    CHECK(cp->n_ev == 19); /* deep14 +8 EV */
+    CHECK(cp->n_ev == 19); /* deep14 +8 EV (cp-winsrv) */
 
     /* 场景提示：继承 M1 两条 + M3S 两条角色提示 */
     CHECK(profile_has_prompt(cp, "read_readme"));

@@ -898,6 +898,235 @@ char *win_e_filter_holders(char **holders, int n_holders,
     return sb.buf ? sb.buf : xstrdup("");
 }
 
+
+/* ---- 基线外持有者自动收回分类（Win11 89pts 残余） ----
+ * cp 画像 EV auto_revoke_nonadmin=1 时，只自动收回「已解析为本地
+ * 普通用户」的基线外持有者（真机 wyatt/SeSecurityPrivilege、
+ * darius/SeTakeOwnershipPrivilege 此类计分项）。管理员（含嵌套组
+ * 无法证明非管理员时全员）、组、服务账户（Win32_Service StartName）、
+ * SYSTEM/虚拟/内置 SID、域账户（本地用户表无此 SID）、operator、
+ * 未知主体一律不自动摘，仍 MANUAL/双门。scenario exempt_holders 与
+ * expected_holders 在调用方先行放行，不进本分类。 */
+extern const char *ccs_scenario_operator_user(void);
+
+int win_e_auto_revoke_enabled(const char *check_id)
+{
+    const char *ev = check_id
+        ? profile_expected_value(check_id, "auto_revoke_nonadmin") : NULL;
+    if (ev && *ev)
+        return strcasecmp(ev, "1") == 0 || strcasecmp(ev, "true") == 0 ||
+               strcasecmp(ev, "yes") == 0 || strcasecmp(ev, "on") == 0;
+    return cfg_get_bool("windows.userrights", "auto_revoke_nonadmin", 0);
+}
+
+void win_e_free_holder_ctx(struct win_e_holder_ctx *ctx)
+{
+    if (!ctx) return;
+    free(ctx->admins); free(ctx->users); free(ctx->groups);
+    free(ctx->services); free(ctx->computer);
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+static void ctx_append(struct sbuf *sb, const char *entry)
+{
+    if (sb->len) sb_add(sb, ";");
+    sb_add(sb, entry);
+}
+
+/* 采集持有者上下文：Administrators 成员（名|类|SID）、本地用户
+ * （名|SID）、本地组（名|SID）、服务登录账户名、本机名。任一关键
+ * 面（admin/user/service）采集失败返回 -1，调用方 fail-closed
+ * 不自动摘（组面失败可容忍：组 SID 不会命中本地用户表）。 */
+int win_e_collect_holder_ctx(struct win_e_holder_ctx *ctx)
+{
+    if (!ctx) return -1;
+    memset(ctx, 0, sizeof(*ctx));
+    EngResult r = run_ps_static(
+        WIN_E_PS_PREAMBLE
+        "'COMPUTER='+(ccsE $env:COMPUTERNAME);"
+        "try{Get-LocalGroupMember -SID S-1-5-32-544 -ErrorAction Stop|"
+        "ForEach-Object{'ADMIN='+(ccsE $_.Name)+'|'+$_.ObjectClass+'|'+$_.SID.Value};"
+        "'ADMIN_OK=1'}catch{'ADMIN_ERR=1'};"
+        "try{Get-LocalUser -ErrorAction Stop|"
+        "ForEach-Object{'USER='+(ccsE $_.Name)+'|'+$_.SID.Value};"
+        "'USER_OK=1'}catch{'USER_ERR=1'};"
+        "try{Get-LocalGroup -ErrorAction Stop|"
+        "ForEach-Object{'GROUP='+(ccsE $_.Name)+'|'+$_.SID.Value}}catch{};"
+        "try{Get-CimInstance Win32_Service -ErrorAction Stop|"
+        "ForEach-Object{if($_.StartName){'SVC='+(ccsE $_.StartName)}};"
+        "'SVC_OK=1'}catch{'SVC_ERR=1'}");
+    if (r.rc != 0 || !r.out || r.truncated ||
+        !strstr(r.out, "ADMIN_OK=1") || !strstr(r.out, "USER_OK=1") ||
+        !strstr(r.out, "SVC_OK=1")) {
+        eng_result_free(&r);
+        return -1;
+    }
+    struct sbuf admins, users, groups, services;
+    sb_init(&admins); sb_init(&users); sb_init(&groups); sb_init(&services);
+    int nl = 0;
+    char **lines = split_lines(r.out, &nl);
+    for (int i = 0; i < nl; i++) {
+        char *t = trim(lines[i]);
+        struct sbuf *dst = NULL;
+        const char *val = NULL;
+        if (strncmp(t, "ADMIN=", 6) == 0) { dst = &admins; val = t + 6; }
+        else if (strncmp(t, "USER=", 5) == 0) { dst = &users; val = t + 5; }
+        else if (strncmp(t, "GROUP=", 6) == 0) { dst = &groups; val = t + 6; }
+        else if (strncmp(t, "SVC=", 4) == 0) { dst = &services; val = t + 4; }
+        else if (strncmp(t, "COMPUTER=", 9) == 0) {
+            free(ctx->computer);
+            ctx->computer = xstrdup(t + 9);
+            win_pipe_unescape(ctx->computer);
+            continue;
+        } else continue;
+        char *entry = xstrdup(val);
+        /* 名段 ccsE 解码（'|' 分隔符本身不被转义） */
+        char *bar = strchr(entry, '|');
+        if (bar) {
+            *bar = '\0';
+            win_pipe_unescape(entry);
+            char *joined = str_fmt("%s|%s", entry, bar + 1);
+            free(entry);
+            entry = joined;
+        } else {
+            win_pipe_unescape(entry);
+        }
+        ctx_append(dst, entry);
+        free(entry);
+    }
+    free_lines(lines, nl);
+    eng_result_free(&r);
+    ctx->admins = admins.buf ? admins.buf : xstrdup("");
+    ctx->users = users.buf ? users.buf : xstrdup("");
+    ctx->groups = groups.buf ? groups.buf : xstrdup("");
+    ctx->services = services.buf ? services.buf : xstrdup("");
+    if (!ctx->computer) ctx->computer = xstrdup("");
+    return 0;
+}
+
+/* ctx 清单（';' 分隔、'|' 分字段）中找名/SID 命中。want_name/
+ * want_sid 任一非 NULL 即比对该字段（名比对取裸名，忽略域前缀）。 */
+static const char *bare_name(const char *name)
+{
+    const char *bs = name ? strrchr(name, '\\') : NULL;
+    return bs ? bs + 1 : (name ? name : "");
+}
+static int ctx_list_has(const char *list, const char *want_name,
+                        const char *want_sid, int sid_field)
+{
+    if (!list || !*list) return 0;
+    const char *p = list;
+    while (*p) {
+        const char *semi = strchr(p, ';');
+        size_t elen = semi ? (size_t)(semi - p) : strlen(p);
+        char *e = xstrndup(p, elen);
+        char *fields[4] = { NULL, NULL, NULL, NULL };
+        int nf = 0;
+        char *cur = e;
+        while (cur && nf < 4) {
+            fields[nf++] = cur;
+            char *bar = strchr(cur, '|');
+            if (!bar) break;
+            *bar = '\0';
+            cur = bar + 1;
+        }
+        int found = 0;
+        if (want_name && nf > 0 &&
+            strcasecmp(bare_name(fields[0]), bare_name(want_name)) == 0)
+            found = 1;
+        if (want_sid && sid_field < nf && fields[sid_field] &&
+            strcasecmp(fields[sid_field], want_sid) == 0)
+            found = 1;
+        free(e);
+        if (found) return 1;
+        if (!semi) break;
+        p = semi + 1;
+    }
+    return 0;
+}
+/* 本地用户表中按 SID 或名找用户，命中填名/SID。返回 1 命中。 */
+static int ctx_find_user(const struct win_e_holder_ctx *ctx,
+                         const char *want_name, const char *want_sid,
+                         char *name_out, size_t nsz,
+                         char *sid_out, size_t ssz)
+{
+    if (!ctx || !ctx->users) return 0;
+    const char *p = ctx->users;
+    while (*p) {
+        const char *semi = strchr(p, ';');
+        size_t elen = semi ? (size_t)(semi - p) : strlen(p);
+        char *e = xstrndup(p, elen);
+        char *bar = strchr(e, '|');
+        int found = 0;
+        if (bar) {
+            *bar = '\0';
+            const char *nm = e, *sid = bar + 1;
+            if ((want_sid && strcasecmp(sid, want_sid) == 0) ||
+                (want_name && strcasecmp(nm, want_name) == 0)) {
+                if (name_out && nsz) snprintf(name_out, nsz, "%s", nm);
+                if (sid_out && ssz) snprintf(sid_out, ssz, "%s", sid);
+                found = 1;
+            }
+        }
+        free(e);
+        if (found) return 1;
+        if (!semi) break;
+        p = semi + 1;
+    }
+    return 0;
+}
+
+int win_e_holder_auto_revocable(const char *holder,
+                                const struct win_e_holder_ctx *ctx,
+                                const char *operator_name)
+{
+    if (!holder || !ctx || !ctx->users || !ctx->admins) return 0;
+    while (*holder == '*' || *holder == ' ' || *holder == '\t') holder++;
+    if (!*holder) return 0;
+    /* Administrators 含嵌套组时无法证明某用户不在组内：全员不摘。 */
+    if (ctx->admins && strstr(ctx->admins, "|Group|")) return 0;
+    char name[256] = "", sid[128] = "";
+    if (strncasecmp(holder, "S-1-", 4) == 0) {
+        /* 只认本地/域主体 SID 形 S-1-5-21-…-RID；内置组
+         * (S-1-5-32-*)、SYSTEM/服务/虚拟 SID 一律不摘。域用户
+         * SID 不在本地用户表 → 下方 find 失败 → 不摘。 */
+        if (strncasecmp(holder, "S-1-5-21-", 9) != 0) return 0;
+        const char *rid = strrchr(holder, '-');
+        long ridv = rid ? strtol(rid + 1, NULL, 10) : -1;
+        if (ridv >= 500 && ridv <= 504) return 0; /* 内置账户 */
+        if (!ctx_find_user(ctx, NULL, holder, name, sizeof(name),
+                           sid, sizeof(sid)))
+            return 0;
+    } else {
+        const char *bs = strrchr(holder, '\\');
+        if (bs) {
+            size_t plen = (size_t)(bs - holder);
+            char prefix[128];
+            if (plen >= sizeof(prefix)) return 0;
+            memcpy(prefix, holder, plen);
+            prefix[plen] = '\0';
+            /* NT AUTHORITY/NT SERVICE/BUILTIN 等系统主体不摘；
+             * 域前缀不摘（同名本地用户冒认风险）；只认裸名、
+             * .\名、本机名\名。 */
+            if (strcmp(prefix, ".") != 0 &&
+                !(ctx->computer && *ctx->computer &&
+                  strcasecmp(prefix, ctx->computer) == 0))
+                return 0;
+        }
+        if (!ctx_find_user(ctx, bare_name(holder), NULL,
+                           name, sizeof(name), sid, sizeof(sid)))
+            return 0;
+    }
+    if (operator_name && *operator_name &&
+        strcasecmp(bare_name(operator_name), name) == 0)
+        return 0;
+    if (ctx_list_has(ctx->admins, name, sid, 2)) return 0;
+    if (ctx_list_has(ctx->groups, name, sid, 1)) return 0;
+    /* 服务登录账户（StartName 裸名比对）不摘，防断服务。 */
+    if (ctx_list_has(ctx->services, name, NULL, 0)) return 0;
+    return 1;
+}
+
 int win_e_parse_secedit_privileges(const char *text,
                                    struct win_e_privilege **privs_out,
                                    int *n_out)
@@ -1940,23 +2169,23 @@ static int holder_in_list(const char *list, const char *holder)
     return found;
 }
 
-/* 导出中是否存在任一违规授予（非允许且非豁免持有者）。 */
-static int privileges_have_violation(const struct win_e_privilege *privs, int n)
+/* 持有者是否违规（非允许且非豁免）。 */
+static int holder_is_violation(const char *allowed, const char *h)
 {
-    if (!privs) return 0;
-    for (int i = 0; i < n; i++) {
-        if (!win_e_privilege_audited(privs[i].name)) continue;
-        char *allowed = win_e_expected_holders(privs[i].name);
-        int bad = 0;
-        for (int j = 0; j < privs[i].n_holders; j++) {
-            const char *h = privs[i].holders[j];
-            if (win_e_holder_exempt(h)) continue;
-            if (!allowed || !holder_in_list(allowed, h)) bad = 1;
-        }
-        free(allowed);
-        if (bad) return 1;
-    }
-    return 0;
+    if (win_e_holder_exempt(h)) return 0;
+    return !(allowed && holder_in_list(allowed, h));
+}
+/* 违规持有者是否可自动收回：双门显式开 = 全部可摘（旧口径）；
+ * 画像 auto_revoke 开 = 仅本地普通用户（分类器把关）；否则不可。 */
+static int holder_removable(const char *h, int revoke_double,
+                            int auto_gate,
+                            const struct win_e_holder_ctx *ctx,
+                            int ctx_ok)
+{
+    if (revoke_double) return 1;
+    if (!auto_gate || !ctx_ok) return 0;
+    return win_e_holder_auto_revocable(
+        h, ctx, ccs_scenario_operator_user());
 }
 
 /* deep16: Deny rights must include Guests (append-only auto-fix). */
@@ -2000,8 +2229,13 @@ static int scan_user_rights(struct findings *out)
         findings_add(out, F_WARN,
                      "未解析到任何权限条目（[Privilege Rights] 段为空或导出异常），"
                      "请人工核查 secedit 导出文件");
+        win_e_free_privileges(privs, n);
         return 0;
     }
+    int auto_gate = win_e_auto_revoke_enabled("user_rights");
+    struct win_e_holder_ctx hctx;
+    memset(&hctx, 0, sizeof(hctx));
+    int ctx_ok = auto_gate && win_e_collect_holder_ctx(&hctx) == 0;
     int nfail = 0, nok = 0, nabsent = 0;
     struct strvec absent = {0};
     int n_nonaudited = 0;
@@ -2031,11 +2265,20 @@ static int scan_user_rights(struct findings *out)
                 continue;
             }
             if (allowed && holder_in_list(allowed, h)) continue;
-            findings_add(out, F_MANUAL,
-                         "高风险权限授予非预期主体：%s → %s（允许：%s；MANUAL，移除须 revoke 双开；"
-                         "误报面：服务账户合法持权，请以 EV expected_holders.%s "
-                         "或 exempt_holders 声明场景例外）",
-                         priv, h, allowed ? allowed : "(默认表缺失)", priv);
+            if (holder_removable(h, 0, auto_gate, &hctx, ctx_ok))
+                findings_add(out, F_FAIL,
+                             "高风险权限授予基线外本地普通用户：%s → %s（允许：%s；"
+                             "画像 auto_revoke_nonadmin 已开，fix 备份后自动收回；"
+                             "场景例外请以 EV expected_holders.%s 或 "
+                             "exempt_holders 声明）",
+                             priv, h, allowed ? allowed : "(默认表缺失)", priv);
+            else
+                findings_add(out, F_MANUAL,
+                             "高风险权限授予非预期主体：%s → %s（允许：%s；MANUAL，"
+                             "管理员/组/服务账户/域账户/未知主体不自动摘，移除须 "
+                             "revoke 双开；误报面：服务账户合法持权，请以 EV "
+                             "expected_holders.%s 或 exempt_holders 声明场景例外）",
+                             priv, h, allowed ? allowed : "(默认表缺失)", priv);
             bad = 1;
         }
         if (bad) {
@@ -2075,10 +2318,12 @@ static int scan_user_rights(struct findings *out)
                          WIN_E_DENY_PRIVS[i]);
     }
     findings_add(out, deny_bad ? F_WARN : F_PASS,
-                 "用户权限分配：审计 10 项权限，合规 %d 项，MANUAL 违规 %d 项，"
+                 "用户权限分配：审计 10 项权限，合规 %d 项，违规 %d 项"
+                 "（本地普通用户自动收回、其余 MANUAL），"
                  "未授予 %d 项，Deny 缺 Guests %d 项",
                  nok, nfail, nabsent, deny_bad);
     sv_free(&absent);
+    win_e_free_holder_ctx(&hctx);
     win_e_free_privileges(privs, n);
     return 0;
 }
@@ -2097,8 +2342,10 @@ static int fix_user_rights(struct txn *t)
      * 固定名；脚本内写前判存在（已存在即 throw，不无条件覆盖；
      * Copy-Item 去掉 -Force）、写后判重解析点（命中即 throw）。
      * 随机名可从修复日志的 base64 步骤解码找回。未在真机验证。 */
-    int revoke_ok = cfg_get_bool("windows.userrights", "revoke_rights", 0) &&
-                    cfg_get_bool("core", "destructive", 0);
+    int revoke_double =
+        cfg_get_bool("windows.userrights", "revoke_rights", 0) &&
+        cfg_get_bool("core", "destructive", 0);
+    int auto_gate = win_e_auto_revoke_enabled("user_rights");
     struct win_e_privilege *privs = NULL;
     int n = 0;
     if (collect_privileges(&privs, &n) != 0) {
@@ -2106,16 +2353,39 @@ static int fix_user_rights(struct txn *t)
             "partial: secedit USER_RIGHTS unreadable; no blind write (MANUAL)");
         return 2;
     }
-    int bad = privileges_have_violation(privs, n);
+    struct win_e_holder_ctx hctx;
+    memset(&hctx, 0, sizeof(hctx));
+    int ctx_ok = auto_gate && !revoke_double &&
+                 win_e_collect_holder_ctx(&hctx) == 0;
+    int removable = 0, manual_bad = 0;
+    for (int i = 0; WIN_E_PRIV_DEFAULTS[i].priv; i++) {
+        const struct win_e_privilege *rec = NULL;
+        for (int j = 0; j < n; j++)
+            if (strcasecmp(privs[j].name, WIN_E_PRIV_DEFAULTS[i].priv) == 0)
+                rec = &privs[j];
+        if (!rec) continue;
+        char *allowed = win_e_expected_holders(WIN_E_PRIV_DEFAULTS[i].priv);
+        for (int j = 0; j < rec->n_holders; j++) {
+            if (!holder_is_violation(allowed, rec->holders[j])) continue;
+            if (holder_removable(rec->holders[j], revoke_double,
+                                 auto_gate, &hctx, ctx_ok))
+                removable++;
+            else
+                manual_bad++;
+        }
+        free(allowed);
+    }
     int deny_bad = 0;
     for (int i = 0; WIN_E_DENY_PRIVS[i]; i++)
         if (win_e_deny_missing_guests(privs, n, WIN_E_DENY_PRIVS[i]))
             deny_bad++;
-    if (bad && !revoke_ok)
+    if (manual_bad)
         ccs_fix_skip_reason_set(
-            "partial: rights removal MANUAL (needs revoke_rights+destructive); "
-            "Deny Guests append only");
-    if (!deny_bad && !(bad && revoke_ok)) {
+            "partial: some rights holders MANUAL (admin/group/service/"
+            "domain/unknown not auto-revoked; needs revoke_rights+"
+            "destructive or expected_holders/exempt_holders declaration)");
+    if (!deny_bad && !removable) {
+        win_e_free_holder_ctx(&hctx);
         win_e_free_privileges(privs, n);
         return 2;
     }
@@ -2123,6 +2393,7 @@ static int fix_user_rights(struct txn *t)
      * secedit /configure USER_RIGHTS is overwritten by
      * domain GPO: MANUAL via GPO, never queue configure. */
     if (win_server_host_is_dc() != 0) {
+        win_e_free_holder_ctx(&hctx);
         win_e_free_privileges(privs, n);
         ccs_fix_skip_reason_set(
             "MANUAL: DC/unknown identity, user rights not "
@@ -2131,9 +2402,12 @@ static int fix_user_rights(struct txn *t)
             "and rescan");
         return 2;
     }
-    char *exempt_csv = win_a_scenario_list("user_rights", "exempt_holders");
     char rnd[25];
-    if (ccs_random_hex(rnd, 24) != 0) return 1;
+    if (ccs_random_hex(rnd, 24) != 0) {
+        win_e_free_holder_ctx(&hctx);
+        win_e_free_privileges(privs, n);
+        return 1;
+    }
     struct sbuf sb;
     sb_init(&sb);
     sb_add(&sb, "$ErrorActionPreference='Stop';");
@@ -2149,8 +2423,10 @@ static int fix_user_rights(struct txn *t)
     sb_add(&sb, "if($l -match '^\\[Privilege Rights\\]'){ $inPriv=$true; $out+=$l; continue };");
     sb_add(&sb, "if($l -match '^\\['){ $inPriv=$false; $out+=$l; continue };");
     sb_add(&sb, "if($inPriv -and ($l -match '^([^=]+?)\\s*=')){ $n=$Matches[1].Trim(); switch($n){");
-    /* deep10 D-32：只改写有违规的权限，且保留其合法/豁免持有者，
-     * 不把全部 10 项重置为默认表连带移除合法服务账户。 */
+    /* deep10 D-32 + 89pts：只改写有可摘持有者的权限，保留
+     * 合法/豁免/不可自动摘（管理员/组/服务/域/未知）持有者。
+     * 旧口径 Deny 追加路径也会经 win_e_filter_holders 顺带摘掉
+     * 全部违规者（绕过双门），现逐持有者判定。 */
     for (int i = 0; WIN_E_PRIV_DEFAULTS[i].priv; i++) {
         const struct win_e_privilege *rec = NULL;
         for (int j = 0; j < n; j++)
@@ -2158,18 +2434,31 @@ static int fix_user_rights(struct txn *t)
                 rec = &privs[j];
         if (!rec) continue;
         char *allowed = win_e_expected_holders(WIN_E_PRIV_DEFAULTS[i].priv);
-        char *kept = win_e_filter_holders(rec->holders, rec->n_holders,
-                                          allowed, exempt_csv);
+        struct sbuf kept;
+        sb_init(&kept);
+        int removed = 0, kept_n = 0;
+        for (int j = 0; j < rec->n_holders; j++) {
+            const char *h = rec->holders[j];
+            if (holder_is_violation(allowed, h) &&
+                holder_removable(h, revoke_double, auto_gate,
+                                 &hctx, ctx_ok)) {
+                removed++;
+                continue;
+            }
+            if (kept_n) sb_add(&kept, ",");
+            sb_add(&kept, h);
+            kept_n++;
+        }
         free(allowed);
-        if (!kept) continue; /* 该权限无违规，原行保留 */
-        char *esc = ps_sq_escape(kept);
+        if (!removed) { sb_free(&kept); continue; }
+        char *esc = ps_sq_escape(kept.buf ? kept.buf : "");
         sb_addf(&sb, "'%s' { $out+='%s = %s'; continue }",
                 WIN_E_PRIV_DEFAULTS[i].priv, WIN_E_PRIV_DEFAULTS[i].priv, esc);
         free(esc);
-        free(kept);
+        sb_free(&kept);
     }
+    win_e_free_holder_ctx(&hctx);
     win_e_free_privileges(privs, n);
-    free(exempt_csv);
     sb_add(&sb, "default { $out+=$l } }} else { $out+=$l } };");
     /* deep16 Deny Guests append-only second pass (never removes). */
     sb_add(&sb, "$deny=@('SeDenyNetworkLogonRight','SeDenyBatchLogonRight',"

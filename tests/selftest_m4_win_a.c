@@ -331,10 +331,14 @@ static void test_templates(void)
     /* cp-win11 的 69 条 EV：25 条有值，44 条为空值声明（空 = 未声明）。
      * M5-A 批 B 13 条（全部场景驱动，留空）计入；全补新增 46 条；
      * B2 新增 win_required_software 空值 EV 1 条。 */
-    CHECK(cp->n_ev == 69);
+    CHECK(cp->n_ev == 71); /* 89pts +2 EV */
     const char *v;
     v = profile_ev_val(cp, "win_account_password_state", "max_password_age_days");
     CHECK(v != NULL && strcmp(v, "365") == 0);
+    v = profile_ev_val(cp, "user_rights", "auto_revoke_nonadmin");
+    CHECK(v != NULL && strcmp(v, "1") == 0);
+    v = profile_ev_val(cp, "win_account_password_state", "force_expire_aged");
+    CHECK(v != NULL && strcmp(v, "0") == 0);
     v = profile_ev_val(cp, "win_screen_lock", "max_timeout_seconds");
     CHECK(v != NULL && strcmp(v, "900") == 0);
     v = profile_ev_val(cp, "win_required_services", "required_services");

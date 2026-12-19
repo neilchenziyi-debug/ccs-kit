@@ -1,5 +1,8 @@
 # 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
 
+## Win11 89/100 残余 3 项修复（2026-12-18bs，待 CI/真机）
+- LimitBlankPasswordUse=1 恒修最先排队（枚举失败/DC 不再挡）；强制改密默认关（EV force_expire_aged 显式开门，cp 画像写 0），新 exe 无需 --exclude win_account_password_state；operator 密码面全豁免。user_rights 基线外本地普通用户持有者画像 EV auto_revoke_nonadmin=1 自动收回（wyatt/SeSecurity、darius/SeTakeOwnership 型），管理员/组/服务/域/operator/未知不摘仍 MANUAL，exempt 保留；Server CIS rights 同口径（cp-server2022 EV，DC 仍 GPO MANUAL）。顺带修 Deny 追加路径顺带摘权绕双门。门禁 gcc -Werror 变更 TU 过、make gcc rc=0、ci-list-checks PASS、selftest 见 fix-report。细节 docs/fix-report-2026-12-18bs.md。真机复测待新 exe（预期 +3 至 92，其余残余不在本轮）。
+
 ## CI run #33 非 windows job 修复（2026-12-18br）
 - windows 全绿后其余红：linux/sanitizers/artifact sub=11（CI 非 root+宿主泄漏：BSD sshd/svc_config/fail2ban 宿主 validate 沙箱门控、vsftpd/root-keys 测试 euid 分叉、sysctl 假根夹具、cron systemctl 桩）、macos（bootstrap 改 gmake 优先+全角变量 ${}）、windows-sanitizers（MinGW 无 asan/ubsan runtime，改 UBSan trap）。ci.yml 合并远端 exe 步与树内 cp-artifact-server 步，windows job 不动。门禁 root selftest FAIL 0、非 root 模拟 CI 宿主 FAIL 0、MinGW UBSan trap 全量 rc=0。细节 docs/fix-report-2026-12-18br.md。artifact attestation/cp-artifact-server CI 首跑待验。
 
