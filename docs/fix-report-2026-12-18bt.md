@@ -84,3 +84,7 @@ integration`——job permissions 缺 attestations: write（只有
 contents: read + id-token: write），补齐。run #37 终局：
 macos/windows/windows-sanitizers/sanitizers 绿，linux（APE
 10 FAIL）/artifact（attestation 权限）红，均已修待下一 run。
+
+run #38（8590b09 = 33d1a7b）：六 job 全绿——linux（含 APE
+selftest）、sanitizers、artifact（含双 manifest 校验与
+attestation）、windows、windows-sanitizers、macos 均 success。
