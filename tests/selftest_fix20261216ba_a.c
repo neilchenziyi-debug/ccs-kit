@@ -173,6 +173,16 @@ static void test_carriers49(void)
     CHECK(FORB_PS("Set-WSManInstance -ResourceURI x -ValueSet @{}")==1);
     CHECK(FORB_PS("Register-PSSessionConfiguration -Name x")==1);
     CHECK(FORB_PS("Get-CimInstance Win32_Service")==0);
+    /* 92pts ctx 误杀回归：输出标签 COMPUTER=/HOST= 非远程参数；
+     * 真远程带 - 与 splatting 全名仍拦。 */
+    CHECK(FORB_PS("'COMPUTER='+$env:COMPUTERNAME;Get-CimInstance Win32_Service")==0);
+    CHECK(FORB_PS("'HOST='+$env:COMPUTERNAME;Get-CimInstance Win32_Service")==0);
+    CHECK(FORB("powershell","-EncodedCommand","JwBIAE8AUwBUAD0AJwArACQAZQBuAHYAOgBDAE8ATQBQAFUAVABFAFIATgBBAE0ARQA7AEcAZQB0AC0AQwBpAG0ASQBuAHMAdABhAG4AYwBlACAAVwBpAG4AMwAyAF8AUwBlAHIAdgBpAGMAZQA=")==0);
+    CHECK(FORB_PS("Get-CimInstance Win32_Service -ComputerName evil")==1);
+    CHECK(FORB_PS("$p=@{ComputerName='evil'};Get-CimInstance Win32_Service @p")==1);
+    CHECK(FORB_PS("$p=@{ClassName='Win32_Service';ComputerName='evil'};Get-CimInstance @p")==1);
+    CHECK(FORB_PS("Invoke-Command -ComputerName evil -ScriptBlock { echo hi }")==1);
+    CHECK(FORB_PS("secedit /configure /db x.sdb /cfg y.inf /areas USER_RIGHTS")==0);
     /* A-P1-3 install carriers */
     CHECK(FORB_PS("Install-Module Evil")==1);
     CHECK(FORB_PS("Install-Script Evil")==1);

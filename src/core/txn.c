@@ -6370,6 +6370,19 @@ static int ps_param_any(const char *tok, const char *full, int min_len)
     return ps_param_is(tok, full, min_len) ||
            ps_bare_param_is(tok, full, min_len);
 }
+/* 远程目标参数：带 - 前缀缩写照旧；裸 splatting 键须与参数名
+ * 全等（PS splatting 键本须全名）。防自有脚本输出标签
+ * COMPUTER=/SESSION= 类前缀碰撞被误判远程（Win11 92pts ctx
+ * 采集恒被中央防线误杀）；真 splatting ComputerName='evil'
+ * 全名仍拦。 */
+static int ps_param_remote(const char *tok, const char *full,
+                           int min_len)
+{
+    if (ps_param_is(tok, full, min_len)) return 1;
+    char name[128];
+    if (!ps_param_name(tok, 1, name, sizeof(name))) return 0;
+    return strcmp(name, full) == 0;
+}
 static const char *ps_param_value(char **toks, int lo, int hi, int j)
 {
     (void)lo;
@@ -9596,14 +9609,14 @@ static int deep50_win_native(const char *nb, char **toks,
             "new-pssession", "enter-pssession", NULL})) {
         for (int j = lo; j < hi; j++) {
             const char *v = ps_param_value(toks, lo, hi, j);
-            if ((ps_param_any(toks[j], "computername", 6) ||
-                 ps_param_any(toks[j], "cimsession", 6) ||
-                 ps_param_any(toks[j], "session", 4)) &&
+            if ((ps_param_remote(toks[j], "computername", 6) ||
+                 ps_param_remote(toks[j], "cimsession", 6) ||
+                 ps_param_remote(toks[j], "session", 4)) &&
                 v && !tok_is(v, "localhost") &&
                 strcmp(v, ".") != 0 &&
                 strcasecmp(v, "$env:computername") != 0)
                 return 1;
-            if (ps_param_any(toks[j], "cimsession", 6))
+            if (ps_param_remote(toks[j], "cimsession", 6))
                 return 1;
         }
         if (strcmp(nb, "new-cimsession") == 0) return 1;
@@ -9935,12 +9948,12 @@ static int deep49_win_native(const char *nb, char **toks,
         return 1; /* session object = remote carrier */
     if (strcmp(nb, "invoke-command") == 0) {
         for (int j = lo; j < hi; j++) {
-            if (ps_param_any(toks[j], "computername", 4) ||
-                ps_param_any(toks[j], "connectionuri", 6) ||
-                ps_param_any(toks[j], "filepath", 4) ||
-                ps_param_any(toks[j], "session", 4) ||
-                ps_param_any(toks[j], "vmname", 4) ||
-                ps_param_any(toks[j], "containerid", 6))
+            if (ps_param_remote(toks[j], "computername", 4) ||
+                ps_param_remote(toks[j], "connectionuri", 6) ||
+                ps_param_remote(toks[j], "filepath", 4) ||
+                ps_param_remote(toks[j], "session", 4) ||
+                ps_param_remote(toks[j], "vmname", 4) ||
+                ps_param_remote(toks[j], "containerid", 6))
                 return 1;
         }
         return 0; /* local scriptblock: global scan */

@@ -1,5 +1,8 @@
 # 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
 
+## Win11 100/100 后 ctx 误杀根因修复（2026-12-19bw，待 CI）
+- 手动 secedit 摘 wyatt/darius 特权后真机 100/100。工具根因：ctx 脚本标签 COMPUTER= 被中央防线 bare splatting 前缀匹配误判 -ComputerName 远程 CIM，采集恒 rc=-1。修复：标签改 HOST=（全树扫无 SESSION=/CIMSESSION= 类碰撞）；远程参数裸 splatting 键须全名（带 - 缩写照拦、真 splatting ComputerName='evil' 照拦）；ctx 失败诊断带类别+失败缓存。回归含 EncodedCommand 放行与真远程拦。本地变更 TU syntax-only 0 警告（全量 make 因渲染链占满内存未跑完，CI 为门禁）。细节 docs/fix-report-2026-12-19bw.md。
+
 ## Win11 92/100 fix5 残余修复（2026-12-19bv，待 CI/真机）
 - 新 exe fix5 后仍 92，wyatt/darius 特权+Deny Guests 未动。诊断：holder ctx 脚本括号错位（多一个 }，else 无主）致采集恒 rc=-1；secedit 改写 switch 子句无分隔拼接真机解析脆弱。修复：ctx 括号修正；fix_user_rights 改 hashtable 模式（$revoke 逐条 ';'、Unicode 字节读写、secedit.exe /quiet、备份先导出校验）。门禁 make gcc rc=0、selftest FAIL 0/SKIP 20、win32 178/178+45/45。细节 docs/fix-report-2026-12-19bv.md。预期新 exe 92→100，待真机。
 

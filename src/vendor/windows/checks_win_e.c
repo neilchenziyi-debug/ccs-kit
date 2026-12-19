@@ -941,6 +941,7 @@ static void ctx_append(struct sbuf *sb, const char *entry)
  * 登录账户面），省 2 次 PowerShell 全量采集（真机慢因之一）。 */
 static struct win_e_holder_ctx g_holder_ctx_cache;
 static int g_holder_ctx_cached;
+static int g_holder_ctx_failed;
 const char *win_e_holder_ctx_error(void);
 static char g_holder_ctx_err[160] = "";
 const char *win_e_holder_ctx_error(void) { return g_holder_ctx_err; }
@@ -949,6 +950,7 @@ int win_e_collect_holder_ctx(struct win_e_holder_ctx *ctx)
 {
     if (!ctx) return -1;
     memset(ctx, 0, sizeof(*ctx));
+    if (g_holder_ctx_failed) return -1; /* 失败缓存：免 scan/fix/复扫重复撞 */
     if (g_holder_ctx_cached) {
         ctx->admins = xstrdup(g_holder_ctx_cache.admins);
         ctx->users = xstrdup(g_holder_ctx_cache.users);
@@ -959,7 +961,7 @@ int win_e_collect_holder_ctx(struct win_e_holder_ctx *ctx)
     }
     EngResult r = run_ps_static(
         WIN_E_PS_PREAMBLE
-        "'COMPUTER='+(ccsE $env:COMPUTERNAME);"
+        "'HOST='+(ccsE $env:COMPUTERNAME);"
         /* ADMIN：SID 形失败（不可解析成员 SID 整组抛错）时按名重试，
          * 再退 ADSI 逐成员；嵌套组展开一层成员并入 ADMIN 面，
          * 展开失败保留 Group 标记由分类器 fail-closed。 */
@@ -983,13 +985,19 @@ int win_e_collect_holder_ctx(struct win_e_holder_ctx *ctx)
         "'SVC_OK=1'}catch{'SVC_ERR=1'}");
     if (r.rc != 0 || !r.out || r.truncated ||
         !strstr(r.out, "ADMIN_OK=1") || !strstr(r.out, "USER_OK=1")) {
+        const char *cat = (r.err && strstr(r.err, "central-guard"))
+            ? "central-guard"
+            : (r.err && (strstr(r.err, "timeout") ||
+                         strstr(r.err, "超时"))) ? "timeout"
+            : r.truncated ? "truncated" : "parse-or-exec";
         snprintf(g_holder_ctx_err, sizeof(g_holder_ctx_err),
-                 "rc=%d truncated=%d admin_ok=%d user_ok=%d svc_ok=%d",
-                 r.rc, r.truncated,
+                 "category=%s rc=%d truncated=%d admin_ok=%d user_ok=%d svc_ok=%d",
+                 cat, r.rc, r.truncated,
                  !!(r.out && strstr(r.out, "ADMIN_OK=1")),
                  !!(r.out && strstr(r.out, "USER_OK=1")),
                  !!(r.out && strstr(r.out, "SVC_OK=1")));
         eng_result_free(&r);
+        g_holder_ctx_failed = 1;
         return -1;
     }
     if (!strstr(r.out, "SVC_OK=1"))
@@ -1007,9 +1015,9 @@ int win_e_collect_holder_ctx(struct win_e_holder_ctx *ctx)
         else if (strncmp(t, "USER=", 5) == 0) { dst = &users; val = t + 5; }
         else if (strncmp(t, "GROUP=", 6) == 0) { dst = &groups; val = t + 6; }
         else if (strncmp(t, "SVC=", 4) == 0) { dst = &services; val = t + 4; }
-        else if (strncmp(t, "COMPUTER=", 9) == 0) {
+        else if (strncmp(t, "HOST=", 5) == 0) {
             free(ctx->computer);
-            ctx->computer = xstrdup(t + 9);
+            ctx->computer = xstrdup(t + 5);
             win_pipe_unescape(ctx->computer);
             continue;
         } else continue;
