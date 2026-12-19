@@ -1,5 +1,8 @@
 # 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
 
+## CI run #35 余 3 红修复（2026-12-18bt，待 CI）
+- linux selftest FAIL 1（test_faillock_tally:346）：tally mtime 在未来时 age<0 判未锁，防锁死守卫 fail-open；faillock_locked 新鲜判定改 fail-closed + 未来 mtime 回归断言。sanitizers 冒烟 2 FAIL rc=3：非 root 读不了 shadow→root_lock WARN→scan rc=3，冒烟期望写死 0；改断言 JSON 条目 + rc 与 sev 映射（FAIL2/WARN·MANUAL3/其余0），ci.yml scan 端到端同步接受 rc3。artifact manifest 校验 open(裸文件名) FileNotFound：校验步拼 dist/ 前缀+basename 守卫，双 manifest（debian+server2022，互不覆盖）都验，attestation subject-path 补 server 产物。未动 windows 路径。门禁：干净树 -Werror 构建/selftest FAIL 0、ASan 构建+冒烟 root/nobody 均 48 ok、manifest 片段假 dist 实跑过。细节 docs/fix-report-2026-12-18bt.md。
+
 ## Win11 89/100 残余 3 项修复（2026-12-18bs，待 CI/真机）
 - LimitBlankPasswordUse=1 恒修最先排队（枚举失败/DC 不再挡）；强制改密默认关（EV force_expire_aged 显式开门，cp 画像写 0），新 exe 无需 --exclude win_account_password_state；operator 密码面全豁免。user_rights 基线外本地普通用户持有者画像 EV auto_revoke_nonadmin=1 自动收回（wyatt/SeSecurity、darius/SeTakeOwnership 型），管理员/组/服务/域/operator/未知不摘仍 MANUAL，exempt 保留；Server CIS rights 同口径（cp-server2022 EV，DC 仍 GPO MANUAL）。顺带修 Deny 追加路径顺带摘权绕双门。门禁 gcc -Werror 变更 TU 过、make gcc rc=0、ci-list-checks PASS、selftest 见 fix-report。细节 docs/fix-report-2026-12-18bs.md。真机复测待新 exe（预期 +3 至 92，其余残余不在本轮）。
 

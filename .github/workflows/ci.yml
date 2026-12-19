@@ -159,16 +159,17 @@ jobs:
         run: |
           ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 bash tests/cli-smoke.sh ./ccs-audit
       # D4-P2-41：scan 端到端 ASan（此前只覆盖 selftest）：全量 scan 跑在
-      # ASan/UBSan 下，stdout 须为单个纯净 JSON 数组。scan 有 FAIL 发现
-      # 时退出 2（非崩溃），故只接受 0/2，其余退出码（段错误、ASan 报错
-      # 等）即失败；stderr 留日志备查。
+      # ASan/UBSan 下，stdout 须为单个纯净 JSON 数组。scan 退出码口径
+      # （main.c cmd_scan）：0 无发现、2 有 FAIL、3 只有 WARN/MANUAL
+      # （run #35：非 root 读不了 shadow 等 WARN 面），均非崩溃，故接受
+      # 0/2/3，其余退出码（段错误、ASan 报错等）即失败；stderr 留日志备查。
       - name: scan 端到端（ASan/UBSan 下全量 scan）
         run: |
           set +e
           ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./ccs-audit scan --json --quiet > "${RUNNER_TEMP:-/tmp}/scan-asan.json" 2> "${RUNNER_TEMP:-/tmp}/scan-asan.err"
           rc=$?
           set -e
-          [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || { echo "scan 异常退出 rc=$rc："; cat "${RUNNER_TEMP:-/tmp}/scan-asan.err"; exit 1; }
+          [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ] || { echo "scan 异常退出 rc=$rc："; cat "${RUNNER_TEMP:-/tmp}/scan-asan.err"; exit 1; }
           python3 -c "import json; d=json.load(open('${RUNNER_TEMP:-/tmp}/scan-asan.json')); assert isinstance(d,list) and all(set(x)=={'id','sev','msg'} for x in d)"
       # D4-P1-10：同 linux job，树内原生跑 SKIP-GROUP 行数须为 0。
       - name: 自检跳过组断言（D4-P1-10：SKIP-GROUP 行数为 0）
@@ -379,21 +380,31 @@ jobs:
       - name: 校验 manifest 与产物
         run: |
           python3 - <<'EOF'
-          import hashlib, json
-          m = json.load(open('dist/manifest.json'))
-          art = m['artifact']
-          h = hashlib.sha256(open(art, 'rb').read()).hexdigest()
-          assert h == m['artifact_sha256'], 'artifact_sha256 与产物文件不符'
-          for k in ('cosmocc_version', 'baked_config_sha256', 'schema_version',
-                    'source_commit', 'source_dirty', 'source_tree_sha256',
-                    'build_host', 'compiler_version', 'built_at_utc',
-                    'ci_run_id', 'embedded_entries', 'selftest'):
-              assert k in m and m[k] not in ('', None), f'manifest 缺字段：{k}'
-          assert m['embedded_entries'], 'embedded_entries 为空'
-          st = m['selftest']
-          assert 'SKIP-GROUP 0 组' in st, f"manifest selftest 字段未含 SKIP-GROUP 0 组：{st}"
-          assert '= 0，SKIP' in st, f"manifest selftest 字段 FAIL 非 0：{st}"
-          print('manifest 校验通过：', art, 'selftest：', st)
+          import hashlib, json, os
+          # run #35 真因：manifest['artifact'] 是裸文件名（产物在 dist/ 下），
+          # 旧校验 open(art) 按仓库根找文件恒 FileNotFound。口径定为
+          # manifest 只记 basename、校验步拼 dist/ 前缀（与 attestation
+          # subject-path 的 dist/... 口径一致）；basename 守卫防 manifest
+          # 被写成路径形态时校验步越界读文件。cp-artifact-server 的
+          # manifest 是独立的 dist/manifest-server2022.json（Makefile
+          # CP_MANIFEST_SERVER），不覆盖 dist/manifest.json，两份都校验
+          # （旧步只验 debian，server 产物哈希/字段从未被 CI 验过）。
+          for mf in ('dist/manifest.json', 'dist/manifest-server2022.json'):
+              m = json.load(open(mf))
+              art = m['artifact']
+              assert art and os.path.basename(art) == art, f'{mf} artifact 非裸文件名：{art}'
+              h = hashlib.sha256(open(os.path.join('dist', art), 'rb').read()).hexdigest()
+              assert h == m['artifact_sha256'], f'{mf} artifact_sha256 与产物文件不符'
+              for k in ('cosmocc_version', 'baked_config_sha256', 'schema_version',
+                        'source_commit', 'source_dirty', 'source_tree_sha256',
+                        'build_host', 'compiler_version', 'built_at_utc',
+                        'ci_run_id', 'embedded_entries', 'selftest'):
+                  assert k in m and m[k] not in ('', None), f'{mf} 缺字段：{k}'
+              assert m['embedded_entries'], f'{mf} embedded_entries 为空'
+              st = m['selftest']
+              assert 'SKIP-GROUP 0 组' in st, f"{mf} selftest 字段未含 SKIP-GROUP 0 组：{st}"
+              assert '= 0，SKIP' in st, f"{mf} selftest 字段 FAIL 非 0：{st}"
+              print('manifest 校验通过：', mf, art, 'selftest：', st)
           EOF
           ls -la dist/
       # D4-P2-47：GitHub artifact attestation（provenance）。注意：这只
@@ -402,4 +413,4 @@ jobs:
       - name: 生成 artifact attestation（D4-P2-47）
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-path: dist/ccs-audit-cp-debian.com, dist/manifest.json
+          subject-path: dist/ccs-audit-cp-debian.com, dist/manifest.json, dist/ccs-audit-cp-server2022.com, dist/manifest-server2022.json

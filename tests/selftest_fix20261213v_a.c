@@ -344,6 +344,10 @@ static void test_faillock_tally(void)
     rec[72 * 5] = '\0';
     vwfile("/run/custom-faillock/alice", rec);
     CHECK(ccs_usable_admin_path(NULL, 0) == 0);
+    /* run #35 回归：tally mtime 在未来（时钟回拨）仍须判锁定，
+     * 不得因 age<0 高估可用管理员 */
+    set_mtime_age("/run/custom-faillock/alice", -3600);
+    CHECK(ccs_usable_admin_path(NULL, 0) == 0);
     /* 年龄超过 unlock_time 已解锁；unlock=0 永不解锁 */
     set_mtime_age("/run/custom-faillock/alice", 1000);
     CHECK(ccs_usable_admin_path(NULL, 0) == 1);

@@ -17,25 +17,41 @@ ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; FAILS="$FAILS; $1"; }
 # Windows（MSYS2/MinGW/Cygwin）上 root_lock/sysctl 等 Linux 检查项被
 # 显式 --only 时合成 FAIL「本平台不适用」（main.c 口径，故意为之），
-# scan 退出 2 而非 Linux 的 0（run #31 windows CLI 冒烟 exit 1 真因：
-# 两处 root_lock 用例期望写死 0）。CCS_SMOKE_WINDOWS=1 供 Wine 复现
-# 时手动声明（uname 仍报 Linux）。
+# scan 退出 2（run #31）；Linux 非 root 读不了 /etc/shadow 时 root_lock
+# 报 WARN、scan 退出 3（run #35 sanitizers 冒烟真因：期望写死 0，
+# runner 非 root 恒 rc=3，与 ASan 无关）；root 未锁定则 FAIL 退出 2、
+# 已锁定 PASS 退出 0。本用例测的是参数解析/profile 解析而非宿主
+# root 状态，故不断言写死 rc，改断言 JSON 含 root_lock 条目且 rc 与
+# 条目 sev 的映射一致（FAIL→2、WARN/MANUAL→3、其余→0，main.c
+# cmd_scan 口径）。--opt=value 解析失败 rc=2 但 stdout 无 JSON，
+# 仍被条目断言抓住，不掩盖。CCS_SMOKE_WINDOWS=1 供 Wine 复现时
+# 手动声明（uname 仍报 Linux）。
 case "$(uname -s 2>/dev/null)" in
     MINGW*|MSYS*|CYGWIN*) SMOKE_WINDOWS=1 ;;
     *) SMOKE_WINDOWS=0 ;;
 esac
 [ "${CCS_SMOKE_WINDOWS:-}" = 1 ] && SMOKE_WINDOWS=1
-ROOT_LOCK_RC=0
-[ "$SMOKE_WINDOWS" = 1 ] && ROOT_LOCK_RC=2
-# root_lock scan 用例：除退出码外还断言 JSON 含 root_lock 条目，
-# 防 Windows 上 --opt=value 解析失败（rc 同为 2）被期望值掩盖。
 expect_root_lock_scan() { # 名称 scan参数...（不含 --json/--quiet）
     name=$1; shift
     out=$("$BIN" "$@" --json --quiet 2>/dev/null </dev/null); rc=$?
-    if [ "$rc" = "$ROOT_LOCK_RC" ] && printf '%s' "$out" | grep -q '"id": "root_lock"'; then
+    if command -v python3 >/dev/null 2>&1; then
+        if printf '%s' "$out" | CCS_SMOKE_RC="$rc" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+sevs = [x["sev"] for x in d if x.get("id") == "root_lock"]
+assert sevs, "JSON 无 root_lock 条目"
+want = 2 if "FAIL" in sevs else 3 if {"WARN", "MANUAL"} & set(sevs) else 0
+assert int(os.environ["CCS_SMOKE_RC"]) == want, (sevs, want)
+' 2>/dev/null; then
+            ok "$name (rc=$rc)"
+        else
+            bad "$name (rc=$rc, 期望 JSON 含 root_lock 且 rc 与 sev 映射一致)"
+        fi
+    elif { [ "$rc" = 0 ] || [ "$rc" = 2 ] || [ "$rc" = 3 ]; } \
+        && printf '%s' "$out" | grep -q '"id": "root_lock"'; then
         ok "$name (rc=$rc)"
     else
-        bad "$name (rc=$rc, 期望 $ROOT_LOCK_RC 且 JSON 含 root_lock)"
+        bad "$name (rc=$rc, 期望 0/2/3 且 JSON 含 root_lock)"
     fi
 }
 expect_rc() { # 名称 期望rc 命令...

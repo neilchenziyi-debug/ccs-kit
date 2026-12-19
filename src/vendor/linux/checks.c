@@ -4669,7 +4669,11 @@ static int faillock_locked(const char *user, int is_root_uid,
         int locked = 0;
         if (stat(rp, &st) == 0 && st.st_size > 0) {
             long age = (long)time(NULL) - (long)st.st_mtime;
-            int fresh = unlock == 0 || (age >= 0 && age < unlock);
+            /* run #35 linux FAIL：tally mtime 在未来（runner 时钟
+             * 回拨/文件系统时间戳超前）时 age<0，旧口径判未锁，
+             * 高估可用管理员（防锁死守卫 fail-open）。未来 mtime
+             * 按新鲜处理（仍在 unlock 窗口内），fail-closed。 */
+            int fresh = unlock == 0 || age < unlock;
             if (fresh) {
                 if (st.st_size % 72 == 0)
                     locked = st.st_size / 72 >= fe.deny;
