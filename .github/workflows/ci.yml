@@ -248,11 +248,14 @@ jobs:
           retention-days: 30
 
   # D4-P2-41：Windows sanitizer job（此前 sanitizers 只覆盖 Linux 原生
-  # selftest，无 Windows sanitizer）。MinGW ASan：libasan DLL 由 MSYS2
-  # 的 mingw64/bin 提供，msys2 shell 的 PATH 内含该目录；若首次运行
-  # 报缺 DLL，再改静态链接 -static-libasan。scan 端到端同 sanitizers
-  # job 口径（接受 rc 0/2，其余即失败）。本 job 为新增覆盖，未在
-  # runner 上验证过（D4-P1-13：CI 从未跑过）。
+  # selftest，无 Windows sanitizer）。CI run #33 实测：MSYS2 mingw64
+  # gcc 16 不带 sanitizer runtime，-fsanitize=address,undefined 链接报
+  # cannot find -lasan/-lubsan，故 MinGW 上无 ASan 覆盖。本 job 改用
+  # UBSan trap 模式（-fsanitize=undefined -fsanitize-trap=undefined）：
+  # 无需 runtime 库，未定义行为触发时直接 trap 使进程异常退出，覆盖
+  # selftest/CLI 冒烟/list-checks/scan 端到端；ASan（内存错误/泄漏）
+  # 覆盖仍只在 Linux sanitizers job。scan 端到端同 sanitizers job
+  # 口径（接受 rc 0/2，其余即失败；UB 触发 trap 属异常退出即失败）。
   windows-sanitizers:
     runs-on: windows-2022
     timeout-minutes: 30
@@ -272,29 +275,29 @@ jobs:
         run: |
           gcc --version | head -n 1
           pacman -Q mingw-w64-x86_64-gcc make
-      - name: ASan/UBSan 构建并跑 selftest（MinGW）
+      - name: UBSan trap 构建并跑 selftest（MinGW，无 ASan runtime）
         shell: msys2 {0}
         run: |
           make clean
-          make gcc CFLAGS="-std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Wall -Wextra -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Isrc/core -Isrc/engine -Isrc/vendor/linux -Isrc/vendor/windows -Isrc/vendor/bsd" LDFLAGS="-fsanitize=address,undefined"
-          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./ccs-audit selftest
-      - name: CLI 冒烟（ASan 构建）
+          make gcc CFLAGS="-std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Wall -Wextra -O1 -g -fsanitize=undefined -fsanitize-trap=undefined -fno-omit-frame-pointer -Isrc -Isrc/core -Isrc/engine -Isrc/vendor/linux -Isrc/vendor/windows -Isrc/vendor/bsd" LDFLAGS="-fsanitize=undefined -fsanitize-trap=undefined"
+          ./ccs-audit selftest
+      - name: CLI 冒烟（UBSan trap 构建）
         shell: msys2 {0}
         run: |
-          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 bash tests/cli-smoke.sh ./ccs-audit
-      - name: Windows 检查项清单断言（ASan 构建）
+          bash tests/cli-smoke.sh ./ccs-audit
+      - name: Windows 检查项清单断言（UBSan trap 构建）
         shell: msys2 {0}
         run: |
-          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 bash tests/ci-list-checks.sh ./ccs-audit
-      - name: scan 端到端（ASan/UBSan 下全量 scan）
+          bash tests/ci-list-checks.sh ./ccs-audit
+      - name: scan 端到端（UBSan trap 下全量 scan）
         shell: msys2 {0}
         run: |
           set +e
-          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./ccs-audit scan --json --quiet > scan-asan.json 2> scan-asan.err
+          ./ccs-audit scan --json --quiet > scan-ubsan.json 2> scan-ubsan.err
           rc=$?
           set -e
-          [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || { echo "scan 异常退出 rc=$rc："; cat scan-asan.err; exit 1; }
-          if command -v python3 >/dev/null 2>&1; then python3 -c "import json; d=json.load(open('scan-asan.json')); assert isinstance(d,list) and all(set(x)=={'id','sev','msg'} for x in d)"; else echo "python3 未装，JSON 结构校验跳过（只验退出码）"; fi
+          [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || { echo "scan 异常退出 rc=$rc："; cat scan-ubsan.err; exit 1; }
+          if command -v python3 >/dev/null 2>&1; then python3 -c "import json; d=json.load(open('scan-ubsan.json')); assert isinstance(d,list) and all(set(x)=={'id','sev','msg'} for x in d)"; else echo "python3 未装，JSON 结构校验跳过（只验退出码）"; fi
 
   # macos job（2026-12-09 新增）：macos-14 runner 上以 Homebrew gmake +
   # cosmocc 交叉构建 APE（gmake cosmo），并验证产物 --version 与
@@ -364,6 +367,12 @@ jobs:
         run: |
           export PATH="$COSMOCC_HOME/bin:$PATH"
           make cp-artifact
+      # deep14 P0-3：Server 2022 专属 artifact 同门禁（pack/bake/
+      # smoke/manifest；POSIX APE，非 Windows 真机验证）。
+      - name: cp-artifact-server（pack/bake/manifest/smoke）
+        run: |
+          export PATH="$COSMOCC_HOME/bin:$PATH"
+          make cp-artifact-server
       # D4-P2-42/D4-P1-10：manifest 字段校验——产物哈希须与文件一致、
       # 溯源字段齐全、门禁 selftest 字段须含“SKIP-GROUP 0 组”（树内跑
       # 不应有整组跳过）且 FAIL 为 0、内嵌条目非空。

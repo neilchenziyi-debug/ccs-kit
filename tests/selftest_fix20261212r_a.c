@@ -459,10 +459,24 @@ static void test_root_keys_cron_perms(void)
     vwfile("/root/.ssh/authorized_keys", "ssh-ed25519 AAAATESTKEY residual\n");
     vchmod("/root/.ssh", 0700);
     CHECK(scan_has_status(ak, F_FAIL, "root 残留"));
-    CHECK(real_fix(ak) == 0);
-    char *c = vread("/root/.ssh/authorized_keys");
-    CHECK(c && !strstr(c, "AAAATESTKEY"));
-    free(c);
+    char *c;
+    if (geteuid() == 0) {
+        CHECK(real_fix(ak) == 0);
+        c = vread("/root/.ssh/authorized_keys");
+        CHECK(c && !strstr(c, "AAAATESTKEY"));
+        free(c);
+    } else {
+        /* 非 root：假根密钥文件属主=euid≠root，fix 写前属主校验
+         * 跳过（不写、不冒充清理成功），skip 原因明示 MANUAL，
+         * 复扫仍 FAIL——守卫不因测试环境放宽。 */
+        CHECK(real_fix(ak) == 2);
+        CHECK(ccs_fix_skip_reason() &&
+              strstr(ccs_fix_skip_reason(), "MANUAL"));
+        c = vread("/root/.ssh/authorized_keys");
+        CHECK(c && strstr(c, "AAAATESTKEY"));
+        free(c);
+        CHECK(scan_has_status(ak, F_FAIL, "root 残留"));
+    }
     /* scenario 豁免保留 */
     vwfile("/root/.ssh/authorized_keys", "ssh-ed25519 AAAATESTKEY residual\n");
     set_cfg("[scenario]\nroot_authorized_keys = exempt\n");

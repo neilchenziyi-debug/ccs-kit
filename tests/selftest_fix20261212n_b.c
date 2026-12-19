@@ -295,7 +295,18 @@ static void test_vsftpd_permissions(void)
     vwfile("/var/ftp/.keep", "");
     CHECK(!scan_has_status(vs, F_FAIL, "anon_root"));
     int n = -1;
-    CHECK(fix_dry(vs, &n) == 2 && n == 0); /* 全对不 mkdir/reload（deep12 A-S-3） */
+    if (geteuid() == 0) {
+        CHECK(fix_dry(vs, &n) == 2 && n == 0); /* 全对不 mkdir/reload（deep12 A-S-3） */
+    } else {
+        /* 非 root：假根 /var/ftp 属主=euid≠root，scan 如实 WARN 属主，
+         * fix 排 mkdir/chmod 且沙箱下不 chown（skip 原因明示），
+         * 不得冒充全对 return 2。 */
+        CHECK(scan_has_status(vs, F_WARN, "属主"));
+        ccs_fix_skip_reason_clear();
+        CHECK(fix_dry(vs, &n) == 0 && n >= 1);
+        CHECK(ccs_fix_skip_reason() &&
+              strstr(ccs_fix_skip_reason(), "属主非 root"));
+    }
 
     reset_env();
     vwfile("/etc/shadow", "root:!:19000:0:99999:7:::\n");

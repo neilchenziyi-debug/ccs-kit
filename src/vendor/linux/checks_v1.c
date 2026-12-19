@@ -8723,8 +8723,9 @@ static int fix_fail2ban(struct txn *t)
     /* P2-6：装包容错失败时 fail2ban-client 不存在，validate
      * ABORT 会回滚 jail 文件；二进制存在才 validate。
      * 本轮刚排队装包时二进制排队期不存在——用 sh 守卫步：
-     * 存在才 -t，不存在明示跳过不回滚。 */
-    {
+     * 存在才 -t，不存在明示跳过不回滚。沙箱下不排：-t 验宿主
+     * jail 配置而非假根文件，宿主因素失败会回滚假根修复。 */
+    if (!in_sandbox()) {
         const char *av[] = {
             "sh", "-c",
             "if command -v fail2ban-client >/dev/null 2>&1; then "

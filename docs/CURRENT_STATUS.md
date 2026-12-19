@@ -1,5 +1,8 @@
 # 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
 
+## CI run #33 非 windows job 修复（2026-12-18br）
+- windows 全绿后其余红：linux/sanitizers/artifact sub=11（CI 非 root+宿主泄漏：BSD sshd/svc_config/fail2ban 宿主 validate 沙箱门控、vsftpd/root-keys 测试 euid 分叉、sysctl 假根夹具、cron systemctl 桩）、macos（bootstrap 改 gmake 优先+全角变量 ${}）、windows-sanitizers（MinGW 无 asan/ubsan runtime，改 UBSan trap）。ci.yml 合并远端 exe 步与树内 cp-artifact-server 步，windows job 不动。门禁 root selftest FAIL 0、非 root 模拟 CI 宿主 FAIL 0、MinGW UBSan trap 全量 rc=0。细节 docs/fix-report-2026-12-18br.md。artifact attestation/cp-artifact-server CI 首跑待验。
+
 ## Win11 真机 fix 未执行修复（2026-12-18bq）
 - run #33 exe 真机 fix 后仍 64/100：交互选号清单+提示打 stdout 被 `> fix.txt` 重定向吞掉，用户看不见、进程静默等输入，一项未修（chowe 未强制改密、自动登录未关）。修复：提示改 stderr、stdout 非 TTY 时清单改 stderr；win_autologin 与 win_account_password_state 对 scenario operator_user 豁免（不关自动登录、不强制改密）。门禁 make gcc rc=0、win32-syntax-check 过。细节 docs/fix-report-2026-12-18bq.md。重跑用 --yes 免交互；user_rights 摘权仍 MANUAL 双门。
 

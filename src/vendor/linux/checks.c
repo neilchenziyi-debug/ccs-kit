@@ -11401,6 +11401,7 @@ static int fix_authorized_keys(struct txn *t)
     struct pw_list pw = {0};
     if (pw_load(&pw) != 0) { cfg_free_list(wl, nwl); return 1; }
     int queued_any = 0;
+    int guard_skipped = 0; /* 属主/目录写前校验跳过（复扫仍 FAIL） */
     for (int i = 0; i < pw.n; i++) {
       int is_root = strcmp(pw.v[i].name, "root") == 0;
       for (int kf = 0; kf < 2; kf++) {
@@ -11415,7 +11416,7 @@ static int fix_authorized_keys(struct txn *t)
          * root、mode & 022 == 0。 */
         struct stat kst;
         if (lstat(path, &kst) != 0 || !S_ISREG(kst.st_mode)) { free(path); continue; }
-        if (kst.st_uid != (uid_t)pw.v[i].uid && kst.st_uid != 0) { free(path); continue; }
+        if (kst.st_uid != (uid_t)pw.v[i].uid && kst.st_uid != 0) { guard_skipped = 1; free(path); continue; }
         char *sdir = str_fmt("%s/.ssh", pw.v[i].home);
         char *dpath = rp_alloc(sdir);
         free(sdir);
@@ -11424,7 +11425,7 @@ static int fix_authorized_keys(struct txn *t)
                    (dst.st_uid == (uid_t)pw.v[i].uid || dst.st_uid == 0) &&
                    (dst.st_mode & 022) == 0);
         free(dpath);
-        if (!dok) { free(path); continue; }
+        if (!dok) { guard_skipped = 1; free(path); continue; }
         char *content = NULL;
         if (eng_read(path, &content, NULL) != 0) { free(path); continue; }
         int n = 0;
@@ -11463,7 +11464,14 @@ static int fix_authorized_keys(struct txn *t)
     }
     pw_free(&pw);
     cfg_free_list(wl, nwl);
-    if (!queued_any)
+    if (!queued_any && guard_skipped)
+        /* 旧文案一律报"无残留需清理"，与复扫 FAIL 矛盾、掩盖属主
+         * 校验跳过（如非 root 假根属主≠root）；如实明示 MANUAL。 */
+        ccs_fix_skip_reason_set(
+            "authorized_keys MANUAL：部分密钥文件因属主/~/.ssh 目录"
+            "写前校验未通过被跳过（未清理，复扫仍 FAIL），"
+            "请人工核对属主后处置");
+    else if (!queued_any)
         ccs_fix_skip_reason_set("authorized_keys：无未授权/root 残留密钥需清理");
     return queued_any ? 0 : 2;
 }
@@ -13528,7 +13536,11 @@ static int fix_svc_config(struct txn *t)
         free(merged);
         if (sshd_queued) {
             queued = 1;
-            if (eng_is_executable_file("/usr/sbin/sshd")) {
+            /* 沙箱下不排宿主 sshd -t validate：验的是宿主配置而非
+             * 假根文件，宿主配置/属主/privsep 目录因素失败会
+             * ONFAIL_ABORT 回滚假根修复（同 apache 分支门控）。 */
+            if (!ccs_audit_root() &&
+                eng_is_executable_file("/usr/sbin/sshd")) {
                 const char *av[] = {"/usr/sbin/sshd", "-t", NULL};
                 struct txn_step vs[1];
                 memset(vs, 0, sizeof(vs));

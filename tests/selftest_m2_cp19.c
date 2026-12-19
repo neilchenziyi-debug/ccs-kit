@@ -798,30 +798,19 @@ static void test_cp19_q11_q12_sysctl(void)
     set_cfg("[profile.effective]\n"
             "checks.sysctl.expected_values.net.ipv4.tcp_syncookies = 1\n"
             "checks.sysctl.expected_values.net.ipv4.ip_forward = 0\n");
-    /* scan 读宿主 /proc/sys 实时值：不断言固定 PASS——scan_sysctl 没有
-     * 逐键 PASS 行，只有聚合 "N 个内核参数全部符合基线"，且聚合受整条
-     * 基线影响。只断言每键判定与宿主实际值一致：相符则无该键 FAIL 行，
-     * 不符则有 "key = 实际值（目标 期望）" FAIL 行。 */
-    char buf[64] = "";
-    FILE *f = fopen("/proc/sys/net/ipv4/tcp_syncookies", "r");
-    if (f) { if (fgets(buf, sizeof(buf), f)) { char *nl = strchr(buf, '\n'); if (nl) *nl = '\0'; } fclose(f); }
-    if (strcmp(buf, "1") == 0)
-        CHECK(!scan_has(it, "net.ipv4.tcp_syncookies = "));
-    else {
-        char *needle = str_fmt("net.ipv4.tcp_syncookies = %s（目标 1）", buf);
-        CHECK(scan_has_status(it, F_FAIL, needle));
-        free(needle);
-    }
-    buf[0] = '\0';
-    f = fopen("/proc/sys/net/ipv4/ip_forward", "r");
-    if (f) { if (fgets(buf, sizeof(buf), f)) { char *nl = strchr(buf, '\n'); if (nl) *nl = '\0'; } fclose(f); }
-    if (strcmp(buf, "0") == 0)
-        CHECK(!scan_has(it, "net.ipv4.ip_forward = "));
-    else {
-        char *needle = str_fmt("net.ipv4.ip_forward = %s（目标 0）", buf);
-        CHECK(scan_has_status(it, F_FAIL, needle));
-        free(needle);
-    }
+    /* scan 经 RP() 读假根 /proc/sys 夹具（sysctl_current），不读宿主
+     * 实时值：旧断言读宿主 /proc/sys 对照，宿主 ip_forward=1（CI
+     * runner）时与假根缺失口径不一致而误 FAIL。夹具两态确定性断言：
+     * 相符则无该键 "key = 值" FAIL 行，不符则有精确 FAIL 行。
+     * （落盘持久化 WARN/FAIL 是另一行文案，不与此 needle 混。） */
+    vwfile("/proc/sys/net/ipv4/tcp_syncookies", "1\n");
+    vwfile("/proc/sys/net/ipv4/ip_forward", "0\n");
+    CHECK(!scan_has_status(it, F_FAIL, "net.ipv4.tcp_syncookies = "));
+    CHECK(!scan_has_status(it, F_FAIL, "net.ipv4.ip_forward = "));
+    vwfile("/proc/sys/net/ipv4/tcp_syncookies", "0\n");
+    vwfile("/proc/sys/net/ipv4/ip_forward", "1\n");
+    CHECK(scan_has_status(it, F_FAIL, "net.ipv4.tcp_syncookies = 0（目标 1）"));
+    CHECK(scan_has_status(it, F_FAIL, "net.ipv4.ip_forward = 1（目标 0）"));
     /* 纯函数：基线条目与当前值的比对（含 '?' 可选与 ">=" 目标写法） */
     int opt = 0;
     CHECK(ccs_test_sysctl_entry_ok("net.ipv4.tcp_syncookies=1", "1", NULL) == 1);

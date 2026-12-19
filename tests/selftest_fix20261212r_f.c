@@ -299,8 +299,33 @@ static void test_permissions_cron(void)
     vwfile("/etc/at.allow", "root\n");
     CHECK(scan_has_status(cron, F_FAIL, "cron.yearly"));
     CHECK(scan_has_status(cron, F_FAIL, "cron 服务未启用"));
+    /* fix 排 enable 前经 ccs_queue_svc_ensure_enabled 查服务状态
+     * （eng_service→宿主 systemctl）：宿主 cron 已 enabled（CI
+     * runner）时误判已启用、不排 enable 步，dry 日志无 systemctl。
+     * 桩 systemctl 固定回答 disabled，使夹具与宿主状态无关。 */
+    char *stubdir = spath("cronstub");
+    mkdir_p(stubdir, 0755);
+    char *stubp = str_fmt("%s/systemctl", stubdir);
+    wfile(stubp,
+          "#!/bin/sh\n"
+          "case \"$1\" in\n"
+          "  is-enabled) echo disabled; exit 1;;\n"
+          "  is-active) echo inactive; exit 3;;\n"
+          "  *) exit 0;;\n"
+          "esac\n");
+    chmod(stubp, 0755);
+    free(stubp);
+    const char *oldpath = getenv("PATH");
+    char *savedpath = xstrdup(oldpath ? oldpath : "/usr/bin:/bin");
+    char *newpath = str_fmt("%s:%s", stubdir, savedpath);
+    setenv("PATH", newpath, 1);
+    free(newpath);
     char *log = NULL;
-    CHECK(dry_fix(cron, &log, NULL) == 0);
+    int dry_rc = dry_fix(cron, &log, NULL);
+    setenv("PATH", savedpath, 1);
+    free(savedpath);
+    spath_release(stubdir);
+    CHECK(dry_rc == 0);
     CHECK(log && strstr(log, "cron.yearly"));
     CHECK(log && strstr(log, "systemctl") && strstr(log, "cron"));
     free(log);

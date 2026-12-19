@@ -409,8 +409,17 @@ static void test_vsftpd(void)
     CHECK(c && strstr(c, "listen=YES"));
     free(c);
     CHECK(!scan_any(it, F_FAIL));
-    /* 全对 fix 返回 2 不 reload。 */
-    CHECK(real_fix(it) == 2);
+    if (geteuid() == 0) {
+        /* 全对 fix 返回 2 不 reload。 */
+        CHECK(real_fix(it) == 2);
+    } else {
+        /* 非 root：/var/ftp 属主=euid≠root 仍 WARN，fix 沙箱下不
+         * chown、排 mkdir/chmod 返回 0，不冒充全对 return 2；
+         * 复扫仍无 FAIL（属主仅 WARN 明示）。 */
+        CHECK(scan_has(it, F_WARN, "属主"));
+        CHECK(real_fix(it) == 0);
+        CHECK(!scan_any(it, F_FAIL));
+    }
 }
 
 /* A-P1-10：UFW Default 解析。 */

@@ -21,8 +21,10 @@
 #   tool/bootstrap-cosmocc.sh [--install-dir DIR] [--zip-path PATH]
 #                             [--force] [--dry-run]
 #   COSMOCC_HOME=DIR tool/bootstrap-cosmocc.sh   # 等价于 --install-dir
-# 默认安装目录：$COSMOCC_HOME，未设时为 $HOME/cosmocc（与旧 CI 路径一致，
-# CI 随后把 COSMOCC_HOME 写入 $GITHUB_ENV，make check-cosmocc 即认该路径）。
+#   MAKE=CMD：指定 GNU Make 命令；未设时优先 gmake，否则 make（macOS
+#       自带 make 3.81 会被 Makefile 拒绝，brew 装的 GNU Make 名为 gmake）。
+# 默认安装目录：${COSMOCC_HOME}，未设时为 $HOME/cosmocc（与旧 CI 路径一致，
+# CI 随后把 COSMOCC_HOME 写入 ${GITHUB_ENV}，make check-cosmocc 即认该路径）。
 # 默认 zip 缓存：$HOME/.cache/ccs-audit/cosmocc-<version>.zip。
 #   --dry-run：只解析 VERSION、打印 URL/sha256/大小/安装目录、检查已安装
 #       的 bin 是否可运行，不联网、不写盘（供本地核对与 CI 预检）。
@@ -56,6 +58,22 @@ done
 
 die() { echo "bootstrap-cosmocc: 错误：$*" >&2; exit 1; }
 
+# GNU Make 选择：尊重 ${MAKE} 环境变量；未设时优先 gmake（macOS 自带
+# make 3.81 会被 Makefile 拒绝，brew 装的 GNU Make 名为 gmake），否则
+# make。两者皆无时 MAKE_BIN 为空，check-cosmocc 跳过（--version 已验
+# 二进制可运行）。显式指定的 MAKE 不可用则立即报错，不静默跳过校验。
+if [ -n "${MAKE:-}" ]; then
+    MAKE_BIN="$MAKE"
+    command -v "$MAKE_BIN" >/dev/null 2>&1 ||
+        die "MAKE 指定的命令不可用：${MAKE_BIN}"
+elif command -v gmake >/dev/null 2>&1; then
+    MAKE_BIN="gmake"
+elif command -v make >/dev/null 2>&1; then
+    MAKE_BIN="make"
+else
+    MAKE_BIN=""
+fi
+
 [ -f "$VERSION_FILE" ] || die "版本记录缺失：$VERSION_FILE"
 field() { # field <key>：取 VERSION 里 "key: value" 的 value（首个匹配）
     awk -F': ' -v k="$1" '$1 == k {print $2; exit}' "$VERSION_FILE"
@@ -69,7 +87,7 @@ EXPECTED_SIZE="$(field asset_size_bytes)"
 [ -n "$EXPECTED_SHA" ] || die "$VERSION_FILE 缺 sha256 字段"
 [ -n "$EXPECTED_SIZE" ] || die "$VERSION_FILE 缺 asset_size_bytes 字段"
 case "$EXPECTED_SHA" in
-    *[!0-9a-f]*|'') die "sha256 格式非法：$EXPECTED_SHA（须为 64 位小写十六进制）" ;;
+    *[!0-9a-f]*|'') die "sha256 格式非法：${EXPECTED_SHA}（须为 64 位小写十六进制）" ;;
 esac
 [ "${#EXPECTED_SHA}" -eq 64 ] || die "sha256 长度非法：${#EXPECTED_SHA}（须为 64）"
 case "$EXPECTED_SIZE" in
@@ -103,8 +121,8 @@ installed_ok() {
     # (hashes + no extra files) via make check-cosmocc
     [ -x "$INSTALL_DIR/bin/cosmocc" ] || return 1
     "$INSTALL_DIR/bin/cosmocc" --version >/dev/null 2>&1 || return 1
-    if command -v make >/dev/null 2>&1; then
-        COSMOCC_HOME="$INSTALL_DIR" make check-cosmocc >/dev/null 2>&1
+    if [ -n "$MAKE_BIN" ]; then
+        COSMOCC_HOME="$INSTALL_DIR" "$MAKE_BIN" check-cosmocc >/dev/null 2>&1
         return $?
     fi
     return 0
@@ -116,7 +134,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     else
         echo "bootstrap-cosmocc: dry-run：未安装（或不可运行），正式运行将下载并安装"
     fi
-    echo "bootstrap-cosmocc: dry-run：常量均取自 $VERSION_FILE，未联网"
+    echo "bootstrap-cosmocc: dry-run：常量均取自 ${VERSION_FILE}，未联网"
     exit 0
 fi
 
@@ -147,10 +165,10 @@ if [ "$need_download" -eq 1 ]; then
     trap 'rm -f "$tmp_zip"' EXIT
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL -o "$tmp_zip" "$DOWNLOAD_URL" ||
-            die "下载失败：$DOWNLOAD_URL（curl 退出非零）"
+            die "下载失败：${DOWNLOAD_URL}（curl 退出非零）"
     elif command -v wget >/dev/null 2>&1; then
         wget -q -O "$tmp_zip" "$DOWNLOAD_URL" ||
-            die "下载失败：$DOWNLOAD_URL（wget 退出非零）"
+            die "下载失败：${DOWNLOAD_URL}（wget 退出非零）"
     else
         die "缺少下载工具（curl 或 wget）"
     fi
@@ -159,7 +177,7 @@ if [ "$need_download" -eq 1 ]; then
         die "zip 大小不符：实测 $actual_size 字节，VERSION 要求 $EXPECTED_SIZE 字节"
     actual_sha="$(sha256_of "$tmp_zip")"
     [ "$actual_sha" = "$EXPECTED_SHA" ] ||
-        die "zip sha256 不符：实测 $actual_sha，VERSION 要求 $EXPECTED_SHA"
+        die "zip sha256 不符：实测 ${actual_sha}，VERSION 要求 $EXPECTED_SHA"
     mv "$tmp_zip" "$ZIP_PATH"
     trap - EXIT
     echo "bootstrap-cosmocc: 下载完成并校验通过（大小 + sha256）：$ZIP_PATH"
@@ -188,16 +206,16 @@ mv "$_tmp_install" "$INSTALL_DIR"
     die "安装后 cosmocc 无法运行：$INSTALL_DIR/bin/cosmocc --version 失败"
 
 # 与 Makefile 的锁定判定同一口径：COSMOCC_HOME 指向本次安装目录时
-# make check-cosmocc 必须通过（有 make 时跑它；无 make 时上面
-# --version 已验证二进制可运行）。
-if command -v make >/dev/null 2>&1; then
-    COSMOCC_HOME="$INSTALL_DIR" make check-cosmocc ||
-        die "make check-cosmocc 未通过（COSMOCC_HOME=$INSTALL_DIR）"
+# check-cosmocc 必须通过（有 GNU Make 时跑它；无时上面 --version
+# 已验证二进制可运行）。
+if [ -n "$MAKE_BIN" ]; then
+    COSMOCC_HOME="$INSTALL_DIR" "$MAKE_BIN" check-cosmocc ||
+        die "${MAKE_BIN} check-cosmocc 未通过（COSMOCC_HOME=${INSTALL_DIR}）"
 else
-    echo "bootstrap-cosmocc: 本机无 make，跳过 make check-cosmocc（已验证二进制可运行）"
+    echo "bootstrap-cosmocc: 本机无 gmake/make，跳过 check-cosmocc（已验证二进制可运行）"
 fi
 if [ -n "${GITHUB_ENV:-}" ]; then
     echo "COSMOCC_HOME=$INSTALL_DIR" >> "$GITHUB_ENV"
     echo "bootstrap-cosmocc: 已写入 \$GITHUB_ENV：COSMOCC_HOME=$INSTALL_DIR"
 fi
-echo "bootstrap-cosmocc: 完成：cosmocc $VERSION 已安装到 $INSTALL_DIR（已校验，可复核）"
+echo "bootstrap-cosmocc: 完成：cosmocc $VERSION 已安装到 ${INSTALL_DIR}（已校验，可复核）"

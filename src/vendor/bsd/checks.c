@@ -1648,7 +1648,12 @@ static int fix_sshd_baseline(struct txn *t)
         txn_queue_fs_write(t, RP("/etc/issue.net"),
                            "Authorized use only. All activity may be "
                            "monitored and recorded.\n");
-    if (eng_is_executable_file("/usr/sbin/sshd")) {
+    /* 沙箱（假根）下不排宿主 sshd validate/reload：宿主 sshd -t -f
+     * 假根配置会因属主非 root/缺 host key 等宿主因素失败，ONFAIL_ABORT
+     * 整项回滚假根修复（CI 非 root + 宿主有 sshd 时实测）；与 Linux
+     * svc_config/apache、postfix/exim 的 !in_sandbox 门控同口径。
+     * 真机（无假根）validate+reload 不变。 */
+    if (!ccs_audit_root() && eng_is_executable_file("/usr/sbin/sshd")) {
         char *cfgpath = rp_alloc("/etc/ssh/sshd_config");
         const char *av[] = {"/usr/sbin/sshd", "-t", "-f", cfgpath, NULL};
         struct txn_step vs[1];
@@ -1658,8 +1663,9 @@ static int fix_sshd_baseline(struct txn *t)
         txn_queue_validate_steps(t, vs, 1);
         free(cfgpath);
     }
-    /* reload 使运行中 sshd 生效；失败不回滚配置（C-P1-7） */
-    {
+    /* reload 使运行中 sshd 生效；失败不回滚配置（C-P1-7）。
+     * 沙箱下不 reload 宿主服务（同上门控）。 */
+    if (!ccs_audit_root()) {
         const char *av_fb[] = {"service", "sshd", "reload", NULL};
         const char *av_ob[] = {"rcctl", "reload", "sshd", NULL};
         struct txn_step rs[1];
