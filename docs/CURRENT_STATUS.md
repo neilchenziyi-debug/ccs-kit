@@ -1,5 +1,8 @@
 # 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
 
+## stale 缓存 epoch + Server P0 + 去重（2026-12-19bx，待 CI/真机）
+- 提交纪元 txn_commit_epoch：非 dry-run commit/undo 后递增，secedit 密码快照、holder ctx（含失败缓存）、reg 缺失探针三处缓存以纪元为键失效重采，修同进程 fix 提交后复扫读 stale 假 FAIL。Server：RelaxMinimumPasswordLengthLimits 统一 =1（CIS 1.1.6，checks.c 旧写 0 已改）；cis_secedit_fix 返回契约对齐 cis_fix_rows（不可读/DC/manual 剩余不再假成功）；Deny 行 scan/fix/追加脚本全量补缺失 SID（MS 行 113/114 不再落 MANUAL）。去重：guest_admin RID 每账户探一次、group fix 操作者 SID 提到循环外、required_services 一次 qc+一次 query。本地变更 TU syntax-only 0 警告+grep 回归（渲染占内存未跑全量，CI 为门禁）。细节 docs/fix-report-2026-12-19bx.md。
+
 ## Win11 100/100 后 ctx 误杀根因修复（2026-12-19bw，待 CI）
 - 手动 secedit 摘 wyatt/darius 特权后真机 100/100。工具根因：ctx 脚本标签 COMPUTER= 被中央防线 bare splatting 前缀匹配误判 -ComputerName 远程 CIM，采集恒 rc=-1。修复：标签改 HOST=（全树扫无 SESSION=/CIMSESSION= 类碰撞）；远程参数裸 splatting 键须全名（带 - 缩写照拦、真 splatting ComputerName='evil' 照拦）；ctx 失败诊断带类别+失败缓存。回归含 EncodedCommand 放行与真远程拦。本地变更 TU syntax-only 0 警告（全量 make 因渲染链占满内存未跑完，CI 为门禁）。细节 docs/fix-report-2026-12-19bw.md。
 

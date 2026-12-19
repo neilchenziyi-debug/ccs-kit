@@ -687,6 +687,27 @@ static void test_source_locks(void)
     CHECK(prof && !strstr(prof, "checks.user_rights.fix_tier_override = audit-only"));
     free(prof);
     char *srv = read_repo("src/vendor/windows/checks_server.c");
+    /* bx: Deny append covers 113/114, secedit rc contract */
+    CHECK(srv && strstr(srv, "deny_missing_sids"));
+    CHECK(srv && strstr(srv, "S-1-5-114"));
+    CHECK(srv && strstr(srv, "foreach($sid in ($want[$n]"));
+    CHECK(srv && strstr(srv, "return manual_bad ? -1 : 0;"));
+    CHECK(srv && !strstr(srv, "MANUAL unified"));
+    char *chk = read_repo("src/vendor/windows/checks.c");
+    /* bx: Relax=1 unified, secedit snapshot epoch, RID dedup */
+    CHECK(chk && strstr(chk, "\"RelaxMinimumPasswordLengthLimits\", 1)"));
+    CHECK(chk && !strstr(chk, "\"RelaxMinimumPasswordLengthLimits\", 0)"));
+    CHECK(chk && strstr(chk, "epoch != txn_commit_epoch()"));
+    free(chk);
+    char *wina = read_repo("src/vendor/windows/checks_win_a.c");
+    /* bx: reg probe epoch, svc probe dedup, group cur_sid hoist */
+    CHECK(wina && strstr(wina, "cache_epoch != txn_commit_epoch()"));
+    CHECK(wina && strstr(wina, "win_a_svc_probe_of"));
+    CHECK(wina && !strstr(wina, "win_a_svc_start_type"));
+    free(wina);
+    char *txnc = read_repo("src/core/txn.c");
+    CHECK(txnc && strstr(txnc, "g_commit_epoch++"));
+    free(txnc);
     CHECK(srv && strstr(srv, "ClearTextPassword"));
     CHECK(srv && strstr(srv, "S-1-5-32-546"));
     CHECK(srv && strstr(srv, "win-registry-backup"));

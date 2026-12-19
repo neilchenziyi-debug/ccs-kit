@@ -1906,6 +1906,8 @@ const char *win_server_sid_name(const char *sid)
         { "S-1-5-32-544", "Administrators" },
         { "S-1-5-32-545", "Users" },
         { "S-1-5-32-546", "Guests" },
+        { "S-1-5-113", "Local account" },
+        { "S-1-5-114", "Local account and member of Administrators group" },
         { "S-1-5-32-547", "Power Users" },
         { "S-1-5-32-548", "Account Operators" },
         { "S-1-5-32-549", "Server Operators" },
@@ -4229,6 +4231,7 @@ static const char *rights_normalize(const char *h)
         { "Authenticated Users", "S-1-5-11" },
         { "Enterprise Domain Controllers", "S-1-5-9" },
         { "Local account", "S-1-5-113" },
+        { "Local account and member of Administrators group", "S-1-5-114" },
         { "LOCAL SERVICE", "S-1-5-19" },
         { "NETWORK SERVICE", "S-1-5-20" },
         { "SYSTEM", "S-1-5-18" },
@@ -5079,7 +5082,13 @@ static int scan_win_server_cis_security(struct findings *out)
 /* deep16: secedit SECURITYPOLICY three automatable values.
  * Backup export first (deterministic path, manifest note),
  * verify non-empty/parseable, write only needed values,
- * preserve rest. AllowAdministratorLockout stays MANUAL. */
+ * preserve rest. AllowAdministratorLockout stays MANUAL.
+ * bx return contract aligned with cis_fix_rows: 1=queued,
+ * 0=all values already on target and no MANUAL remainder,
+ * -1=MANUAL remainder with nothing queued. Previously
+ * unreadable returned 0 and DC/tmp MANUAL returned 2, while
+ * the caller only treats <0 as manual - both fake-succeeded
+ * when nothing else queued. */
 static int cis_secedit_fix(struct txn *t)
 {
     EngResult sr = run_ps_static(cis_secedit_script());
@@ -5087,7 +5096,7 @@ static int cis_secedit_fix(struct txn *t)
         eng_result_free(&sr);
         ccs_fix_skip_reason_set(
             "partial: secedit SECURITYPOLICY unreadable; no blind write (MANUAL)");
-        return 0;
+        return -1;
     }
     static const struct { const char *key; long target; } WANT[] = {
         { "ClearTextPassword", 0 },
@@ -5113,7 +5122,7 @@ static int cis_secedit_fix(struct txn *t)
     if (manual_bad)
         ccs_fix_skip_reason_set(
             "partial: AllowAdministratorLockout + account rename MANUAL");
-    if (!need) { sb_free(&sets); return 0; }
+    if (!need) { sb_free(&sets); return manual_bad ? -1 : 0; }
     /* deep43 A-P2-12: on a DC (or unknown identity) local
      * secedit /configure is overwritten by domain GPO and
      * must not fake convergence: MANUAL via GPO. */
@@ -5123,7 +5132,7 @@ static int cis_secedit_fix(struct txn *t)
             "MANUAL: DC/unknown identity, secedit SECURITYPOLICY "
             "not configured locally; set via Default Domain "
             "Controllers Policy/GPO then gpupdate and rescan");
-        return 2; /* deep45 A-P2 B-7: MANUAL unified */
+        return -1; /* bx: caller maps <0 to manual_left */
     }
     char *tmp = win_backup_temp_dir49();
     char rnd[25];
@@ -5133,7 +5142,7 @@ static int cis_secedit_fix(struct txn *t)
         ccs_fix_skip_reason_set(
             "MANUAL: secedit backup temp dir unavailable "
             "(USERPROFILE invalid), not configuring blind");
-        return 2;
+        return -1;
     }
     char *bak = str_fmt("%s\\ccs-secedit-security-%s.bak.inf",
                         tmp, rnd);
@@ -5429,6 +5438,46 @@ static int holders_has_sid(const char *holders, const char *sid)
     return 0;
 }
 
+/* bx: Deny (mode 1) rows require EVERY allowed SID present
+ * (MS network: Guests+114, MS remote interactive: Guests+113).
+ * Scan/fix previously only checked/appended Guests 546, so a
+ * row holding 546 but missing 113/114 fell to MANUAL and the
+ * append script never added them. Returns missing count and
+ * writes the missing SID csv (holders NULL = all missing). */
+static int deny_missing_sids(const char *holders,
+                             const char *allowed_csv,
+                             char *out, size_t outsz)
+{
+    if (out && outsz) out[0] = '\0';
+    struct strvec allowed = {0};
+    cis_csv_tokens(allowed_csv, &allowed);
+    int missing = 0;
+    for (size_t i = 0; i < allowed.n; i++) {
+        if (holders && holders_has_sid(holders, allowed.v[i]))
+            continue;
+        /* name-form holder (secedit may export names) counts too */
+        if (holders) {
+            struct strvec hv = {0};
+            cis_csv_tokens(holders, &hv);
+            int found = 0;
+            for (size_t j = 0; j < hv.n; j++)
+                if (strcasecmp(rights_normalize(hv.v[j]),
+                               allowed.v[i]) == 0)
+                    found = 1;
+            sv_free(&hv);
+            if (found) continue;
+        }
+        missing++;
+        if (out && outsz) {
+            size_t l = strlen(out);
+            snprintf(out + l, outsz - l, "%s%s",
+                     l ? "," : "", allowed.v[i]);
+        }
+    }
+    sv_free(&allowed);
+    return missing;
+}
+
 extern const char *ccs_scenario_operator_user(void);
 /* CIS rights 违规持有者分类：mode0 行中不在允许集、非豁免的
  * 持有者计数；其中可自动收回（本地普通用户，画像
@@ -5534,9 +5583,9 @@ static int scan_win_server_cis_rights(struct findings *out)
              * auto-appendable; others MANUAL verify. */
             if (row->mode == 1)
                 findings_add(out, F_FAIL,
-                             "CIS %s %s 未在导出中（Guests 未授予 Deny；"
-                             "fix 备份后追加 Guests，不移除任何持有者）",
-                             row->cis, row->privilege);
+                             "CIS %s %s 未在导出中（Deny 必需 SID [%s] 未授予；"
+                             "fix 备份后追加，不移除任何持有者）",
+                             row->cis, row->privilege, row->allowed);
             else
                 findings_add(out, F_MANUAL,
                              "CIS %s %s not in secedit export; default "
@@ -5553,6 +5602,10 @@ static int scan_win_server_cis_rights(struct findings *out)
                                     &removable, NULL)
             : 0;
         if (row->mode == 0 && violations == 0) v = 0;
+        char miss[256] = "";
+        int nmiss = row->mode == 1
+            ? deny_missing_sids(holders, row->allowed,
+                                miss, sizeof(miss)) : 0;
         if (v == 0) {
             char hbuf[2048];
             win_server_sid_annotate(holders ? holders : "", hbuf, sizeof(hbuf));
@@ -5560,13 +5613,13 @@ static int scan_win_server_cis_rights(struct findings *out)
                          "CIS %s %s 持有者 [%s] 符合 CIS 允许集",
                          row->cis, row->privilege, hbuf);
         }
-        else if (row->mode == 1 &&
-                 !holders_has_sid(holders, "S-1-5-32-546"))
+        else if (row->mode == 1 && nmiss > 0) {
             findings_add(out, F_FAIL,
-                         "CIS %s %s 持有者 [%s] 缺 Guests"
-                         "（fix 备份后追加 *S-1-5-32-546，不移除）",
+                         "CIS %s %s 持有者 [%s] 缺 Deny 必需 SID [%s]"
+                         "（fix 备份后逐个追加，不移除任何持有者）",
                          row->cis, row->privilege,
-                         holders ? holders : "");
+                         holders ? holders : "", miss);
+        }
         else if (row->mode == 0 && removable > 0) {
             char hbuf[2048], abuf[1024];
             win_server_sid_annotate(holders ? holders : "", hbuf, sizeof(hbuf));
@@ -5641,7 +5694,11 @@ static int fix_win_server_cis_rights(struct txn *t)
         }
         free_lines(lines, n);
         if (row->mode == 1) {
-            if (!found || !holders_has_sid(holders, "S-1-5-32-546")) {
+            /* bx: append every missing required SID (546 and,
+             * on MS rows, 113/114), not Guests only. */
+            if (!found ||
+                deny_missing_sids(holders, row->allowed,
+                                  NULL, 0) > 0) {
                 need++;
                 sb_addf(&want, "$want['%s']='%s';", row->privilege,
                         row->allowed);
@@ -5731,8 +5788,9 @@ static int fix_win_server_cis_rights(struct txn *t)
         "$n=$Matches[1];$cur=$Matches[2].Trim();"
         "if($revoke.ContainsKey($n)){$out+=($n+' = '+$revoke[$n]);continue};"
         "if($want.ContainsKey($n)){$seen[$n]=$true;"
-        "if($cur -notmatch 'S-1-5-32-546'){"
-        "if($cur){$cur=$cur+',*S-1-5-32-546'}else{$cur='*S-1-5-32-546'}};"
+        "foreach($sid in ($want[$n] -split ',')){"
+        "if($cur -notmatch [regex]::Escape($sid)){"
+        "if($cur){$cur=$cur+',*'+$sid}else{$cur='*'+$sid}}};"
         "$out+=($n+' = '+$cur);continue}};"
         "$out+=$l};"
         "if($in){foreach($k in $want.Keys){"

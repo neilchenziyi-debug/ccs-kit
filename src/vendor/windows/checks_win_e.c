@@ -937,11 +937,14 @@ static void ctx_append(struct sbuf *sb, const char *entry)
  * （名|SID）、本地组（名|SID）、服务登录账户名、本机名。任一关键
  * 面（admin/user/service）采集失败返回 -1，调用方 fail-closed
  * 不自动摘（组面失败可容忍：组 SID 不会命中本地用户表）。 */
-/* 进程内缓存：scan/fix/复扫共用同一 ctx（fix 不改管理员/用户/服务
- * 登录账户面），省 2 次 PowerShell 全量采集（真机慢因之一）。 */
+/* 进程内缓存：scan/fix/复扫共用同一 ctx，省 PowerShell 全量采集。
+ * bx: 以 txn_commit_epoch 为键——同进程任一项 commit（摘组/禁用
+ * 账户/改服务登录面等）后失效重采，失败缓存亦然（提交后环境
+ * 可能已变，不再整进程撞同一失败）；同一纪元内仍只采一次。 */
 static struct win_e_holder_ctx g_holder_ctx_cache;
 static int g_holder_ctx_cached;
 static int g_holder_ctx_failed;
+static unsigned long g_holder_ctx_epoch = 0;
 const char *win_e_holder_ctx_error(void);
 static char g_holder_ctx_err[160] = "";
 const char *win_e_holder_ctx_error(void) { return g_holder_ctx_err; }
@@ -950,7 +953,14 @@ int win_e_collect_holder_ctx(struct win_e_holder_ctx *ctx)
 {
     if (!ctx) return -1;
     memset(ctx, 0, sizeof(*ctx));
-    if (g_holder_ctx_failed) return -1; /* 失败缓存：免 scan/fix/复扫重复撞 */
+    if (g_holder_ctx_epoch != txn_commit_epoch()) {
+        win_e_free_holder_ctx(&g_holder_ctx_cache);
+        g_holder_ctx_cached = 0;
+        g_holder_ctx_failed = 0;
+        g_holder_ctx_err[0] = '\0';
+        g_holder_ctx_epoch = txn_commit_epoch();
+    }
+    if (g_holder_ctx_failed) return -1; /* 同纪元失败缓存：免重复撞 */
     if (g_holder_ctx_cached) {
         ctx->admins = xstrdup(g_holder_ctx_cache.admins);
         ctx->users = xstrdup(g_holder_ctx_cache.users);

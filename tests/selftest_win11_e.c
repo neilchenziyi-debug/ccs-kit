@@ -1511,6 +1511,11 @@ static void test_source_locks(void)
     CHECK(!src_body_has("int win_e_collect_holder_ctx", "'COMPUTER='"));
     CHECK(src_body_has("int win_e_collect_holder_ctx",
                        "g_holder_ctx_failed"));
+    /* bx: holder ctx cache epoch-keyed (commit invalidates) */
+    CHECK(src_body_has("int win_e_collect_holder_ctx",
+                       "txn_commit_epoch()"));
+    CHECK(src_body_has("int win_e_collect_holder_ctx",
+                       "g_holder_ctx_epoch"));
     CHECK(!src_body_has("int win_e_collect_holder_ctx",
                         "catch{}}}};"));
     CHECK(src_body_has("static int fix_user_rights", "USER_RIGHTS"));

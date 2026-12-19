@@ -866,10 +866,17 @@ int win_reg_query_classify_key(int rc, const char *out, const char *err,
     /* deep29 B-P1-5：超时/引擎错误（rc<0）不走探针直接 -2；
      * 探针须枚举父键子键清单确认目标子键确实不在清单中才判
      * 缺失（父键可查≠子键缺失，ACL 拒绝子键时父键仍可查）；
-     * 只缓存 -1（缺失），-2 不缓存（fix 建键后不 stale）。 */
+     * 只缓存 -1（缺失），-2 不缓存。
+     * bx: 缺失缓存以 txn_commit_epoch 为键——fix 提交建键/写值后
+     * 同进程复扫须重探针，旧口径缓存缺失整进程 stale 假 FAIL。 */
     if (rc < 0) return -2;
     static char cache_key[64][512];
     static int cache_n = 0;
+    static unsigned long cache_epoch = 0;
+    if (cache_epoch != txn_commit_epoch()) {
+        cache_n = 0;
+        cache_epoch = txn_commit_epoch();
+    }
     for (int i = 0; i < cache_n; i++)
         if (strcmp(cache_key[i], key) == 0) return -1;
     /* deep30 B-P2：键长超缓冲时 parent 截断会假判缺失，
@@ -1762,6 +1769,16 @@ static int fix_win_group_membership(struct txn *t)
                                   "manage_membership", 0)))
         return 2;
     int queued = 0;
+    /* bx: current-operator SID is loop-invariant; collect once
+     * (was one PowerShell call per group, up to 9). */
+    char cur_sid[128] = "";
+    {
+        EngResult cr = run_ps_static(
+            "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value");
+        if (cr.rc == 0 && cr.out)
+            snprintf(cur_sid, sizeof(cur_sid), "%s", trim(cr.out));
+        eng_result_free(&cr);
+    }
     for (int g = 0; WIN_A_GROUPS[g]; g++) {
         const char *group = WIN_A_GROUPS[g];
         const char *sid = win_a_group_sid(group);
@@ -1785,14 +1802,6 @@ static int fix_win_group_membership(struct txn *t)
          * （名单写错防清空）；嵌套组/未知类永不摘；当前
          * 操作者（SID 比对令牌）永不摘。 */
         int expected_present = 0;
-        char cur_sid[128] = "";
-        {
-            EngResult cr = run_ps_static(
-                "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value");
-            if (cr.rc == 0 && cr.out)
-                snprintf(cur_sid, sizeof(cur_sid), "%s", trim(cr.out));
-            eng_result_free(&cr);
-        }
         for (int i = 0; i < n; i++) {
             char mname[256];
             int mcls = win_admin_member_class(members[i], mname,
@@ -2130,25 +2139,42 @@ static int fix_win_account_password_state(struct txn *t)
  *（eng_service IS_ENABLED/IS_ACTIVE：0=真、1=假、-1=不可判定）；
  * 场景未声明时只 INFO，不误判 FAIL。fix 只排队 ENABLE/START，
  * 绝不默认重启关键服务；未安装的服务不排队（sc query 探活）。 */
-/* deep26 B-P2-8：StartType 直查（sc qc），Manual(3) 不算
- * Automatic 已启用。返回 -1 未知。 */
-static int win_a_svc_start_type(const char *svc)
+/* bx: one sc qc + one sc query per service, outputs reused for
+ * en/ac/st/installed. Previously scan ran IS_ENABLED (qc) +
+ * IS_ACTIVE (query) + start_type (qc again) + installed (query
+ * again); fix likewise duplicated both. Semantics preserved
+ * exactly: en/st from qc (1060 missing -> en=1, st=-1; other
+ * failure/truncation -> en=st=-1; st 0..3 en=0, st 4 en=1),
+ * ac/installed from query (rc 0 -> installed; STATE 4 ac=0,
+ * STATE 1 ac=1, pending/other ac=-1; 1060 ac=1). */
+struct win_a_svc_probe { int en, ac, st, installed; };
+static struct win_a_svc_probe win_a_svc_probe_of(const char *svc)
 {
+    struct win_a_svc_probe pr = { -1, -1, -1, 0 };
     const char *av[4];
     av[0] = "sc.exe"; av[1] = "qc"; av[2] = svc; av[3] = NULL;
     EngResult r = run_av(av);
-    int st = -1;
     if (r.rc == 0 && r.out && !r.truncated) {
-        const char *p = strstr(r.out, "START_TYPE");
-        if (p) {
-            p = strchr(p, ':');
-            if (p) st = atoi(p + 1);
-        }
-    }
+        pr.st = win_sc_start_type(r.out);
+        if (pr.st >= 0 && pr.st <= 3) pr.en = 0;
+        else if (pr.st == 4) pr.en = 1;
+    } else if ((r.out && win_sc_error_is(r.out, 1060)) ||
+               (r.err && win_sc_error_is(r.err, 1060)))
+        pr.en = 1; /* missing service: IS_ENABLED false */
     eng_result_free(&r);
-    return st;
+    av[1] = "query";
+    r = run_av(av);
+    pr.installed = (r.rc == 0);
+    if (r.rc == 0 && r.out && !r.truncated) {
+        int state = win_sc_state(r.out);
+        if (state == 4) pr.ac = 0;
+        else if (state == 1) pr.ac = 1;
+    } else if ((r.out && win_sc_error_is(r.out, 1060)) ||
+               (r.err && win_sc_error_is(r.err, 1060)))
+        pr.ac = 1;
+    eng_result_free(&r);
+    return pr;
 }
-static int win_a_svc_installed(const char *svc);
 static int scan_win_required_services(struct findings *out)
 {
     if (!win_a_is_windows()) {
@@ -2170,13 +2196,12 @@ static int scan_win_required_services(struct findings *out)
         /* deep36 A-P2：显示名声明归一为服务 Name 查询 */
         char canon[256];
         eng_win_service_canonical(svc, canon, sizeof(canon));
-        int en = eng_service(ENGSVC_IS_ENABLED, canon, NULL);
-        int ac = eng_service(ENGSVC_IS_ACTIVE, canon, NULL);
-        int st = win_a_svc_start_type(canon);
+        struct win_a_svc_probe pr = win_a_svc_probe_of(canon);
+        int en = pr.en, ac = pr.ac, st = pr.st;
         /* deep50 A-P2-3: distinguish not-installed /
          * disabled / StartType unknown; never PASS
          * Automatic on unknown evidence */
-        if (!win_a_svc_installed(canon)) {
+        if (!pr.installed) {
             findings_add(out, F_FAIL,
                          "场景必需服务 %s 未安装（sc query 探活失败）；MANUAL：安装对应角色/功能或修正 required_services 声明",
                          svc);
@@ -2223,18 +2248,6 @@ static int scan_win_required_services(struct findings *out)
     return 0;
 }
 
-/* sc.exe query 探活：rc==0 为已安装；其余为未安装/未知。
- * fix 只对已安装服务排队 ENABLE/START，避免对不存在的服务提交失败动作。 */
-static int win_a_svc_installed(const char *svc)
-{
-    const char *av[4];
-    av[0] = "sc.exe"; av[1] = "query"; av[2] = svc; av[3] = NULL;
-    EngResult r = run_av(av);
-    int ok = (r.rc == 0);
-    eng_result_free(&r);
-    return ok;
-}
-
 static int fix_win_required_services(struct txn *t)
 {
     if (!win_a_is_windows()) return 2;
@@ -2247,7 +2260,8 @@ static int fix_win_required_services(struct txn *t)
         const char *svc = tv.v[i];
         char canon[256];
         eng_win_service_canonical(svc, canon, sizeof(canon));
-        if (!win_a_svc_installed(canon)) {
+        struct win_a_svc_probe pr = win_a_svc_probe_of(canon);
+        if (!pr.installed) {
             char msg[512];
             snprintf(msg, sizeof(msg),
                      "win_required_services MANUAL：%s 未安装，未自动处理，请安装对应角色/功能或修正声明",
@@ -2255,8 +2269,7 @@ static int fix_win_required_services(struct txn *t)
             ccs_fix_skip_reason_set(msg);
             continue;
         }
-        int en = eng_service(ENGSVC_IS_ENABLED, canon, NULL);
-        int ac = eng_service(ENGSVC_IS_ACTIVE, canon, NULL);
+        int en = pr.en, ac = pr.ac;
         if (en < 0) {
             char msg[512];
             snprintf(msg, sizeof(msg),
@@ -2265,7 +2278,7 @@ static int fix_win_required_services(struct txn *t)
             ccs_fix_skip_reason_set(msg);
             continue;
         }
-        if (en == 1 || win_a_svc_start_type(canon) == 3) {
+        if (en == 1 || pr.st == 3) {
             txn_queue_svc(t, ENGSVC_ENABLE, canon);
             queued = 1;
         }

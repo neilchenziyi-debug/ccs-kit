@@ -248,6 +248,11 @@ int txn_pkg_install_now_ex(const char *const *pkgs, int npkgs,
  * 3/4 时本项快照目录保留（见 txn_last_rollback_*），上层不得宣称“已还原”。
  * dry-run 时只向 log 打印动作清单，不改系统，恒返回 0。 */
 int txn_commit(struct txn *t);
+/* bx: 提交纪元。每次非 dry-run txn_commit/txn_undo 后递增（失败/
+ * 回滚/中断亦然：系统状态可能已变）。进程内采集缓存（secedit 密码
+ * 快照、holder ctx、reg 缺失探针）以此为键，纪元变化即失效重采，
+ * 防同进程 fix 提交后复扫读 stale 值假 FAIL/假收敛。dry-run 不递增。 */
+unsigned long txn_commit_epoch(void);
 /* A10：上次回滚的失败还原个数（无回滚或回滚成功时 0）与保留的快照目录
  *（回滚成功或无快照时 NULL；返回指针归 txn 所有，txn_free 后失效）。 */
 int txn_last_rollback_bad(const struct txn *t);

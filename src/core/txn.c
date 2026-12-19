@@ -20962,7 +20962,9 @@ static int exec_action(struct txn *t, struct action *a)
     return -1;
 }
 
-int txn_commit(struct txn *t)
+static unsigned long g_commit_epoch = 0;
+unsigned long txn_commit_epoch(void) { return g_commit_epoch; }
+static int txn_commit_impl(struct txn *t)
 {
     if (!t) return 1;
     if (t->dry_run) {
@@ -21074,6 +21076,14 @@ int txn_commit(struct txn *t)
     /* deep20 P1-1：deferred_fail 已提交未回滚，专用码 5，
      * 不得与 1（动作失败已回滚）撞码误报“已还原” */
     return (deferred_fail || t->partial_fail) ? 5 : 0;
+}
+
+int txn_commit(struct txn *t)
+{
+    int dry = !t || txn_is_dry_run(t);
+    int rc = txn_commit_impl(t);
+    if (!dry) g_commit_epoch++;
+    return rc;
 }
 
 /* ---------- undo ---------- */
@@ -22121,6 +22131,7 @@ int txn_undo(const char *backup_dir, char **paths, int npaths, FILE *out)
     g_undo_active = 1;
     int rc = txn_undo_impl(backup_dir, norm ? norm : paths, npaths, out);
     g_undo_active = 0;
+    if (!g_undo_dry_run) g_commit_epoch++; /* bx: undo 亦改系统状态 */
     if (norm) {
         for (int i = 0; i < npaths; i++) free(norm[i]);
         free(norm);

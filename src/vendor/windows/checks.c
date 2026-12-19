@@ -696,11 +696,17 @@ const char *win_password_complexity_fix_script(void)
 /* 当前复杂度：1=开，0=关，-1=无法判定（secedit 失败/无此行） */
 static void secedit_pw_snapshot(int *pc, int *ct)
 {
-    /* deep15 P2-11 one secedit export for both values, cached
-     * per process (fix only queues; rescan is a new process in
-     * production, selftest fixtures do not mock secedit). */
+    /* deep15 P2-11 one secedit export for both values.
+     * bx: cache keyed by txn_commit_epoch - fix queues, commit
+     * executes in-process, rescan must re-export (stale snapshot
+     * reported pre-fix complexity/cleartext forever). */
     static int done = 0, spc = -1, sct = -1;
+    static unsigned long epoch = 0;
+    if (done && epoch != txn_commit_epoch()) {
+        done = 0; spc = -1; sct = -1;
+    }
     if (!done) {
+        epoch = txn_commit_epoch();
         EngResult r = run_ps_static(PS_PWCOMPLEX_SCAN);
         if (r.rc == 0 && r.out && !r.truncated) {
             spc = win_secedit_password_complexity(r.out);
@@ -783,21 +789,25 @@ static int scan_win_password_policy(struct findings *out)
             findings_add(out, F_WARN, "最小密码年龄字段无法解析：%s", buf);
     } else findings_add(out, F_WARN, "net accounts 输出未找到最小密码年龄字段");
     eng_result_free(&r);
-    /* CIS 1.1.6 放宽最小长度限制须关（RelaxMinimumPasswordLengthLimits=0） */
+    /* CIS 1.1.6 Relax minimum password length limits = Enabled
+     * (RelaxMinimumPasswordLengthLimits=1, allows min length >14;
+     * bx: unified with checks_server.c CIS row target 1 - this
+     * file previously demanded 0, so client fix actively wrote
+     * the non-CIS value and server/client scans contradicted). */
     {
         long v;
         if (reg_query_dword(REG_SAM_POLICY,
                             "RelaxMinimumPasswordLengthLimits", &v) == 0) {
-            if (v == 0)
+            if (v == 1)
                 findings_add(out, F_PASS,
-                             "未放宽最小密码长度限制（RelaxMinimumPasswordLengthLimits=0）");
+                             "已放宽最小密码长度限制（RelaxMinimumPasswordLengthLimits=1，允许最小长度>14，CIS 1.1.6）");
             else
                 findings_add(out, F_FAIL,
-                             "已放宽最小密码长度限制（RelaxMinimumPasswordLengthLimits=%ld）",
+                             "未放宽最小密码长度限制（RelaxMinimumPasswordLengthLimits=%ld，CIS 1.1.6 要求 1）",
                              v);
         } else
             findings_add(out, F_WARN,
-                         "RelaxMinimumPasswordLengthLimits 未显式设置（应显式 0）");
+                         "RelaxMinimumPasswordLengthLimits 未显式设置（应显式 1，CIS 1.1.6）");
     }
     /* CIS 1.1.7 可逆加密存储须关 */
     {
@@ -905,9 +915,9 @@ static int fix_win_password_policy(struct txn *t)
         long v;
         if (!(reg_query_dword(REG_SAM_POLICY,
                               "RelaxMinimumPasswordLengthLimits", &v) == 0 &&
-              v == 0))
+              v == 1))
             q_reg_dword(t, REG_SAM_POLICY,
-                        "RelaxMinimumPasswordLengthLimits", 0);
+                        "RelaxMinimumPasswordLengthLimits", 1);
     }
     /* D-01：复杂度+可逆加密经 secedit（net accounts 无此开关），
      * 任一未达标排队同一脚本（INF 双写、复核双查）。 */
@@ -1470,25 +1480,30 @@ static int fix_win_guest_admin(struct txn *t)
     if (win_server_host_is_dc() != 0) return 2;
     int queued = 0, manual_left = 0;
     char gname[128], aname[128];
-    if (win_rid_account(501, gname, sizeof(gname)) == 1 && gname[0] &&
+    /* bx: one RID probe per account (was two PowerShell calls
+     * per RID via else-if re-evaluation, with a race window
+     * between the scenario check and the queue decision). */
+    int guest = win_rid_account(501, gname, sizeof(gname));
+    if (guest == 1 && gname[0] &&
         win_builtin_in_scenario(gname)) {
         ccs_fix_skip_reason_set(
             "win_guest_admin MANUAL：来宾账户在 scenario 期望"
             "名单内，未自动禁用（期望与禁用冲突）");
         manual_left = 1;
-    } else if (win_rid_account(501, gname, sizeof(gname)) == 1 && gname[0]) {
+    } else if (guest == 1 && gname[0]) {
         const char *av[5];
         av[0] = "net.exe"; av[1] = "user"; av[2] = gname; av[3] = "/active:no"; av[4] = NULL;
         q_argv(t, av, 1, ONFAIL_ABORT);
         queued = 1;
     }
-    if (win_rid_account(500, aname, sizeof(aname)) == 1 && aname[0] &&
+    int admin = win_rid_account(500, aname, sizeof(aname));
+    if (admin == 1 && aname[0] &&
         win_builtin_in_scenario(aname)) {
         ccs_fix_skip_reason_set(
             "win_guest_admin MANUAL：内置管理员在 scenario 期望"
             "名单内，未自动禁用（期望与禁用冲突）");
         manual_left = 1;
-    } else if (win_rid_account(500, aname, sizeof(aname)) == 1 && aname[0]) {
+    } else if (admin == 1 && aname[0]) {
         /* D-16：确认存在其他可用管理员才禁用，否则跳过（scan 已 WARN） */
         char *detail = list_admin_members_detailed();
         if (detail && win_admin_disable_safe(detail, aname)) {
