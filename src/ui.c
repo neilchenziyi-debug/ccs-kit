@@ -124,8 +124,10 @@ int ui_parse_selection(const char *line, int ncand, int *idx_out, int max_out)
 
 int ui_prompt_selection(const char *prompt, int ncand, int *idx_out, int max_out)
 {
-    printf("%s", prompt);
-    fflush(stdout);
+    /* 提示走 stderr：stdout 被重定向到日志文件时提示仍可见，
+     * 否则用户看不见选号提示、进程静默等输入（Win11 真机实测）。 */
+    fprintf(stderr, "%s", prompt);
+    fflush(stderr);
     char *line = NULL;
     size_t cap = 0;
     ssize_t rd = getline(&line, &cap, stdin);
@@ -151,8 +153,8 @@ int ui_answer_is_yes(const char *line)
 int ui_confirm(const char *question)
 {
     if (!isatty(STDIN_FILENO)) return 0;
-    printf("%s [y/N] ", question);
-    fflush(stdout);
+    fprintf(stderr, "%s [y/N] ", question);
+    fflush(stderr);
     char *line = NULL;
     size_t cap = 0;
     ssize_t rd = getline(&line, &cap, stdin);

@@ -1,5 +1,8 @@
 # 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
 
+## Win11 真机 fix 未执行修复（2026-12-18bq）
+- run #33 exe 真机 fix 后仍 64/100：交互选号清单+提示打 stdout 被 `> fix.txt` 重定向吞掉，用户看不见、进程静默等输入，一项未修（chowe 未强制改密、自动登录未关）。修复：提示改 stderr、stdout 非 TTY 时清单改 stderr；win_autologin 与 win_account_password_state 对 scenario operator_user 豁免（不关自动登录、不强制改密）。门禁 make gcc rc=0、win32-syntax-check 过。细节 docs/fix-report-2026-12-18bq.md。重跑用 --yes 免交互；user_rights 摘权仍 MANUAL 双门。
+
 ## CI windows CLI 冒烟 2 FAIL 修复（2026-12-18bp，待推送）
 - run #32 构建/selftest 绿，冒烟 48 项恰 2 FAIL：--help 写 /dev/full rc=0（MSYS2 无 ENOSPC 语义）、输出目录符号链接未被拒绝 rc=2（MSYS2 ln -s 默认复制语义建真目录）。产品无误（重解析点检查 Wine 实证拒绝 rc=1）。cli-smoke.sh：/dev/full 用例 Windows 明示跳过、Linux 覆盖；链接用例 Windows 改 mklink /J 真 junction。门禁 Wine/Linux 冒烟均 rc=0 48 ok。细节 docs/fix-report-2026-12-18bp.md。待推送；list-checks/production/artifact 与真机未验证。
 

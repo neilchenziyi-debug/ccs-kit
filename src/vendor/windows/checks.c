@@ -3989,15 +3989,36 @@ char *win_autologin_record_text(int auto_logon, int default_user_present,
                    default_password_present ? "yes" : "no");
 }
 
+extern const char *ccs_scenario_operator_user(void);
+/* operator 自动登录豁免：DefaultUserName 与场景 operator_user
+ * 一致时自动登录是场景要求（CP 镜像 chowe），scan 不判 FAIL、
+ * fix 不关。返回 1=豁免。 */
+static int win_autologin_operator_exempt(void)
+{
+    const char *op = ccs_scenario_operator_user();
+    if (!op) return 0;
+    char type[64], data[512];
+    if (reg_query_value(REG_WINLOGON, "DefaultUserName", type, sizeof(type),
+                        data, sizeof(data)) != 0)
+        return 0;
+    const char *lp = strrchr(data, '\\');
+    lp = lp ? lp + 1 : data;
+    return strcasecmp(op, lp) == 0;
+}
 static int scan_win_autologin(struct findings *out)
 {
     char type[64], data[512];
+    int exempt = win_autologin_operator_exempt();
+    if (exempt)
+        findings_add(out, F_PASS,
+                     "INFO：自动登录账号为场景 operator_user，按声明豁免"
+                     "（不关自动登录、不删 DefaultPassword）");
     {
         int qrc = reg_query_value(REG_WINLOGON, "AutoAdminLogon",
                                   type, sizeof(type),
                                   data, sizeof(data));
         if (qrc == 0) {
-            if (strcmp(data, "1") == 0)
+            if (strcmp(data, "1") == 0 && !exempt)
                 findings_add(out, F_FAIL, "Windows 自动登录已启用（AutoAdminLogon=1）");
             else
                 findings_add(out, F_PASS, "自动登录未启用（AutoAdminLogon=%s）", data);
@@ -4013,7 +4034,7 @@ static int scan_win_autologin(struct findings *out)
         int qrc = reg_query_value(REG_WINLOGON, "ForceAutoLogon",
                                   type, sizeof(type),
                                   data, sizeof(data));
-        if (qrc == 0 && strcmp(data, "1") == 0)
+        if (qrc == 0 && strcmp(data, "1") == 0 && !exempt)
             findings_add(out, F_FAIL, "ForceAutoLogon=1（强制自动登录，注销后仍自动登入）");
         else if (qrc == 0)
             findings_add(out, F_PASS, "ForceAutoLogon 未启用（=%s）", data);
@@ -4033,7 +4054,7 @@ static int scan_win_autologin(struct findings *out)
         int qrc = reg_query_value(REG_WINLOGON, "DefaultPassword",
                                   type, sizeof(type),
                                   data, sizeof(data));
-        if (qrc == 0)
+        if (qrc == 0 && !exempt)
             findings_add(out, F_FAIL, "Winlogon 存在明文 DefaultPassword（自动登录凭据落注册表）");
         else if (qrc == -1)
             findings_add(out, F_PASS, "Winlogon 无 DefaultPassword 明文凭据");
@@ -4045,6 +4066,7 @@ static int scan_win_autologin(struct findings *out)
 
 static int fix_win_autologin(struct txn *t)
 {
+    if (win_autologin_operator_exempt()) return 2; /* operator 豁免，不动 */
     /* “先提示记录当前凭据”（A 片）：txn 的 fix 路径没有交互提示 UI，
      * 以一条先行记录动作实现——在排队删除之前重读当前值，把存在性写
      * 成一条纯文本记录行，用 cmd.exe /c echo 排队为第一个 RUN 动作

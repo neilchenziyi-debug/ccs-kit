@@ -1721,8 +1721,11 @@ static int cmd_fix(const struct options *opt)
         for (int i = 0; i < ncand; i++)
             if (cands[i].it->risk == RISK_LOW) chosen[nchosen++] = i;
     } else if (is_tty && !opt->yes && !opt->dry_run) {
+        /* stdout 重定向到文件时选号清单改走 stderr，否则用户
+         * 看不见清单与提示（Win11 真机：fix > fix.txt 静默等输入）。 */
+        FILE *sel_out = isatty(STDOUT_FILENO) ? stdout : stderr;
         if (!opt->quiet) {
-            printf("可修复项（deep28 A-P1-2：每项附风险与首条判定明细；"
+            fprintf(sel_out, "可修复项（deep28 A-P1-2：每项附风险与首条判定明细；"
                    "包级 purge/install/服务动作全清单见 collector 的 "
                    "21b-fix-dry-run.txt 或先跑 fix --dry-run --yes 预览）：\n");
             for (int i = 0; i < ncand; i++) {
@@ -1732,7 +1735,7 @@ static int cmd_fix(const struct options *opt)
                         det = cands[i].f.v[j].detail;
                         break;
                     }
-                fprintf_term_line(stdout, "  %d. %s（%s）[%s/风险 %s] %s\n",
+                fprintf_term_line(sel_out, "  %d. %s（%s）[%s/风险 %s] %s\n",
                        i + 1, cands[i].it->name, cands[i].it->id,
                        status_name(cands[i].status),
                        risk_name(cands[i].it->risk), det);
@@ -1746,10 +1749,10 @@ static int cmd_fix(const struct options *opt)
                 for (int k = 0; skeys[k]; k++) {
                     const char *v = cfg_get("scenario", skeys[k]);
                     if (v && *v)
-                        fprintf_term_line(stdout, "  scenario %s = %s\n",
+                        fprintf_term_line(sel_out, "  scenario %s = %s\n",
                                           skeys[k], v);
                 }
-                printf("  注意：baked 豁免（wireshark/apache/SSH 端口等）"
+                fprintf(sel_out, "  注意：baked 豁免（wireshark/apache/SSH 端口等）"
                        "靠省略关不掉，禁用须写 prohibited_items；"
                        "services_deny 可 purge cups/bluetooth/openvpn/"
                        "rsync/avahi/squid/ModemManager，ReadMe 关键服务"

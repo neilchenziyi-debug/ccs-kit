@@ -1907,6 +1907,12 @@ static int collect_local_users(struct win_a_user **users_out, int *n_out)
     return 0;
 }
 
+extern const char *ccs_scenario_operator_user(void);
+static int win_a_is_operator(const char *name)
+{
+    const char *op = ccs_scenario_operator_user();
+    return op && name && strcasecmp(op, name) == 0;
+}
 static int scan_win_account_password_state(struct findings *out)
 {
     if (!win_a_is_windows()) {
@@ -1974,10 +1980,19 @@ static int scan_win_account_password_state(struct findings *out)
                          users[i].name);
             bad = 1;
         } else if (users[i].last_set_days > max_age) {
-            findings_add(out, F_FAIL,
-                         "账户 %s 密码年龄 %ld 天，超过上限 %ld 天",
-                         users[i].name, users[i].last_set_days, max_age);
-            bad = 1;
+            if (win_a_is_operator(users[i].name))
+                /* operator（自动登录账号）密码不许动：超期只提示，
+                 * 绝不强制改密（ReadMe 红线，Win11 真机复核）。 */
+                findings_add(out, F_PASS,
+                             "INFO：operator 账户 %s 密码年龄 %ld 天超上限 %ld 天，"
+                             "按场景声明豁免强制改密",
+                             users[i].name, users[i].last_set_days, max_age);
+            else {
+                findings_add(out, F_FAIL,
+                             "账户 %s 密码年龄 %ld 天，超过上限 %ld 天",
+                             users[i].name, users[i].last_set_days, max_age);
+                bad = 1;
+            }
         }
         if (!bad)
             findings_add(out, F_PASS,
@@ -2024,7 +2039,7 @@ static int fix_win_account_password_state(struct txn *t)
             q_argv(t, av, 1, ONFAIL_ABORT);
             queued = 1;
         }
-        if (users[i].never_expires &&
+        if (users[i].never_expires && !win_a_is_operator(users[i].name) &&
             !(allow && cfg_list_has(allow, nallow, users[i].name))) {
             char *esc = ps_sq_escape(users[i].name);
             char *script = str_fmt("Set-LocalUser -Name '%s' -PasswordNeverExpires $false",
@@ -2036,7 +2051,8 @@ static int fix_win_account_password_state(struct txn *t)
         }
         /* 密码超期/从未设置：强制下次登录改密（WinNT PasswordExpired），
          * 不自动写入统一密码；批量改密请人工操作。 */
-        if (users[i].last_set_days < 0 || users[i].last_set_days > max_age) {
+        if (!win_a_is_operator(users[i].name) &&
+            (users[i].last_set_days < 0 || users[i].last_set_days > max_age)) {
             char *esc = ps_sq_escape(users[i].name);
             char *script = str_fmt(
                 "$u=[ADSI]('WinNT://./'+'%s');$u.PasswordExpired=1;$u.SetInfo()",
