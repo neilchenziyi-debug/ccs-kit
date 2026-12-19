@@ -1,5 +1,8 @@
 # 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
 
+## Win11 92/100 残余 2 项修复（2026-12-19bu，待 CI/真机）
+- 真机新 exe 89→92（LimitBlank +3），剩 darius/SeTakeOwnership、wyatt/SeSecurity 两特权 8 分仍 MANUAL；fix4 汇总完整进程已结束，慢因每项单独 PowerShell+重复采集。修复：schema EV 注册表补两键消警告；holder ctx ADMIN fallback/嵌套展开、SVC 非系统账户过滤去重、ctx 进程缓存、ctx 失败诊断 finding；scenario authorized_users 非 admins/operator 裸名兜底自动收回（server 同扫）。细节 docs/fix-report-2026-12-19bu.md。预期新 exe 92→100，待真机。
+
 ## CI run #35 余 3 红修复（2026-12-18bt，run #38 六 job 全绿）
 - linux selftest FAIL 1（test_faillock_tally:346）：tally mtime 在未来时 age<0 判未锁，防锁死守卫 fail-open；faillock_locked 新鲜判定改 fail-closed + 未来 mtime 回归断言。sanitizers 冒烟 2 FAIL rc=3：非 root 读不了 shadow→root_lock WARN→scan rc=3，冒烟期望写死 0；改断言 JSON 条目 + rc 与 sev 映射（FAIL2/WARN·MANUAL3/其余0），ci.yml scan 端到端同步接受 rc3。artifact manifest 校验 open(裸文件名) FileNotFound：校验步拼 dist/ 前缀+basename 守卫，双 manifest（debian+server2022，互不覆盖）都验，attestation subject-path 补 server 产物。未动 windows 路径。门禁：干净树 -Werror 构建/selftest FAIL 0、ASan 构建+冒烟 root/nobody 均 48 ok、manifest 片段假 dist 实跑过。run #37：macos/windows/windows-sanitizers/sanitizers 绿、linux 原生 selftest/冒烟与 artifact 双 manifest 校验实证过；新露 APE 未 baked cwd-template 断言 10 FAIL（三测试文件补分支）与 attestation 缺 attestations: write 权限，均已修，run #38 linux/sanitizers/artifact/windows/windows-sanitizers/macos 全 success。细节 docs/fix-report-2026-12-18bt.md。
 

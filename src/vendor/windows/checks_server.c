@@ -5458,9 +5458,10 @@ static int cis_rights_violations(const char *holders_csv,
         int rem = 0;
         if (!ok) {
             bad++;
-            if (auto_gate && ctx_ok &&
-                win_e_holder_auto_revocable(
-                    h, ctx, ccs_scenario_operator_user())) {
+            if (auto_gate &&
+                ((ctx_ok && win_e_holder_auto_revocable(
+                      h, ctx, ccs_scenario_operator_user())) ||
+                 win_e_holder_scenario_revocable(h))) {
                 rem = 1;
                 removable++;
             }

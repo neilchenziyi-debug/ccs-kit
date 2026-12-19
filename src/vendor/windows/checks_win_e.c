@@ -937,30 +937,64 @@ static void ctx_append(struct sbuf *sb, const char *entry)
  * （名|SID）、本地组（名|SID）、服务登录账户名、本机名。任一关键
  * 面（admin/user/service）采集失败返回 -1，调用方 fail-closed
  * 不自动摘（组面失败可容忍：组 SID 不会命中本地用户表）。 */
+/* 进程内缓存：scan/fix/复扫共用同一 ctx（fix 不改管理员/用户/服务
+ * 登录账户面），省 2 次 PowerShell 全量采集（真机慢因之一）。 */
+static struct win_e_holder_ctx g_holder_ctx_cache;
+static int g_holder_ctx_cached;
+const char *win_e_holder_ctx_error(void);
+static char g_holder_ctx_err[160] = "";
+const char *win_e_holder_ctx_error(void) { return g_holder_ctx_err; }
+
 int win_e_collect_holder_ctx(struct win_e_holder_ctx *ctx)
 {
     if (!ctx) return -1;
     memset(ctx, 0, sizeof(*ctx));
+    if (g_holder_ctx_cached) {
+        ctx->admins = xstrdup(g_holder_ctx_cache.admins);
+        ctx->users = xstrdup(g_holder_ctx_cache.users);
+        ctx->groups = xstrdup(g_holder_ctx_cache.groups);
+        ctx->services = xstrdup(g_holder_ctx_cache.services);
+        ctx->computer = xstrdup(g_holder_ctx_cache.computer);
+        return 0;
+    }
     EngResult r = run_ps_static(
         WIN_E_PS_PREAMBLE
         "'COMPUTER='+(ccsE $env:COMPUTERNAME);"
-        "try{Get-LocalGroupMember -SID S-1-5-32-544 -ErrorAction Stop|"
-        "ForEach-Object{'ADMIN='+(ccsE $_.Name)+'|'+$_.ObjectClass+'|'+$_.SID.Value};"
-        "'ADMIN_OK=1'}catch{'ADMIN_ERR=1'};"
+        /* ADMIN：SID 形失败（不可解析成员 SID 整组抛错）时按名重试，
+         * 再退 ADSI 逐成员；嵌套组展开一层成员并入 ADMIN 面，
+         * 展开失败保留 Group 标记由分类器 fail-closed。 */
+        "try{$ms=@(Get-LocalGroupMember -SID S-1-5-32-544 -ErrorAction Stop)}"
+        "catch{try{$ms=@(Get-LocalGroupMember -Name Administrators -ErrorAction Stop)}catch{$ms=$null}};"
+        "if($null -ne $ms){foreach($m in $ms){"
+        "'ADMIN='+(ccsE $m.Name)+'|'+$m.ObjectClass+'|'+$m.SID.Value;"
+        "if($m.ObjectClass -eq 'Group'){try{Get-LocalGroupMember -SID $m.SID.Value -ErrorAction Stop|"
+        "ForEach-Object{'ADMIN='+(ccsE $_.Name)+'|'+$_.ObjectClass+'|'+$_.SID.Value}}catch{}}}};"
+        "'ADMIN_OK=1'}else{'ADMIN_ERR=1'};"
         "try{Get-LocalUser -ErrorAction Stop|"
         "ForEach-Object{'USER='+(ccsE $_.Name)+'|'+$_.SID.Value};"
         "'USER_OK=1'}catch{'USER_ERR=1'};"
         "try{Get-LocalGroup -ErrorAction Stop|"
         "ForEach-Object{'GROUP='+(ccsE $_.Name)+'|'+$_.SID.Value}}catch{};"
+        /* SVC：只采非系统登录账户并去重，防全量服务枚举截断/超时
+         * 拖垮整个 ctx（真机 89pts 残余失效嫌疑面）。 */
         "try{Get-CimInstance Win32_Service -ErrorAction Stop|"
-        "ForEach-Object{if($_.StartName){'SVC='+(ccsE $_.StartName)}};"
+        "ForEach-Object{$_.StartName}|Where-Object{$_ -and $_ -notmatch '^(LocalSystem|NT AUTHORITY\\|NT SERVICE\\|LocalService|NetworkService)$'}|"
+        "Sort-Object -Unique|ForEach-Object{'SVC='+(ccsE $_)};"
         "'SVC_OK=1'}catch{'SVC_ERR=1'}");
     if (r.rc != 0 || !r.out || r.truncated ||
-        !strstr(r.out, "ADMIN_OK=1") || !strstr(r.out, "USER_OK=1") ||
-        !strstr(r.out, "SVC_OK=1")) {
+        !strstr(r.out, "ADMIN_OK=1") || !strstr(r.out, "USER_OK=1")) {
+        snprintf(g_holder_ctx_err, sizeof(g_holder_ctx_err),
+                 "rc=%d truncated=%d admin_ok=%d user_ok=%d svc_ok=%d",
+                 r.rc, r.truncated,
+                 !!(r.out && strstr(r.out, "ADMIN_OK=1")),
+                 !!(r.out && strstr(r.out, "USER_OK=1")),
+                 !!(r.out && strstr(r.out, "SVC_OK=1")));
         eng_result_free(&r);
         return -1;
     }
+    if (!strstr(r.out, "SVC_OK=1"))
+        snprintf(g_holder_ctx_err, sizeof(g_holder_ctx_err),
+                 "svc 面采集失败，服务账户面未知");
     struct sbuf admins, users, groups, services;
     sb_init(&admins); sb_init(&users); sb_init(&groups); sb_init(&services);
     int nl = 0;
@@ -1001,6 +1035,17 @@ int win_e_collect_holder_ctx(struct win_e_holder_ctx *ctx)
     ctx->groups = groups.buf ? groups.buf : xstrdup("");
     ctx->services = services.buf ? services.buf : xstrdup("");
     if (!ctx->computer) ctx->computer = xstrdup("");
+    if (*g_holder_ctx_err) {
+        /* SVC 面失败：标记未知，分类器 fail-closed 不摘 */
+        free(ctx->services);
+        ctx->services = xstrdup("__SVC_UNKNOWN__");
+    }
+    g_holder_ctx_cache.admins = xstrdup(ctx->admins);
+    g_holder_ctx_cache.users = xstrdup(ctx->users);
+    g_holder_ctx_cache.groups = xstrdup(ctx->groups);
+    g_holder_ctx_cache.services = xstrdup(ctx->services);
+    g_holder_ctx_cache.computer = xstrdup(ctx->computer);
+    g_holder_ctx_cached = 1;
     return 0;
 }
 
@@ -1076,11 +1121,42 @@ static int ctx_find_user(const struct win_e_holder_ctx *ctx,
     return 0;
 }
 
+/* scenario 兜底：ctx 采集失败/分类拒绝时，持有者为 scenario
+ * authorized_users 内、且不在 admins、非 operator 的裸名普通
+ * 用户，仍可自动收回（真机 wyatt/darius 类计分项；名单由
+ * ReadMe 现场声明，非硬编码）。SID 形/带域前缀不走兜底。 */
+static int csv_has_name(const char *csv, const char *name)
+{
+    if (!csv || !name) return 0;
+    struct strvec tv = {0};
+    csv_tokens(csv, &tv);
+    int found = 0;
+    for (size_t i = 0; i < tv.n; i++)
+        if (strcasecmp(tv.v[i], name) == 0) found = 1;
+    sv_free(&tv);
+    return found;
+}
+int win_e_holder_scenario_revocable(const char *holder)
+{
+    if (!holder) return 0;
+    while (*holder == '*' || *holder == ' ' || *holder == '\t') holder++;
+    if (!*holder || strchr(holder, '\\') || strncasecmp(holder, "S-1-", 4) == 0)
+        return 0;
+    const char *op = ccs_scenario_operator_user();
+    if (op && strcasecmp(op, holder) == 0) return 0;
+    if (!csv_has_name(cfg_get("scenario", "authorized_users"), holder))
+        return 0;
+    if (csv_has_name(cfg_get("scenario", "admins"), holder)) return 0;
+    return 1;
+}
+
 int win_e_holder_auto_revocable(const char *holder,
                                 const struct win_e_holder_ctx *ctx,
                                 const char *operator_name)
 {
     if (!holder || !ctx || !ctx->users || !ctx->admins) return 0;
+    if (ctx->services && strcmp(ctx->services, "__SVC_UNKNOWN__") == 0)
+        return 0;
     while (*holder == '*' || *holder == ' ' || *holder == '\t') holder++;
     if (!*holder) return 0;
     /* Administrators 含嵌套组时无法证明某用户不在组内：全员不摘。 */
@@ -2183,9 +2259,11 @@ static int holder_removable(const char *h, int revoke_double,
                             int ctx_ok)
 {
     if (revoke_double) return 1;
-    if (!auto_gate || !ctx_ok) return 0;
-    return win_e_holder_auto_revocable(
-        h, ctx, ccs_scenario_operator_user());
+    if (!auto_gate) return 0;
+    if (ctx_ok && win_e_holder_auto_revocable(
+            h, ctx, ccs_scenario_operator_user()))
+        return 1;
+    return win_e_holder_scenario_revocable(h);
 }
 
 /* deep16: Deny rights must include Guests (append-only auto-fix). */
@@ -2236,6 +2314,13 @@ static int scan_user_rights(struct findings *out)
     struct win_e_holder_ctx hctx;
     memset(&hctx, 0, sizeof(hctx));
     int ctx_ok = auto_gate && win_e_collect_holder_ctx(&hctx) == 0;
+    if (!auto_gate)
+        findings_add(out, F_WARN,
+                     "auto_revoke_nonadmin 未开：基线外持有者不自动收回");
+    else if (!ctx_ok)
+        findings_add(out, F_WARN,
+                     "持有者上下文采集失败（%s）：基线外持有者不自动收回",
+                     win_e_holder_ctx_error());
     int nfail = 0, nok = 0, nabsent = 0;
     struct strvec absent = {0};
     int n_nonaudited = 0;

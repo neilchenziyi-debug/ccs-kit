@@ -200,6 +200,8 @@ struct win_e_holder_ctx {
 };
 int win_e_auto_revoke_enabled(const char *check_id);
 int win_e_collect_holder_ctx(struct win_e_holder_ctx *ctx);
+const char *win_e_holder_ctx_error(void);
+int win_e_holder_scenario_revocable(const char *holder);
 void win_e_free_holder_ctx(struct win_e_holder_ctx *ctx);
 int win_e_holder_auto_revocable(const char *holder,
                                 const struct win_e_holder_ctx *ctx,
