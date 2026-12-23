@@ -1476,7 +1476,7 @@ static int fix_separate_partitions(struct txn *t)
  * 错位，故只报告，fix 恒返回 2。 */
 static int scan_duplicate_ids(struct findings *out)
 {
-    int bad = 0, seen = 0;
+    int bad = 0, seen = 0, unreadable = 0;
     struct dupsrc { const char *path; const char *what_name; const char *what_id; } src[] = {
         {"/etc/passwd", "用户名", "UID"},
         {"/etc/group",  "组名",   "GID"},
@@ -1484,7 +1484,7 @@ static int scan_duplicate_ids(struct findings *out)
     };
     for (int s = 0; s < 3; s++) {
         char *c = NULL;
-        if (read_text(src[s].path, &c) != 0) continue;
+        if (read_text(src[s].path, &c) != 0) { unreadable++; continue; }
         seen = 1;
         int n = 0;
         char **lines = split_lines(c, &n);
@@ -1531,6 +1531,8 @@ static int scan_duplicate_ids(struct findings *out)
         free(c);
     }
     if (!seen) findings_add(out, F_UNSUPPORTED, "无法读取 /etc/passwd 与 /etc/group");
+    else if (unreadable)
+        findings_add(out, F_WARN, "%d 个账户文件不可读，重复判定不完整（请以 root 复扫）", unreadable);
     else if (!bad) findings_add(out, F_PASS, "用户名、组名、GID 均无重复（UID 重复由 accounts_hygiene 检查）");
     return 0;
 }

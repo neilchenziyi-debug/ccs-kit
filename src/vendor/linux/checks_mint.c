@@ -720,6 +720,7 @@ struct mintupdate_state {
     int sec_visible;       /* -1 未设置，0 false，1 true */
     int sec_safe;
     int l1_safe, l2_safe, l3_safe; /* -1 未设置 */
+    int l1_vis, l2_vis, l3_vis, kern_vis, kern_safe;
     long autorefresh_min;  /* -1 未设置（用 schema 默认 120） */
     int autorefresh_set;   /* 是否显式设置过任一 autorefresh 分量 */
     long refresh_min;      /* -1 未设置（用 schema 默认 10） */
@@ -766,6 +767,20 @@ static void mintupdate_dconf_file(const char *abs_path, void *ctx)
         int b;
         if (ccs_parse_bool(v, &b)) st->l3_safe = b;
     }
+    {
+        static const struct { const char *k; int off; } VK[] = {
+            {"level1-is-visible", 0}, {"level2-is-visible", 1},
+            {"level3-is-visible", 2}, {"kernel-updates-are-visible", 3},
+            {"kernel-updates-are-safe", 4}, {NULL, 0}
+        };
+        int *slots[5] = {&st->l1_vis, &st->l2_vis, &st->l3_vis,
+                         &st->kern_vis, &st->kern_safe};
+        for (int i = 0; VK[i].k; i++)
+            if (ini_get(c, "com/linuxmint/updates", VK[i].k, v, sizeof(v))) {
+                any = 1; int b;
+                if (ccs_parse_bool(v, &b)) *slots[VK[i].off] = b;
+            }
+    }
     long tmp;
     if (ini_get(c, "com/linuxmint/updates", "autorefresh-days", v, sizeof(v))) { any = 1; if (parse_uint_val(v, &tmp)) st->ar_d = tmp; }
     if (ini_get(c, "com/linuxmint/updates", "autorefresh-hours", v, sizeof(v))) { any = 1; if (parse_uint_val(v, &tmp)) st->ar_h = tmp; }
@@ -782,6 +797,7 @@ static void mintupdate_collect(struct mintupdate_state *st)
     memset(st, 0, sizeof(*st));
     st->sec_visible = st->sec_safe = -1;
     st->l1_safe = st->l2_safe = st->l3_safe = -1;
+    st->l1_vis = st->l2_vis = st->l3_vis = st->kern_vis = st->kern_safe = -1;
     st->autorefresh_min = st->refresh_min = -1;
     st->ar_d = st->ar_h = st->ar_m = -1;
     st->rf_d = st->rf_h = st->rf_m = -1;
@@ -834,6 +850,11 @@ static void mintupdate_collect(struct mintupdate_state *st)
             {"level1-is-safe", "/com/linuxmint/updates/level1-is-safe"},
             {"level2-is-safe", "/com/linuxmint/updates/level2-is-safe"},
             {"level3-is-safe", "/com/linuxmint/updates/level3-is-safe"},
+            {"level1-is-visible", "/com/linuxmint/updates/level1-is-visible"},
+            {"level2-is-visible", "/com/linuxmint/updates/level2-is-visible"},
+            {"level3-is-visible", "/com/linuxmint/updates/level3-is-visible"},
+            {"kernel-updates-are-visible", "/com/linuxmint/updates/kernel-updates-are-visible"},
+            {"kernel-updates-are-safe", "/com/linuxmint/updates/kernel-updates-are-safe"},
             {NULL, NULL}
         };
         dconf_user_overrides(&st->user_overrides, mkeys);
@@ -860,6 +881,8 @@ static int mintupdate_config_bad(const struct mintupdate_state *st, long max_aut
 {
     if (st->sec_visible == 0 || st->sec_safe == 0) return 1;
     if (st->l1_safe == 0 || st->l2_safe == 0 || st->l3_safe == 0) return 1;
+    if (st->l1_vis == 0 || st->l2_vis == 0 || st->l3_vis == 0 ||
+        st->kern_vis == 0 || st->kern_safe == 0) return 1;
     if (st->autorefresh_set && st->autorefresh_min == 0) return 1;
     if (st->autorefresh_set && st->autorefresh_min > max_auto_h * 60) return 1;
     if (st->refresh_set && st->refresh_min == 0) return 1;
@@ -899,6 +922,16 @@ static int scan_mintupdate_policy(struct findings *out)
         findings_add(out, F_PASS, "mintupdate 安全更新策略未显式改动（使用 schema 默认：可见且安全）");
     const char *lnames[3] = {"level1", "level2", "level3"};
     int lvals[3] = {st.l1_safe, st.l2_safe, st.l3_safe};
+    {
+        int vvals[3] = {st.l1_vis, st.l2_vis, st.l3_vis};
+        for (int i = 0; i < 3; i++)
+            if (vvals[i] == 0)
+                findings_add(out, F_FAIL, "mintupdate %s 不可见（%s-is-visible=false），该级别更新被隐藏", lnames[i], lnames[i]);
+        if (st.kern_vis == 0)
+            findings_add(out, F_FAIL, "mintupdate 内核更新不可见（kernel-updates-are-visible=false）");
+        if (st.kern_safe == 0)
+            findings_add(out, F_FAIL, "mintupdate 内核更新未标记安全（kernel-updates-are-safe=false）");
+    }
     for (int i = 0; i < 3; i++)
         if (lvals[i] == 0)
             findings_add(out, F_FAIL, "mintupdate %s 未标记安全（%s-is-safe=false），该级别更新不会被自动应用", lnames[i], lnames[i]);
