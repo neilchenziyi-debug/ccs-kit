@@ -16,13 +16,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 /* deep29 B-P2-12：scan 中央包装——reg 采集失败（ACL/超时/
  * 截断/类型不符）统一追加 UNSUPPORTED 点名，不按缺失假判定。 */
+static long long scan_monotonic_ms(void)
+{
+#ifdef _WIN32
+    return (long long)GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
 int ccs_scan_item(const struct check_item *it, struct findings *out)
 {
+    /* 速度打点（env CCS_TIMING=1）：每项 scan 毫秒打 stderr，
+     * 零语义变化；真机定位慢项后才做原生读/快照优化。 */
+    const char *timing = getenv("CCS_TIMING");
+    int do_timing = timing && timing[0] == '1' && !timing[1];
+    long long t0 = do_timing ? scan_monotonic_ms() : 0;
     win_reg_error_clear();
     int rc = it->scan(out);
+    if (do_timing)
+        fprintf(stderr, "[timing] scan %s %lldms\n", it->id,
+                scan_monotonic_ms() - t0);
     char rbuf[1200];
     if (win_reg_error_take(rbuf, sizeof(rbuf)))
         findings_add(out, F_UNSUPPORTED,
