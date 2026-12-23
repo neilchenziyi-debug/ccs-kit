@@ -1457,20 +1457,74 @@ static void q_reg_backup(struct txn *t, const char *const *keys)
     free(dir);
 }
 
+
+/* du: CIS registry key-group cache - one whole-key
+ * reg query per distinct key within a scan/fix sweep
+ * (271 rows share Policies keys; was per-row reg.exe).
+ * Active only between cis_reg_cache_begin/end. */
+struct cis_key_cache { char *key; char *out; int rc; int truncated; char *err; };
+static struct cis_key_cache *g_cis_cache = NULL;
+static int g_cis_cache_n = 0, g_cis_cache_cap = 0, g_cis_cache_on = 0;
+static void cis_reg_cache_begin(void)
+{
+    g_cis_cache_on = 1;
+}
+static void cis_reg_cache_end(void)
+{
+    for (int i = 0; i < g_cis_cache_n; i++) {
+        free(g_cis_cache[i].key); free(g_cis_cache[i].out);
+        free(g_cis_cache[i].err);
+    }
+    free(g_cis_cache);
+    g_cis_cache = NULL;
+    g_cis_cache_n = g_cis_cache_cap = 0;
+    g_cis_cache_on = 0;
+}
+static struct cis_key_cache *cis_key_lookup(const char *key)
+{
+    if (!g_cis_cache_on) return NULL;
+    for (int i = 0; i < g_cis_cache_n; i++)
+        if (strcasecmp(g_cis_cache[i].key, key) == 0)
+            return &g_cis_cache[i];
+    const char *av[4];
+    av[0] = "reg.exe"; av[1] = "query"; av[2] = key; av[3] = NULL;
+    EngResult r = run_av(av);
+    if (g_cis_cache_n == g_cis_cache_cap) {
+        g_cis_cache_cap = g_cis_cache_cap ? g_cis_cache_cap * 2 : 16;
+        g_cis_cache = xrealloc(g_cis_cache,
+            (size_t)g_cis_cache_cap * sizeof(*g_cis_cache));
+    }
+    struct cis_key_cache *e = &g_cis_cache[g_cis_cache_n++];
+    e->key = xstrdup(key);
+    e->out = r.out; e->err = r.err;
+    e->rc = r.rc; e->truncated = r.truncated;
+    r.out = r.err = NULL;
+    eng_result_free(&r);
+    return e;
+}
+
 /* deep16 B-P1-1: raw registry value (type+data) for inverse ops. */
 static int reg_raw_s(const char *key, const char *name,
                      char *type, size_t tsz, char *data, size_t dsz)
 {
-    const char *av[6];
-    av[0] = "reg.exe"; av[1] = "query"; av[2] = key; av[3] = "/v";
-    av[4] = name; av[5] = NULL;
-    EngResult r = run_av(av);
+    struct cis_key_cache *ce = cis_key_lookup(key);
+    EngResult r;
+    memset(&r, 0, sizeof(r));
+    if (ce) {
+        r.rc = ce->rc; r.out = ce->out; r.err = ce->err;
+        r.truncated = ce->truncated;
+    } else {
+        const char *av[6];
+        av[0] = "reg.exe"; av[1] = "query"; av[2] = key; av[3] = "/v";
+        av[4] = name; av[5] = NULL;
+        r = run_av(av);
+    }
     if (r.rc != 0 || !r.out || r.truncated) {
         int cls = r.truncated ? -2
                               : win_reg_query_classify_key(r.rc, r.out, r.err, key);
         if (cls == -2)
             win_reg_error_note(key, name, r.truncated ? "输出截断" : "ACL/超时/采集失败");
-        eng_result_free(&r);
+        if (!ce) eng_result_free(&r);
         return cls == 0 ? -2 : cls; /* deep27 B-P2-2 */
     }
     int rc = -1, n = 0;
@@ -1493,7 +1547,7 @@ static int reg_raw_s(const char *key, const char *name,
         snprintf(data, dsz, "%s", sp);
     }
     free_lines(lines, n);
-    eng_result_free(&r);
+    if (!ce) eng_result_free(&r);
     return rc;
 }
 
@@ -4783,6 +4837,7 @@ static int cis_scope_applies(int scope, int dc)
 static void cis_scan_rows(struct findings *out,
                           const struct cis_row *rows)
 {
+    cis_reg_cache_begin();
     int dc = win_server_host_is_dc();
     int collect_failed = 0;
     for (int i = 0; rows[i].cis; i++) {
@@ -4873,6 +4928,7 @@ static void cis_scan_rows(struct findings *out,
         findings_add(out, F_UNSUPPORTED,
                      "CIS 本表共 %d 行采集失败，以上行无法判定，"
                      "不得按未达标解读", collect_failed);
+    cis_reg_cache_end();
 }
 
 
@@ -4883,6 +4939,7 @@ static int cis_fix_rows(struct txn *t, const struct cis_row *rows)
 {
     /* deep15 P2-11 single snapshot pass: collect pending rows and
      * backup keys in one query sweep (was three). */
+    cis_reg_cache_begin();
     int dc = win_server_host_is_dc();
     struct pend { const struct cis_row *row; int present;
                   char old_type[64]; char old_data[4096]; } *pending = NULL;
@@ -4952,6 +5009,7 @@ static int cis_fix_rows(struct txn *t, const struct cis_row *rows)
             "GPO 覆盖，请以胜出 GPO 为准并 gpupdate 后复扫确认");
     /* deep19 P2-19 同类：无待写且无 audit 剩余返回 0（全 PASS
      * 不再报未修复）；仅 audit 剩余返回 -1 由调用方转 2。 */
+    cis_reg_cache_end();
     if (npend == 0) { free(pending); free(keys); return audit_bad ? -1 : 0; }
     if (keys) q_reg_backup(t, keys);
     free(keys);
