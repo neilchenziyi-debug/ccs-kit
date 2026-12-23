@@ -16552,8 +16552,16 @@ static int v2_opts_has(const char *opts, const char *want)
     char *copy = xstrdup(opts);
     char *save = NULL;
     int found = 0;
-    for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save))
+    const char *opp = NULL;
+    if (strcmp(want, "noexec") == 0) opp = "exec";
+    else if (strcmp(want, "nosuid") == 0) opp = "suid";
+    else if (strcmp(want, "nodev") == 0) opp = "dev";
+    else if (strcmp(want, "rw") == 0) opp = "ro";
+    else if (strcmp(want, "ro") == 0) opp = "rw";
+    for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
         if (strcmp(tok, want) == 0) found = 1;
+        else if (opp && strcmp(tok, opp) == 0) found = 0;
+    }
     free(copy);
     return found;
 }
@@ -20061,7 +20069,7 @@ static int fix_shell_timeout_tmout(struct txn *t)
 {
     long want = cfg_get_int("linux.shell", "tmout_seconds", 900);
     char *content = str_fmt("TMOUT=%ld\nreadonly TMOUT\nexport TMOUT\n", want);
-    txn_queue_fs_write(t, RP("/etc/profile.d/ccs-timeout.sh"), content);
+    txn_queue_fs_write(t, RP("/etc/profile.d/zzz-ccs-timeout.sh"), content);
     free(content);
     return 0;
 }
@@ -20361,8 +20369,17 @@ static void sudo_apply_defaults_opts(struct sudo_state *st, char *opts)
             nl++;
         }
         name[nl] = '\0';
-        if (strcmp(name, "use_pty") == 0) st->pty = neg ? 0 : 1;
-        else if (strcmp(name, "logfile") == 0) st->logfile = neg ? 0 : 1;
+        if (strcmp(name, "use_pty") == 0 || strcmp(name, "logfile") == 0) {
+            const char *eq = strchr(opt, '=');
+            int val = neg ? 0 : 1;
+            if (eq) {
+                char *vv = trim((char *)eq + 1);
+                int b;
+                if (ccs_parse_bool(vv, &b)) val = neg ? !b : b;
+                else if (!*vv || strcmp(vv, "\"\"") == 0 || strcmp(vv, "''") == 0) val = 0;
+            }
+            if (name[0] == 'u') st->pty = val; else st->logfile = val;
+        }
         else if (strcmp(name, "authenticate") == 0) {
             /* !authenticate / authenticate=false 均免密（deep14） */
             const char *eq = strchr(opt, '=');
