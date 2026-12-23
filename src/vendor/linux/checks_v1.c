@@ -3359,6 +3359,31 @@ static int scan_system_hardening(struct findings *out)
         free_lines(lines, n);
         free(c);
     }
+    {
+        /* deep53 P2-1: system.conf.d drop-ins override main */
+        char **names = NULL; size_t nn = 0;
+        char *rd = rp_alloc("/etc/systemd/system.conf.d");
+        if (eng_listdir(rd, &names, &nn) == 0) {
+            for (size_t i = 0; i < nn; i++) {
+                size_t ln = strlen(names[i]);
+                if (ln < 5 || strcmp(names[i] + ln - 5, ".conf") != 0) continue;
+                char *orig = str_fmt("/etc/systemd/system.conf.d/%s", names[i]);
+                char *dc = NULL;
+                if (read_file(orig, &dc) == 0 && dc) {
+                    int dn = 0;
+                    char **dl = split_lines(dc, &dn);
+                    for (int j = 0; j < dn; j++)
+                        if (line_is_data(dl[j]) && strstr(dl[j], "DefaultEnvironment="))
+                            findings_add(out, F_FAIL, "systemd system.conf.d/%s 含 DefaultEnvironment（全局环境注入面）", names[i]);
+                    free_lines(dl, dn);
+                    free(dc);
+                }
+                free(orig);
+            }
+            eng_listdir_free(names, nn);
+        }
+        free(rd);
+    }
     struct hardening_state st;
     hardening_collect(&st);
     if (st.truncated)
@@ -3475,6 +3500,23 @@ static int fix_system_hardening(struct txn *t)
         txn_queue_fs_comment(t, RP("/etc/systemd/system.conf"),
                              "^[[:space:]]*DefaultEnvironment=");
         queued = 1;
+    }
+    {
+        char **names = NULL; size_t nn = 0;
+        char *rd = rp_alloc("/etc/systemd/system.conf.d");
+        if (eng_listdir(rd, &names, &nn) == 0) {
+            for (size_t i = 0; i < nn; i++) {
+                size_t ln = strlen(names[i]);
+                if (ln < 5 || strcmp(names[i] + ln - 5, ".conf") != 0) continue;
+                char *orig = str_fmt("/etc/systemd/system.conf.d/%s", names[i]);
+                txn_queue_fs_comment(t, RP(orig),
+                                     "^[[:space:]]*DefaultEnvironment=");
+                free(orig);
+                queued = 1;
+            }
+            eng_listdir_free(names, nn);
+        }
+        free(rd);
     }
     struct hardening_state st;
     hardening_collect(&st);
