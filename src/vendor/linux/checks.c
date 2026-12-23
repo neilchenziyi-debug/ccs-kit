@@ -19511,6 +19511,17 @@ static int scan_rsyslog_enabled(struct findings *out)
         else findings_add(out, F_PASS, "rsyslog $FileCreateMode=%s 符合目标", v);
         free(v);
     }
+    {
+        /* deep53 P2-4: rsyslog.d bad $FileCreateMode overrides */
+        char *dv = v2_dropin_kv("/etc/rsyslog.d", "$FileCreateMode");
+        if (dv) {
+            char *mend = NULL; errno = 0;
+            long m = strtol(dv, &mend, 8);
+            if (errno == ERANGE || mend == dv || *mend != '\0' || (m & 0137))
+                findings_add(out, F_FAIL, "rsyslog.d $FileCreateMode=%s 过宽（目标 ≤0640）", dv);
+            free(dv);
+        }
+    }
     int en = v2_svc_enabled("rsyslog");
     if (en == 1) findings_add(out, F_PASS, "rsyslog 服务已启用");
     else findings_add(out, F_WARN, "rsyslog 服务未启用或状态无法判定（enabled=%d）", en);
@@ -19561,6 +19572,17 @@ static int fix_rsyslog_enabled(struct txn *t)
                 if (v2_data_line_contains(orig, "imtcp") == 1 ||
                     v2_data_line_contains(orig, "imudp") == 1)
                     txn_queue_fs_comment(t, RP(orig), "imtcp|imudp");
+                {
+                    char *fv = v2_kv(orig, "$FileCreateMode");
+                    if (fv) {
+                        char *mend = NULL; errno = 0;
+                        long m = strtol(fv, &mend, 8);
+                        if (errno == ERANGE || mend == fv || *mend != '\0' || (m & 0137))
+                            txn_queue_fs_set(t, RP(orig), "$FileCreateMode",
+                                             "$FileCreateMode 0640");
+                        free(fv);
+                    }
+                }
                 free(orig);
             }
             eng_listdir_free(names, nn);
