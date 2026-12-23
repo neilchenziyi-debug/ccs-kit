@@ -3886,6 +3886,45 @@ static int scan_samba_shares(struct findings *out)
     }
     int n = 0, nshares = 0, bad = 0;
     char **lines = split_lines(c, &n);
+    /* dk: follow smb.conf include (guest share could hide
+     * in included file); unexpandable include/copy WARNs
+     * and blocks PASS. Depth-limited, absolute paths only. */
+    int smb_include_unresolved = 0;
+    for (int pass = 0; pass < 3; pass++) {
+        struct strvec expanded = {0};
+        int any_include = 0;
+        for (int i = 0; i < n; i++) {
+            char inc[PATH_MAX];
+            if (smb_kv(lines[i], "include", inc, sizeof(inc))) {
+                any_include = 1;
+                char *ic = NULL;
+                if (inc[0] == '/' && !strchr(inc, '%') &&
+                    read_text(inc, &ic) == 0 && ic) {
+                    int in2 = 0;
+                    char **il = split_lines(ic, &in2);
+                    for (int j = 0; j < in2; j++)
+                        sv_push_dup(&expanded, il[j]);
+                    free_lines(il, in2);
+                    free(ic);
+                } else {
+                    smb_include_unresolved = 1;
+                    sv_push_dup(&expanded, lines[i]);
+                }
+                continue;
+            }
+            char cpv[256];
+            if (smb_kv(lines[i], "copy", cpv, sizeof(cpv)))
+                smb_include_unresolved = 1;
+            sv_push_dup(&expanded, lines[i]);
+        }
+        free_lines(lines, n);
+        lines = expanded.v;
+        n = (int)expanded.n;
+        if (!any_include) break;
+    }
+    if (smb_include_unresolved)
+        findings_add(out, F_WARN,
+                     "smb.conf 含无法展开的 include/copy，共享判定不完整，请人工核查被包含文件");
     struct strvec seen_shares = {0};
     /* deep14 B：[global] guest 映射——map to guest 非 never 或
      * restrict anonymous <2 时匿名可映射 guest 访问共享。 */
@@ -3946,9 +3985,9 @@ static int scan_samba_shares(struct findings *out)
     free(c);
     cfg_free_list(req, nreq);
     cfg_free_list(allow, nallow);
-    if (nshares == 0)
+    if (nshares == 0 && !smb_include_unresolved)
         findings_add(out, F_PASS, "smb.conf 中无共享定义（仅 [global]）");
-    else if (!bad)
+    else if (!bad && !smb_include_unresolved)
         findings_add(out, F_PASS, "Samba 共享 %d 个：无 guest 访问、无越权可写，路径权限正常", nshares);
     return 0;
 }
@@ -4073,6 +4112,7 @@ static int nfs_parse_line(const char *line, char *path, size_t psz, struct nfs_s
     if (hash) *hash = '\0';
     int nspec = 0;
     int first = 1;
+    char default_opts[512] = "";
     char *cur = copy;
     while (*cur) {
         while (*cur == ' ' || *cur == '\t') cur++;
@@ -4091,6 +4131,10 @@ static int nfs_parse_line(const char *line, char *path, size_t psz, struct nfs_s
             if (strlen(tok) >= psz) { free(copy); return -2; }
             snprintf(path, psz, "%s", tok);
             first = 0;
+        } else if (tok[0] == '-') {
+            /* dk: exports(5) -opts default for following specs */
+            if (strlen(tok + 1) >= sizeof(default_opts)) { free(copy); return -2; }
+            snprintf(default_opts, sizeof(default_opts), "%s", tok + 1);
         } else {
             if (nspec >= maxspec) { free(copy); return -2; }
             char *lp = strchr(tok, '(');
@@ -4108,6 +4152,20 @@ static int nfs_parse_line(const char *line, char *path, size_t psz, struct nfs_s
                 if (strlen(tok) >= sizeof(specs[nspec].host)) { free(copy); return -2; }
                 snprintf(specs[nspec].host, sizeof(specs[nspec].host), "%s", tok);
                 specs[nspec].opts[0] = '\0';
+            }
+            if (default_opts[0] &&
+                strlen(default_opts) + strlen(specs[nspec].opts) + 1 <
+                    sizeof(specs[nspec].opts)) {
+                char merged[512];
+                size_t dl = strlen(default_opts);
+                size_t ol2 = strlen(specs[nspec].opts);
+                memcpy(merged, default_opts, dl);
+                if (ol2) {
+                    merged[dl] = ',';
+                    memcpy(merged + dl + 1, specs[nspec].opts, ol2);
+                    merged[dl + 1 + ol2] = '\0';
+                } else merged[dl] = '\0';
+                memcpy(specs[nspec].opts, merged, strlen(merged) + 1);
             }
             nspec++;
         }
@@ -4142,16 +4200,41 @@ static int cidr_prefix(const char *host)
     return atoi(slash + 1);
 }
 
+
+/* dk: exports.d .exports files also effective */
+static void nfs_export_files(struct strvec *files)
+{
+    sv_push_dup(files, "/etc/exports");
+    char **names = NULL; size_t nn = 0;
+    if (eng_listdir(RP("/etc/exports.d"), &names, &nn) == 0) {
+        for (size_t i = 0; i < nn; i++)
+            for (size_t j = i + 1; j < nn; j++)
+                if (strcmp(names[i], names[j]) > 0) {
+                    char *tmp = names[i]; names[i] = names[j]; names[j] = tmp;
+                }
+        for (size_t i = 0; i < nn; i++) {
+            if (names[i][0] == '.') continue;
+            if (!ends_with(names[i], ".exports")) continue;
+            char *path = str_fmt("/etc/exports.d/%s", names[i]);
+            sv_push_dup(files, path);
+            free(path);
+        }
+        eng_listdir_free(names, nn);
+    }
+}
+
 static int scan_nfs_exports(struct findings *out)
 {
+    struct strvec files = {0};
+    nfs_export_files(&files);
+    int nexports = 0, bad = 0, incomplete = 0, any_file = 0;
+    struct strvec file_exports = {0};
+    for (size_t fi = 0; fi < files.n; fi++) {
     char *c = NULL;
-    if (read_text("/etc/exports", &c) != 0) {
-        findings_add(out, F_PASS, "INFO：未配置 /etc/exports，不适用");
-        return 0;
-    }
-    int n = 0, nexports = 0, bad = 0, incomplete = 0;
+    if (read_text(files.v[fi], &c) != 0) continue;
+    any_file = 1;
+    int n = 0;
     char **lines = split_lines(c, &n);
-    struct strvec file_exports = {0};   /* "path|host" 集合，供 exportfs 比对 */
     for (int i = 0; i < n; i++) {
         char path[PATH_MAX];
         struct nfs_spec specs[16];
@@ -4192,8 +4275,15 @@ static int scan_nfs_exports(struct findings *out)
     }
     free_lines(lines, n);
     free(c);
+    }
+    sv_free(&files);
+    if (!any_file) {
+        findings_add(out, F_PASS, "INFO：未配置 /etc/exports 与 exports.d，不适用");
+        sv_free(&file_exports);
+        return 0;
+    }
     if (nexports == 0) {
-        findings_add(out, F_PASS, "INFO：/etc/exports 为空/仅注释，无 NFS 导出");
+        findings_add(out, F_PASS, "INFO：exports 为空/仅注释，无 NFS 导出");
         sv_free(&file_exports);
         return 0;
     }
@@ -4216,8 +4306,16 @@ static int scan_nfs_exports(struct findings *out)
                 int known = 0;
                 for (size_t k = 0; k < file_exports.n; k++)
                     if (strcmp(file_exports.v[k], key) == 0) known = 1;
-                if (!known)
-                    findings_add(out, F_WARN, "运行态导出 %s（%s）不在 /etc/exports 中（exportfs -v）", path, specs[j].host);
+                if (!known) {
+                    int danger = strcmp(specs[j].host, "*") == 0 ||
+                                 opts_has(specs[j].opts, "no_root_squash") ||
+                                 opts_has(specs[j].opts, "insecure");
+                    findings_add(out, danger ? F_FAIL : F_WARN,
+                                 "运行态导出 %s（%s）不在 exports 配置中（exportfs -v）%s",
+                                 path, specs[j].host,
+                                 danger ? "且含危险选项" : "");
+                    if (danger) bad++;
+                }
                 free(key);
             }
         }
@@ -4233,8 +4331,12 @@ static int scan_nfs_exports(struct findings *out)
 
 static int fix_nfs_exports(struct txn *t)
 {
+    struct strvec files = {0};
+    nfs_export_files(&files);
+    int any_changed = 0;
+    for (size_t fi = 0; fi < files.n; fi++) {
     char *c = NULL;
-    if (read_text("/etc/exports", &c) != 0) return 2;
+    if (read_text(files.v[fi], &c) != 0) continue;
     int n = 0, changed = 0;
     char **lines = split_lines(c, &n);
     struct sbuf sb;
@@ -4287,10 +4389,14 @@ static int fix_nfs_exports(struct txn *t)
     free(c);
     if (!changed) {
         sb_free(&sb);
-        return 2;
+        continue;
     }
-    txn_queue_fs_write_nofollow(t, RP("/etc/exports"), sb.buf ? sb.buf : "");
+    any_changed = 1;
+    txn_queue_fs_write_nofollow(t, RP(files.v[fi]), sb.buf ? sb.buf : "");
     sb_free(&sb);
+    }
+    sv_free(&files);
+    if (!any_changed) return 2;
     if (!in_sandbox()) {
         static const char *ra[] = {"exportfs", "-ra", NULL};
         struct txn_step st;

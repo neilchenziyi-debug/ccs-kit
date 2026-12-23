@@ -2491,6 +2491,23 @@ static int opts_has(const char *opts, const char *tok)
     free(copy);
     return found;
 }
+/* dk: mount option effective value by order - defaults
+ * expands to dev,suid,exec; later token wins. Presence
+ * check false-PASSed "nodev,nosuid,noexec,defaults". */
+static int opts_effective_no(const char *opts, const char *no_tok)
+{
+    const char *yes_tok = no_tok + 2; /* nodev->dev etc */
+    char *copy = xstrdup(opts);
+    int eff = 0;
+    char *save = NULL;
+    for (char *t = strtok_r(copy, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
+        if (strcmp(t, no_tok) == 0) eff = 1;
+        else if (strcmp(t, yes_tok) == 0) eff = 0;
+        else if (strcmp(t, "defaults") == 0) eff = 0;
+    }
+    free(copy);
+    return eff;
+}
 
 static const struct fstab_line *fstab_find(struct fstab_line *arr, int n, const char *point)
 {
@@ -2528,9 +2545,9 @@ static int scan_mounts(struct findings *out)
             continue;
         }
         struct strvec miss = {0};
-        if (!opts_has(L->opts, "nodev")) sv_push_dup(&miss, "nodev");
-        if (!opts_has(L->opts, "nosuid")) sv_push_dup(&miss, "nosuid");
-        if (!opts_has(L->opts, "noexec")) sv_push_dup(&miss, "noexec");
+        if (!opts_effective_no(L->opts, "nodev")) sv_push_dup(&miss, "nodev");
+        if (!opts_effective_no(L->opts, "nosuid")) sv_push_dup(&miss, "nosuid");
+        if (!opts_effective_no(L->opts, "noexec")) sv_push_dup(&miss, "noexec");
         if (miss.n) {
             char *j = cap_join(miss.v, (int)miss.n, 4);
             findings_add(out, F_FAIL, "挂载点 %s 缺少加固选项：%s（当前 %s）", hard[i], j, L->opts);
@@ -2554,8 +2571,8 @@ static int scan_mounts(struct findings *out)
                 free(pp); free(po);
             }
             if (last_opts &&
-                (!opts_has(last_opts, "nodev") || !opts_has(last_opts, "nosuid") ||
-                 !opts_has(last_opts, "noexec")))
+                (!opts_effective_no(last_opts, "nodev") || !opts_effective_no(last_opts, "nosuid") ||
+                 !opts_effective_no(last_opts, "noexec")))
                 findings_add(out, F_WARN, "挂载点 %s 运行时选项 %s 未完全加固（fstab 已改需重挂载/重启生效）",
                              hard[i], last_opts);
             free(last_opts);
@@ -2567,7 +2584,7 @@ static int scan_mounts(struct findings *out)
     for (int i = 0; i < nn; i++) {
         const struct fstab_line *L = fstab_find(arr, n, nodev[i]);
         if (!L) continue;
-        if (!opts_has(L->opts, "nodev") || !opts_has(L->opts, "nosuid")) {
+        if (!opts_effective_no(L->opts, "nodev") || !opts_effective_no(L->opts, "nosuid")) {
             findings_add(out, F_FAIL, "挂载点 %s 缺少 nodev/nosuid（当前 %s）", nodev[i], L->opts);
             need_fix = 1;
         }
@@ -2667,12 +2684,12 @@ static int fix_mounts(struct txn *t)
         /* 计算该行需要补齐的选项 */
         struct strvec add = {0};
         if (list_has(hard, nh, L->point)) {
-            if (!opts_has(L->opts, "nodev")) sv_push_dup(&add, "nodev");
-            if (!opts_has(L->opts, "nosuid")) sv_push_dup(&add, "nosuid");
-            if (!opts_has(L->opts, "noexec")) sv_push_dup(&add, "noexec");
+            if (!opts_effective_no(L->opts, "nodev")) sv_push_dup(&add, "nodev");
+            if (!opts_effective_no(L->opts, "nosuid")) sv_push_dup(&add, "nosuid");
+            if (!opts_effective_no(L->opts, "noexec")) sv_push_dup(&add, "noexec");
         } else if (list_has(nodev, nn, L->point)) {
-            if (!opts_has(L->opts, "nodev")) sv_push_dup(&add, "nodev");
-            if (!opts_has(L->opts, "nosuid")) sv_push_dup(&add, "nosuid");
+            if (!opts_effective_no(L->opts, "nodev")) sv_push_dup(&add, "nodev");
+            if (!opts_effective_no(L->opts, "nosuid")) sv_push_dup(&add, "nosuid");
         }
         int strip_user = opts_has(L->opts, "user") || opts_has(L->opts, "users");
         int fix_mode = strcmp(L->type, "tmpfs") == 0 &&
