@@ -19557,16 +19557,42 @@ static int fix_log_file_permissions(struct txn *t)
 
 /* ================= v2-30. time_synchronization 时间同步 =================
  * 来源：CIS Ubuntu 22.04 Benchmark 2.2.1（chrony/systemd-timesyncd 时间同步） */
+/* deep53 P3-3: drop-in dirs (chrony sources.d/conf.d,
+ * timesyncd.conf.d) are real config; scan them too. */
+static int v2_dir_data_contains(const char *dir, const char *suffix,
+                                const char *needle)
+{
+    char **names = NULL; size_t nn = 0;
+    char *rd = rp_alloc(dir);
+    if (eng_listdir(rd, &names, &nn) != 0) { free(rd); return 0; }
+    free(rd);
+    int found = 0;
+    for (size_t i = 0; i < nn && !found; i++) {
+        if (suffix && !ends_with(names[i], suffix)) continue;
+        char *orig = str_fmt("%s/%s", dir, names[i]);
+        if (v2_data_line_contains(orig, needle) == 1) found = 1;
+        free(orig);
+    }
+    eng_listdir_free(names, nn);
+    return found;
+}
+
 static int v2_timesync_configured(void)
 {
     if (v2_data_line_contains("/etc/chrony/chrony.conf", "pool") == 1 ||
         v2_data_line_contains("/etc/chrony/chrony.conf", "server") == 1) return 1;
     if (v2_data_line_contains("/etc/chrony.conf", "pool") == 1 ||
         v2_data_line_contains("/etc/chrony.conf", "server") == 1) return 1;
+    if (v2_dir_data_contains("/etc/chrony/sources.d", ".sources", "pool") ||
+        v2_dir_data_contains("/etc/chrony/sources.d", ".sources", "server") ||
+        v2_dir_data_contains("/etc/chrony/conf.d", ".conf", "pool") ||
+        v2_dir_data_contains("/etc/chrony/conf.d", ".conf", "server")) return 1;
     char *v = v2_kv("/etc/systemd/timesyncd.conf", "NTP");
     int ok = v && *v;
     free(v);
-    return ok;
+    if (ok) return 1;
+    return v2_dir_data_contains("/etc/systemd/timesyncd.conf.d",
+                                ".conf", "NTP=");
 }
 
 static int scan_time_synchronization(struct findings *out)
