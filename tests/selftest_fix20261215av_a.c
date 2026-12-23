@@ -267,6 +267,16 @@ static void test_scenario_grammar(void)
     int n = 0; char **lst = cfg_get_list("scenario", "admins", &n);
     CHECK(n == 2);
     if (lst) { for (int i = 0; i < n; i++) free(lst[i]); free(lst); }
+    /* cz：闭引号后 junk 不得变独立名单项 */
+    set_cfg("[core]\ndestructive = false\n[scenario]\nadmins = \"svc\"junk, alice\n");
+    lst = cfg_get_list("scenario", "admins", &n);
+    CHECK(n == 2);
+    if (lst) {
+        CHECK(n >= 1 && strcmp(lst[0], "svc") == 0);
+        CHECK(n >= 2 && strcmp(lst[1], "alice") == 0);
+        for (int i = 0; i < n; i++) free(lst[i]);
+        free(lst);
+    }
     reset_env();
 }
 

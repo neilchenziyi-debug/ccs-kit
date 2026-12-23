@@ -438,10 +438,24 @@ static void test_auditd(void)
     vwfile("/etc/audit/auditd.conf",
            "space_left_action = email\naction_mail_acct = root\n"
            "admin_space_left_action = syslog\nmax_log_file_action = keep_logs\n"
-           "max_log_file = 32\nnum_logs = 5\nspace_left = 75\nadmin_space_left = 50\n");
+           "max_log_file = 32\nnum_logs = 5\nspace_left = 75\nadmin_space_left = 50\n"
+           "disk_full_action = syslog\ndisk_error_action = syslog\n");
     vwfile("/etc/audit/rules.d/10-base.rules", "-w /etc/passwd -p wa -k identity\n");
     vwfile("/etc/systemd/system/multi-user.target.wants/auditd.service", "");
     CHECK(scan_status(it) == F_PASS);
+    /* cz：-e 0 生效 FAIL；disk_full_action=ignore FAIL */
+    vwfile("/etc/audit/rules.d/99-off.rules", "-e 0\n");
+    CHECK(scan_status(it) == F_FAIL);
+    {
+        char *op = vpath("/etc/audit/rules.d/99-off.rules");
+        unlink(op); free(op);
+    }
+    vwfile("/etc/audit/auditd.conf",
+           "space_left_action = email\naction_mail_acct = root\n"
+           "admin_space_left_action = syslog\nmax_log_file_action = keep_logs\n"
+           "max_log_file = 32\nnum_logs = 5\nspace_left = 75\nadmin_space_left = 50\n"
+           "disk_full_action = ignore\ndisk_error_action = syslog\n");
+    CHECK(scan_status(it) == F_FAIL);
 }
 
 static void test_rsyslog(void)

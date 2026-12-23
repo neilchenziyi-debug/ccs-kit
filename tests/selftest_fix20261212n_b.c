@@ -327,7 +327,7 @@ static void test_auditd_banners_desktop(void)
     const struct check_item *au = find_item("auditd_config");
     CHECK(scan_status(au) == F_FAIL);
     vwfile("/etc/audit/auditd.conf",
-           "space_left_action = syslog\naction_mail_acct = root\nadmin_space_left_action = syslog\nmax_log_file_action = keep_logs\nmax_log_file = 32\nnum_logs = 5\nspace_left = 75\nadmin_space_left = 50\n");
+           "space_left_action = syslog\naction_mail_acct = root\nadmin_space_left_action = syslog\nmax_log_file_action = keep_logs\nmax_log_file = 32\nnum_logs = 5\nspace_left = 75\nadmin_space_left = 50\ndisk_full_action = syslog\ndisk_error_action = syslog\n");
     CHECK(scan_status(au) != F_FAIL);
 
     reset_env();

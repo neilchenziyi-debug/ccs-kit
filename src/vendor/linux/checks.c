@@ -16181,6 +16181,10 @@ static int scan_auditd_config(struct findings *out)
         {"action_mail_acct", NULL}, /* 非空即可 */
         {"admin_space_left_action", (const char *const []){"syslog", "email", "exec", "rotate", NULL}},
         {"max_log_file_action", (const char *const []){"rotate", "keep_logs", NULL}},
+        /* cz：disk_full/error 缺省 suspend 静默停审计，ignore
+         * 同；halt/single 停机类与 CP 冲突不认，fix 写 syslog */
+        {"disk_full_action", (const char *const []){"syslog", "exec", "rotate", NULL}},
+        {"disk_error_action", (const char *const []){"syslog", "exec", "rotate", NULL}},
         {NULL, NULL}
     };
     for (int i = 0; keys[i].key; i++) {
@@ -16191,7 +16195,18 @@ static int scan_auditd_config(struct findings *out)
             continue;
         }
         if (!keys[i].ok) {
-            findings_add(out, F_PASS, "auditd %s=%s 已设置", keys[i].key, v);
+            /* cz：action_mail_acct 须为账户名或邮箱形态，
+             * 任意非空（含空格/特殊字符）不算已设置 */
+            int acct_ok = 1;
+            for (const char *q = v; *q; q++) {
+                char ch = *q;
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                      (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' ||
+                      ch == '-' || ch == '@' || ch == '+'))
+                    acct_ok = 0;
+            }
+            if (acct_ok) findings_add(out, F_PASS, "auditd %s=%s 已设置", keys[i].key, v);
+            else findings_add(out, F_FAIL, "auditd %s=%s 不是合法账户/邮箱", keys[i].key, v);
         } else {
             int ok = 0;
             for (int j = 0; keys[i].ok[j]; j++)
@@ -16246,8 +16261,60 @@ static int scan_auditd_config(struct findings *out)
         }
         free(rd);
     }
-    if (rules) findings_add(out, F_PASS, "audit 规则文件已存在（audit.rules 或 rules.d/*.rules）");
-    else findings_add(out, F_WARN, "未发现 audit 规则文件，建议按 CIS 4.1.3 配置 rules.d");
+    if (!rules) {
+        findings_add(out, F_WARN, "未发现 audit 规则文件，建议按 CIS 4.1.3 配置 rules.d");
+    } else {
+        /* cz：规则内容判定——空/全注释不算，-e 0 生效值
+         * （rules.d 字典序合并、后值胜）= 审计被禁用 FAIL。
+         * audit.rules 与 rules.d 并存时 augenrules 以 rules.d
+         * 生成 audit.rules，此处两处都读、-e 取最后出现。 */
+        int rule_lines = 0, e_val = -1;
+        struct strvec rfiles = {0};
+        if (v2_exists("/etc/audit/audit.rules"))
+            sv_push_dup(&rfiles, "/etc/audit/audit.rules");
+        {
+            char **names = NULL; size_t nn = 0;
+            char *rd = rp_alloc("/etc/audit/rules.d");
+            if (eng_listdir(rd, &names, &nn) == 0) {
+                for (size_t a = 0; a < nn; a++)
+                    for (size_t b = a + 1; b < nn; b++)
+                        if (strcmp(names[a], names[b]) > 0) {
+                            char *tmp = names[a]; names[a] = names[b]; names[b] = tmp;
+                        }
+                for (size_t i = 0; i < nn; i++)
+                    if (ends_with(names[i], ".rules"))
+                        sv_push(&rfiles, str_fmt("/etc/audit/rules.d/%s", names[i]));
+                eng_listdir_free(names, nn);
+            }
+            free(rd);
+        }
+        for (size_t f = 0; f < rfiles.n; f++) {
+            char *rc2 = NULL;
+            if (v2_read(rfiles.v[f], &rc2) != 0) continue;
+            int rn = 0;
+            char **rl = split_lines(rc2, &rn);
+            for (int i = 0; i < rn; i++) {
+                if (!line_is_data(rl[i])) continue;
+                const char *q = rl[i];
+                while (*q == ' ' || *q == '\t') q++;
+                if (strncmp(q, "-e", 2) == 0 &&
+                    (q[2] == ' ' || q[2] == '\t'))
+                    e_val = atoi(q + 2);
+                else if (*q == '-')
+                    rule_lines++;
+            }
+            free_lines(rl, rn);
+            free(rc2);
+        }
+        sv_free(&rfiles);
+        if (e_val == 0)
+            findings_add(out, F_FAIL, "audit 规则含生效 -e 0（审计被禁用）");
+        else if (rule_lines == 0)
+            findings_add(out, F_WARN, "audit 规则文件存在但无实际规则（空/全注释）");
+        else
+            findings_add(out, F_PASS, "audit 规则已配置（%d 条规则%s）", rule_lines,
+                         e_val == 2 ? "，-e 2 不可变" : "");
+    }
     int en = v2_svc_enabled("auditd");
     if (en == 1) findings_add(out, F_PASS, "auditd 服务已启用");
     else findings_add(out, F_WARN, "auditd 服务未启用或状态无法判定（enabled=%d）", en);
@@ -16274,6 +16341,10 @@ static int fix_auditd_config(struct txn *t)
              (const char *const []){"syslog", "email", "exec", "rotate", NULL}},
             {"max_log_file_action", "max_log_file_action = keep_logs",
              (const char *const []){"rotate", "keep_logs", NULL}},
+            {"disk_full_action", "disk_full_action = syslog",
+             (const char *const []){"syslog", "exec", "rotate", NULL}},
+            {"disk_error_action", "disk_error_action = syslog",
+             (const char *const []){"syslog", "exec", "rotate", NULL}},
             {NULL, NULL, NULL}
         };
         for (int i = 0; kv[i].key; i++) {
@@ -16288,7 +16359,16 @@ static int fix_auditd_config(struct txn *t)
                                  kv[i].key, kv[i].line);
         }
         char *v = v2_kv_last("/etc/audit/auditd.conf", "action_mail_acct");
-        if (!v || !*v)
+        int acct_ok = v && *v;
+        if (acct_ok)
+            for (const char *q = v; *q; q++) {
+                char ch = *q;
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                      (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' ||
+                      ch == '-' || ch == '@' || ch == '+'))
+                    acct_ok = 0;
+            }
+        if (!acct_ok)
             txn_queue_fs_set(t, RP("/etc/audit/auditd.conf"),
                              "action_mail_acct", "action_mail_acct = root");
         free(v);
@@ -16337,14 +16417,49 @@ static int fix_auditd_config(struct txn *t)
                              "admin_space_left", line);
         }
     }
-    if (!v2_exists("/etc/audit/audit.rules")) {
+    {
+        /* cz：-e 0 行注释掉（audit.rules 与 rules.d 全扫）；
+         * 无实际规则时补一条 identity 规则。 */
+        struct strvec rfiles = {0};
+        if (v2_exists("/etc/audit/audit.rules"))
+            sv_push_dup(&rfiles, "/etc/audit/audit.rules");
+        char **names = NULL; size_t nn = 0;
         char *rd = rp_alloc("/etc/audit/rules.d");
-        const char *av[] = {"mkdir", "-p", rd, NULL};
-        struct txn_step st; memset(&st, 0, sizeof(st));
-        st.argv = av; st.onfail = ONFAIL_ABORT;
-        txn_queue_run_steps(t, &st, 1, 1);
+        if (eng_listdir(rd, &names, &nn) == 0) {
+            for (size_t i = 0; i < nn; i++)
+                if (ends_with(names[i], ".rules"))
+                    sv_push(&rfiles, str_fmt("/etc/audit/rules.d/%s", names[i]));
+            eng_listdir_free(names, nn);
+        }
         free(rd);
-        txn_queue_fs_append(t, RP("/etc/audit/rules.d/ccs-audit.rules"), "-w /etc/passwd -p wa -k identity");
+        int rule_lines = 0;
+        for (size_t f = 0; f < rfiles.n; f++) {
+            char *rc2 = NULL;
+            if (v2_read(rfiles.v[f], &rc2) == 0) {
+                int rn = 0;
+                char **rl = split_lines(rc2, &rn);
+                for (int i = 0; i < rn; i++) {
+                    if (!line_is_data(rl[i])) continue;
+                    const char *q = rl[i];
+                    while (*q == ' ' || *q == '\t') q++;
+                    if (*q == '-' && strncmp(q, "-e", 2) != 0) rule_lines++;
+                }
+                free_lines(rl, rn);
+                free(rc2);
+            }
+            txn_queue_fs_comment(t, RP(rfiles.v[f]),
+                                 "^[[:space:]]*-e[[:space:]]+0([[:space:]]|$)");
+        }
+        sv_free(&rfiles);
+        if (rule_lines == 0) {
+            char *rd2 = rp_alloc("/etc/audit/rules.d");
+            const char *av[] = {"mkdir", "-p", rd2, NULL};
+            struct txn_step st; memset(&st, 0, sizeof(st));
+            st.argv = av; st.onfail = ONFAIL_ABORT;
+            txn_queue_run_steps(t, &st, 1, 1);
+            free(rd2);
+            txn_queue_fs_append(t, RP("/etc/audit/rules.d/ccs-audit.rules"), "-w /etc/passwd -p wa -k identity");
+        }
     }
     v2_queue_svc_enable(t, "auditd");
     return 0;

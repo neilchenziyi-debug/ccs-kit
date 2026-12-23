@@ -981,6 +981,10 @@ static void split_list(const char *v, char ***out, int *n_out)
                 if (e > p2)
                     sv_push(&sv, xstrndup(p2, (size_t)(e - p2)));
                 p2 = *e ? e + 1 : e;
+                /* cz：闭引号后 junk 丢弃到逗号（逗号模式下
+                 * 本段剩余含空格也属 junk），不变独立项 */
+                if (*p2 && *p2 != ' ' && *p2 != '\t' && *p2 != ',')
+                    while (*p2 && *p2 != ',') p2++;
                 while (*p2 == ' ' || *p2 == '\t' || *p2 == ',') p2++;
                 if (!*p2) break;
                 continue;
@@ -1013,15 +1017,25 @@ static void split_list(const char *v, char ***out, int *n_out)
             if (e > p2)
                 sv_push(&sv, xstrndup(p2, (size_t)(e - p2)));
             p2 = *e ? e + 1 : e;
+            /* cz：首项闭引号后 junk 同样丢弃 */
+            if (*p2 && *p2 != ' ' && *p2 != '\t' && *p2 != ',')
+                while (*p2 && *p2 != ' ' && *p2 != '\t' && *p2 != ',') p2++;
             while (*p2) {
                 while (*p2 == ' ' || *p2 == '\t' || *p2 == ',') p2++;
                 if (!*p2) break;
                 if (*p2 == '"' || *p2 == '\'') {
+                    /* cz：第二起引号项与首项同 A-11 语法
+                     * （单引号闭合须后随分隔符，O'Brien 不截断） */
                     char q2 = *p2++;
                     const char *e2 = p2;
-                    while (*e2 && *e2 != q2) e2++;
+                    while (*e2 && !(*e2 == q2 &&
+                           (q2 == '"' || e2[1] == '\0' || e2[1] == ',' ||
+                            e2[1] == ' ' || e2[1] == '\t')))
+                        e2++;
                     if (e2 > p2) sv_push(&sv, xstrndup(p2, (size_t)(e2 - p2)));
                     p2 = *e2 ? e2 + 1 : e2;
+                    if (*p2 && *p2 != ' ' && *p2 != '\t' && *p2 != ',')
+                        while (*p2 && *p2 != ' ' && *p2 != '\t' && *p2 != ',') p2++;
                 } else {
                     const char *st = p2;
                     while (*p2 && *p2 != ' ' && *p2 != '\t' && *p2 != ',') p2++;

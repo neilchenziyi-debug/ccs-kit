@@ -8605,6 +8605,44 @@ static int scan_auditd_rules(struct findings *out)
         }
     } else
         findings_add(out, F_WARN, "未部署审计规则集（/etc/audit/rules.d/50-ccs-audit.rules 不存在）");
+    /* cz：后序 rules 文件 -e 0 使审计禁用，规则集在场也 FAIL
+     * （与 auditd_config 同口径，字典序后值胜） */
+    {
+        char **names = NULL; size_t nn = 0;
+        char *rd = rp_alloc("/etc/audit/rules.d");
+        int e_val = -1;
+        if (eng_listdir(rd, &names, &nn) == 0) {
+            for (size_t a = 0; a < nn; a++)
+                for (size_t b = a + 1; b < nn; b++)
+                    if (strcmp(names[a], names[b]) > 0) {
+                        char *tmp = names[a]; names[a] = names[b]; names[b] = tmp;
+                    }
+            for (size_t i = 0; i < nn; i++) {
+                if (!ends_with(names[i], ".rules")) continue;
+                char *orig = str_fmt("/etc/audit/rules.d/%s", names[i]);
+                char *rc2 = NULL;
+                if (read_file(orig, &rc2) == 0 && rc2) {
+                    int rn = 0;
+                    char **rl = split_lines(rc2, &rn);
+                    for (int j = 0; j < rn; j++) {
+                        if (!line_is_data(rl[j])) continue;
+                        const char *q = rl[j];
+                        while (*q == ' ' || *q == '\t') q++;
+                        if (strncmp(q, "-e", 2) == 0 &&
+                            (q[2] == ' ' || q[2] == '\t'))
+                            e_val = atoi(q + 2);
+                    }
+                    free_lines(rl, rn);
+                    free(rc2);
+                }
+                free(orig);
+            }
+            eng_listdir_free(names, nn);
+        }
+        free(rd);
+        if (e_val == 0)
+            findings_add(out, F_FAIL, "audit 规则含生效 -e 0（审计被禁用）");
+    }
     return 0;
 }
 
@@ -8654,6 +8692,22 @@ static int fix_auditd_rules(struct txn *t)
         free(old);
     }
     sb_free(&sb);
+    /* cz：注释 rules.d 全部 -e 0 行（后序文件禁用审计） */
+    {
+        char **names = NULL; size_t nn = 0;
+        char *rd = rp_alloc("/etc/audit/rules.d");
+        if (eng_listdir(rd, &names, &nn) == 0) {
+            for (size_t i = 0; i < nn; i++) {
+                if (!ends_with(names[i], ".rules")) continue;
+                char *orig = str_fmt("/etc/audit/rules.d/%s", names[i]);
+                txn_queue_fs_comment(t, RP(orig),
+                                     "^[[:space:]]*-e[[:space:]]+0([[:space:]]|$)");
+                free(orig);
+            }
+            eng_listdir_free(names, nn);
+        }
+        free(rd);
+    }
     if (!in_sandbox()) q_step2(t, "augenrules", "--load", ONFAIL_ABORT, 1);
     return 0;
 }

@@ -1252,8 +1252,8 @@ char **cfg_get_list(const char *section, const char *key, int *n)
          * DisplayName "Windows Remote Management") */
         if (*p == '"' || *p == '\'') {
             /* deep44 A-11 unified grammar: closing quote
-             * followed by comma/space/end; junk to comma
-             * discarded */
+             * followed by comma/space/end; cz: junk after
+             * closing quote discarded to separator */
             char q = *p++;
             char *start = p;
             while (*p && !(*p == q &&
@@ -1262,6 +1262,10 @@ char **cfg_get_list(const char *section, const char *key, int *n)
                 p++;
             if (*p) *p++ = '\0';
             if (*start) sv_push_dup(&sv, start);
+            /* cz：闭引号后紧贴 junk（"svc"junk）丢弃到分隔符，
+             * 不得变独立名单项；空格/逗号后的后续项照常解析 */
+            if (*p && !isspace((unsigned char)*p) && *p != ',')
+                while (*p && !isspace((unsigned char)*p) && *p != ',') p++;
             continue;
         }
         char *start = p;
