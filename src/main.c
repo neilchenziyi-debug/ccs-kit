@@ -787,9 +787,11 @@ static int report_na_scope(const struct options *opt, const char *action)
 
 /* C-P1-7：矛盾交集项实际 scan 判定，FAIL/UNSUPPORTED 计数
  * 并逐条明示。只查本机项；--all 时 only 被忽略不计。 */
+static int g_contra_warn = 0;
 static int report_only_skip_contradiction(const struct options *opt,
                                           const char *action)
 {
+    g_contra_warn = 0;
     if (g_all_flag || opt->nonly <= 0) return 0;
     int bad = 0;
     int nall = 0;
@@ -810,6 +812,12 @@ static int report_only_skip_contradiction(const struct options *opt,
                 "本次未%s，计未完成\n",
                 all[i].id, st == F_FAIL ? "FAIL" : "UNSUPPORTED", action);
             bad++;
+        } else if (st == F_WARN || st == F_MANUAL) {
+            fprintf_term_line(stderr,
+                "[%s] --only 与 --skip/--disable 矛盾：该项判定为 %s，"
+                "本次未%s，计剩余\n",
+                all[i].id, st == F_WARN ? "WARN" : "MANUAL", action);
+            g_contra_warn++;
         }
     }
     return bad;
@@ -1067,6 +1075,7 @@ static int cmd_scan(const struct options *opt)
                 int cst = findings_status(&cf);
                 findings_free(&cf);
                 if (cst == F_FAIL || cst == F_UNSUPPORTED) any_fail = 1;
+                else if (cst == F_WARN || cst == F_MANUAL) any_warn = 1;
             }
         }
     }
@@ -2216,7 +2225,7 @@ static int cmd_fix(const struct options *opt)
      * （dry-run 同口径）；P2-11 日志写失败至少 1。 */
     if (failed || na_scope || contra_bad || nskip_fails > 0 || interrupted)
         return 2;
-    if (nremain > 0) return 3;
+    if (nremain > 0 || g_contra_warn > 0) return 3;
     if (log_failed) return 1;
     return 0;
 }
@@ -2592,6 +2601,8 @@ static int cmd_auto(const struct options *opt)
      * 状态，不据此判未完成（计划/跳过已另行计数）。 */
     struct report *after = report_new();
     int final_bad = 0, final_warn = 0, final_manual = 0, final_unsup = 0;
+    /* dr: dry-run changed nothing - skip final full scan */
+    if (!opt->dry_run) {
     ccs_walk_cache_begin(); /* deep16 速度：终扫只读，共享遍历缓存 */
     for (int i = 0; i < n; i++) {
         struct findings f = {0};
@@ -2605,6 +2616,7 @@ static int cmd_auto(const struct options *opt)
         findings_free(&f);
     }
     ccs_walk_cache_end();
+    }
     if (opt->dry_run)
         printf("auto：修复汇总（dry-run，未执行）：将修复 %d，无动作 %d，跳过 %d，失败 %d\n",
                planned, noaction, skipped, failed);
@@ -2626,8 +2638,12 @@ static int cmd_auto(const struct options *opt)
         if (rollback_incomplete > 0)
             printf("auto：注意：%d 项回滚未完全成功，快照已保留（见上文），须用 undo 手工还原\n", rollback_incomplete);
         if (backup_dir) fprintf_term_line(stdout, "备份目录：%s（可用 undo 还原）\n", backup_dir);
-        printf("auto：初扫/终扫差异：\n");
-        diff_reports(before, after, stdout);
+        if (opt->dry_run)
+            printf("auto：dry-run 未执行，跳过终扫（差异为空）\n");
+        else {
+            printf("auto：初扫/终扫差异：\n");
+            diff_reports(before, after, stdout);
+        }
     }
     report_free(before);
     report_free(after);
