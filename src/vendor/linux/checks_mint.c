@@ -2293,6 +2293,7 @@ struct lightdm_state {
     int main_sets_greeter_allow_guest;
     int main_sets_hide_users;
     int main_sets_manual;
+    int main_sets_remote;
 };
 
 static void lightdm_collect(struct lightdm_state *st)
@@ -2354,8 +2355,10 @@ static void lightdm_collect(struct lightdm_state *st)
                 st->greeter_manual = b;
                 if (is_main) st->main_sets_manual = 1;
             }
-            if (ini_get(c, sections[s], "greeter-show-remote-login", v, sizeof(v)) && ccs_parse_bool(v, &b))
+            if (ini_get(c, sections[s], "greeter-show-remote-login", v, sizeof(v)) && ccs_parse_bool(v, &b)) {
                 st->greeter_remote = b;
+                if (is_main) st->main_sets_remote = 1;
+            }
             if (ini_get(c, sections[s], "user-session", v, sizeof(v)))
                 snprintf(st->user_session, sizeof(st->user_session), "%s", v);
             if (ini_get(c, sections[s], "greeter-session", v, sizeof(v)))
@@ -2631,6 +2634,10 @@ static int fix_lightdm_slick_security(struct txn *t)
         } sb_addf(&sb, "[Seat:*]\ngreeter-show-manual-login=true\n[Seat:seat0]\ngreeter-show-manual-login=true\n");
     }
     if (need_remote_off) {
+        if (st.main_sets_remote) {
+            char *n2 = ini_set(edited, main_section_for(main_c, "greeter-show-remote-login"), "greeter-show-remote-login", "false");
+            free(edited); edited = n2; edit_main = 1;
+        }
         sb_addf(&sb, "[Seat:*]\ngreeter-show-remote-login=false\n[Seat:seat0]\ngreeter-show-remote-login=false\n");
     }
     if (session_bad)
