@@ -488,7 +488,7 @@ static void test_source_locks(void)
     const char *ps1 = "collector/vm-test-collect.ps1";
     const char *sh = "collector/vm-test-collect.sh";
     const char *rd = "collector/README.md";
-    source_lock_req(ps1, "deep52-2026-12-16"); /* deep38 版本同步 */
+    source_lock_req(ps1, "deep53-2026-12-22"); /* deep38 版本同步 */
     source_lock_req(ps1, "44-diagnostics-3");
     source_lock_req(ps1, "LanguageMode");
     source_lock_req(ps1, "RedactPending");

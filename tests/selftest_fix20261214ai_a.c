@@ -368,7 +368,7 @@ static void test_source_locks(void)
     fclose(f);
     CHECK(file_contains(sh, "SCENARIO_NO_HEADER"));
     CHECK(file_contains(sh, "allow_autologin_user"));
-    CHECK(file_contains(ps1, "deep52-2026-12-16"));
+    CHECK(file_contains(ps1, "deep53-2026-12-22"));
     CHECK(file_contains(ps1, "41a-extra-surfaces"));
     CHECK(file_contains(ps1, "41b-browser-ad-surfaces"));
     CHECK(file_contains(ps1, "42-persistence-extra"));

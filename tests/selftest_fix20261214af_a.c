@@ -334,7 +334,7 @@ static void test_source_locks(void)
     CHECK(file_contains(sh, "19b-readme-"));
     CHECK(file_contains(sh, "18b-dm-hold"));
     CHECK(!file_contains(sh, ". /etc/os-release"));
-    CHECK(file_contains(ps1, "deep52-2026-12-16"));
+    CHECK(file_contains(ps1, "deep53-2026-12-22"));
     CHECK(file_contains(ps1, "Tee-Object -FilePath $partialFile"));
     CHECK(file_contains(ps1, "GetValueKind"));
     CHECK(file_contains(ps1, "PartOfDomain"));

@@ -514,9 +514,9 @@ static void test_source_locks(void)
     /* version sync everywhere */
     /* deep38 B-P2-9: version sync, gate extracts exact
      * assignment/print lines instead of hardcoding */
-    source_lock_req(ps1, "deep52-2026-12-16");
-    source_lock_req(sh, "deep52-2026-12-16");
-    source_lock_req(rd, "deep52-2026-12-16");
+    source_lock_req(ps1, "deep53-2026-12-22");
+    source_lock_req(sh, "deep53-2026-12-22");
+    source_lock_req(rd, "deep53-2026-12-22");
     source_lock_req("tools/cp-manifest-json.py", "collector_version()");
     source_lock_req("tests/cp-manifest-gate.sh",
                     "赋值/打印行精确比对");

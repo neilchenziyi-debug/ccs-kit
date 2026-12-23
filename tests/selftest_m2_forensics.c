@@ -79,22 +79,6 @@ static void wfile_bytes(const char *path, const unsigned char *data, size_t n)
     fclose(f);
 }
 
-static void set_mtime(const char *path, int year, int mon, int day, int hour)
-{
-    struct tm tmv;
-    memset(&tmv, 0, sizeof(tmv));
-    tmv.tm_year = year - 1900;
-    tmv.tm_mon = mon - 1;
-    tmv.tm_mday = day;
-    tmv.tm_hour = hour;
-    tmv.tm_isdst = -1;
-    time_t t = mktime(&tmv);
-    struct utimbuf ub;
-    ub.actime = t;
-    ub.modtime = t;
-    utime(path, &ub);
-}
-
 static const char *my_username(void)
 {
     static char buf[64];
@@ -205,8 +189,19 @@ static void test_timeline(void)
     char *p2 = spath("home/alice/old.txt");
     wfile(p1, "new note\n");
     wfile(p2, "old note\n");
-    set_mtime(p1, 2026, 11, 29, 10);
-    set_mtime(p2, 2026, 11, 20, 10);
+    /* 相对日期：固定日期会在 ctime-mtime>30 天后触发
+       timestomp 例外使 since 过滤失效（2026-12-21 实测） */
+    time_t now = time(NULL);
+    char note_date[16], since_date[16];
+    struct tm tmv;
+    time_t t_note = now - 2 * 86400, t_since = now - 7 * 86400;
+    localtime_r(&t_note, &tmv);
+    strftime(note_date, sizeof(note_date), "%Y-%m-%d", &tmv);
+    localtime_r(&t_since, &tmv);
+    strftime(since_date, sizeof(since_date), "%Y-%m-%d", &tmv);
+    struct utimbuf ub;
+    ub.actime = ub.modtime = t_note; utime(p1, &ub);
+    ub.actime = ub.modtime = now - 11 * 86400; utime(p2, &ub);
 
     struct forensics_opts o;
     memset(&o, 0, sizeof(o));
@@ -219,13 +214,13 @@ static void test_timeline(void)
     const char *a = strstr(out, "note.txt");
     const char *b = strstr(out, "old.txt");
     CHECK(a && b && a < b);
-    CHECK(contains(out, "2026-11-29"));
+    CHECK(contains(out, note_date));
     free(out);
 
     /* --since 过滤掉旧文件 */
     memset(&o, 0, sizeof(o));
     o.path = "/home";
-    o.since = "2026-11-25";
+    o.since = since_date;
     out = capture(forensics_run_timeline, &o, &rc);
     CHECK(rc == 1);
     CHECK(contains(out, "note.txt") && !contains(out, "old.txt"));

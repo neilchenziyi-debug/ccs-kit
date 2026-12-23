@@ -259,7 +259,7 @@ powershell -ExecutionPolicy Bypass -File .\vm-test-collect.ps1
 - 异常中断（直接关窗/杀进程）后检查 `%TEMP%` 下
   `ccs-*` 残留（gpo/gpresult XML、secedit .inf 临时
   文件），确认是本轮残留后手工删除，不要发包带上。
-- 版本核对：启动打印 `deep52-2026-12-16`，与本 README
+- 版本核对：启动打印 `deep53-2026-12-22`，与本 README
   及 manifest `collector_version` 一致再跑；未知参数
   （含 `--fix`）会被拒绝 exit 2，脚本无参数运行。
 
@@ -369,7 +369,7 @@ Server 的 AD/DC/DNS/DHCP/SYSVOL/CIS 变体面无丢分，Server 轮前
 
 > 历史口径标注（deep43 A-P2-14）：以下 deep33–deep42
 > 各节为当轮历史记录，其中 collector 版本行已过时，
-> 现行版本以 deep52 节与脚本启动打印为准；口径冲突
+> 现行版本以 deep53 节与脚本启动打印为准；口径冲突
 > 时以较新一节为准。
 
 ## deep33 收集口径补充
@@ -862,7 +862,7 @@ Server 的 AD/DC/DNS/DHCP/SYSVOL/CIS 变体面无丢分，Server 轮前
 
 ## deep52 收集口径补充
 
-- collector 版本 `deep52-2026-12-16`（sh/ps1 启动打印、
+- collector 版本 `deep53-2026-12-22`（sh/ps1 启动打印、
   本 README 同步；manifest `collector_version` 一致
   再跑）。
 - sh 脱敏修复：sqlplus/rman 形态捕获组引用错误与
@@ -879,3 +879,11 @@ Server 的 AD/DC/DNS/DHCP/SYSVOL/CIS 变体面无丢分，Server 轮前
 - 混放扫描：sh 两处共用一表、剥尾随点/空格与
   ADS、扫到第三层、期望成员仅顶层豁免；ps1
   扩表与 sh 对齐并递归含隐藏文件（限深 3）。
+
+## deep53 收集口径补充
+
+- collector 版本 `deep53-2026-12-22`（sh/ps1 启动打印、
+  本 README 同步；manifest `collector_version` 一致
+  再跑）。收集口径与 deep52 相同，本轮为 deep52 后
+  Windows ctx 误杀修复、速度 epoch 缓存与 Server P0
+  修复的打包升版，旧包回传按 deep53 版本核对。

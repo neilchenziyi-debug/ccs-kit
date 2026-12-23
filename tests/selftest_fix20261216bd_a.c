@@ -281,9 +281,9 @@ static void test_central52(void)
 static void test_locks52(void)
 {
     /* version + collector tables */
-    lock_req("collector/vm-test-collect.sh","deep52-2026-12-16");
-    lock_req("collector/vm-test-collect.ps1","deep52-2026-12-16");
-    lock_req("collector/README.md","deep52-2026-12-16");
+    lock_req("collector/vm-test-collect.sh","deep53-2026-12-22");
+    lock_req("collector/vm-test-collect.ps1","deep53-2026-12-22");
+    lock_req("collector/README.md","deep53-2026-12-22");
     lock_absent("collector/vm-test-collect.sh","deep51-2026-12-16");
     lock_req("collector/vm-test-collect.ps1","拒绝打包");
     lock_req("collector/vm-test-collect.ps1","Get-ResidualSensitiveTemp");

@@ -364,8 +364,8 @@ static void test_locks(void)
     const char *ps1 = "collector/vm-test-collect.ps1";
     const char *sh = "collector/vm-test-collect.sh";
     const char *rd = "collector/README.md";
-    lock_req(ps1, "deep52-2026-12-16");
-    lock_req(sh, "deep52-2026-12-16");
+    lock_req(ps1, "deep53-2026-12-22");
+    lock_req(sh, "deep53-2026-12-22");
     lock_req(rd, "deep44 收集口径补充");
     /* A-2/A-12 ps1 redact */
     lock_req(ps1, "community");

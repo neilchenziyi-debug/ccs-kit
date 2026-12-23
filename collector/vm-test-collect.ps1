@@ -90,7 +90,7 @@ $ErrorActionPreference = "Continue"
 # CLM 顶部先查：非 FullLanguage 明示 exit 6 结束（旧口径
 # 跑完全程 summary 才报，.NET 调用受限收集必不完整）。
 # 脚本启动打印版本（与 manifest 核对同版）。
-$script:CollectorVersion = "deep52-2026-12-16"
+$script:CollectorVersion = "deep53-2026-12-22"
 Write-Host "vm-test-collect.ps1 版本 $($script:CollectorVersion)（只读收集，无参数运行）"
 if ($args.Count -gt 0) {
     if ($args.Count -eq 1 -and $args[0] -in @("-h", "--help", "-help", "/?")) {

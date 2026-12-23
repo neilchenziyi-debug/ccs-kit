@@ -455,8 +455,8 @@ static void test_runtime51(void)
              "ccs_queue_svc_ensure_enabled");
     lock_req("src/vendor/linux/checks_v1.c",
              "ccs_queue_svc_ensure_enabled");
-    lock_req("collector/vm-test-collect.sh", "deep52-2026-12-16");
-    lock_req("collector/vm-test-collect.ps1", "deep52-2026-12-16");
+    lock_req("collector/vm-test-collect.sh", "deep53-2026-12-22");
+    lock_req("collector/vm-test-collect.ps1", "deep53-2026-12-22");
     lock_req("collector/vm-test-collect.ps1", "Get-SystemRootPath");
     lock_req("collector/vm-test-collect.ps1", "ReparsePoint");
     lock_req("collector/vm-test-collect.sh", "umask 077");

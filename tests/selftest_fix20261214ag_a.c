@@ -320,7 +320,7 @@ static void test_source_locks(void)
     CHECK(file_contains(sh, "CONFIRM_WORD-forensics")); /* deep31 dry-run 改拒绝、后缀改 forensics */
     CHECK(file_contains(sh, "SUDO_USER"));
     CHECK(file_contains(sh, "deep29"));
-    CHECK(file_contains(ps1, "deep52-2026-12-16"));
+    CHECK(file_contains(ps1, "deep53-2026-12-22"));
     CHECK(file_contains(ps1, "37d-hkcu-cis-screenlock-proxy"));
     CHECK(file_contains(ps1, "COLLECT-ERROR: Active Setup"));
     CHECK(file_contains(ps1, "WinHTTP proxy"));

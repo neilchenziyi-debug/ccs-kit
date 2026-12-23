@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vm-test-collect.sh — 本地一键测试报告收集（Debian 12 / Mint 21）deep52-2026-12-16
+# vm-test-collect.sh — 本地一键测试报告收集（Debian 12 / Mint 21）deep53-2026-12-22
 #
 # 用途：在你自己的测试虚拟机里一条命令跑完，把完整输出打包成一个
 # .tar.gz，你把这个包发回聊天即可，不用守着终端抄输出。
@@ -102,7 +102,7 @@ case "${1:-}" in
     ;;
 esac
 # deep37 A-P2：脚本启动打印版本（与 manifest 核对同版）
-echo "vm-test-collect.sh 版本 deep52-2026-12-16（模式 $MODE）"
+echo "vm-test-collect.sh 版本 deep53-2026-12-22（模式 $MODE）"
 
 # deep34 B-P2-13：fix 模式确认与交互必须走终端，管道 stdin
 # 不得预置确认词（root 管道同样拒绝）。stdio 非终端时改接
@@ -1160,7 +1160,7 @@ if not art.lower().endswith(".com") or not art.lower().startswith("ccs-audit-"):
 cv = data.get("collector_version")
 # deep37 B-P2：manifest 缺 collector_version 同样不可解析
 # （确认词加 -hash），旧口径缺失放行无法核版
-if cv != "deep52-2026-12-16":
+if cv != "deep53-2026-12-22":
     raise ValueError("collector_version missing or mismatch")
 sc = data.get("source_commit")
 if sc is not None:
@@ -2305,7 +2305,7 @@ done < <(find "$OUT_DIR" -type f \( -iname '*.txt' -o -iname '*.log' -o -iname '
   find "$OUT_DIR" -type f ! -iname '*.txt' ! -iname '*.log' ! -iname '*.inf' ! -iname '*.xml' ! -iname '*.json' ! -iname '*.md' ! -iname '*.conf' ! -iname '*.cfg' ! -iname '*.ini' ! -iname '*.yaml' ! -iname '*.yml' ! -iname '*.csv' -delete 2>/dev/null || true
 # --- 汇总页 ---
 {
-  printf 'vm-test-collect 报告（collector 版本 deep52-2026-12-16）\n'
+  printf 'vm-test-collect 报告（collector 版本 deep53-2026-12-22）\n'
   printf '主机: %s\n时间: %s\n模式: %s\n' "$HOST" "$STAMP" "$MODE"
   printf '平台: %s (ID=%s VERSION_ID=%s)\n' "$PLATFORM" "$DISTRO_ID" "$DISTRO_VER"
   printf '产物: %s\n' "${ARTIFACT:-未找到}"

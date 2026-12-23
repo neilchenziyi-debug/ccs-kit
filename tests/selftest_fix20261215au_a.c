@@ -460,8 +460,8 @@ static void test_locks(void)
     lock_req(ps1, "sessionCookie");
     lock_req(sh, "camel_head");
     lock_req(sh, "camel_suffix");
-    lock_req(ps1, "deep52-2026-12-16");
-    lock_req(sh, "deep52-2026-12-16");
+    lock_req(ps1, "deep53-2026-12-22");
+    lock_req(sh, "deep53-2026-12-22");
     /* A P2 collector */
     lock_req(ps1, "262144");
     lock_req(ps1, "PRIVATE KEY");

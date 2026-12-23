@@ -311,8 +311,8 @@ static void test_pack48(void)
 }
 static void test_collector48(void)
 {
-    lock_req("collector/vm-test-collect.ps1", "deep52-2026-12-16");
-    lock_req("collector/vm-test-collect.sh", "deep52-2026-12-16");
+    lock_req("collector/vm-test-collect.ps1", "deep53-2026-12-22");
+    lock_req("collector/vm-test-collect.sh", "deep53-2026-12-22");
     lock_req("collector/vm-test-collect.ps1", "whsec_");
     lock_req("collector/vm-test-collect.sh", "whsec_");
     lock_req("collector/vm-test-collect.ps1", "whsec_");

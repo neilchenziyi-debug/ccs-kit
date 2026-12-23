@@ -427,7 +427,7 @@ static void test_source_locks(void)
 {
     const char *ps1 = "../../proactivity/vm-test-collector/vm-test-collect.ps1";
     const char *sh = "../../proactivity/vm-test-collector/vm-test-collect.sh";
-    source_lock(ps1, "deep52-2026-12-16");
+    source_lock(ps1, "deep53-2026-12-22");
     source_lock(ps1, "Domain-Workgroup-Skip");
     source_lock(ps1, "expected_remote_management_users");
     source_lock(ps1, "43-extra-diagnostics-2");

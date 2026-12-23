@@ -279,14 +279,14 @@ static void test_locks(void)
     lock_req("collector/vm-test-collect.ps1", "OperatorSid");
     lock_req("collector/vm-test-collect.ps1", "jobStarted");
     lock_req("collector/vm-test-collect.ps1", "Get-ResidualSensitiveTemp");
-    lock_req("collector/vm-test-collect.ps1", "deep52-2026-12-16");
+    lock_req("collector/vm-test-collect.ps1", "deep53-2026-12-22");
     /* B sh */
     lock_req("collector/vm-test-collect.sh", "EXPECTED_ARTIFACT_SHA");
     lock_req("collector/vm-test-collect.sh", "deep42 B-P1-2");
     lock_req("collector/vm-test-collect.sh", "-mixed");
     lock_req("collector/vm-test-collect.sh", "kill -TERM -");
     lock_req("collector/vm-test-collect.sh", "bare = r'(?:key|session|jwt|cookie");
-    lock_req("collector/vm-test-collect.sh", "deep52-2026-12-16");
+    lock_req("collector/vm-test-collect.sh", "deep53-2026-12-22");
     lock_req("collector/README.md", "deep42 收集口径补充");
     /* B C */
     lock_req("src/engine/posix.c", "apt_name_host_match");

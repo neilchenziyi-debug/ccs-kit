@@ -353,8 +353,8 @@ static void test_pack50(void)
     lock_req(".gitignore", "**/SHADOW");
     lock_req(".dockerignore", "**/*.a");
     lock_req("collector/vm-test-collect.sh", "mixed_unknown_name");
-    lock_req("collector/vm-test-collect.ps1", "deep52-2026-12-16");
-    lock_req("collector/vm-test-collect.sh", "deep52-2026-12-16");
+    lock_req("collector/vm-test-collect.ps1", "deep53-2026-12-22");
+    lock_req("collector/vm-test-collect.sh", "deep53-2026-12-22");
     lock_req("tool/release.sh", "CP_ARTIFACT");
     lock_req("Makefile", "production cosmo-prod");
     lock_req("Makefile", ".ccs-cflags");

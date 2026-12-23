@@ -303,7 +303,7 @@ static void test_source_locks(void)
     CHECK(file_contains(sh, "停止服务|禁用服务|屏蔽服务"));
     CHECK(file_contains(sh, "CONFIRM_WORD-unknown"));
     CHECK(file_contains(sh, "IS_LMDE"));
-    CHECK(file_contains(ps1, "deep52-2026-12-16")); /* deep31 版本升版同步 */
+    CHECK(file_contains(ps1, "deep53-2026-12-22")); /* deep31 版本升版同步 */
     CHECK(file_contains(ps1, "jobPid"));
     CHECK(file_contains(ps1, "同名待核"));
     CHECK(file_contains(ps1, "41a-extra-surfaces")); /* deep31 41 拆项同步 */

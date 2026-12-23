@@ -270,8 +270,8 @@ static void test_locks(void)
     lock_req("collector/vm-test-collect.sh", "SYMLINK_ARTIFACT");
     lock_req("collector/vm-test-collect.sh", "SCENARIO_EXEC");
     lock_req("collector/vm-test-collect.sh", "[dry-run]");
-    lock_req("collector/vm-test-collect.sh", "deep52-2026-12-16");
-    lock_req("collector/vm-test-collect.ps1", "deep52-2026-12-16");
+    lock_req("collector/vm-test-collect.sh", "deep53-2026-12-22");
+    lock_req("collector/vm-test-collect.ps1", "deep53-2026-12-22");
     lock_req("collector/README.md", "deep41 收集口径补充");
     lock_req("collector/README.md", "53 项");
     /* ps1 Safe-ErrMsg / DC RID / INFO */

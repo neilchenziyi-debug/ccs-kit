@@ -1,4 +1,7 @@
-# 当前权威状态（2026-12-16 deep52 + CI windows gcc16 复现修复口径）
+# 当前权威状态（2026-12-22 deep53 打包口径）
+
+## deep53 打包升版（2026-12-22by）
+- 主人批准打包 deep53，collector 升版 deep53-2026-12-22（sh/ps1/README/source_lock 同步），含 deep52 后 bq–bx 全部修复。优化循环到圣诞节（12月25日）停止。残余：Win11 自动最高 92/100、ctx 修复版未真机、Server 未真机、Debian/Mint 未复测。细节 docs/fix-report-2026-12-22by.md。
 
 ## stale 缓存 epoch + Server P0 + 去重（2026-12-19bx，待 CI/真机）
 - 提交纪元 txn_commit_epoch：非 dry-run commit/undo 后递增，secedit 密码快照、holder ctx（含失败缓存）、reg 缺失探针三处缓存以纪元为键失效重采，修同进程 fix 提交后复扫读 stale 假 FAIL。Server：RelaxMinimumPasswordLengthLimits 统一 =1（CIS 1.1.6，checks.c 旧写 0 已改）；cis_secedit_fix 返回契约对齐 cis_fix_rows（不可读/DC/manual 剩余不再假成功）；Deny 行 scan/fix/追加脚本全量补缺失 SID（MS 行 113/114 不再落 MANUAL）。去重：guest_admin RID 每账户探一次、group fix 操作者 SID 提到循环外、required_services 一次 qc+一次 query。本地变更 TU syntax-only 0 警告+grep 回归（渲染占内存未跑全量，CI 为门禁）。细节 docs/fix-report-2026-12-19bx.md。
@@ -79,7 +82,7 @@
 - 防锁死误判根因已定位并修复（deep32/33），待真机复测才算关闭。
 
 ## deep52 已交付（未真机复测）
-- deep52 双全新审查 A（P0x1、P1x10、P2x8）+ B（P1x4、P2x11）共 34 项全部处置：ps1 未脱敏临时文件打包拒绝+zip 条目复核（A-P0-1）；成员参数唯一前缀/positional 成员、账户过期/禁改密、reg 整键删、setcap/pkill 会话/update-initramfs -d/uv/auditctl/journalctl/日志破坏/netdom/ksetup/时间载体/env-export 预载与 PATH 劫持、嵌套 EncodedCommand、证书 Root/GPO 编辑级/Set-WinEvent/DISM NoRestart 与危险功能、脱敏位置口令载体三处同表、Windows 策略三态、ps1 路径回落、audit unit stop 拦 restart 放行、windows pass_min_len 上限 14、解锁保护集、防火墙 required 规则、installutil /u；apt DM/boot 标记与 glob、守卫操作数保真、collector 混放排除、内核 hold、Apache 共用谓词、回滚快照保留、敏感表 parity、零基线 WARN、TMOUT 词法、manifest README 版本、ignore 锚定、产物路径 dist 限制、provenance label 快照、pw_list 畸形明示与 strtol 全扫。collector 版本 deep52-2026-12-16。细节见 docs/fix-report-2026-12-16bd.md。
+- deep52 双全新审查 A（P0x1、P1x10、P2x8）+ B（P1x4、P2x11）共 34 项全部处置：ps1 未脱敏临时文件打包拒绝+zip 条目复核（A-P0-1）；成员参数唯一前缀/positional 成员、账户过期/禁改密、reg 整键删、setcap/pkill 会话/update-initramfs -d/uv/auditctl/journalctl/日志破坏/netdom/ksetup/时间载体/env-export 预载与 PATH 劫持、嵌套 EncodedCommand、证书 Root/GPO 编辑级/Set-WinEvent/DISM NoRestart 与危险功能、脱敏位置口令载体三处同表、Windows 策略三态、ps1 路径回落、audit unit stop 拦 restart 放行、windows pass_min_len 上限 14、解锁保护集、防火墙 required 规则、installutil /u；apt DM/boot 标记与 glob、守卫操作数保真、collector 混放排除、内核 hold、Apache 共用谓词、回滚快照保留、敏感表 parity、零基线 WARN、TMOUT 词法、manifest README 版本、ignore 锚定、产物路径 dist 限制、provenance label 快照、pw_list 畸形明示与 strtol 全扫。collector 版本 deep53-2026-12-22。细节见 docs/fix-report-2026-12-16bd.md。
 - 门禁：gcc 全树重建 0 警告；串行 selftest rc=0、PASS 行 59258、FAIL 0、SKIP 20（bd 组 135 pass）；ASan+UBSan rc=0 FAIL 0 SKIP 21；fuzz 四入口各 500 轮 0 crash；win32 语法 gated 177/177；cp-manifest-gate PASS 66 FAIL 0；bash -n 通过、ps1 BOM 保留、collector 三文件与外部副本逐字节一致；四 artifact 重建 manifest 一致 clean。Mint/Debian 修复后未再真机复测，Win11/Server 未真机验证；ps1 deep42 版已在真机启动收集、zip 未回传，回传后须按 deep52 新脱敏表复扫。
 
 ## deep51 已交付（历史，未真机复测）

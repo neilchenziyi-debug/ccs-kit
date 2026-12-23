@@ -310,9 +310,9 @@ static void test_windows49(void)
     lock_req("collector/vm-test-collect.sh", "ASIA[0-9A-Z]{16}");
     lock_req("collector/vm-test-collect.ps1", "xapp-");
     lock_req("collector/vm-test-collect.sh", "xapp-");
-    lock_req("collector/vm-test-collect.ps1", "deep52-2026-12-16");
-    lock_req("collector/vm-test-collect.sh", "deep52-2026-12-16");
-    lock_req("collector/README.md", "deep52-2026-12-16");
+    lock_req("collector/vm-test-collect.ps1", "deep53-2026-12-22");
+    lock_req("collector/vm-test-collect.sh", "deep53-2026-12-22");
+    lock_req("collector/README.md", "deep53-2026-12-22");
 }
 static void test_linux49(void)
 {
