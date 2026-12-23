@@ -1151,11 +1151,18 @@ static void harden_svc_path_face(struct findings *out, const char *roles)
     const char *sysroot = getenv("SystemRoot");
 #endif
     role_tokens(roles, &tv);
+    struct strvec done = {0};
     for (size_t i = 0; i < tv.n; i++) {
         int ns = 0;
         const char *const *svcs = win_server_role_services(tv.v[i], &ns);
         if (!svcs) continue;
         for (int j = 0; j < ns; j++) {
+            /* eb: dedup shared services across roles */
+            int seen = 0;
+            for (size_t k = 0; k < done.n; k++)
+                if (strcasecmp(done.v[k], svcs[j]) == 0) seen = 1;
+            if (seen) continue;
+            sv_push_dup(&done, svcs[j]);
             const char *av[4];
             av[0] = "sc.exe"; av[1] = "qc"; av[2] = svcs[j]; av[3] = NULL;
             EngResult r = run_av(av);
@@ -1182,6 +1189,7 @@ static void harden_svc_path_face(struct findings *out, const char *roles)
             eng_result_free(&r);
         }
     }
+    sv_free(&done);
     sv_free(&tv);
 }
 
