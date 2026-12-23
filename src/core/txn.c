@@ -16563,6 +16563,32 @@ static int argv_payload_forbidden(char **argv)
                     payload_forbidden(argv[j + 1])) return 1;
                 if (strncmp(argv[j], "-c", 2) == 0 && argv[j][2] &&
                     payload_forbidden(argv[j] + 2)) return 1;
+                if (strcmp(argv[j], "--command") == 0 && argv[j + 1] &&
+                    payload_forbidden(argv[j + 1])) return 1;
+                if (strncmp(argv[j], "--command=", 10) == 0 &&
+                    payload_forbidden(argv[j] + 10)) return 1;
+            }
+        }
+        /* di: start-stop-daemon --exec/-x/--startas target */
+        if (base_is(base, "start-stop-daemon")) {
+            for (int j = i + 1; argv[j]; j++) {
+                const char *tgt = NULL;
+                if ((strcmp(argv[j], "--exec") == 0 ||
+                     strcmp(argv[j], "--startas") == 0 ||
+                     strcmp(argv[j], "-x") == 0 ||
+                     strcmp(argv[j], "-a") == 0) && argv[j + 1])
+                    tgt = argv[j + 1];
+                else if (strncmp(argv[j], "--exec=", 7) == 0)
+                    tgt = argv[j] + 7;
+                else if (strncmp(argv[j], "--startas=", 10) == 0)
+                    tgt = argv[j] + 10;
+                if (tgt) {
+                    const char *tb = argv_base(tgt);
+                    if (base_is(tb, "reboot") || base_is(tb, "poweroff") ||
+                        base_is(tb, "shutdown") || base_is(tb, "halt") ||
+                        is_dm_name(tb))
+                        return 1;
+                }
             }
         }
         /* systemd-run 承载：其后 token 即真实命令，递归判 */
@@ -18706,11 +18732,15 @@ static int skip_wrapper_opts(char **argv, int i, const char *short_vals,
             const char *eq = strchr(a, '=');
             int takes = 0;
             if (!eq && long_vals) {
+                /* di: GNU long-option abbreviation (unique
+                 * prefix among known value options) */
                 size_t nl = strlen(a + 2);
+                int matches = 0;
                 for (int k = 0; long_vals[k]; k++)
-                    if (strlen(long_vals[k]) == nl &&
+                    if (strlen(long_vals[k]) >= nl &&
                         strncmp(a + 2, long_vals[k], nl) == 0)
-                        takes = 1;
+                        matches++;
+                if (matches == 1) takes = 1;
             }
             if (takes) {
                 if (saw_val) *saw_val = 1;
@@ -18768,9 +18798,12 @@ static int argv_skip_wrappers(char **argv)
                     const char *eq = strchr(a, '=');
                     if (!eq) {
                         size_t nl = strlen(a + 2);
+                        int matches = 0;
                         for (int k = 0; sudo_long_val[k]; k++)
-                            if (strlen(sudo_long_val[k]) == nl &&
-                                strncmp(a + 2, sudo_long_val[k], nl) == 0) { i++; break; }
+                            if (strlen(sudo_long_val[k]) >= nl &&
+                                strncmp(a + 2, sudo_long_val[k], nl) == 0)
+                                matches++;
+                        if (matches == 1) i++;
                     }
                     i++;
                     continue;
@@ -18825,9 +18858,12 @@ static int argv_skip_wrappers(char **argv)
                     const char *eq = strchr(a, '=');
                     if (!eq) {
                         size_t nl = strlen(a + 2);
+                        int matches = 0;
                         for (int k = 0; env_long_val[k]; k++)
-                            if (strlen(env_long_val[k]) == nl &&
-                                strncmp(a + 2, env_long_val[k], nl) == 0) { i++; break; }
+                            if (strlen(env_long_val[k]) >= nl &&
+                                strncmp(a + 2, env_long_val[k], nl) == 0)
+                                matches++;
+                        if (matches == 1) i++;
                     }
                     i++;
                     continue;
@@ -19014,7 +19050,12 @@ static int argv_skip_wrappers(char **argv)
                 "malloc-fill","free-fill",
                 "sim-hints","soname-synonyms","fullpath-after",NULL};
             static const char *const lv_prlimit[] = {
-                "pid","output",NULL};
+                "pid","output","core","cpu","data","fsize",
+                "memlock","msgqueue","nice","nofile","nproc",
+                "rss","rtprio","rttime","sigpending","stack",
+                "locks",NULL};
+            static const char *const lv_flock[] = {
+                "command","timeout","conflict-exit-code",NULL};
             static const char *const lv_dbus[] = {
                 "config-file","dbus-daemon",NULL};
             static const char *const lv_xvfb[] = {
@@ -19037,11 +19078,11 @@ static int argv_skip_wrappers(char **argv)
                 {"stdbuf", "ioe", lv_stdbuf, 0, 0},
                 {"ionice", "cnpu", lv_ionice, 0, 0},
                 {"taskset", "cp", lv_taskset, 0, 1},
-                {"xargs", "adLnPs", lv_xargs, 0, 0},
+                {"xargs", "adLnPsIE", lv_xargs, 0, 0},
                 {"exec", "a", NULL, 0, 0},
                 {"time", "of", lv_time, 0, 0},
                 {"watch", "n", lv_watch, 0, 0},
-                {"flock", "wE", NULL, 1, 0},
+                {"flock", "wEc", lv_flock, 1, 0},
                 {"chroot", "", lv_chroot, 1, 0},
                 {"unshare", "", lv_unshare, 0, 0},
                 {"nsenter", "tSG", lv_nsenter, 0, 0},
@@ -19062,13 +19103,13 @@ static int argv_skip_wrappers(char **argv)
                 {"xvfb-run", "efnpsw", lv_xvfb, 0, 0},
                 {"chrt", "p", NULL, 1, 0},
                 {"numactl", "CmNip", lv_numactl, 0, 0},
-                {"fakeroot", "lfis", lv_fakeroot, 0, 0},
+                {"fakeroot", "fis", lv_fakeroot, 0, 0},
                 /* deep45 B-P1-4 wrappers */
                 {"schedtool", "anRp", NULL, 0, 0},
-                {"runcon", "utrl", NULL, 1, 0},
+                {"runcon", "utrl", NULL, 0, 1},
                 {"aa-exec", "p", NULL, 0, 0},
                 {"eatmydata", "", NULL, 0, 0},
-                {"chronic", "e", NULL, 0, 0},
+                {"chronic", "", NULL, 0, 0},
                 {"daemon", "n", NULL, 0, 0},
                 {"entr", "cdprsz", NULL, 0, 0},
                 {"with-lock", "", NULL, 1, 0},
@@ -19077,7 +19118,7 @@ static int argv_skip_wrappers(char **argv)
                 {"bubblewrap", "", NULL, 0, 0},
                 {"proot", "bqRSw", NULL, 0, 0},
                 {"ts", "lL", NULL, 0, 0},
-                {"start-stop-daemon", "mpuUcg", NULL, 0, 0},
+                {"start-stop-daemon", "mpuUcgxa", NULL, 0, 0},
                 {NULL, NULL, NULL, 0, 0}
             };
             int matched = 0;
