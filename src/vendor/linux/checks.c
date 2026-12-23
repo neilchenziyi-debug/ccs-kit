@@ -16335,7 +16335,14 @@ static int scan_coredump_disabled(struct findings *out)
     int lim_bad = v2_dir_data_contains("/etc/security/limits.d", ".conf",
                                        "core unlimited") ||
                   v2_dir_data_contains("/etc/security/limits.d", ".conf",
+                                       "core infinity") ||
+                  v2_dir_data_contains("/etc/security/limits.d", ".conf",
                                        "core -1");
+    for (int d = 1; d <= 9 && !lim_bad; d++) {
+        char needle[32];
+        snprintf(needle, sizeof(needle), "core %d", d);
+        lim_bad = v2_dir_data_contains("/etc/security/limits.d", ".conf", needle);
+    }
     if (lim_bad)
         findings_add(out, F_FAIL, "limits.d 含 core unlimited/-1，覆盖 limits.conf 的 hard core 0");
     else if (lim == 1) findings_add(out, F_PASS, "limits.conf 已设置 hard core 0");
@@ -16359,14 +16366,22 @@ static int fix_coredump_disabled(struct txn *t)
     ccs_comment_later_dropins(t, "/etc/systemd/coredump.conf.d",
         "99-zzz-ccs-audit.conf", ".conf",
         "^[[:space:]]*(Storage|ProcessSizeMax)[[:space:]]*=");
-    if (v2_dir_data_contains("/etc/security/limits.d", ".conf", "core unlimited") ||
-        v2_dir_data_contains("/etc/security/limits.d", ".conf", "core -1"))
     {
+        int lim_bad = v2_dir_data_contains("/etc/security/limits.d", ".conf", "core unlimited") ||
+            v2_dir_data_contains("/etc/security/limits.d", ".conf", "core infinity") ||
+            v2_dir_data_contains("/etc/security/limits.d", ".conf", "core -1");
+        for (int d = 1; d <= 9 && !lim_bad; d++) {
+            char needle[32];
+            snprintf(needle, sizeof(needle), "core %d", d);
+            lim_bad = v2_dir_data_contains("/etc/security/limits.d", ".conf", needle);
+        }
+        if (lim_bad) {
         txn_queue_fs_write(t, RP("/etc/security/limits.d/99-zzz-ccs-audit-core.conf"),
                            "* hard core 0\nroot hard core 0\n");
         ccs_comment_later_dropins(t, "/etc/security/limits.d",
             "99-zzz-ccs-audit-core.conf", ".conf",
-            "core[[:space:]]+(unlimited|-1|[1-9])");
+            "core[[:space:]]+(unlimited|infinity|-1|[1-9])");
+        }
     }
     return 0;
 }
@@ -19756,12 +19771,11 @@ static int v2_timesync_configured(void)
         v2_dir_data_contains("/etc/chrony/sources.d", ".sources", "server") ||
         v2_dir_data_contains("/etc/chrony/conf.d", ".conf", "pool") ||
         v2_dir_data_contains("/etc/chrony/conf.d", ".conf", "server")) return 1;
-    char *v = v2_kv("/etc/systemd/timesyncd.conf", "NTP");
+    char *v = v2_effective_kv("/etc/systemd/timesyncd.conf",
+                              "/etc/systemd/timesyncd.conf.d", "NTP");
     int ok = v && *v;
     free(v);
-    if (ok) return 1;
-    return v2_dir_data_contains("/etc/systemd/timesyncd.conf.d",
-                                ".conf", "NTP=");
+    return ok;
 }
 
 static int scan_time_synchronization(struct findings *out)
