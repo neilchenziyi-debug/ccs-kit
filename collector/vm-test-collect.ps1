@@ -667,11 +667,28 @@ function Redact-CredentialText($line) {
         return ($t -replace '[|>].*$', '(已脱敏块标量)')
     }
     # deep36 A-P1: cross-line value (prev line ends key[:=] no value)
+    if ($script:RedactXmlTag) {
+        if ($t -match ('</' + [regex]::Escape($script:RedactXmlTag) + '\s*>')) {
+            $script:RedactXmlTag = $null
+        }
+        return "(已脱敏)"
+    }
+    if ($t -match '(?i)^\s*<((?:[\w.-]+:)?[\w.-]*(?:password|passwd|secret|token|credential|apiKey|privateKey|auth)[\w.-]*)(?:\s[^>]*)?>\s*$') {
+        $script:RedactXmlTag = $Matches[1]
+        return $t
+    }
     if ($script:RedactPending) {
+        if ($t -match '^\s*$') { return $t }
+        if ($t -match '^\s*-\s+\S' -or $t -match '^\s*"[^"]*"\s*,?\s*$') {
+            return ($t -replace '^(\s*(?:-\s+)?)\S.*$', '$1(已脱敏)')
+        }
         $script:RedactPending = $false
         if ($t -match '^\s*\S' -and $t -notmatch '^\s*"?[\w .\-]+"?\s*[:=]') {
             return ($t -replace '^(\s*)\S.*$', '$1(已脱敏)')
         }
+    }
+    if ($t -match "(?i)\b$excl$np`"?\s*[:=]\s*\[\s*$") {
+        $script:RedactPending = $true
     }
     if ($t -match "(?i)\b$excl$np`"?\s*[:=]\s*$") {
         $script:RedactPending = $true
@@ -691,6 +708,7 @@ function Redact-CredentialText($line) {
     # deep52 A-P1-9/B-P2-4: positional password carriers
     # FIRST (generic rules would redact option/user and
     # leak the real password); same table as sh
+    $t = Rx-Replace $t '(?i)(\s-(?:EncodedCommand|enc|ec|e)\s+)[A-Za-z0-9+/=]{8,}' '$1(已脱敏)'
     $t = Rx-Replace $t '(?i)(\bhtpasswd\b[^\r\n]*?\s-(?=[A-Za-z]*b)(?=[A-Za-z]*n)[A-Za-z]+\s+\S+\s+)(?:"[^"]*"|''[^'']*''|\S+)' '$1(已脱敏)'
     $t = Rx-Replace $t '(?i)(\bhtpasswd\b[^\r\n]*?\s-(?=[A-Za-z]*b)(?![A-Za-z]*n)[A-Za-z]+\s+\S+\s+\S+\s+)(?:"[^"]*"|''[^'']*''|\S+)' '$1(已脱敏)'
     $t = Rx-Replace $t '(?i)(\b(?:mongosh|mongo|sqlcmd)\b[^\r\n]*?\s-[pP]\s+)(?:"[^"]*"|''[^'']*''|\S+)' '$1(已脱敏)'
@@ -899,6 +917,7 @@ function Reset-RedactState {
     $script:RedactYamlIndent = $null
     $script:RedactPending = $false
     $script:RedactTomlTriple = $false
+    $script:RedactXmlTag = $null
 }
 function Safe-ErrMsg($msg) {
     # deep40 A-P1-1: caller-side re-redaction of any

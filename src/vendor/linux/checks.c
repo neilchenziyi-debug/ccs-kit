@@ -15643,6 +15643,14 @@ static char *v2_kv(const char *abs, const char *key)
 /* deep53 P2-1: systemd drop-in effective value: *.conf.d
  * in dict order overrides main file, last wins; empty
  * value resets (treated as unset). Returns malloc'd or NULL. */
+static char *v2_kv_last(const char *abs, const char *key)
+{
+    char *content = NULL;
+    if (v2_read(abs, &content) != 0) return NULL;
+    char *v = kv_find_last(content, key);
+    free(content);
+    return v;
+}
 static char *v2_dropin_kv(const char *dir, const char *key)
 {
     char **names = NULL; size_t nn = 0;
@@ -15658,9 +15666,9 @@ static char *v2_dropin_kv(const char *dir, const char *key)
     for (size_t i = 0; i < nn; i++) {
         if (!ends_with(names[i], ".conf")) continue;
         char *orig = str_fmt("%s/%s", dir, names[i]);
-        char *v = v2_kv(orig, key);
+        char *v = v2_kv_last(orig, key);
         free(orig);
-        if (v) { free(result); result = *v ? v : NULL; if (!*v) free(v); }
+        if (v) { free(result); result = v; }
     }
     eng_listdir_free(names, nn);
     return result;
@@ -15670,7 +15678,7 @@ static char *v2_effective_kv(const char *main_abs, const char *dir,
 {
     char *v = v2_dropin_kv(dir, key);
     if (v) return v;
-    return v2_kv(main_abs, key);
+    return v2_kv_last(main_abs, key);
 }
 
 int ccs_ini_get(const char *content, const char *section, const char *key,

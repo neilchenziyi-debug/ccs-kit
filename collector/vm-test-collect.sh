@@ -489,6 +489,10 @@ def redact(t):
     t = re.sub(r'(?i)(\b(?:Set-)?Cookie\s*:\s*)[^\r\n]+', r'\1(已脱敏)', t)
     # deep41 A-P1-4: Authorization whole value (Digest
     # response= must not survive), plink -pw, short names
+    t = re.sub(r'(?i)(\s-(?:EncodedCommand|enc|ec|e)\s+)[A-Za-z0-9+/=]{8,}', r'\1(已脱敏)', t)
+    t = re.sub(r'(://)[^/@\s:]+@', r'\1(已脱敏)@', t)
+    t = re.sub(r'(?i)\b(password|passwd|pwd)(\s+(?:for\s+\S+|\([^)]*\)|\[[^]]*\]))\s*(?:->|-|:)?\s*\S+', r'\1\2: (已脱敏)', t)
+    t = re.sub(r'(?i)\b(password|passwd|pwd)\s*(?:->)\s*\S+', r'\1 -> (已脱敏)', t)
     t = re.sub(r'(?i)(\b(?:Proxy-)?Authorization\s*:\s*[A-Za-z])[^\r\n]*', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\b(?:Proxy-)?Authorization\s*:\s*)[^\r\n]+', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\b(?:plink|pscp|psftp)\b[^\r\n]*?\s-pw(?:[:=]|\s+))(?:"[^"]*"|\'[^\']*\'|\S+)', r'\1(已脱敏)', t)
@@ -626,9 +630,16 @@ def residual_bad(lines):
     return False
 import os as _os
 _truncated = False
-with open(src, 'r', encoding='utf-8', errors='surrogateescape') as f:
-    # deep44 B-P2-9: 64MB cap, explicit truncation note
-    _data = f.read(64 * 1024 * 1024 + 1)
+with open(src, 'rb') as f:
+    _raw = f.read(64 * 1024 * 1024 + 2)
+    if _raw.startswith(b'\xff\xfe') or _raw.startswith(b'\xfe\xff'):
+        _data = _raw.decode('utf-16', errors='replace')
+    elif len(_raw) > 3 and _raw[1:2] == b'\x00' and _raw[3:4] == b'\x00':
+        _data = _raw.decode('utf-16-le', errors='replace')
+    elif len(_raw) > 3 and _raw[0:1] == b'\x00' and _raw[2:3] == b'\x00':
+        _data = _raw.decode('utf-16-be', errors='replace')
+    else:
+        _data = _raw.decode('utf-8', errors='surrogateescape')
     if len(_data) > 64 * 1024 * 1024:
         _data = _data[:64 * 1024 * 1024]
         _truncated = True
@@ -663,8 +674,14 @@ for line in lines:
             continue
         yaml_indent = None
     if pending:
+        if not line.strip():
+            out_lines.append(line)
+            continue
+        if re.match(r'\s*-\s+\S', line) or re.match(r'\s*"[^"]*"\s*,?\s*$', line):
+            out_lines.append(re.sub(r'^(\s*(?:-\s+)?)\S.*$', r'\1(已脱敏)', line))
+            continue
         pending = False
-        if line.strip() and not re.match(r'\s*"?[\w .-]+"?\s*[:=]', line):
+        if not re.match(r'\s*"?[\w .-]+"?\s*[:=]', line):
             out_lines.append(re.sub(r'^(\s*)\S.*$', r'\1(已脱敏)', line))
             continue
     if xml_tag:
@@ -679,12 +696,16 @@ for line in lines:
             toml_triple = False
         out_lines.append('(已脱敏)')
         continue
-    m_xml = re.match(r'\s*<([\w.-]*(?:password|passwd|secret|token|credential)[\w.-]*)\s*>\s*$', line, re.I)
+    m_xml = re.match(r'\s*<((?:[\w.-]+:)?[\w.-]*(?:password|passwd|secret|token|credential|apiKey|privateKey|auth)[\w.-]*)(?:\s[^>]*)?>\s*$', line, re.I)
     if m_xml:
         xml_tag = m_xml.group(1)
         out_lines.append(line)
         continue
-    if re.search(r'(?i)\b' + excl + np_ + r'\s*=\s*(?:\"\"\"|\'\'\')\s*$', line):
+    if re.search(r'(?i)\b' + excl + np_ + r'\"?\s*[:=]\s*\[\s*$', line):
+        pending = True
+        out_lines.append(redact(line))
+        continue
+    if re.search(r'(?i)\b' + excl + np_ + r'\s*=\s*(?:\"\"\"|\'\'\')', line) and line.count('\"\"\"') < 2 and line.count("\'\'\'") < 2:
         toml_triple = True
         out_lines.append(redact(line))
         continue
@@ -700,7 +721,7 @@ for line in lines:
         pending = True
         out_lines.append(redact(line))
         continue
-    m_yaml = re.match(r'^(\s*)' + excl + np_ + r'\s*:\s*[|>][+-]?\d*\s*(?:#.*)?$', line, re.I)
+    m_yaml = re.match(r'^(\s*)"?' + excl + np_ + r'"?\s*:\s*[|>][+-]?\d*\s*(?:#.*)?$', line, re.I)
     if m_yaml:
         yaml_indent = len(m_yaml.group(1))
         out_lines.append(re.sub(r'[|>].*$', '(已脱敏块标量)', line))
