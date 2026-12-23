@@ -15640,6 +15640,39 @@ static char *v2_kv(const char *abs, const char *key)
     return v;
 }
 
+/* deep53 P2-1: systemd drop-in effective value: *.conf.d
+ * in dict order overrides main file, last wins; empty
+ * value resets (treated as unset). Returns malloc'd or NULL. */
+static char *v2_dropin_kv(const char *dir, const char *key)
+{
+    char **names = NULL; size_t nn = 0;
+    char *rd = rp_alloc(dir);
+    if (eng_listdir(rd, &names, &nn) != 0) { free(rd); return NULL; }
+    free(rd);
+    for (size_t a = 0; a < nn; a++)
+        for (size_t b = a + 1; b < nn; b++)
+            if (strcmp(names[a], names[b]) > 0) {
+                char *tmp = names[a]; names[a] = names[b]; names[b] = tmp;
+            }
+    char *result = NULL;
+    for (size_t i = 0; i < nn; i++) {
+        if (!ends_with(names[i], ".conf")) continue;
+        char *orig = str_fmt("%s/%s", dir, names[i]);
+        char *v = v2_kv(orig, key);
+        free(orig);
+        if (v) { free(result); result = *v ? v : NULL; if (!*v) free(v); }
+    }
+    eng_listdir_free(names, nn);
+    return result;
+}
+static char *v2_effective_kv(const char *main_abs, const char *dir,
+                             const char *key)
+{
+    char *v = v2_dropin_kv(dir, key);
+    if (v) return v;
+    return v2_kv(main_abs, key);
+}
+
 int ccs_ini_get(const char *content, const char *section, const char *key,
                 char *val, size_t vsz)
 {
@@ -16263,11 +16296,11 @@ static int fix_cron_at_permissions(struct txn *t)
 static int v2_dir_data_contains(const char *, const char *, const char *);
 static int scan_coredump_disabled(struct findings *out)
 {
-    char *v = v2_kv("/etc/systemd/coredump.conf", "Storage");
+    char *v = v2_effective_kv("/etc/systemd/coredump.conf", "/etc/systemd/coredump.conf.d", "Storage");
     if (v && strcasecmp(v, "none") == 0) findings_add(out, F_PASS, "coredump Storage=none");
     else findings_add(out, F_FAIL, "coredump Storage 未设为 none（当前 %s）", v ? v : "未设置");
     free(v);
-    v = v2_kv("/etc/systemd/coredump.conf", "ProcessSizeMax");
+    v = v2_effective_kv("/etc/systemd/coredump.conf", "/etc/systemd/coredump.conf.d", "ProcessSizeMax");
     if (v && strcmp(v, "0") == 0) findings_add(out, F_PASS, "coredump ProcessSizeMax=0");
     else findings_add(out, F_FAIL, "coredump ProcessSizeMax 未设为 0（当前 %s）", v ? v : "未设置");
     free(v);
@@ -16296,6 +16329,8 @@ static int fix_coredump_disabled(struct txn *t)
     }
     if (v2_data_line_contains("/etc/security/limits.conf", "hard core 0") != 1)
         txn_queue_fs_append(t, RP("/etc/security/limits.conf"), "* hard core 0");
+    txn_queue_fs_write(t, RP("/etc/systemd/coredump.conf.d/99-zzz-ccs-audit.conf"),
+                       "[Coredump]\nStorage=none\nProcessSizeMax=0\n");
     if (v2_dir_data_contains("/etc/security/limits.d", ".conf", "core unlimited") ||
         v2_dir_data_contains("/etc/security/limits.d", ".conf", "core -1"))
         txn_queue_fs_write(t, RP("/etc/security/limits.d/99-zzz-ccs-audit-core.conf"),
@@ -19383,7 +19418,7 @@ static int scan_journald_persistent(struct findings *out)
         {"ForwardToSyslog", is_mint_distro() ? "no" : "yes"}, {NULL, NULL}
     };
     for (int i = 0; req[i].key; i++) {
-        char *v = v2_kv("/etc/systemd/journald.conf", req[i].key);
+        char *v = v2_effective_kv("/etc/systemd/journald.conf", "/etc/systemd/journald.conf.d", req[i].key);
         if (v && strcasecmp(v, req[i].want) == 0)
             findings_add(out, F_PASS, "journald %s=%s", req[i].key, v);
         else
@@ -19408,6 +19443,10 @@ static int fix_journald_persistent(struct txn *t)
      * 只写配置不重启 journald（下次启动/服务重启生效）。 */
     txn_queue_fs_set(t, RP("/etc/systemd/journald.conf"), "ForwardToSyslog",
                      is_mint_distro() ? "ForwardToSyslog=no" : "ForwardToSyslog=yes");
+    txn_queue_fs_write(t, RP("/etc/systemd/journald.conf.d/99-zzz-ccs-audit.conf"),
+                       is_mint_distro()
+                           ? "[Journal]\nStorage=persistent\nCompress=yes\nForwardToSyslog=no\n"
+                           : "[Journal]\nStorage=persistent\nCompress=yes\nForwardToSyslog=yes\n");
     return 0;
 }
 
