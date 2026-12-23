@@ -16300,6 +16300,9 @@ static int scan_auditd_config(struct findings *out)
                 if (strncmp(q, "-e", 2) == 0 &&
                     (q[2] == ' ' || q[2] == '\t'))
                     e_val = atoi(q + 2);
+                else if (strncmp(q, "-D", 2) == 0 &&
+                         (q[2] == '\0' || q[2] == ' ' || q[2] == '\t'))
+                    rule_lines = 0; /* dw: -D deletes prior rules */
                 else if (*q == '-')
                     rule_lines++;
             }
@@ -16442,13 +16445,21 @@ static int fix_auditd_config(struct txn *t)
                     if (!line_is_data(rl[i])) continue;
                     const char *q = rl[i];
                     while (*q == ' ' || *q == '\t') q++;
-                    if (*q == '-' && strncmp(q, "-e", 2) != 0) rule_lines++;
+                    if (strncmp(q, "-D", 2) == 0 &&
+                        (q[2] == '\0' || q[2] == ' ' || q[2] == '\t'))
+                        rule_lines = 0;
+                    else if (*q == '-' && strncmp(q, "-e", 2) != 0) rule_lines++;
                 }
                 free_lines(rl, rn);
                 free(rc2);
             }
             txn_queue_fs_comment(t, RP(rfiles.v[f]),
                                  "^[[:space:]]*-e[[:space:]]+0([[:space:]]|$)");
+            /* dw: trailing -D wipes rules; comment -D lines
+             * (initial -D loss only affects reload clearing) */
+            if (rule_lines == 0)
+                txn_queue_fs_comment(t, RP(rfiles.v[f]),
+                                     "^[[:space:]]*-D([[:space:]]|$)");
         }
         sv_free(&rfiles);
         if (rule_lines == 0) {
