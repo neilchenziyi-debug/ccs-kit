@@ -15849,42 +15849,121 @@ static void v2_queue_svc_enable(struct txn *t, const char *unit)
     ccs_queue_svc_ensure_enabled(t, unit, 0);
 }
 
-/* modprobe 禁用判定：modprobe.d 下 conf 文件或 /etc/modprobe.conf 中
- * 存在 "install <mod> /bin/true|false" 行（来源：CIS 1.1.1 模块禁用方法） */
+/* modprobe 禁用判定（cx 重写）：kmod 语义——/etc/modprobe.d >
+ * /run/modprobe.d > /usr/lib/modprobe.d（同名文件高优先级掩盖），
+ * 全部 *.conf 按字典序合并、后出现的 install 覆盖先出现的；
+ * /etc/modprobe.conf 最先读。旧实现子串判定：/bin/falsey、
+ * "install cramfs /sbin/modprobe cramfs # /bin/true" 都假 PASS，
+ * 且只看 /etc 一层。禁用 = 有效 install 命令首 token 精确为
+ * true/false（/bin、/usr/bin 或裸名）且无额外参数。模块名
+ * '-'/'_' 等价归一。 */
+static int mod_name_eq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        char ca = *a == '-' ? '_' : *a;
+        char cb = *b == '-' ? '_' : *b;
+        if (ca != cb) return 0;
+        a++; b++;
+    }
+    return *a == *b;
+}
+
+/* 解析一行 install 指令：命中 mod 时返回命令首 token 是否
+ * true/false 且无参（1=禁用，0=未禁用），未命中返回 -1。 */
+static int modprobe_line_state(const char *line, const char *mod)
+{
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '#' || *p == '\0') return -1;
+    if (strncmp(p, "install", 7) != 0) return -1;
+    p += 7;
+    if (*p != ' ' && *p != '\t') return -1;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *me = p;
+    while (*me && *me != ' ' && *me != '\t') me++;
+    char name[128];
+    size_t nl = (size_t)(me - p);
+    if (nl == 0 || nl >= sizeof(name)) return -1;
+    memcpy(name, p, nl);
+    name[nl] = '\0';
+    if (!mod_name_eq(name, mod)) return -1;
+    p = me;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *ce = p;
+    while (*ce && *ce != ' ' && *ce != '\t' && *ce != '#') ce++;
+    char cmd[PATH_MAX];
+    size_t cl = (size_t)(ce - p);
+    if (cl == 0 || cl >= sizeof(cmd)) return 0;
+    memcpy(cmd, p, cl);
+    cmd[cl] = '\0';
+    const char *base = strrchr(cmd, '/');
+    base = base ? base + 1 : cmd;
+    if (strcmp(base, "true") != 0 && strcmp(base, "false") != 0) return 0;
+    if (strcmp(cmd, "true") != 0 && strcmp(cmd, "false") != 0 &&
+        strcmp(cmd, "/bin/true") != 0 && strcmp(cmd, "/bin/false") != 0 &&
+        strcmp(cmd, "/usr/bin/true") != 0 && strcmp(cmd, "/usr/bin/false") != 0)
+        return 0;
+    /* 有额外参数（如 /bin/true cramfs）仍是禁用语义，kmod 执行
+     * 该命令代替加载；但注释后的内容不算参数。 */
+    return 1;
+}
+
+static int modprobe_file_state(const char *abs, const char *mod, int *state)
+{
+    char *content = NULL;
+    if (v2_read(abs, &content) != 0) return 0;
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    for (int i = 0; i < n; i++) {
+        int st = modprobe_line_state(lines[i], mod);
+        if (st >= 0) *state = st;
+    }
+    free_lines(lines, n);
+    free(content);
+    return 1;
+}
+
 static int v2_module_disabled(const char *mod)
 {
-    char pat[128];
-    snprintf(pat, sizeof(pat), "install %s ", mod);
-    char **names = NULL; size_t nn = 0;
-    int found = 0;
-    if (eng_listdir(RP("/etc/modprobe.d"), &names, &nn) == 0) {
-        for (size_t i = 0; i < nn && !found; i++) {
-            if (!ends_with(names[i], ".conf")) continue;
-            char *p = str_fmt("%s/%s", RP("/etc/modprobe.d"), names[i]);
-            char *content = NULL;
-            if (eng_read(p, &content, NULL) == 0) {
-                int n = 0; char **lines = split_lines(content, &n);
-                for (int j = 0; j < n; j++) {
-                    const char *s = lines[j];
-                    while (*s == ' ' || *s == '\t') s++;
-                    if (strncmp(s, pat, strlen(pat)) == 0 &&
-                        (strstr(s, "/bin/true") || strstr(s, "/bin/false"))) found = 1;
-                }
-                free_lines(lines, n);
-                free(content);
+    int state = 0;
+    modprobe_file_state("/etc/modprobe.conf", mod, &state);
+    static const char *const dirs[] = {
+        "/etc/modprobe.d", "/run/modprobe.d",
+        "/usr/lib/modprobe.d", "/lib/modprobe.d", NULL
+    };
+    /* 收集未被掩盖的 *.conf：同名只取最高优先级目录的一份。 */
+    struct strvec names = {0}, paths = {0};
+    for (int d = 0; dirs[d]; d++) {
+        char **list = NULL;
+        size_t nn = 0;
+        char *rd = rp_alloc(dirs[d]);
+        int rc = eng_listdir(rd, &list, &nn);
+        free(rd);
+        if (rc != 0) continue;
+        for (size_t i = 0; i < nn; i++) {
+            if (!ends_with(list[i], ".conf")) continue;
+            int masked = 0;
+            for (size_t k = 0; k < names.n; k++)
+                if (strcmp(names.v[k], list[i]) == 0) masked = 1;
+            if (masked) continue;
+            sv_push_dup(&names, list[i]);
+            char *path = str_fmt("%s/%s", dirs[d], list[i]);
+            sv_push(&paths, path);
+        }
+        eng_listdir_free(list, nn);
+    }
+    /* 字典序合并，后者覆盖。 */
+    for (size_t a = 0; a < names.n; a++)
+        for (size_t b = a + 1; b < names.n; b++)
+            if (strcmp(names.v[a], names.v[b]) > 0) {
+                char *tmp = names.v[a]; names.v[a] = names.v[b]; names.v[b] = tmp;
+                tmp = paths.v[a]; paths.v[a] = paths.v[b]; paths.v[b] = tmp;
             }
-            free(p);
-        }
-        eng_listdir_free(names, nn);
-    }
-    if (!found && v2_data_line_contains("/etc/modprobe.conf", pat) == 1) {
-        char *content = NULL;
-        if (v2_read("/etc/modprobe.conf", &content) == 0) {
-            if (strstr(content, "/bin/true") || strstr(content, "/bin/false")) found = 1;
-            free(content);
-        }
-    }
-    return found;
+    for (size_t i = 0; i < paths.n; i++)
+        modprobe_file_state(paths.v[i], mod, &state);
+    sv_free(&names);
+    sv_free(&paths);
+    return state;
 }
 
 static void v2_fix_modules(struct txn *t, const char *const *mods)
@@ -15892,7 +15971,8 @@ static void v2_fix_modules(struct txn *t, const char *const *mods)
     for (int i = 0; mods[i]; i++) {
         if (v2_module_disabled(mods[i])) continue;
         char *line = str_fmt("install %s /bin/true", mods[i]);
-        txn_queue_fs_append(t, RP("/etc/modprobe.d/ccs-audit.conf"), line);
+        /* 99-zzz 字典序靠后，避免被后排序文件的 install 覆盖。 */
+        txn_queue_fs_append(t, RP("/etc/modprobe.d/99-zzz-ccs-audit.conf"), line);
         free(line);
     }
 }
@@ -16498,7 +16578,7 @@ static int fix_unused_fs_modules_disabled(struct txn *t)
         for (int i = 0; i < n; i++) {
             if (v2_module_disabled(cfg[i])) continue;
             char *line = str_fmt("install %s /bin/true", cfg[i]);
-            txn_queue_fs_append(t, RP("/etc/modprobe.d/ccs-audit.conf"), line);
+            txn_queue_fs_append(t, RP("/etc/modprobe.d/99-zzz-ccs-audit.conf"), line);
             free(line);
         }
         cfg_free_list(cfg, n);
@@ -19424,31 +19504,131 @@ static int fix_bootloader_password(struct txn *t)
 
 /* ================= v2-24. single_user_auth 单用户模式认证 =================
  * 来源：CIS Ubuntu 22.04 Benchmark 1.4.2 / RHEL 1.5.1（rescue 模式需 sulogin 认证）；fix 返回 2 */
+/* cx：只判最高优先级的那一份 rescue.service（/etc > /run >
+ * /lib > /usr/lib，systemd 单元搜索序），旧实现任一含 sulogin
+ * 子串即 PASS——/etc 已覆盖为免密 shell、/lib 旧文件含 sulogin
+ * 时假 PASS，注释里写 sulogin 也 PASS。解析 [Service] ExecStart
+ * （含 rescue.service.d drop-in，空 ExecStart= 重置）：有效
+ * 命令集须含 sulogin 且不含 shell。emergency.service 同判。 */
+static int execstart_state(const char *content, int *has_sulogin, int *has_shell)
+{
+    int n = 0, in_service = 0, any = 0;
+    char **lines = split_lines(content, &n);
+    for (int i = 0; i < n; i++) {
+        const char *p = lines[i];
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '[') {
+            in_service = strncasecmp(p, "[Service]", 9) == 0;
+            continue;
+        }
+        if (!in_service || !line_is_data(lines[i])) continue;
+        if (strncmp(p, "ExecStart", 9) != 0) continue;
+        const char *v = p + 9;
+        while (*v == ' ' || *v == '\t') v++;
+        if (*v != '=') continue;
+        v++;
+        while (*v == ' ' || *v == '\t') v++;
+        if (*v == '\0') { /* 重置 */
+            *has_sulogin = 0;
+            *has_shell = 0;
+            any = 0;
+            continue;
+        }
+        /* systemd 前缀字符 - @ + ! : 跳过 */
+        while (*v == '-' || *v == '@' || *v == '+' || *v == '!' || *v == ':') v++;
+        const char *e = v;
+        while (*e && *e != ' ' && *e != '\t') e++;
+        char cmd[PATH_MAX];
+        size_t cl = (size_t)(e - v);
+        if (cl >= sizeof(cmd)) cl = sizeof(cmd) - 1;
+        memcpy(cmd, v, cl);
+        cmd[cl] = '\0';
+        const char *base = strrchr(cmd, '/');
+        base = base ? base + 1 : cmd;
+        if (*base == '-') base++;
+        any = 1;
+        if (strcmp(base, "sulogin") == 0 ||
+            strcmp(base, "systemd-sulogin-shell") == 0) *has_sulogin = 1;
+        if (strcmp(base, "sh") == 0 || strcmp(base, "bash") == 0 ||
+            strcmp(base, "dash") == 0 || strcmp(base, "zsh") == 0 ||
+            strcmp(base, "ash") == 0 || strcmp(base, "ksh") == 0)
+            *has_shell = 1;
+    }
+    free_lines(lines, n);
+    return any;
+}
+
+static int scan_one_rescue_unit(struct findings *out, const char *unit)
+{
+    static const char *const dirs[] = {
+        "/etc/systemd/system", "/run/systemd/system",
+        "/lib/systemd/system", "/usr/lib/systemd/system", NULL
+    };
+    const char *main_path = NULL;
+    char main_buf[PATH_MAX];
+    for (int d = 0; dirs[d] && !main_path; d++) {
+        snprintf(main_buf, sizeof(main_buf), "%s/%s", dirs[d], unit);
+        if (v2_exists(main_buf)) main_path = main_buf;
+    }
+    if (!main_path) return -1;
+    int has_sulogin = 0, has_shell = 0;
+    char *content = NULL;
+    if (v2_read(main_path, &content) == 0) {
+        execstart_state(content, &has_sulogin, &has_shell);
+        free(content);
+    }
+    /* drop-in：低→高优先级目录，目录内字典序；同名高优先级掩盖。 */
+    struct strvec seen = {0};
+    for (int d = 3; d >= 0; d--) {
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s/%s.d", dirs[d], unit);
+        char **list = NULL;
+        size_t nn = 0;
+        char *rd = rp_alloc(dir);
+        int rc = eng_listdir(rd, &list, &nn);
+        free(rd);
+        if (rc != 0) continue;
+        for (size_t a = 0; a < nn; a++)
+            for (size_t b = a + 1; b < nn; b++)
+                if (strcmp(list[a], list[b]) > 0) {
+                    char *tmp = list[a]; list[a] = list[b]; list[b] = tmp;
+                }
+        for (size_t i = 0; i < nn; i++) {
+            if (!ends_with(list[i], ".conf")) continue;
+            /* 高优先级同名掩盖需先知全集；此处低→高处理时同名
+             * 后处理者覆盖 ExecStart 状态近似掩盖语义（重置行
+             * 才会真正清掉，见汇报残余）。 */
+            char *path = str_fmt("%s/%s", dir, list[i]);
+            char *c2 = NULL;
+            if (v2_read(path, &c2) == 0) {
+                execstart_state(c2, &has_sulogin, &has_shell);
+                free(c2);
+            }
+            free(path);
+            (void)seen;
+        }
+        eng_listdir_free(list, nn);
+    }
+    sv_free(&seen);
+    if (has_sulogin && !has_shell) {
+        findings_add(out, F_PASS, "%s 使用 sulogin 单用户认证", main_path);
+        return 0;
+    }
+    findings_add(out, F_FAIL, "%s 未使用 sulogin（或含免密 shell），单用户模式可能免密", main_path);
+    return 1;
+}
+
 static int scan_single_user_auth(struct findings *out)
 {
-    const char *files[] = {
-        "/etc/systemd/system/rescue.service", "/lib/systemd/system/rescue.service",
-        "/usr/lib/systemd/system/rescue.service", NULL
-    };
-    int any = 0;
-    for (int i = 0; files[i]; i++) {
-        if (!v2_exists(files[i])) continue;
-        any = 1;
-        if (v2_contains(files[i], "sulogin") == 1) {
-            findings_add(out, F_PASS, "%s 使用 sulogin 单用户认证", files[i]);
-            return 0;
-        }
-    }
+    int rescue = scan_one_rescue_unit(out, "rescue.service");
+    int emergency = scan_one_rescue_unit(out, "emergency.service");
+    if (rescue >= 0 || emergency >= 0) return 0;
     if (v2_contains("/etc/sysconfig/init", "SULOGIN") == 1 ||
         v2_contains("/etc/sysconfig/init", "sulogin") == 1) {
         findings_add(out, F_PASS, "/etc/sysconfig/init 已配置 sulogin");
         return 0;
     }
-    if (!any) {
-        findings_add(out, F_UNSUPPORTED, "未发现 rescue.service，无法判定单用户模式认证");
-        return 0;
-    }
-    findings_add(out, F_FAIL, "rescue.service 未使用 sulogin，单用户模式可能免密");
+    findings_add(out, F_UNSUPPORTED, "未发现 rescue.service，无法判定单用户模式认证");
     return 0;
 }
 
@@ -19550,6 +19730,70 @@ static int fix_journald_persistent(struct txn *t)
 
 /* ================= v2-27. logrotate_config 日志轮转配置 =================
  * 来源：CIS Ubuntu 22.04 Benchmark 4.2.3 对照 / logrotate 最佳实践 */
+/* cx：按行解析全局段（花括号深度 0），旧纯子串判定注释行、
+ * stanza 内 rotate 0、路径含 daily 都假 PASS；include 多空格/
+ * tab/尾斜杠假 WARN 且 fix 重复追加（duplicate log entry）。
+ * fix 把缺失全局行插入首个 include/stanza 之前，rotate 0 改 4。 */
+struct logrotate_state {
+    int rotate;      /* 全局 rotate 值，-1 未设 */
+    int period;      /* weekly/daily/monthly/hourly/yearly */
+    int include_d;   /* include /etc/logrotate.d[/] */
+    int insert_at;   /* 首个 include 或 stanza 起始行下标，-1=文件尾 */
+};
+
+static void logrotate_parse(char **lines, int n, struct logrotate_state *st)
+{
+    st->rotate = -1;
+    st->period = 0;
+    st->include_d = 0;
+    st->insert_at = -1;
+    int depth = 0;
+    for (int i = 0; i < n; i++) {
+        const char *p = lines[i];
+        while (*p == ' ' || *p == '\t') p++;
+        if (depth == 0 && st->insert_at < 0 && *p && *p != '#') {
+            /* stanza 起始：行尾 { 或下一非空行是 { 的路径行；
+             * include 行也是插入点（全局行须在 include 前生效
+             * 于被包含 stanza）。 */
+            char tok[128] = "";
+            sscanf(p, "%127s", tok);
+            static const char *const globals[] = {
+                "weekly", "daily", "monthly", "hourly", "yearly",
+                "rotate", "create", "compress", "delaycompress",
+                "missingok", "notifempty", "sharedscripts", "su",
+                "dateext", "dateformat", "extension", "copytruncate",
+                "nocopytruncate", "mail", "nomail", "olddir", "noolddir",
+                "size", "minsize", "maxsize", "shred", "noshred",
+                "tabooext", "taboopat", "nocompress", "ifempty",
+                "copy", "nocopy", "renamecopy", NULL
+            };
+            int is_global = 0;
+            for (int g = 0; globals[g]; g++)
+                if (strcmp(tok, globals[g]) == 0) is_global = 1;
+            if (!is_global) st->insert_at = i; /* include 或 stanza 路径行 */
+        }
+        if (depth == 0 && line_is_data(lines[i])) {
+            char tok1[128] = "", tok2[PATH_MAX] = "";
+            if (sscanf(p, "%127s %4095s", tok1, tok2) >= 1) {
+                if (strcmp(tok1, "rotate") == 0 && tok2[0])
+                    st->rotate = atoi(tok2);
+                else if (strcmp(tok1, "weekly") == 0 || strcmp(tok1, "daily") == 0 ||
+                         strcmp(tok1, "monthly") == 0 || strcmp(tok1, "hourly") == 0 ||
+                         strcmp(tok1, "yearly") == 0)
+                    st->period = 1;
+                else if (strcmp(tok1, "include") == 0 &&
+                         (strcmp(tok2, "/etc/logrotate.d") == 0 ||
+                          strcmp(tok2, "/etc/logrotate.d/") == 0))
+                    st->include_d = 1;
+            }
+        }
+        for (const char *q = lines[i]; *q; q++) {
+            if (*q == '{') depth++;
+            else if (*q == '}' && depth > 0) depth--;
+        }
+    }
+}
+
 static int scan_logrotate_config(struct findings *out)
 {
     char *content = NULL;
@@ -19557,16 +19801,18 @@ static int scan_logrotate_config(struct findings *out)
         findings_add(out, F_FAIL, "/etc/logrotate.conf 不存在，日志轮转未配置");
         return 0;
     }
-    int has_rotate = strstr(content, "rotate") != NULL;
-    int has_period = strstr(content, "weekly") != NULL || strstr(content, "daily") != NULL ||
-                     strstr(content, "monthly") != NULL;
-    int has_include = strstr(content, "include /etc/logrotate.d") != NULL;
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    struct logrotate_state st;
+    logrotate_parse(lines, n, &st);
+    free_lines(lines, n);
     free(content);
-    if (has_rotate) findings_add(out, F_PASS, "logrotate.conf 已配置 rotate 保留策略");
-    else findings_add(out, F_FAIL, "logrotate.conf 未配置 rotate 保留份数");
-    if (has_period) findings_add(out, F_PASS, "logrotate.conf 已配置轮转周期");
-    else findings_add(out, F_FAIL, "logrotate.conf 未配置轮转周期（weekly/daily/monthly）");
-    if (has_include) findings_add(out, F_PASS, "logrotate.conf 已 include /etc/logrotate.d");
+    if (st.rotate >= 1) findings_add(out, F_PASS, "logrotate.conf 已配置 rotate %d 保留策略", st.rotate);
+    else if (st.rotate == 0) findings_add(out, F_FAIL, "logrotate.conf 全局 rotate 0（不保留轮转日志）");
+    else findings_add(out, F_FAIL, "logrotate.conf 未配置全局 rotate 保留份数");
+    if (st.period) findings_add(out, F_PASS, "logrotate.conf 已配置轮转周期");
+    else findings_add(out, F_FAIL, "logrotate.conf 未配置全局轮转周期（weekly/daily/monthly）");
+    if (st.include_d) findings_add(out, F_PASS, "logrotate.conf 已 include /etc/logrotate.d");
     else findings_add(out, F_WARN, "logrotate.conf 未 include /etc/logrotate.d");
     return 0;
 }
@@ -19580,12 +19826,47 @@ static int fix_logrotate_config(struct txn *t)
     }
     char *content = NULL;
     if (v2_read("/etc/logrotate.conf", &content) != 0) return 1;
-    if (!strstr(content, "rotate")) txn_queue_fs_append(t, RP("/etc/logrotate.conf"), "rotate 4");
-    if (!strstr(content, "weekly") && !strstr(content, "daily") && !strstr(content, "monthly"))
-        txn_queue_fs_append(t, RP("/etc/logrotate.conf"), "weekly");
-    if (!strstr(content, "include /etc/logrotate.d"))
-        txn_queue_fs_append(t, RP("/etc/logrotate.conf"), "include /etc/logrotate.d");
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    struct logrotate_state st;
+    logrotate_parse(lines, n, &st);
+    if (st.rotate >= 1 && st.period && st.include_d) {
+        free_lines(lines, n);
+        free(content);
+        return 2;
+    }
+    struct sbuf sb;
+    sb_init(&sb);
+    int insert_at = st.insert_at >= 0 ? st.insert_at : n;
+    int depth = 0;
+    for (int i = 0; i <= n; i++) {
+        if (i == insert_at) {
+            if (!st.period) sb_addf(&sb, "weekly\n");
+            if (st.rotate < 0) sb_addf(&sb, "rotate 4\n");
+            if (!st.include_d && st.insert_at >= 0)
+                sb_addf(&sb, "include /etc/logrotate.d\n");
+        }
+        if (i == n) break;
+        /* 全局 rotate 0 就地改 4（深度 0 的 rotate 行）。 */
+        const char *p = lines[i];
+        while (*p == ' ' || *p == '\t') p++;
+        if (depth == 0 && st.rotate == 0 && strncmp(p, "rotate", 6) == 0 &&
+            (p[6] == ' ' || p[6] == '\t')) {
+            sb_addf(&sb, "rotate 4\n");
+            continue;
+        }
+        sb_addf(&sb, "%s\n", lines[i]);
+        for (const char *q = lines[i]; *q; q++) {
+            if (*q == '{') depth++;
+            else if (*q == '}' && depth > 0) depth--;
+        }
+    }
+    if (!st.include_d && st.insert_at < 0)
+        sb_addf(&sb, "include /etc/logrotate.d\n");
+    free_lines(lines, n);
     free(content);
+    txn_queue_fs_write(t, RP("/etc/logrotate.conf"), sb.buf ? sb.buf : "");
+    sb_free(&sb);
     return 0;
 }
 

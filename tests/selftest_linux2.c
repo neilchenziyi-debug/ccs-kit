@@ -183,6 +183,22 @@ static void test_modules(void)
     vwfile("/etc/modprobe.d/50-base.conf", "# base\n");
     full_cycle("usb_storage_disabled");
     full_cycle("unused_fs_modules_disabled");
+    /* cx：后排序文件 install 覆盖禁用、注释里 /bin/true 不算、
+     * /bin/falsey 不算——scan 须 FAIL（旧子串判定假 PASS）。 */
+    {
+        const struct check_item *it = find_item("unused_fs_modules_disabled");
+        CHECK(it != NULL);
+        vwfile("/etc/modprobe.d/zzz-override.conf",
+               "install cramfs /sbin/modprobe cramfs # /bin/true\n");
+        CHECK(scan_status(it) == F_FAIL);
+        vwfile("/etc/modprobe.d/zzz-override.conf",
+               "install cramfs /bin/falsey\n");
+        CHECK(scan_status(it) == F_FAIL);
+        char *zp = vpath("/etc/modprobe.d/zzz-override.conf");
+        unlink(zp);
+        free(zp);
+        CHECK(scan_status(it) == F_PASS);
+    }
 }
 
 static void test_systemd_files(void)
@@ -322,6 +338,16 @@ static void test_logging_files(void)
 {
     vwfile("/etc/logrotate.conf", "monthly\n");
     full_cycle("logrotate_config");
+    /* cx：注释行子串不算配置、rotate 0 FAIL、include tab 写法认。 */
+    {
+        const struct check_item *it = find_item("logrotate_config");
+        CHECK(it != NULL);
+        vwfile("/etc/logrotate.conf",
+               "# rotate weekly include /etc/logrotate.d\n"
+               "rotate 0\nweekly\ninclude\t/etc/logrotate.d/\n");
+        CHECK(scan_status(it) == F_FAIL);
+        full_cycle("logrotate_config");
+    }
     vwfile("/var/log/app.log", "log line\n");
     vchmod("/var/log/app.log", 0666);
     vwfile("/var/log/ok.log", "log line\n");
@@ -601,6 +627,15 @@ static void test_manual_items(void)
         txn_round_end(rd);
         vwfile("/lib/systemd/system/rescue.service",
                "[Service]\nExecStart=-/usr/lib/systemd/systemd-sulogin-shell rescue\n");
+        CHECK(scan_status(it) == F_PASS);
+        /* cx：/etc 覆盖为免密 shell 时不得因 /lib 旧文件假 PASS；
+         * 注释里 sulogin 不算。 */
+        vwfile("/etc/systemd/system/rescue.service",
+               "[Service]\n# sulogin\nExecStart=-/bin/bash\n");
+        CHECK(scan_status(it) == F_FAIL);
+        char *rp2 = vpath("/etc/systemd/system/rescue.service");
+        unlink(rp2);
+        free(rp2);
         CHECK(scan_status(it) == F_PASS);
     }
 }
