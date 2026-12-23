@@ -1466,6 +1466,9 @@ static void second_round_repair(const struct options *opt,
 {
     if (opt->dry_run || !sel || n <= 0) return;
     if (eng_interrupted()) { res->interrupted = 1; return; }
+    /* dq: supplement (keep-alive) not bound by round
+     * deadline - disarm txn/engine deadline for it */
+    txn_set_round_deadline_end(0);
     const struct check_item **cands =
         xmalloc((size_t)n * sizeof(void *));
     int ncand = 0;
@@ -1486,6 +1489,7 @@ static void second_round_repair(const struct options *opt,
         printf("补轮：终扫发现 %d 项初扫通过/保活类被修复副作用打坏，"
                "补修一轮（防无限循环仅一轮）\n", ncand);
     for (int i = 0; i < ncand; i++) {
+        if (eng_interrupted()) { res->interrupted = 1; break; }
         const struct check_item *it = cands[i];
         char reason[256];
         if (ccs_cli_fix_skip(it->id, F_FAIL, reason, sizeof(reason))) {
@@ -1673,6 +1677,14 @@ static int cmd_fix(const struct options *opt)
     if (!opt->dry_run && ensure_out_dir() != 0) return 1;
     ui_tip_fix_gate();
     round_deadline_arm(); /* deep18 B 整轮 deadline（0=关） */
+    /* dq: handler before initial scan */
+#ifdef _WIN32
+    int sig_installed = !opt->dry_run ? fix_signals_install_win() : 0;
+#else
+    struct sigaction old_int, old_term, old_hup;
+    int sig_installed = !opt->dry_run ? fix_signals_install(&old_int, &old_term, &old_hup) : 0;
+#endif
+    eng_interrupt_reset();
     const struct check_item **sel = NULL;
     int n = collect_selected(&sel);
     /* deep18 B P1-4：初扫状态/已尝试标记供补轮判定，sel
@@ -1823,15 +1835,6 @@ static int cmd_fix(const struct options *opt)
         backup_dir = default_backup_dir(ts);
     }
     struct txn_round *round = txn_round_begin(backup_dir, logf);
-#ifdef _WIN32
-    /* D4-P2-31：Windows 用 SetConsoleCtrlHandler（见上 fix_on_ctrl）。 */
-    int sig_installed = !opt->dry_run ? fix_signals_install_win() : 0;
-    eng_interrupt_reset();
-#else
-    struct sigaction old_int, old_term, old_hup;
-    int sig_installed = !opt->dry_run ? fix_signals_install(&old_int, &old_term, &old_hup) : 0;
-    eng_interrupt_reset();
-#endif
 
     int failed = 0, done = 0, skipped = 0, rollback_incomplete = 0; /* A10：回滚未完全成功的项数 */
     int partial = 0; /* deep16 B-P1-2：自动面完成、MANUAL/skip_reason 剩余 */
@@ -2276,6 +2279,14 @@ static int cmd_auto(const struct options *opt)
     }
     if (!opt->dry_run && ensure_out_dir() != 0) return 1;
     round_deadline_arm();
+    /* dq: handler before initial scan */
+#ifdef _WIN32
+    int sig_installed = !opt->dry_run ? fix_signals_install_win() : 0;
+#else
+    struct sigaction old_int, old_term, old_hup;
+    int sig_installed = !opt->dry_run ? fix_signals_install(&old_int, &old_term, &old_hup) : 0;
+#endif
+    eng_interrupt_reset();
     const struct check_item **sel = NULL;
     int n = collect_selected(&sel);
     int *init_status = xmalloc((size_t)(n > 0 ? n : 1) * sizeof(int));
@@ -2329,15 +2340,6 @@ static int cmd_auto(const struct options *opt)
     if (!opt->dry_run)
         backup_dir = default_backup_dir(ts);
     struct txn_round *round = txn_round_begin(backup_dir, logf);
-#ifdef _WIN32
-    /* D4-P2-31：Windows 用 SetConsoleCtrlHandler（见上 fix_on_ctrl）。 */
-    int sig_installed = !opt->dry_run ? fix_signals_install_win() : 0;
-    eng_interrupt_reset();
-#else
-    struct sigaction old_int, old_term, old_hup;
-    int sig_installed = !opt->dry_run ? fix_signals_install(&old_int, &old_term, &old_hup) : 0;
-    eng_interrupt_reset();
-#endif
     int done = 0, skipped = 0, failed = 0, rollback_incomplete = 0; /* A10：回滚未完全成功的项数 */
     int partial = 0; /* deep16 B-P1-2 */
     int warned = 0; /* deep17 P1-3 */
