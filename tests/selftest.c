@@ -1783,7 +1783,7 @@ static void write_stateful_systemctl(const char *stub)
     sb_add(&sb, stub);
     sb_add(&sb, "/unitfiles.txt\"\n  exit 0\nfi\nunit=\"$3\"\n"
                 "case \"$op\" in\n"
-                "  is-enabled) [ -f \"$d/$unit.disabled\" ] && exit 1; exit 0 ;;\n"
+                "  is-enabled) if [ -f \"$d/$unit.disabled\" ]; then echo disabled; exit 1; fi; echo enabled; exit 0 ;;\n"
                 "  is-active) [ -f \"$d/$unit.stopped\" ] && exit 3; exit 0 ;;\n"
                 "  disable|mask) : > \"$d/$unit.disabled\"; exit 0 ;;\n"
                 "  stop) : > \"$d/$unit.stopped\"; exit 0 ;;\n"

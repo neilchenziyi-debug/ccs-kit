@@ -1726,7 +1726,8 @@ static int cmd_fix(const struct options *opt)
         if (!opt->quiet) printf("没有需要修复的项。\n");
         free(cands); free(sel); free(init_status); free(attempted);
         facts_cached_release(); eng_probe_refresh(); /* 初扫已跑，释放在此补上 */
-        return (na_scope || contra_bad) ? 2 : 0;
+        if (na_scope || contra_bad || eng_interrupted()) return 2;
+        return g_contra_warn > 0 ? 3 : 0;
     }
     /* 依赖序排序 */
     {
@@ -2239,6 +2240,8 @@ static int cmd_auto(const struct options *opt)
     /* deep34 A-P1-1：auto 与 scan/fix 同平台门（dry-run 同拦）。 */
     if (!registry_platform_supported())
         return unsupported_platform_error("自动修复", NULL);
+    setenv("CCS_FIX_MODE", "1", 1);
+    if (opt->dry_run) ccs_dry_run_set(1);
     if (windows_fix_guard(opt) != 0) return 1;
     if (acquire_instance_lock() != 0) return 1;
     if (load_config_or_die(opt) != 0) return 1;
@@ -2659,7 +2662,7 @@ static int cmd_auto(const struct options *opt)
     if (failed || na_scope || contra_bad || nskip_fails > 0 || interrupted)
         return 2;
     if (!opt->dry_run && (final_bad > 0 || final_unsup > 0)) return 2;
-    if (nremain > 0) return 3; /* deep21 P2-1 dry-run 同口径 */
+    if (nremain > 0 || g_contra_warn > 0) return 3;
     if (!opt->dry_run && (final_warn > 0 || final_manual > 0)) return 3;
     if (log_failed) return 1; /* deep21 P2-11 */
     return 0;

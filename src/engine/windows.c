@@ -1135,11 +1135,14 @@ int eng_read(const char *path, char **buf, size_t *len)
     while ((rd = fread(chunk, 1, sizeof(chunk), f)) > 0) {
         /* 资源上限：与 posix.c 同口径（M6）。 */
         if (sb.len + rd > CCS_ENG_MAX_READ_BYTES) { bad = 1; break; }
-        sb_addn(&sb, chunk, rd);
+        if (sb_addn(&sb, chunk, rd) != 0) { bad = 1; break; }
     }
     if (ferror(f)) bad = 1;
     fclose(f);
     if (bad) { sb_free(&sb); return -1; }
+    if (!len && sb.buf && memchr(sb.buf, '\0', sb.len)) {
+        sb_free(&sb); return -1; /* embedded NUL: text fail-closed */
+    }
     if (!sb.buf) { sb.buf = xstrdup(""); sb.cap = 1; }
     *buf = sb.buf;
     if (len) *len = sb.len;

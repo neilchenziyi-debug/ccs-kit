@@ -1245,7 +1245,10 @@ static int eng_service_freebsd(EngSvcOp op, const char *unit, EngResult *diag)
     case ENGSVC_RELOAD: {
         /* deep17 P2-5：未运行不拉起；运行中只 reload 不 restart。 */
         const char *ast[] = {"service", clean, "status", NULL};
-        if (fb_step(ast, NULL, 0) != 0) {
+        EngResult sr = eng_shell_argv(ast);
+        int src_rc = sr.rc; eng_result_free(&sr);
+        if (src_rc < 0) return -1;
+        if (src_rc != 0) {
             if (diag) {
                 diag->rc = 0; diag->out = xstrdup("");
                 diag->err = xstrdup("RELOAD：服务未运行，未 reload/未拉起（配置已落盘）");
@@ -1385,12 +1388,18 @@ static int eng_service_openbsd(EngSvcOp op, const char *unit, EngResult *diag)
     }
     case ENGSVC_RELOAD: {
         /* deep17 P2-5：未运行不拉起；运行中只 reload 不 restart。 */
-        if (ob_step("check", clean, NULL, 0) != 0) {
+        {
+            const char *ca[] = {"rcctl", "check", clean, NULL};
+            EngResult sr = eng_shell_argv(ca);
+            int src_rc = sr.rc; eng_result_free(&sr);
+            if (src_rc < 0) return -1;
+            if (src_rc != 0) {
             if (diag) {
                 diag->rc = 0; diag->out = xstrdup("");
                 diag->err = xstrdup("RELOAD：服务未运行，未 reload/未拉起（配置已落盘）");
             }
             return 0;
+            }
         }
         return ob_step("reload", clean, diag, 0);
     }
@@ -1544,6 +1553,9 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
     if (r.rc < 0) { fill_diag(diag, &r); return -1; }
     if (query && r.truncated) { fill_diag(diag, &r); return -1; }
     if (query) {
+        if (op == ENGSVC_IS_ENABLED && (!r.out || !*trim(r.out))) {
+            fill_diag(diag, &r); return -1;
+        }
         if (op == ENGSVC_IS_ENABLED && r.out && *trim(r.out)) {
             int cls = systemd_enabled_classify(r.out);
             if (cls >= 0) { eng_result_free(&r); return cls; }
