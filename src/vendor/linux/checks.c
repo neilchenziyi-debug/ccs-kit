@@ -20424,19 +20424,72 @@ static int v2_dir_data_contains(const char *dir, const char *suffix,
     return found;
 }
 
+
+/* dn: chrony source = pool/server/peer directive whose
+ * options lack noselect/offline. Substring match counted
+ * comments/other keys and noselect-only sources. */
+static int chrony_file_has_source(const char *abs)
+{
+    char *content = NULL;
+    if (v2_read(abs, &content) != 0) return 0;
+    int n = 0, found = 0;
+    char **lines = split_lines(content, &n);
+    for (int i = 0; i < n && !found; i++) {
+        if (!line_is_data(lines[i])) continue;
+        char t0[32];
+        if (line_token(lines[i], 0, t0, sizeof(t0)) != 0) continue;
+        if (strcmp(t0, "pool") != 0 && strcmp(t0, "server") != 0 &&
+            strcmp(t0, "peer") != 0)
+            continue;
+        int bad = 0;
+        for (int k = 1; k < 16; k++) {
+            char tk[64];
+            if (line_token(lines[i], k, tk, sizeof(tk)) != 0) break;
+            if (strcmp(tk, "noselect") == 0 ||
+                strcmp(tk, "offline") == 0)
+                bad = 1;
+        }
+        if (!bad) found = 1;
+    }
+    free_lines(lines, n);
+    free(content);
+    return found;
+}
+static int chrony_dir_has_source(const char *dir, const char *suffix)
+{
+    char **names = NULL; size_t nn = 0;
+    char *rd = rp_alloc(dir);
+    if (eng_listdir(rd, &names, &nn) != 0) { free(rd); return 0; }
+    free(rd);
+    int found = 0;
+    for (size_t i = 0; i < nn && !found; i++) {
+        if (suffix && !ends_with(names[i], suffix)) continue;
+        char *orig = str_fmt("%s/%s", dir, names[i]);
+        if (chrony_file_has_source(orig)) found = 1;
+        free(orig);
+    }
+    eng_listdir_free(names, nn);
+    return found;
+}
+static int chrony_configured(void)
+{
+    return chrony_file_has_source("/etc/chrony/chrony.conf") ||
+           chrony_file_has_source("/etc/chrony.conf") ||
+           chrony_dir_has_source("/etc/chrony/sources.d", ".sources") ||
+           chrony_dir_has_source("/etc/chrony/conf.d", ".conf");
+}
+
 static int v2_timesync_configured(void)
 {
-    if (v2_data_line_contains("/etc/chrony/chrony.conf", "pool") == 1 ||
-        v2_data_line_contains("/etc/chrony/chrony.conf", "server") == 1) return 1;
-    if (v2_data_line_contains("/etc/chrony.conf", "pool") == 1 ||
-        v2_data_line_contains("/etc/chrony.conf", "server") == 1) return 1;
-    if (v2_dir_data_contains("/etc/chrony/sources.d", ".sources", "pool") ||
-        v2_dir_data_contains("/etc/chrony/sources.d", ".sources", "server") ||
-        v2_dir_data_contains("/etc/chrony/conf.d", ".conf", "pool") ||
-        v2_dir_data_contains("/etc/chrony/conf.d", ".conf", "server")) return 1;
+    if (chrony_configured()) return 1;
     char *v = ccs_systemd_effective_kv("timesyncd.conf", "Time", "NTP");
     int ok = v && *v;
     free(v);
+    if (!ok) {
+        v = ccs_systemd_effective_kv("timesyncd.conf", "Time", "FallbackNTP");
+        ok = v && *v;
+        free(v);
+    }
     return ok;
 }
 
@@ -20476,15 +20529,7 @@ static int fix_time_synchronization(struct txn *t)
     /* deep19 A P1-1：chrony 与 systemd-timesyncd/ntp 互斥，
      * install chrony 会连带删 timesyncd。已有任一时间源
      * 配置时只 enable 对应服务，不装 chrony 制造互斥删除。 */
-    int chrony_cfg =
-        v2_data_line_contains("/etc/chrony/chrony.conf", "pool") == 1 ||
-        v2_data_line_contains("/etc/chrony/chrony.conf", "server") == 1 ||
-        v2_data_line_contains("/etc/chrony.conf", "pool") == 1 ||
-        v2_data_line_contains("/etc/chrony.conf", "server") == 1 ||
-        v2_dir_data_contains("/etc/chrony/sources.d", ".sources", "pool") ||
-        v2_dir_data_contains("/etc/chrony/sources.d", ".sources", "server") ||
-        v2_dir_data_contains("/etc/chrony/conf.d", ".conf", "pool") ||
-        v2_dir_data_contains("/etc/chrony/conf.d", ".conf", "server");
+    int chrony_cfg = chrony_configured();
     if (chrony_cfg) {
         v2_queue_svc_enable(t, "chrony");
         return 0;
