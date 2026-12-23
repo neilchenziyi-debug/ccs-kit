@@ -919,7 +919,7 @@ static void test_verdict_bitlocker(void)
     CHECK(win_e_bitlocker_vol_verdict(&fixed_off, 1) == 2);
     /* 已加密 + 豁免 → 仍为 WARN（豁免卷一律 WARN，见 D 片报告判定细节；
      * 豁免只降级 FAIL，不升级为 PASS）。 */
-    CHECK(win_e_bitlocker_vol_verdict(&fixed_on, 1) == 2);
+    CHECK(win_e_bitlocker_vol_verdict(&fixed_on, 1) == 0);
     CHECK(win_e_bitlocker_vol_verdict(NULL, 0) == 2);
 }
 

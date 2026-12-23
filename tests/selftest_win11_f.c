@@ -495,8 +495,8 @@ static void test_ifeo_predicates(void)
     CHECK(win_f_debugger_is_system("%SystemRoot%\\System32\\windbg.exe") == 1);
     /* deep12 B-P1-5：相对 system32\\ 不豁免（解析目录不确定） */
     CHECK(win_f_debugger_is_system("System32\\cdb.exe") == 0);
-    CHECK(win_f_debugger_is_system("vsjitdebugger.exe") == 1);
-    CHECK(win_f_debugger_is_system("windbg.exe -p %ld -e %ld") == 1);
+    CHECK(win_f_debugger_is_system("vsjitdebugger.exe") == 0);
+    CHECK(win_f_debugger_is_system("windbg.exe -p %ld -e %ld") == 0);
     CHECK(win_f_debugger_is_system(NULL) == 1);
     CHECK(win_f_debugger_is_system("") == 1);
     /* 非系统：用户可写目录、ProgramData、假 System32 分量、第三方裸名 */

@@ -1807,8 +1807,10 @@ int win_server_snmp_community_bad(const char *text)
         char *t = trim(lines[i]);
         if (strncasecmp(t, "COMMUNITY=", 10) != 0) continue;
         const char *v = t + 10;
-        if (strcasecmp(v, "public") == 0 ||
-            strcasecmp(v, "private") == 0)
+        /* ds: collector emits COMMUNITY=x|RIGHTS=n */
+        size_t vl = strcspn(v, "|");
+        if ((vl == 6 && strncasecmp(v, "public", 6) == 0) ||
+            (vl == 7 && strncasecmp(v, "private", 7) == 0))
             bad = 1;
     }
     free_lines(lines, n);
@@ -4250,10 +4252,15 @@ static const char *rights_normalize(const char *h)
         { "SYSTEM", "S-1-5-18" },
         { NULL, NULL }
     };
-    for (int i = 0; MAP[i].name; i++)
-        if (strcasecmp(bare, MAP[i].name) == 0 &&
-            strncasecmp(h, "NT SERVICE\\", 11) != 0)
-            return MAP[i].sid;
+    /* ds: only bare / BUILTIN / NT AUTHORITY names map to
+     * builtin SIDs; OTHER\\Administrators must not */
+    int prefix_ok = bare == h ||
+                    strncasecmp(h, "BUILTIN\\", 8) == 0 ||
+                    strncasecmp(h, "NT AUTHORITY\\", 13) == 0;
+    if (prefix_ok)
+        for (int i = 0; MAP[i].name; i++)
+            if (strcasecmp(bare, MAP[i].name) == 0)
+                return MAP[i].sid;
     return h;
 }
 int win_server_cis_rights_verdict(const char *holders_csv,

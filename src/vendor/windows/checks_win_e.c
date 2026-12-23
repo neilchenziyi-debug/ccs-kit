@@ -726,7 +726,11 @@ int win_e_bitlocker_is_fixed_type(const char *type)
 int win_e_bitlocker_vol_verdict(const struct win_e_bitlocker_vol *v, int exempt)
 {
     if (!v) return 2;
-    if (exempt) return 2; /* 已列入场景豁免：只提示，不判 FAIL */
+    /* ds: exempt only downgrades FAIL; encrypted = PASS */
+    if (exempt && strcasecmp(v->prot, "On") == 0 &&
+        !(v->pct >= 0 && v->pct < 100))
+        return 0;
+    if (exempt) return 2;
     if (strcasecmp(v->prot, "On") == 0) {
         /* deep10 D-41：保护开但加密未完成（pct<100）不算已加密达标 */
         if (v->pct >= 0 && v->pct < 100) return 2;
@@ -2932,11 +2936,11 @@ static int fix_defender_hardening(struct txn *t)
     sb_init(&sb);
     sb_add(&sb, "$ErrorActionPreference='Stop';");
     int queued = 0;
-    if (d.maps == 0 || d.maps == -1) {
+    if (d.maps < expected_maps) {
         sb_addf(&sb, "Set-MpPreference -MAPSReporting %ld;", expected_maps);
         queued = 1;
     }
-    if (d.block_at_first_seen_disabled == 1) {
+    if (d.block_at_first_seen_disabled != 0) {
         sb_add(&sb, "Set-MpPreference -DisableBlockAtFirstSeen $false;");
         queued = 1;
     }
@@ -2948,7 +2952,7 @@ static int fix_defender_hardening(struct txn *t)
         sb_add(&sb, "Set-MpPreference -PUAProtection 1;");
         queued = 1;
     }
-    if (d.script_disabled == 1) {
+    if (d.script_disabled != 0) {
         sb_add(&sb, "Set-MpPreference -DisableScriptScanning $false;");
         queued = 1;
     }

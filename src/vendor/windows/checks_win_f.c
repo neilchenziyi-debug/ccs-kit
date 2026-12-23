@@ -847,7 +847,9 @@ static int win_f_csv_match_path(const char *csv, const char *value)
     int found = 0;
     for (size_t i = 0; i < tv.n; i++) {
         if (strcasecmp(tv.v[i], value) == 0) found = 1;
-        else {
+        else if (!strchr(tv.v[i], '\\') && !strchr(tv.v[i], '/')) {
+            /* ds: basename match only for bare-name entries;
+             * full-path entry must match full path */
             char ebase[512];
             win_f_base_name(tv.v[i], ebase, sizeof(ebase));
             if (vbase[0] && ebase[0] && strcasecmp(vbase, ebase) == 0) found = 1;
@@ -932,7 +934,7 @@ int win_f_debugger_is_system(const char *cmd)
     for (int i = 0; DEBUGGERS[i]; i++)
         if (strcmp(base, DEBUGGERS[i]) == 0) known = 1;
     if (!known) return 0;
-    if (base == low) return 1; /* 裸名已知调试器 */
+    if (base == low) return 0; /* ds: bare name resolution uncertain, no exempt */
     /* 目录部分须恰为系统目录（相对 system32\\ 不豁免：解析目录
      * 不确定；C:\\evil\\windows\\system32\\ 不豁免） */
     size_t dirlen = (size_t)(base - low);

@@ -121,7 +121,7 @@ static void test_ifeo(void)
         "%SystemRoot%\\System32\\ntsd.exe") == 1);
     CHECK(win_f_debugger_is_system(
         "C:\\evil\\windows\\system32\\vsjitdebugger.exe") == 0);
-    CHECK(win_f_debugger_is_system("vsjitdebugger.exe") == 1);
+    CHECK(win_f_debugger_is_system("vsjitdebugger.exe") == 0);
     CHECK(win_f_debugger_is_system(
         "\"C:\\Program Files\\Windows Kits\\10\\Debuggers\\x64\\windbg.exe\"") == 1);
 }
