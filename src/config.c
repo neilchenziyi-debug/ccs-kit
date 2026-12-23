@@ -1242,6 +1242,42 @@ char **cfg_get_list(const char *section, const char *key, int *n)
 {
     const char *v = cfg_get(section, key);
     if (!v) { if (n) *n = 0; return NULL; }
+    /* dj: unify with schema split_list grammar - comma
+     * present means comma-split only, unquoted items keep
+     * inner spaces ("John Smith, alice" = 2 items, not 3);
+     * quoted junk discarded to comma. No comma keeps
+     * whitespace split below. */
+    if (strcmp(section, "scenario") == 0 && strchr(v, ',')) {
+        struct strvec sv = {0};
+        const char *p2 = v;
+        for (;;) {
+            while (*p2 == ' ' || *p2 == '\t') p2++;
+            if (!*p2) break;
+            if (*p2 == '"' || *p2 == '\'') {
+                char q = *p2++;
+                const char *e = p2;
+                while (*e && !(*e == q &&
+                       (q == '"' || e[1] == '\0' || e[1] == ',' ||
+                        e[1] == ' ' || e[1] == '\t')))
+                    e++;
+                if (e > p2)
+                    sv_push(&sv, xstrndup(p2, (size_t)(e - p2)));
+                p2 = *e ? e + 1 : e;
+                while (*p2 && *p2 != ',') p2++;
+                if (*p2 == ',') p2++;
+                continue;
+            }
+            const char *comma = strchr(p2, ',');
+            size_t len = comma ? (size_t)(comma - p2) : strlen(p2);
+            while (len > 0 && (p2[len - 1] == ' ' || p2[len - 1] == '\t'))
+                len--;
+            if (len > 0) sv_push(&sv, xstrndup(p2, len));
+            if (!comma) break;
+            p2 = comma + 1;
+        }
+        if (n) *n = (int)sv.n;
+        return sv.v;
+    }
     char *copy = xstrdup(v);
     struct strvec sv = {0};
     char *p = copy;
