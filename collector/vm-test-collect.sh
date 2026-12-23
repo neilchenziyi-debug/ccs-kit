@@ -451,7 +451,7 @@ def redact(t):
     t = re.sub(r'(?i)(\bnet\s+user\s+\S+\s+)(?![/\-])(?:"[^"]*"|\S+)(\s+/add\b)', r'\1(已脱敏)\2', t)
     t = re.sub(r'(?i)(\b(?:dsadd|dsmod)\b[^\r\n]*?\s-pwd\s+)(?:"[^"]*"|\S+)', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\bnet\s+user\s+(?!/add\b)\S+\s+)(?![/\-])(?:"[^"]*"|\S+)', r'\1(已脱敏)', t)
-    t = re.sub(r'(?i)(\b' + excl + r'(?:password|passwd|pwd)\s+is\s+)(?:"[^"]*"|\'[^\']*\'|\S+)', r'\1(已脱敏)', t)
+    t = re.sub(r'(?i)(\b' + excl + r'(?:password|passwd|pwd)\s+is\s+).*$', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)([?&](?:key|auth|sig|signature|access[_-]?token|api[_-]?key)=)[^&\s"\'<>]+', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]+', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\bAuthorization\s*:\s*Basic\s+)[A-Za-z0-9+/=]+', r'\1(已脱敏)', t)
@@ -471,7 +471,7 @@ def redact(t):
     t = re.sub(r"(?i)('" + excl + np_ + r"'\s*:\s*')[^']*(')", r'\1(已脱敏)\2', t)
     # deep39 A-P1-4 same table as ps1
     t = re.sub(r'(?i)(\bcurl\b[^\r\n]*?\s-u)(?![\s\-])([^:\s"\']+:)(?:"[^"]*"|\S+)', r'\1\2(已脱敏)', t)
-    t = re.sub(r'(?i)(\b' + excl + r'(?:password|passwd|pwd)\s+is\s*:?\s*)(?:"[^"]*"|\'[^\']*\'|\S+)', r'\1(已脱敏)', t)
+    t = re.sub(r'(?i)(\b' + excl + r'(?:password|passwd|pwd)\s+is\s*:?\s*).*$', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\bnet\s+use\s+(?:[A-Za-z]:|\*)?\s*\\\\\S+(?:\s+/[A-Za-z]+(?::\S*)?)*\s+)(?![/\-])(?:"[^"]*"|\S+)', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\bschtasks\b[^"\r\n]*?\s/rp[:=]\s*)(?:"[^"]*"|\S+)', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\bgpresult\b[^\r\n]*?\s/p(?:[:=]|\s+))(?:"[^"]*"|\S+)', r'\1(已脱敏)', t)
@@ -514,7 +514,7 @@ def redact(t):
     t = re.sub(r'(?i)(\bopenssl\s+enc\b[^\r\n]*?\s-k\s+)(?:\"[^\"]*\"|\'[^\']*\'|\S+)', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\bvault\s+login\s+)(?!-)(?:\"[^\"]*\"|\'[^\']*\'|\S+)', r'\1(已脱敏)', t)
     # deep46 A-P1-6: Chinese copula + Oracle carriers
-    t = re.sub(r'(?i)((?:密码|口令|密钥|令牌|password|passwd|pwd)\s*(?:为|是)\s*)(?:"[^"]*"|\'[^\']*\'|[^\s;,，。]+)', r'\1(已脱敏)', t)
+    t = re.sub(r'(?i)((?:密码|口令|密钥|令牌|password|passwd|pwd)\s*(?:为|是)\s*).*$', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\b(?:sqlplus|impdp|expdp|sqlldr)\b[^\r\n]*?\s\S+?/)(?:"[^"]*"|[^\s@]+)(@)', r'\1(已脱敏)\2', t)
     t = re.sub(r'(?i)(\brman\b[^\r\n]*?\btarget\s+\S+?/)(?:"[^"]*"|[^\s@]+)(@)', r'\1(已脱敏)\2', t)
     t = re.sub(r'(?is)(<[^>]*\bN\s*=\s*"(?:[\w.-]+:)?' + excl + np_ + r'"[^>]*>)(?:<!\[CDATA\[.*?\]\]>|(?:(?!</).)*?)(</[\w.-]+>)', r'\1(已脱敏)\2', t)
@@ -529,7 +529,8 @@ def redact(t):
     t = re.sub(r'(?i)(\bansible-vault\s+encrypt_string\b(?:\s+--(?:name|vault-id|vault-password-file|encrypt-vault-id|stdin-name)(?:=\S+|\s+\S+)|\s+--show-input)*\s+)(?!--)(?:"[^"]*"|\'[^\']*\'|\S+)', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\bhtpasswd\b[^\r\n]*?\s-[A-Za-z]*b[A-Za-z]*\s+\S+\s+)(?:"[^"]*"|\S+)', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\b(?:echo|printf)\b)[^\r\n|]*?(\|\s*(?:sudo\s+)?(?:passwd\s+--stdin|chpasswd)\b)', r'\1 (已脱敏) \2', t)
-    t = re.sub(r'(?i)(\b(?:sshpass|docker\s+login|mysql|mariadb|mysqldump)\b[^\r\n]*?\s-p\s+)(?:"[^"]*"|\'[^\']*\'|\S+)', r'\1(已脱敏)', t)
+    t = re.sub(r'(?i)(\b(?:sshpass|docker\s+login)\b[^\r\n]*?\s-p\s+).*$', r'\1(已脱敏)', t)
+    t = re.sub(r'(?i)(\b(?:mysql|mariadb|mysqldump)\b[^\r\n]*?\s-p\s+)(?:\"[^\"]*\"|\'[^\']*\'|\S+)', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\bopenssl\s+passwd\b(?:\s+-\S+)*\s+)(?:"[^"]*"|\'[^\']*\'|\S+)', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\bmkpasswd\b(?:\s+-(?:m|S|R)\s+\S+|\s+-\S+)*\s+)(?:"[^"]*"|\'[^\']*\'|\S+)', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\b(?:useradd|usermod|adduser)\b[^\r\n]*?\s(?:-p|--password)(?:=|\s+))(?:"[^"]*"|\'[^\']*\'|\S+)', r'\1(已脱敏)', t)
@@ -801,7 +802,7 @@ scenario_confirm_lines() {
   awk -v keys="$KNOWN_SCENARIO_KEYS" '
     BEGIN { in_scen = 1; n = split(keys, ka, " "); for (i = 1; i <= n; i++) known[ka[i]] = 1 }
     /^[[:space:]]*\[/ {
-      in_scen = ($0 ~ /^[[:space:]]*\[scenario\][[:space:]]*([#;].*)?\r?$/)
+      in_scen = ($0 ~ /^[[:space:]]*\[[[:space:]]*scenario[[:space:]]*\][[:space:]]*([#;].*)?\r?$/)
       next
     }
     in_scen && match($0, /^[[:space:]]*[A-Za-z_][A-Za-z0-9_-]*[[:space:]]*=/) {
@@ -818,7 +819,7 @@ scenario_valid() {
   awk -v keys="$KNOWN_SCENARIO_KEYS" '
     BEGIN { in_scen = 1; n = split(keys, ka, " "); for (i = 1; i <= n; i++) known[ka[i]] = 1 }
     /^[[:space:]]*\[/ {
-      in_scen = ($0 ~ /^[[:space:]]*\[scenario\][[:space:]]*([#;].*)?\r?$/)
+      in_scen = ($0 ~ /^[[:space:]]*\[[[:space:]]*scenario[[:space:]]*\][[:space:]]*([#;].*)?\r?$/)
       next
     }
     in_scen && match($0, /^[[:space:]]*[A-Za-z_][A-Za-z0-9_-]*[[:space:]]*=/) {
@@ -846,11 +847,11 @@ scenario_has_key() {
       low = tolower(tok)
       if (low == "none" || low == "null" || low == "unknown" || low == "tbd") return 0
       if (tok ~ /\.\./) return 0
-      return (tok ~ /^[A-Za-z0-9_][A-Za-z0-9_.\/@$-]*$/)
+      return (tok ~ /^[A-Za-z0-9_\200-\377][A-Za-z0-9_.\/@$\047\\()\200-\377-]*$/)
     }
     BEGIN { in_scen = 1 }
     /^[[:space:]]*\[/ {
-      in_scen = ($0 ~ /^[[:space:]]*\[scenario\][[:space:]]*([#;].*)?\r?$/)
+      in_scen = ($0 ~ /^[[:space:]]*\[[[:space:]]*scenario[[:space:]]*\][[:space:]]*([#;].*)?\r?$/)
       next
     }
     in_scen {
@@ -882,7 +883,7 @@ scenario_key_present() {
   awk -v want="$2" '
     BEGIN { in_scen = 1 }
     /^[[:space:]]*\[/ {
-      in_scen = ($0 ~ /^[[:space:]]*\[scenario\][[:space:]]*([#;].*)?\r?$/)
+      in_scen = ($0 ~ /^[[:space:]]*\[[[:space:]]*scenario[[:space:]]*\][[:space:]]*([#;].*)?\r?$/)
       next
     }
     in_scen {
@@ -905,7 +906,7 @@ scenario_unknown_keys() {
   awk -v keys="$KNOWN_SCENARIO_KEYS" '
     BEGIN { in_scen = 1; n = split(keys, ka, " "); for (i = 1; i <= n; i++) known[ka[i]] = 1 }
     /^[[:space:]]*\[/ {
-      in_scen = ($0 ~ /^[[:space:]]*\[scenario\][[:space:]]*([#;].*)?\r?$/)
+      in_scen = ($0 ~ /^[[:space:]]*\[[[:space:]]*scenario[[:space:]]*\][[:space:]]*([#;].*)?\r?$/)
       next
     }
     in_scen && match($0, /^[[:space:]]*[A-Za-z_][A-Za-z0-9_-]*[[:space:]]*=/) {
@@ -920,7 +921,7 @@ scenario_empty_lines() {
   awk -v keys="$KNOWN_SCENARIO_KEYS" '
     BEGIN { in_scen = 1; n = split(keys, ka, " "); for (i = 1; i <= n; i++) known[ka[i]] = 1 }
     /^[[:space:]]*\[/ {
-      in_scen = ($0 ~ /^[[:space:]]*\[scenario\][[:space:]]*([#;].*)?\r?$/)
+      in_scen = ($0 ~ /^[[:space:]]*\[[[:space:]]*scenario[[:space:]]*\][[:space:]]*([#;].*)?\r?$/)
       next
     }
     in_scen && match($0, /^[[:space:]]*[A-Za-z_][A-Za-z0-9_-]*[[:space:]]*=/) {
@@ -948,11 +949,11 @@ scenario_bad_account_lines() {
       low = tolower(tok)
       if (low == "none" || low == "null" || low == "unknown" || low == "tbd") return 0
       if (tok ~ /\.\./) return 0
-      return (tok ~ /^[A-Za-z0-9_][A-Za-z0-9_.\/@$-]*$/)
+      return (tok ~ /^[A-Za-z0-9_\200-\377][A-Za-z0-9_.\/@$\047\\()\200-\377-]*$/)
     }
     BEGIN { in_scen = 1 }
     /^[[:space:]]*\[/ {
-      in_scen = ($0 ~ /^[[:space:]]*\[scenario\][[:space:]]*([#;].*)?\r?$/)
+      in_scen = ($0 ~ /^[[:space:]]*\[[[:space:]]*scenario[[:space:]]*\][[:space:]]*([#;].*)?\r?$/)
       next
     }
     in_scen && match($0, /^[[:space:]]*(authorized_users|admins)[[:space:]]*=/) {
@@ -981,7 +982,7 @@ scenario_duplicate_keys() {
   # 不误报（只数 [scenario] 段内；无段头时按 scenario 段计）
   awk '
     /^[[:space:]]*\[/ {
-      in_scen = ($0 ~ /^[[:space:]]*\[scenario\][[:space:]]*([#;].*)?\r?$/)
+      in_scen = ($0 ~ /^[[:space:]]*\[[[:space:]]*scenario[[:space:]]*\][[:space:]]*([#;].*)?\r?$/)
       next
     }
     BEGIN { in_scen = 1 }
@@ -1002,7 +1003,9 @@ scenario_duplicate_keys() {
 # （config.c 段感知加载），collector 旧口径无段头按 scenario
 # 段计会放行、工具却整文件拒绝——fix 前明示拒绝，scan 照常。
 scenario_has_header() {
-  grep -qE '^[[:space:]]*\[scenario\][[:space:]]*([#;].*)?\r?$' "$1" 2>/dev/null
+  awk 'NR==1 { sub(/^\357\273\277/, "") }
+       /^[[:space:]]*\[[[:space:]]*scenario[[:space:]]*\][[:space:]]*([#;].*)?\r?$/ { f=1 }
+       END { exit(f ? 0 : 1) }' "$1" 2>/dev/null
 }
 
 COMPLETED=0
@@ -1104,14 +1107,15 @@ bundle_partial() {
   fi
   if [ -L "$partial" ]; then rm -f "$partial"; fi
   # deep49 B-P2-5: tmp must not be a pre-planted link
-  rm -f "$partial.tmp" 2>/dev/null || true
-  if (umask 077; tar -czf "$partial.tmp" -C "$BUNDLE_DIR" "$(basename "$OUT_DIR")") 2>/dev/null && \
-     chmod 600 "$partial.tmp" 2>/dev/null && \
-     mv "$partial.tmp" "$partial" 2>/dev/null; then
+  partial_tmp="$(mktemp "$partial.tmp.XXXXXX" 2>/dev/null)" || partial_tmp=""
+  if [ -n "$partial_tmp" ] && [ ! -L "$partial_tmp" ] && \
+     (umask 077; tar -czf "$partial_tmp" -C "$BUNDLE_DIR" "$(basename "$OUT_DIR")") 2>/dev/null && \
+     [ ! -L "$partial_tmp" ] && chmod 600 "$partial_tmp" 2>/dev/null && \
+     mv "$partial_tmp" "$partial" 2>/dev/null; then
     chmod 600 "$partial" 2>/dev/null || true
     echo "已打包部分报告（中断打包）: $partial" >&2
   else
-    rm -f "$partial.tmp" 2>/dev/null || true
+    [ -n "${partial_tmp:-}" ] && rm -f "$partial_tmp" 2>/dev/null || true
     echo "中断打包失败，已采部分在报告目录: $OUT_DIR" >&2
   fi
 }
@@ -2042,6 +2046,17 @@ elif [ "${SYMLINK_ARTIFACT:-0}" -eq 1 ]; then
     FIX_REFUSED="产物是符号链接，拒绝执行，fix 未执行；请拷真实文件后重跑 --fix"
     printf '%s\n' "$FIX_REFUSED" >"$OUT_DIR/22-fix-refused.txt"
   fi
+elif [ "${ARTIFACT_HASH_MISMATCH:-0}" -eq 1 ] && ! {
+       [ -t 0 ] && printf 'manifest 未核对/不一致。执行未核产物（--version/scan/dry-run，非 root）请输入 run-hash 并回车，其他输入只收快照：' && read -r _run_hash_ans && [ "$_run_hash_ans" = "run-hash" ]; }; then
+  log "错误：manifest 未核对且未输入 run-hash 确认，拒绝执行未核产物（只收快照，收集包 exit 6）。"
+  printf 'manifest 未核对/不一致且未确认 run-hash，产物未执行。本包只有系统快照（收集包退出码 6）。\n' >"$OUT_DIR/20-artifact-unverified.txt"
+  CAPTURE_TIMEOUT=60
+  run_capture 20-artifact-sha256 sha256sum "$ARTIFACT"
+  run_capture 20-artifact-stat stat "$ARTIFACT"
+  if [ "$MODE" = "fix" ] && [ -z "$FIX_REFUSED" ]; then
+    FIX_REFUSED="manifest 未核对且未确认 run-hash，fix 未执行"
+    printf '%s\n' "$FIX_REFUSED" >"$OUT_DIR/22-fix-refused.txt"
+  fi
 else
   chmod +x "$ARTIFACT" 2>/dev/null || true
   # deep24 P1-8：scan/forensics 含 apt 模拟+全盘遍历，慢盘 VM 300s 易被杀，统一 900s
@@ -2226,7 +2241,7 @@ else
       if awk -v op="$OPERATOR_NAME" '
         BEGIN { in_scen = 1 }
         /^[[:space:]]*\[/ {
-          in_scen = ($0 ~ /^[[:space:]]*\[scenario\][[:space:]]*([#;].*)?\r?$/)
+          in_scen = ($0 ~ /^[[:space:]]*\[[[:space:]]*scenario[[:space:]]*\][[:space:]]*([#;].*)?\r?$/)
           next
         }
         in_scen && /^[[:space:]]*(authorized_users|admins)[[:space:]]*=/ {
@@ -2318,6 +2333,7 @@ else
       fi
       printf '确认执行 fix 请输入 %s 并回车，其他任何输入取消：' "$CONFIRM_WORD"
       read -r confirm || confirm=""
+      if [ "$confirm" = "$CONFIRM_WORD" ] && [ "${#SUDO[@]}" -gt 0 ]; then sudo -v || true; fi
       if [ "$confirm" != "$CONFIRM_WORD" ]; then
         log "你取消了 fix（未输入 $CONFIRM_WORD）。scan 报告照常打包。"
         printf '用户在确认环节取消 fix。\n' >"$OUT_DIR/22-fix-cancelled.txt"
@@ -2337,9 +2353,7 @@ else
       else
         ART_SUDO=("${SUDO[@]}")
         FIX_CMD=("${ART_SUDO[@]}" "$ARTIFACT" fix --scenario "$SCENARIO_EXEC")
-        # sudo 凭据可能已过期，先在前台刷新，密码提示可见；
-        # 之后 fix 内的 sudo 不再中途要密码打断清单。
-        if [ "${#SUDO[@]}" -gt 0 ]; then sudo -v || true; fi
+        # sudo 已在 sha 复核前刷新，复核紧贴 exec
         cd "$SCRIPT_DIR" || exit 1
         # deep48 B-P2: background in same process group
         # (tty interaction kept, no job control) +
@@ -2480,11 +2494,11 @@ BUNDLE_SIZE=""
 BUNDLE_SHA=""
 if [ -L "$BUNDLE" ]; then rm -f "$BUNDLE"; fi
 # deep49 B-P2-5: tmp must not be a pre-planted link
-rm -f "$BUNDLE.tmp" 2>/dev/null || true
-# deep47 B-P2-6: tmp+mv, signals ignored during pack
+BUNDLE_TMP="$(mktemp "$BUNDLE.tmp.XXXXXX" 2>/dev/null)" || BUNDLE_TMP=""
 trap '' INT TERM
-if (umask 077; tar -czf "$BUNDLE.tmp" -C "$BUNDLE_DIR" "$(basename "$OUT_DIR")") \
-     2>>"$OUT_DIR/run.log" && chmod 600 "$BUNDLE.tmp" 2>/dev/null && mv "$BUNDLE.tmp" "$BUNDLE"; then
+if [ -n "$BUNDLE_TMP" ] && [ ! -L "$BUNDLE_TMP" ] && \
+   (umask 077; tar -czf "$BUNDLE_TMP" -C "$BUNDLE_DIR" "$(basename "$OUT_DIR")") \
+     2>>"$OUT_DIR/run.log" && [ ! -L "$BUNDLE_TMP" ] && chmod 600 "$BUNDLE_TMP" 2>/dev/null && mv "$BUNDLE_TMP" "$BUNDLE"; then
   TAR_OK=1
   chmod 600 "$BUNDLE" 2>/dev/null || true
   BUNDLE_SIZE="$(stat -c '%s' "$BUNDLE" 2>/dev/null)"
@@ -2496,7 +2510,7 @@ if (umask 077; tar -czf "$BUNDLE.tmp" -C "$BUNDLE_DIR" "$(basename "$OUT_DIR")")
   log "sha256: $BUNDLE_SHA"
   log "把这个包发回聊天即可（发包前先看收集包退出码与 00-summary.txt）。"
 else
-  rm -f "$BUNDLE" "$BUNDLE.tmp"
+  rm -f "$BUNDLE"; [ -n "${BUNDLE_TMP:-}" ] && rm -f "$BUNDLE_TMP"
   log "打包失败: tar 错误见上方 run.log，报告目录在这里，整个文件夹发回也行"
   log "报告目录: $OUT_DIR"
 fi

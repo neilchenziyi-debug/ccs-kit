@@ -616,6 +616,34 @@ function Test-RedactResidual($lines) {
         }
     }
 }
+function Count-TopLevelJsonKey($raw, $want) {
+    $depth = 0; $count = 0; $i = 0
+    while ($i -lt $raw.Length) {
+        $ch = $raw[$i]
+        if ($ch -eq '"') {
+            $sb = New-Object System.Text.StringBuilder
+            $i++
+            while ($i -lt $raw.Length -and $raw[$i] -ne '"') {
+                if ($raw[$i] -eq '\' -and $i + 1 -lt $raw.Length) {
+                    if ($raw[$i+1] -eq 'u' -and $i + 5 -lt $raw.Length) {
+                        [void]$sb.Append([char][Convert]::ToInt32($raw.Substring($i+2,4),16)); $i += 6
+                    } else { [void]$sb.Append($raw[$i+1]); $i += 2 }
+                } else { [void]$sb.Append($raw[$i]); $i++ }
+            }
+            $i++
+            if ($depth -eq 1 -and $sb.ToString() -eq $want) {
+                $j = $i
+                while ($j -lt $raw.Length -and $raw[$j] -match '\s') { $j++ }
+                if ($j -lt $raw.Length -and $raw[$j] -eq ':') { $count++ }
+            }
+            continue
+        }
+        if ($ch -eq '{' -or $ch -eq '[') { $depth++ }
+        elseif ($ch -eq '}' -or $ch -eq ']') { $depth-- }
+        $i++
+    }
+    return $count
+}
 function Redact-CredentialText($line) {
     # deep33 A-P2-10：命令行/任务参数/服务路径/WMI 脚本/
     # 账户描述中手敲凭据形态脱敏，保留存在性。逐行在 Tee
@@ -818,14 +846,14 @@ function Redact-CredentialText($line) {
     $t = $t -replace '(?i)(\bnet\s+use\s+(?:[A-Za-z]:|\*)\s+\\\S+\s+)(?![/\-])(?:"[^"]*"|\S+)', '$1(已脱敏)'
     $t = $t -replace '(?i)(\bnet\s+use\s+\\\S+\s+)(?![/\-])(?:"[^"]*"|\S+)', '$1(已脱敏)'
     # deep38 P0-1：password is <值> 自然语言形态
-    $t = $t -replace "(?i)(\b$excl(?:password|passwd|pwd)\s+is\s+)(?:`"[^`"]*`"|'[^']*'|\S+)", '$1(已脱敏)'
+    $t = $t -replace "(?i)(\b$excl(?:password|passwd|pwd)\s+is\s+).*$", '$1(已脱敏)'
     # deep38 P0-1：URL 查询串 ?key=/?auth=/?sig=（及
     # &key=/signature=/access_token= 等，值到 &/空白/引号止）
     $t = $t -replace '(?i)([?&](?:key|auth|sig|signature|access[_-]?token|api[_-]?key|session|code|token|password|passwd|secret|session[_-]?id|passcode|jwt|cookie|pw|bearer|refresh|authorization|psk|pin|otp|verification_code|auth_code)=)[^&\s"''<>]+', '$1(已脱敏)'
     # deep39 A-P1-4: curl glued -uuser:secret / -u"user:secret"
     $t = Rx-Replace $t '(?i)(\bcurl\b[^\r\n]*?\s-u)(?![\s\-])([^:\s"'']+:)(?:"[^"]*"|\S+)' '$1$2(已脱敏)'
     # deep39 A-P1-4: password is: secret (colon form)
-    $t = $t -replace "(?i)(\b$excl(?:password|passwd|pwd)\s+is\s*:?\s*)(?:`"[^`"]*`"|'[^']*'|\S+)", '$1(已脱敏)'
+    $t = $t -replace "(?i)(\b$excl(?:password|passwd|pwd)\s+is\s*:?\s*).*$", '$1(已脱敏)'
     # deep39 A-P1-4: net use interleaved options before password
     $t = Rx-Replace $t '(?i)(\bnet\s+use\s+(?:[A-Za-z]:|\*)?\s*\\\\\S+(?:\s+/[A-Za-z]+(?::\S*)?)*\s+)(?![/\-])(?:"[^"]*"|\S+)' '$1(已脱敏)'
     # deep39 A-P1-4: schtasks /rp:secret, gpresult /p secret|/p:secret
@@ -859,7 +887,7 @@ function Redact-CredentialText($line) {
     # deep39 A-P1-4: bare sensitive name + space value
     # (diagnostic words after the name are not values)
     # deep46 A-P1-6: Chinese copula assignment
-    $t = Rx-Replace $t '(?i)((?:密码|口令|密钥|令牌|password|passwd|pwd)\s*(?:为|是)\s*)(?:"[^"]*"|''[^'']*''|[^\s;,，。]+)' '$1(已脱敏)'
+    $t = Rx-Replace $t '(?i)((?:密码|口令|密钥|令牌|password|passwd|pwd)\s*(?:为|是)\s*).*$' '$1(已脱敏)'
     # deep46 A-P1-6: Oracle user/pass@db carriers
     $t = Rx-Replace $t '(?i)(\b(?:sqlplus|impdp|expdp|sqlldr)\b[^\r\n]*?\s\S+?/)(?:"[^"]*"|[^\s@]+)(@)' '$1(已脱敏)$2'
     $t = Rx-Replace $t '(?i)(\brman\b[^\r\n]*?\btarget\s+\S+?/)(?:"[^"]*"|[^\s@]+)(@)' '$1(已脱敏)$2'
@@ -879,7 +907,7 @@ function Redact-CredentialText($line) {
     $t = Rx-Replace $t '(?i)(\bansible-vault\s+encrypt_string\b(?:\s+--(?:name|vault-id|vault-password-file|encrypt-vault-id|stdin-name)(?:=\S+|\s+\S+)|\s+--show-input)*\s+)(?!--)(?:"[^"]*"|''[^'']*''|\S+)' '$1(已脱敏)'
     $t = Rx-Replace $t '(?i)(\bhtpasswd\b[^\r\n]*?\s-[A-Za-z]*b[A-Za-z]*\s+\S+\s+)(?:"[^"]*"|\S+)' '$1(已脱敏)'
     $t = Rx-Replace $t '(?i)(\b(?:echo|printf)\b)[^\r\n|]*?(\|\s*(?:sudo\s+)?(?:passwd\s+--stdin|chpasswd)\b)' '$1 (已脱敏) $2'
-    $t = Rx-Replace $t '(?i)(\b(?:sshpass|docker\s+login)\b[^\r\n]*?\s-p\s+)(?:"[^"]*"|''[^'']*''|\S+)' '$1(已脱敏)'
+    $t = Rx-Replace $t '(?i)(\b(?:sshpass|docker\s+login)\b[^\r\n]*?\s-p\s+).*$' '$1(已脱敏)'
     $t = Rx-Replace $t '(?i)(\bopenssl\s+passwd\b(?:\s+-\S+)*\s+)(?:"[^"]*"|''[^'']*''|\S+)' '$1(已脱敏)'
     $t = Rx-Replace $t '(?i)(\bmkpasswd\b(?:\s+-(?:m|S|R)\s+\S+|\s+-\S+)*\s+)(?:"[^"]*"|''[^'']*''|\S+)' '$1(已脱敏)'
     $t = Rx-Replace $t '(?i)(\b(?:useradd|usermod|adduser)\b[^\r\n]*?\s(?:-p|--password)(?:=|\s+))(?:"[^"]*"|''[^'']*''|\S+)' '$1(已脱敏)'
@@ -1107,6 +1135,7 @@ function Redact-SeceditInfText($text) {
     return ($outLines -join "`r`n")
 }
 function Strip-InlineComment($val) {
+    if ($val -match '^\s*[#;]') { return "" }
     # deep33 A-P2-4：引号内 #/; 不剥（与工具口径对齐），
     # 只剥引号外 空格+#/; 行内注释。
     $inS = $false; $inD = $false
@@ -1520,7 +1549,12 @@ function Compress-ReportBundle($dest) {
         }
         $tmpZip = Join-Path $stage "bundle.zip"
         try {
-            Compress-Archive -Path $outDir -DestinationPath $tmpZip -Force -ErrorAction Stop
+            $packItems = @(Get-ChildItem $outDir -Force -ErrorAction Stop |
+                Where-Object { $_.Name -notlike ".partial-*" } |
+                ForEach-Object { $_.FullName })
+            if ($packItems.Count -eq 0) { throw "报告目录无可打包文件" }
+            Compress-Archive -Path $packItems -DestinationPath $tmpZip -Force -ErrorAction Stop
+            $script:CompressFlattened = $true
         } catch {
             Write-Host "警告：Compress-Archive 失败（$(Safe-ErrMsg $_.Exception.Message)），重试一次排除 .partial-*.txt" -ForegroundColor Yellow
             $items = @(Get-ChildItem $outDir -Force -ErrorAction Stop |
@@ -1545,7 +1579,8 @@ function Compress-ReportBundle($dest) {
             $za = [IO.Compression.ZipFile]::OpenRead($tmpZip)
             try {
                 $badEntries = @($za.Entries | Where-Object {
-                    $_.Name -match '^ccs-(secedit|gpo|gpresult)-' })
+                    $_.Name -match '^ccs-(secedit|gpo|gpresult)-' -or
+                    $_.Name -like '.partial-*' })
             } finally { $za.Dispose() }
             if ($badEntries.Count -gt 0) {
                 Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
@@ -1856,7 +1891,8 @@ function Capture($name, $block, $timeoutSec = 0) {
     }
     $text += "`n[收集耗时: $([math]::Round($sw.Elapsed.TotalSeconds,1)) 秒]`n"
     # dh: capture residual check parity with sh redact_copy
-    if (Test-RedactResidual (([string]$text) -split "`n")) {
+    try { Test-RedactResidual (([string]$text) -split "`n") }
+    catch {
         $text = "COLLECT-ERROR: 本项输出残留脱敏校验失败，原文未入包（防凭据泄漏）。`n"
     }
     $writeOk = $true
@@ -2062,11 +2098,8 @@ try {
                 $mfRaw = Get-Content $mf.FullName -Raw -Encoding UTF8 -ErrorAction Stop
                 # deep39 A-P2: decode JSON unicode escapes so
                 # artif\u0061ct cannot hide a duplicate key
-                $mfRawDec = [regex]::Replace($mfRaw, '\\u([0-9a-fA-F]{4})', {
-                    param($m) [string][char][Convert]::ToInt32($m.Groups[1].Value, 16)
-                })
                 foreach ($critKey in @("artifact","artifact_sha256","sha256","collector_version","source_commit")) {
-                    $critCount = [regex]::Matches($mfRawDec, "`"$critKey`"\s*:").Count
+                    $critCount = Count-TopLevelJsonKey $mfRaw $critKey
                     if ($critCount -gt 1) {
                         throw "manifest 重复关键键 $critKey（$critCount 次），拒绝核对"
                     }
@@ -2224,14 +2257,15 @@ Capture "00-baseline-diff" {
             }
             $val = $s.Substring($eq + 1).Trim()
             $val = Strip-InlineComment $val
+            if ($val -eq '""' -or $val -eq "''") { $val = "" }
             # deep38 P2：键名大小写敏感（Authorized_Users
             # 不是 authorized_users，工具不认）
             if ($key -cnotin $knownKeys) {
                 "COLLECT-ERROR: scenario 未知键 $key（拼写/大小写错误？工具会忽略，声明不生效）"
             }
             if ($val -eq "") {
-                if ($key -like "expected_*") {
-                    # deep38 P2：expected_* 空值=合法零成员声明
+                if ($key -like "expected_*" -or
+                    $key -in @("authorized_users","admins","required_groups","required_group_members")) {
                     "声明 $key 为空（期望零成员，合法）"
                 } else {
                     "COLLECT-ERROR: scenario 键 $key 空值声明（工具拒绝/按未声明处理，请补值或删整行）"

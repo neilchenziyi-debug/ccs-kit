@@ -999,6 +999,12 @@ static int atomic_write_impl(const char *path, const char *data, size_t len, int
         txn_diag("atomic_write/protected_target", target, 0);
         return -1;
     }
+    {   /* parent-dir symlink alias: effective landing */
+        char *eff = txn_effective_path(target);
+        int bad = eff && protected_path_forbidden(eff);
+        free(eff);
+        if (bad) { txn_diag("atomic_write/protected_effective", target, 0); return -1; }
+    }
     /* force_mode 非 0 时新建与既有文件一律按此模式写（审查 P1：含敏感
      * 内容的文件须从创建起就是 0600，不能先 0644 落盘再 chmod）。 */
     mode_t mode = force_mode ? force_mode : 0644;
@@ -1979,6 +1985,14 @@ static int snapshot_into(const char *snapdir, struct snap_entry **v, int *n, int
             if (S_ISREG(tst.st_mode) && tst.st_size > (off_t)CCS_ENG_MAX_READ_BYTES) {
                 free(e.path); free(e.link_target); free(dst);
                 return -1;
+            }
+            if (!S_ISREG(tst.st_mode)) {
+                /* link to dir/special: register link only,
+                 * restore recreates link (dangling model) */
+                e.link_dangling = 1;
+                free(dst);
+                snapvec_push(v, n, cap, &e);
+                return 0;
             }
         } else {
             /* 悬空链接：没有目标内容可复制，链接元数据即全部状态。
@@ -15644,6 +15658,12 @@ static int file_content_forbidden(const char *path)
 static int protected_inode_alias(const char *path)
 {
     if (!path) return 0;
+    {   /* parent-dir symlink alias landing on protected */
+        char *eff = txn_effective_path(path);
+        int bad = eff && protected_path_forbidden(eff);
+        free(eff);
+        if (bad) return 1;
+    }
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_nlink <= 1)
