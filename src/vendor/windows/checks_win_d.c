@@ -538,14 +538,21 @@ int win_d_legal_notice_eval(const char *caption, const char *text,
 
 /* ---------- 服务状态采集（sc.exe query + qc） ---------- */
 
-/* 采集服务状态：rc==0 且两段解析成功返回 0；服务未安装（sc query rc!=0，
- * 如 1060）返回 1（调用方按“未安装≈禁用”处理）；工具失败返回 -1。 */
+/* 采集服务状态：rc==0 且两段解析成功返回 0；服务未安装
+ * （明确 1060）返回 1；其余失败（ACL/超时/截断）返回 -1
+ * 采集失败，不得当未安装假 PASS（dd）。 */
 static int collect_service(const char *svc, struct win_d_service *out)
 {
     const char *avq[4];
     avq[0] = "sc.exe"; avq[1] = "query"; avq[2] = svc; avq[3] = NULL;
     EngResult q = run_av(avq);
-    if (q.rc != 0 || !q.out || q.truncated) { eng_result_free(&q); return 1; }
+    if (q.rc != 0 || !q.out || q.truncated) {
+        int missing = q.rc == 1060 ||
+                      (q.out && find_ci(q.out, "1060")) ||
+                      (q.err && find_ci(q.err, "1060"));
+        eng_result_free(&q);
+        return missing ? 1 : -1;
+    }
     const char *avc[4];
     avc[0] = "sc.exe"; avc[1] = "qc"; avc[2] = svc; avc[3] = NULL;
     EngResult c = run_av(avc);
@@ -948,6 +955,33 @@ static int fix_remote_assist(struct txn *t)
 #define WIN_D_REG_PS_MODULE "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ModuleLogging"
 #define WIN_D_REG_PS_SCRIPT "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging"
 
+/* dd：ModuleNames 须有名为 * 且数据为 * 的值才算全模块
+ * 日志已配置；空键的 (Default) REG_SZ (value not set)
+ * 与无关单值都不算。 */
+static int ps_module_names_ok(void)
+{
+    const char *av[4];
+    av[0] = "reg.exe"; av[1] = "query";
+    av[2] = WIN_D_REG_PS_MODULE "\\ModuleNames"; av[3] = NULL;
+    EngResult rr = run_av(av);
+    int ok = 0;
+    if (rr.rc == 0 && rr.out && !rr.truncated) {
+        int n = 0;
+        char **lines = split_lines(rr.out, &n);
+        for (int i = 0; i < n && !ok; i++) {
+            char nm[256], ty[64], dt[256];
+            if (win_parse_reg_value_line(lines[i], nm, sizeof(nm),
+                                         ty, sizeof(ty), dt,
+                                         sizeof(dt)) == 0 &&
+                strcmp(nm, "*") == 0 && strcmp(dt, "*") == 0)
+                ok = 1;
+        }
+        free_lines(lines, n);
+    }
+    eng_result_free(&rr);
+    return ok;
+}
+
 static int scan_ps_logging(struct findings *out)
 {
     if (!win_d_is_windows()) {
@@ -958,15 +992,7 @@ static int scan_ps_logging(struct findings *out)
     int has_mod = reg_query_dword(WIN_D_REG_PS_MODULE, "EnableModuleLogging", &mod) == 0;
     int has_sb = reg_query_dword(WIN_D_REG_PS_SCRIPT, "EnableScriptBlockLogging", &sb) == 0;
     /* ModuleNames 子键下须有值（通常 * = *）才真正记录模块（D-28） */
-    int has_names = 0;
-    {
-        const char *av[4];
-        av[0] = "reg.exe"; av[1] = "query";
-        av[2] = WIN_D_REG_PS_MODULE "\\ModuleNames"; av[3] = NULL;
-        EngResult rr = run_av(av);
-        if (rr.rc == 0 && rr.out && !rr.truncated && find_ci(rr.out, "REG_SZ")) has_names = 1;
-        eng_result_free(&rr);
-    }
+    int has_names = ps_module_names_ok();
     int r = win_d_ps_logging_eval(mod, has_mod, sb, has_sb);
     if (r == 0)
         findings_add(out, F_PASS,
@@ -1017,17 +1043,9 @@ static int fix_ps_logging(struct txn *t)
         queued = 1;
     }
     /* ModuleNames：缺失时写 * = *（记录全部模块，D-28） */
-    {
-        const char *av[4];
-        av[0] = "reg.exe"; av[1] = "query";
-        av[2] = WIN_D_REG_PS_MODULE "\\ModuleNames"; av[3] = NULL;
-        EngResult rr = run_av(av);
-        int has_names = (rr.rc == 0 && rr.out && !rr.truncated && find_ci(rr.out, "REG_SZ"));
-        eng_result_free(&rr);
-        if (!has_names) {
-            q_reg_sz(t, WIN_D_REG_PS_MODULE "\\ModuleNames", "*", "*");
-            queued = 1;
-        }
+    if (!ps_module_names_ok()) {
+        q_reg_sz(t, WIN_D_REG_PS_MODULE "\\ModuleNames", "*", "*");
+        queued = 1;
     }
     return queued ? 0 : 2;
 }

@@ -2200,17 +2200,26 @@ static int scan_win_file_acl(struct findings *out)
                      "仅按默认规则判定");
     int nbad = 0;
     for (int i = 0; i < n; i++) {
-        int exempt = 0;
+        /* dd：Everyone 豁免只豁免 Everyone write 一项、精确
+         * 路径匹配（旧子串命中整路径跳过，Guests/Anonymous/
+         * owner 问题一并被豁免） */
+        int exempt_ew = 0;
         if (allowed) {
             struct strvec tv = {0};
             csv_tokens(allowed, &tv);
-            for (size_t j = 0; j < tv.n; j++)
-                if (tv.v[j][0] && find_ci(acls[i].path, tv.v[j])) exempt = 1;
+            for (size_t j = 0; j < tv.n; j++) {
+                if (!tv.v[j][0]) continue;
+                char tok[1024], path[1024];
+                snprintf(tok, sizeof(tok), "%s", tv.v[j]);
+                snprintf(path, sizeof(path), "%s", acls[i].path);
+                size_t tl = strlen(tok), pl = strlen(path);
+                while (tl > 3 && (tok[tl-1] == '\\' || tok[tl-1] == '/'))
+                    tok[--tl] = '\0';
+                while (pl > 3 && (path[pl-1] == '\\' || path[pl-1] == '/'))
+                    path[--pl] = '\0';
+                if (strcasecmp(tok, path) == 0) exempt_ew = 1;
+            }
             sv_free(&tv);
-        }
-        if (exempt) {
-            findings_add(out, F_PASS, "Everyone 可写已列入豁免：%s", acls[i].path);
-            continue;
         }
         if (win_server_path_is_protected(acls[i].path)) {
             findings_add(out, F_PASS,
@@ -2220,7 +2229,9 @@ static int scan_win_file_acl(struct findings *out)
             continue;
         }
         int bad = 0;
-        if (acls[i].everyone_write) {
+        if (acls[i].everyone_write && exempt_ew)
+            findings_add(out, F_PASS, "Everyone 可写已列入豁免：%s", acls[i].path);
+        else if (acls[i].everyone_write) {
             findings_add(out, F_FAIL,
                          "Everyone 对该路径有写入权限：%s（§3.2.1 deep："
                          "share ACL 与文件系统 ACL 叠加过宽；误报面："
@@ -2287,7 +2298,7 @@ static int fix_win_file_acl(struct txn *t)
     if (collect_acls(&acls, &n, NULL, NULL, NULL) != 0) { free(repair); return 1; }
     struct strvec rv = {0};
     csv_tokens(repair, &rv);
-    int queued = 0;
+    int queued = 0, manual = 0;
     for (int i = 0; i < n; i++) {
         int listed = 0;
         for (size_t j = 0; j < rv.n; j++)
@@ -2296,8 +2307,13 @@ static int fix_win_file_acl(struct txn *t)
         /* deep14 SYSVOL 锁死：AD 保护路径绝不改 ACL，即使
          * repair_paths 逐项列明（deep12 P0 同类） */
         if (win_server_path_is_protected(acls[i].path)) continue;
+        /* dd：config Everyone read 同属可修（remove:g 一并
+         * 移除）；loose owner 不改属主，计 MANUAL 不假成功 */
         int bad = acls[i].everyone_write || acls[i].guests_write ||
-                  acls[i].anon_write || win_b_owner_is_loose(acls[i].owner);
+                  acls[i].anon_write ||
+                  (acls[i].everyone_read &&
+                   find_ci(acls[i].path, "System32\\config"));
+        if (win_b_owner_is_loose(acls[i].owner)) manual = 1;
         if (!bad) continue;
         /* 先备份后改权：备份文件 %TEMP%\ccs-acl-<随机>.txt（icacls /save
          * 格式，96 位随机后缀，D4-P1-7，不再是可预测的 -<seq>）；回滚：
@@ -2333,6 +2349,9 @@ static int fix_win_file_acl(struct txn *t)
     sv_free(&rv);
     free(repair);
     win_b_free_acls(acls, n);
+    if (manual)
+        ccs_fix_skip_reason_set(
+            "partial: loose owner 未改属主（MANUAL，icacls /setowner）");
     return queued ? 0 : 2;
 }
 

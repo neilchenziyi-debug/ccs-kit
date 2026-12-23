@@ -2985,11 +2985,13 @@ static int fix_win_runkeys(struct txn *t)
     int shell_bad = reg_query_value_data(WINLOGON_KEY, "Shell",
                                          shell_data,
                                          sizeof(shell_data)) == 0 &&
-                    win_winlogon_shell_bad(shell_data);
+                    win_winlogon_shell_bad(shell_data) &&
+                    !(allow && cfg_list_has_substr(allow, na, shell_data));
     int userinit_bad = reg_query_value_data(WINLOGON_KEY, "Userinit",
                                             userinit_data,
                                             sizeof(userinit_data)) == 0 &&
-                       win_winlogon_userinit_bad(userinit_data);
+                       win_winlogon_userinit_bad(userinit_data) &&
+                       !(allow && cfg_list_has_substr(allow, na, userinit_data));
     char boot_data[1024] = "";
     int boot_bad = reg_query_value_data(
                        "HKLM\\SYSTEM\\CurrentControlSet\\Control\\"
@@ -2999,6 +3001,31 @@ static int fix_win_runkeys(struct txn *t)
                    (!find_ci(boot_data, "autocheck autochk") ||
                     win_persistence_classify(boot_data) == 1);
     if (shell_bad || userinit_bad || boot_bad) deletable++;
+    /* dd：扩展面 FAIL（隐藏账户/AppCertDlls/ActiveSetup/
+     * PrintMonitor/CLSID）fix 不覆盖——统计未覆盖数，
+     * 不得返回 0 假成功 */
+    int extended_bad = 0;
+    {
+        struct findings tmp = {0};
+        int total_bad = 0;
+        scan_persistence_extra(&tmp, allow, na, &total_bad);
+        findings_free(&tmp);
+        extended_bad = total_bad - (shell_bad + userinit_bad + boot_bad);
+        if (extended_bad < 0) extended_bad = 0;
+    }
+    if (deletable == 0 && hkcu_deletable == 0) {
+        cfg_free_list(allow, na);
+        runvals_free(&rl);
+        if (extended_bad > 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "win_runkeys MANUAL：扩展持久化面 %d 项 FAIL 未自动修"
+                     "（隐藏账户/AppCertDlls/ActiveSetup/PrintMonitor/CLSID）",
+                     extended_bad);
+            ccs_fix_skip_reason_set(msg);
+        }
+        return 2;
+    }
     if (deletable > 0 && !win_cp_destructive_gate()) {
         ccs_fix_skip_reason_set(
             "win_runkeys MANUAL：可疑持久化/Winlogon 坏值未修"
@@ -3051,6 +3078,13 @@ static int fix_win_runkeys(struct txn *t)
     }
     cfg_free_list(allow, na);
     runvals_free(&rl);
+    if (extended_bad > 0) {
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "partial: 扩展持久化面 %d 项 FAIL 未自动修（MANUAL）",
+                 extended_bad);
+        ccs_fix_skip_reason_set(msg);
+    }
     return 0;
 }
 
@@ -3217,8 +3251,13 @@ static char **share_allowed_list(int *n_out)
     char **b = scenario_slot_list("required_shares", &n2);
     /* deep25 B-P1-8：scenario allowed_shares 真消费 */
     char **c = scenario_slot_list("allowed_shares", &n3);
+    /* dd：scenario 已声明（任一可信键）时只用 scenario
+     * required+allowed，config 旧豁免不并集；显式空声明
+     * 即无豁免。未声明才回落 config。 */
+    int scenario_declared = win_scenario_any_declared();
     struct strvec sv = {0};
-    for (int i = 0; i < n1; i++) sv_push_dup(&sv, a[i]);
+    if (!scenario_declared)
+        for (int i = 0; i < n1; i++) sv_push_dup(&sv, a[i]);
     for (int i = 0; i < n2; i++) sv_push_dup(&sv, b[i]);
     for (int i = 0; i < n3; i++) sv_push_dup(&sv, c[i]);
     cfg_free_list(a, n1);

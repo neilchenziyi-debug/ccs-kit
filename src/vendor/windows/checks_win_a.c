@@ -1434,17 +1434,20 @@ static int collect_media_files(char ***paths_out, int *n_out)
     char **allow = NULL;
     const char *ev = profile_expected_value("win_media_files", "allowed_paths");
     {
-        /* deep25 B-P1-8：scenario allowed_paths 并入 EV/配置 */
+        /* dd：scenario 已声明时只用 scenario allowed_paths
+         * （显式空=无豁免），EV/config 旧豁免不并集；
+         * 未声明才回落 EV/config。 */
         struct strvec tv = {0};
-        if (ev && *ev) csv_tokens(ev, &tv);
+        if (win_scenario_any_declared()) {
+            char *sc = win_a_scenario_list("win_media_files", "allowed_paths");
+            if (sc) { csv_tokens(sc, &tv); free(sc); }
+        } else if (ev && *ev) csv_tokens(ev, &tv);
         else {
             int nc = 0;
             char **cfg = cfg_get_list("windows.media", "allowlist", &nc);
             for (int i = 0; i < nc; i++) sv_push_dup(&tv, cfg[i]);
             cfg_free_list(cfg, nc);
         }
-        char *sc = win_a_scenario_list("win_media_files", "allowed_paths");
-        if (sc) { csv_tokens(sc, &tv); free(sc); }
         na = (int)tv.n;
         allow = tv.v;
     }
