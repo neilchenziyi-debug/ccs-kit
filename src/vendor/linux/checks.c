@@ -12784,7 +12784,19 @@ static int fix_firewall_rules(struct txn *t)
             {"deny (routed)", "deny", "routed"}, {NULL, NULL, NULL}
         };
         const char *dl = strstr(status, "Default:");
-        if (dl)
+        if (!dl) {
+            /* dy: inactive/no Default line - set defaults
+             * before enable, never enable with ACCEPT */
+            for (int i = 0; defs[i].want; i++) {
+                const char *av[] = {"ufw", "default", defs[i].policy,
+                                    defs[i].dir, NULL};
+                struct txn_step st;
+                memset(&st, 0, sizeof(st));
+                st.argv = av;
+                st.onfail = ONFAIL_CONTINUE;
+                txn_queue_run_steps(t, &st, 1, 0);
+            }
+        } else
             for (int i = 0; defs[i].want; i++)
                 /* deep31 A-P2-6：routed 只在 allow 时改 deny */
                 if (!strstr(dl, defs[i].want) &&
@@ -16866,6 +16878,12 @@ static int fix_coredump_disabled(struct txn *t)
     ccs_comment_later_dropins(t, "/run/systemd/coredump.conf.d",
         "99-zzz-ccs-audit.conf", ".conf",
         "^[[:space:]]*(Storage|ProcessSizeMax)[[:space:]]*=");
+    ccs_comment_later_dropins(t, "/usr/lib/systemd/coredump.conf.d",
+        "99-zzz-ccs-audit.conf", ".conf",
+        "^[[:space:]]*(Storage|ProcessSizeMax)[[:space:]]*=");
+    ccs_comment_later_dropins(t, "/lib/systemd/coredump.conf.d",
+        "99-zzz-ccs-audit.conf", ".conf",
+        "^[[:space:]]*(Storage|ProcessSizeMax)[[:space:]]*=");
     return 0;
 }
 
@@ -20208,6 +20226,12 @@ static int fix_journald_persistent(struct txn *t)
         "99-zzz-ccs-audit.conf", ".conf",
         "^[[:space:]]*(Storage|Compress|ForwardToSyslog)[[:space:]]*=");
     ccs_comment_later_dropins(t, "/run/systemd/journald.conf.d",
+        "99-zzz-ccs-audit.conf", ".conf",
+        "^[[:space:]]*(Storage|Compress|ForwardToSyslog)[[:space:]]*=");
+    ccs_comment_later_dropins(t, "/usr/lib/systemd/journald.conf.d",
+        "99-zzz-ccs-audit.conf", ".conf",
+        "^[[:space:]]*(Storage|Compress|ForwardToSyslog)[[:space:]]*=");
+    ccs_comment_later_dropins(t, "/lib/systemd/journald.conf.d",
         "99-zzz-ccs-audit.conf", ".conf",
         "^[[:space:]]*(Storage|Compress|ForwardToSyslog)[[:space:]]*=");
     return 0;
