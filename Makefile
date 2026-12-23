@@ -618,7 +618,7 @@ cp-manifest:
 	trap 'rm -f "$$SELFTEST_LOG"; exit 130' INT; \
 	trap 'rm -f "$$SELFTEST_LOG"; exit 143' TERM; \
 	case "$$BIN" in /*) SELFTEST_BIN="$$BIN" ;; *) SELFTEST_BIN="./$$BIN" ;; esac; \
-	(umask 022; "$$SELFTEST_BIN" selftest > "$$SELFTEST_LOG" 2>&1); \
+	(umask 022; MAKEFLAGS= "$$SELFTEST_BIN" selftest > "$$SELFTEST_LOG" 2>&1); \
 	SELFTEST_RC=$$?; \
 	SELFTEST_SUMMARY=$$(grep "selftest 总计" "$$SELFTEST_LOG" | head -1); \
 	FAIL_REASON=""; \

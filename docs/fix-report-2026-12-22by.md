@@ -19,3 +19,16 @@
   镜像已删），ctx 修复版 exe 未真机验证，一次性自动
   满分未证明；Server 未真机验证；Debian/Mint 修复后
   未真机复测自动收敛。
+
+## 补：cp-artifact 最终自检 MAKEFLAGS 泄漏
+
+deep53 打包 cp-artifact 两次死在 manifest 最终自检：
+test_cp_manifest_gate_script 2 FAIL。根因：外层
+`make cp-manifest CP_MF_REQUIRE_PROVENANCE=1` 的命令行
+变量经 MAKEFLAGS 环境漏进自检内嵌套的 gate 脚本 make，
+假 BIN 门禁被 provenance 要求误拒。本地以
+MAKEFLAGS='CP_MF_REQUIRE_PROVENANCE=1' 复现（PASS 64
+FAIL 2），修复后同条件 PASS 66 FAIL 0。修复：gate
+run_gate 嵌套 make 清 MAKEFLAGS 并显式
+CP_MF_REQUIRE_PROVENANCE=0；Makefile cp-manifest
+最终自检清 MAKEFLAGS 防同类泄漏进其他测试。

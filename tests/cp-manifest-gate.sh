@@ -68,7 +68,9 @@ mk_fake_bin() {
 
 run_gate() {
     # $1=fake-bin $2=manifest $3=label $4=artifact $5=config
-    TMPDIR="$TMP/tmpdir" make --no-print-directory cp-manifest CP_ALLOW_EXTERNAL_PATH=1 \
+    # 外层 make 的 MAKEFLAGS（含 CP_MF_REQUIRE_PROVENANCE=1）会经环境
+    # 漏进嵌套 make 使假 BIN 门禁误拒（deep53 实测）；嵌套调用清 MAKEFLAGS
+    TMPDIR="$TMP/tmpdir" MAKEFLAGS= make --no-print-directory cp-manifest CP_ALLOW_EXTERNAL_PATH=1 CP_MF_REQUIRE_PROVENANCE=0 \
         BIN="$1" CP_ARTIFACT="$4" CP_CONFIG="$5" \
         CP_MANIFEST="$2" CP_LABEL="$3" > "$TMP/make.out" 2>&1
     echo $?
