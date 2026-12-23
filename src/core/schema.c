@@ -981,9 +981,8 @@ static void split_list(const char *v, char ***out, int *n_out)
                 if (e > p2)
                     sv_push(&sv, xstrndup(p2, (size_t)(e - p2)));
                 p2 = *e ? e + 1 : e;
-                while (*p2 && *p2 != ',') p2++;
+                while (*p2 == ' ' || *p2 == '\t' || *p2 == ',') p2++;
                 if (!*p2) break;
-                p2++;
                 continue;
             }
             const char *comma = strchr(p2, ',');
@@ -1013,6 +1012,22 @@ static void split_list(const char *v, char ***out, int *n_out)
                 e++;
             if (e > p2)
                 sv_push(&sv, xstrndup(p2, (size_t)(e - p2)));
+            p2 = *e ? e + 1 : e;
+            while (*p2) {
+                while (*p2 == ' ' || *p2 == '\t' || *p2 == ',') p2++;
+                if (!*p2) break;
+                if (*p2 == '"' || *p2 == '\'') {
+                    char q2 = *p2++;
+                    const char *e2 = p2;
+                    while (*e2 && *e2 != q2) e2++;
+                    if (e2 > p2) sv_push(&sv, xstrndup(p2, (size_t)(e2 - p2)));
+                    p2 = *e2 ? e2 + 1 : e2;
+                } else {
+                    const char *st = p2;
+                    while (*p2 && *p2 != ' ' && *p2 != '\t' && *p2 != ',') p2++;
+                    sv_push(&sv, xstrndup(st, (size_t)(p2 - st)));
+                }
+            }
             *out = sv.v;
             *n_out = (int)sv.n;
             return;

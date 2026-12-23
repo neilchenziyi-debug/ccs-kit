@@ -640,9 +640,10 @@ with open(src, 'rb') as f:
         _data = _raw.decode('utf-16-be', errors='replace')
     else:
         _data = _raw.decode('utf-8', errors='surrogateescape')
+    if len(_raw) > 64 * 1024 * 1024:
+        _truncated = True
     if len(_data) > 64 * 1024 * 1024:
         _data = _data[:64 * 1024 * 1024]
-        _truncated = True
     lines = _data.splitlines()
 out_lines = []
 # deep43 A-P2-1: multi-line state (PEM private key block,

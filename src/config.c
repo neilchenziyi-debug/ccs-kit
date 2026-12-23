@@ -1262,7 +1262,6 @@ char **cfg_get_list(const char *section, const char *key, int *n)
                 p++;
             if (*p) *p++ = '\0';
             if (*start) sv_push_dup(&sv, start);
-            while (*p && *p != ',') p++;
             continue;
         }
         char *start = p;
