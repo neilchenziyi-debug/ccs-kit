@@ -858,6 +858,11 @@ int win_e_holder_exempt(const char *holder)
 {
     if (!holder || !*holder) return 0;
     char *ex = win_a_scenario_list("user_rights", "exempt_holders");
+    /* Server 面 exempt 槽位（win_server_cis_user_rights）：仅当
+     * user_rights 面未声明且无 EV（NULL）时才读 server EV；
+     * scenario 显式空声明返回 "" 不回落（铁律面，单判一次）。 */
+    if (!ex) ex = win_a_scenario_list("win_server_cis_user_rights",
+                                      "exempt_holders");
     if (!ex) return 0;
     struct strvec tv = {0};
     csv_tokens(ex, &tv);

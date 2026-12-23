@@ -587,7 +587,8 @@ static const struct gate_entry k_gate_registry[] = {
     { "win_account_baseline", "windows.accounts", "create_expected_users", GATE_PARTIAL_CP },
     { "win_defender_exclusions", "windows.defender", "confirm_remove_exclusions", GATE_CONFIRM },
     { "user_rights", "windows.userrights", "revoke_rights", GATE_PARTIAL_STRICT },
-    { "win_server_cis_user_rights", "windows.userrights", "revoke_rights", GATE_PARTIAL_STRICT },
+    /* win_server_cis_user_rights 无 revoke 双门：摘权只有
+     * auto_revoke_nonadmin（本地普通用户），标注不宣称双门。 */
     { "win_server_ldap_hardening", "win_server_ldap_hardening", "confirm_ldap_fix", GATE_PARTIAL_EV },
     { "win_server_dc_policy", NULL, NULL, GATE_CODE_AUDIT },
     { "win_server_priv_groups", NULL, NULL, GATE_CODE_AUDIT },

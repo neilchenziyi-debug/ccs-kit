@@ -743,6 +743,7 @@ static const struct ev_spec EV_REGISTRY[] = {
     { "user_rights", "expected_holders.SeImpersonatePrivilege" },
     { "wdigest", "use_logon_credential" },
     { "win_server_cis_user_rights", "auto_revoke_nonadmin" },
+    { "win_server_cis_user_rights", "exempt_holders" },
     { "win_account_password_state", "force_expire_aged" },
     { "win_account_password_state", "max_password_age_days" },
     { "win_browser_policies", "allowed_extensions" },
