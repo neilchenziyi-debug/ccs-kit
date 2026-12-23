@@ -258,7 +258,7 @@ static void win_f_unsupported(struct findings *out, const char *what)
 
 struct win_f_filter_rec { char *name; char *query; int bound; };
 struct win_f_consumer_rec { char *name; char *cmd; char *class; int bound; };
-struct win_f_binding_rec { char *filter; char *consumer; };
+struct win_f_binding_rec { char *filter; char *consumer; char *consumer_class; };
 
 /* 对象引用取值：__EventFilter.Name="<名>" / Name=<名> / 纯名三种形态。
  * （与 forensics fr_wmi_extract_name 同语义，静态副本。） */
@@ -293,6 +293,24 @@ static void win_f_extract_ref_name(const char *v, char *out, size_t n)
     if (len >= n) len = n - 1;
     memcpy(out, v, len);
     out[len] = '\0';
+}
+
+/* dt: class from ref like CommandLineEventConsumer.Name="X" */
+static void win_f_extract_ref_class(const char *v, char *out, size_t n)
+{
+    out[0] = '\0';
+    if (!v) return;
+    const char *dot = strstr(v, ".Name=");
+    if (!dot) return;
+    const char *st = dot;
+    while (st > v && (isalnum((unsigned char)st[-1]) || st[-1] == '_'))
+        st--;
+    size_t len = (size_t)(dot - st);
+    if (len >= n) len = n - 1;
+    memcpy(out, st, len);
+    out[len] = '\0';
+    /* generic base class in refs carries no identity */
+    if (strncmp(out, "__", 2) == 0) out[0] = '\0';
 }
 
 /* 行内 "KEY=<token>" 取值：token 止于空白（Name=/Class=/Filter= 等）。 */
@@ -350,7 +368,8 @@ static int win_f_add_consumer(struct win_f_consumer_rec **v, int *n, int *cap,
 {
     if (!name || !*name) return 0;
     for (int i = 0; i < *n; i++)
-        if (strcmp((*v)[i].name, name) == 0) return 0;
+        if (strcmp((*v)[i].name, name) == 0 &&
+            strcasecmp((*v)[i].class, class ? class : "") == 0) return 0;
     if (*n == *cap) {
         *cap = *cap ? *cap * 2 : 8;
         *v = xrealloc(*v, (size_t)*cap * sizeof(struct win_f_consumer_rec));
@@ -364,18 +383,22 @@ static int win_f_add_consumer(struct win_f_consumer_rec **v, int *n, int *cap,
 }
 
 static void win_f_add_binding(struct win_f_binding_rec **v, int *n, int *cap,
-                              const char *filter, const char *consumer)
+                              const char *filter, const char *consumer,
+                              const char *consumer_class)
 {
     if (!filter || !*filter || !consumer || !*consumer) return;
     for (int i = 0; i < *n; i++)
         if (strcmp((*v)[i].filter, filter) == 0 &&
-            strcmp((*v)[i].consumer, consumer) == 0) return;
+            strcmp((*v)[i].consumer, consumer) == 0 &&
+            strcasecmp((*v)[i].consumer_class,
+                       consumer_class ? consumer_class : "") == 0) return;
     if (*n == *cap) {
         *cap = *cap ? *cap * 2 : 8;
         *v = xrealloc(*v, (size_t)*cap * sizeof(struct win_f_binding_rec));
     }
     (*v)[*n].filter = xstrdup(filter);
     (*v)[*n].consumer = xstrdup(consumer);
+    (*v)[*n].consumer_class = xstrdup(consumer_class ? consumer_class : "");
     (*n)++;
 }
 
@@ -420,7 +443,9 @@ int win_f_parse_wmi(const char *text, struct win_f_wmi_sub **subs_out,
                 win_f_extract_ref_name(fra, fn, sizeof(fn));
                 win_f_rest_after(t, "Consumer=", cra, sizeof(cra));
                 win_f_extract_ref_name(cra, cn, sizeof(cn));
-                win_f_add_binding(&bindings, &nb, &cb, fn, cn);
+                char ccl[128] = "";
+                win_f_extract_ref_class(cra, ccl, sizeof(ccl));
+                win_f_add_binding(&bindings, &nb, &cb, fn, cn, ccl);
             }
         } else if (strncasecmp(t, "Consumer:", 9) == 0) {
             /* 夹具式：Consumer: Name=X [Class=...] CommandLine=... */
@@ -439,9 +464,10 @@ int win_f_parse_wmi(const char *text, struct win_f_wmi_sub **subs_out,
         } else if (strncasecmp(t, "Consumer :", 10) == 0) {
             /* Format-List Binding 块：Consumer : <引用>，补全一条 Binding */
             if (pending_bfilter[0]) {
-                char cn[128] = "";
+                char cn[128] = "", ccl[128] = "";
                 win_f_extract_ref_name(t + 10, cn, sizeof(cn));
-                win_f_add_binding(&bindings, &nb, &cb, pending_bfilter, cn);
+                win_f_extract_ref_class(t + 10, ccl, sizeof(ccl));
+                win_f_add_binding(&bindings, &nb, &cb, pending_bfilter, cn, ccl);
                 pending_bfilter[0] = '\0';
             }
         } else if (strncasecmp(t, "Name :", 6) == 0) {
@@ -494,8 +520,16 @@ int win_f_parse_wmi(const char *text, struct win_f_wmi_sub **subs_out,
         struct win_f_consumer_rec *c = NULL;
         for (int k = 0; k < nf; k++)
             if (strcmp(filters[k].name, bindings[i].filter) == 0) f = &filters[k];
-        for (int k = 0; k < nc; k++)
-            if (strcmp(consumers[k].name, bindings[i].consumer) == 0) c = &consumers[k];
+        for (int k = 0; k < nc; k++) {
+            if (strcmp(consumers[k].name, bindings[i].consumer) != 0)
+                continue;
+            if (bindings[i].consumer_class[0]) {
+                if (strcasecmp(consumers[k].class,
+                               bindings[i].consumer_class) == 0)
+                    c = &consumers[k];
+            } else if (!c || (c->cmd[0] == '\0' && consumers[k].cmd[0]))
+                c = &consumers[k]; /* prefer payload-bearing */
+        }
         if (n == cap) {
             cap = cap ? cap * 2 : 8;
             subs = xrealloc(subs, (size_t)cap * sizeof(struct win_f_wmi_sub));
@@ -542,7 +576,7 @@ int win_f_parse_wmi(const char *text, struct win_f_wmi_sub **subs_out,
     free(filters);
     for (int i = 0; i < nc; i++) { free(consumers[i].name); free(consumers[i].cmd); free(consumers[i].class); }
     free(consumers);
-    for (int i = 0; i < nb; i++) { free(bindings[i].filter); free(bindings[i].consumer); }
+    for (int i = 0; i < nb; i++) { free(bindings[i].filter); free(bindings[i].consumer); free(bindings[i].consumer_class); }
     free(bindings);
     if (subs_out) *subs_out = subs;
     else win_f_free_wmi_subs(subs, n);
@@ -1418,9 +1452,14 @@ static int fix_win_ifeo_hijack(struct txn *t)
                 queued = 1;
             }
             win_f_free_ifeo(ents, ne);
-        } else if (face == 0 && reg_key_exists(IFEO_KEYS[face])) {
-            free(allowed_dbg); free(allowed_dlls);
-            return 1;
+        } else if (reg_key_exists(IFEO_KEYS[face])) {
+            /* dt: any face collect failure = partial */
+            ccs_fix_skip_reason_set(
+                "partial: IFEO registry face unreadable (MANUAL)");
+            if (face == 0 && !queued) {
+                free(allowed_dbg); free(allowed_dlls);
+                return 1;
+            }
         }
     }
     {
@@ -1455,6 +1494,9 @@ static int fix_win_ifeo_hijack(struct txn *t)
                 queued = 1;
             }
             win_f_free_ifeo(ents, ne);
+        } else if (reg_key_exists(WIN_F_SILENT_KEY)) {
+            ccs_fix_skip_reason_set(
+                "partial: SilentProcessExit registry unreadable (MANUAL)");
         }
     }
     /* AppInit 双面：备份后写回仅白名单 DLL（不清白名单，D-34）。 */
@@ -1493,6 +1535,9 @@ static int fix_win_ifeo_hijack(struct txn *t)
             }
             win_f_free_appinit(&ai);
             free(app_text);
+        } else if (reg_key_exists(WIN_KEYS[face])) {
+            ccs_fix_skip_reason_set(
+                "partial: AppInit registry face unreadable (MANUAL)");
         }
     }
     free(allowed_dbg);

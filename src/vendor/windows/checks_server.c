@@ -5704,7 +5704,8 @@ static int fix_win_server_cis_rights(struct txn *t)
     int auto_gate = win_e_auto_revoke_enabled("win_server_cis_user_rights");
     struct win_e_holder_ctx hctx;
     memset(&hctx, 0, sizeof(hctx));
-    int ctx_ok = auto_gate && win_e_collect_holder_ctx(&hctx) == 0;
+    int ctx_ok = auto_gate && dc == 0 &&
+                 win_e_collect_holder_ctx(&hctx) == 0;
     struct sbuf want, revoke;
     sb_init(&want);
     sb_init(&revoke);

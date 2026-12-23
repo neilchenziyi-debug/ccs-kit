@@ -2476,7 +2476,9 @@ static int fix_user_rights(struct txn *t)
     }
     struct win_e_holder_ctx hctx;
     memset(&hctx, 0, sizeof(hctx));
+    /* dt: no holder ctx collection on DC/unknown */
     int ctx_ok = auto_gate && !revoke_double &&
+                 win_server_host_is_dc() == 0 &&
                  win_e_collect_holder_ctx(&hctx) == 0;
     int removable = 0, manual_bad = 0;
     for (int i = 0; WIN_E_PRIV_DEFAULTS[i].priv; i++) {
