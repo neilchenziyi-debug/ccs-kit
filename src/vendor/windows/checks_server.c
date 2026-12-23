@@ -2208,6 +2208,7 @@ int win_server_fw_port_covered2(const char *rules_text, int port,
         const char *f_port = NULL, *f_proto = NULL, *f_profile = NULL;
         const char *f_remote = NULL, *f_program = NULL;
         const char *f_iface = NULL; /* deep21 P2-7 InterfaceType */
+        const char *f_service = NULL;
         for (char *save = NULL, *tok = strtok_r(copy, "|", &save);
              tok; tok = strtok_r(NULL, "|", &save)) {
             char *eq = strchr(tok, '=');
@@ -2220,12 +2221,20 @@ int win_server_fw_port_covered2(const char *rules_text, int port,
             else if (strcasecmp(tok, "REMOTE") == 0) f_remote = val;
             else if (strcasecmp(tok, "PROGRAM") == 0) f_program = val;
             else if (strcasecmp(tok, "IFACE") == 0) f_iface = val;
+            else if (strcasecmp(tok, "SERVICE") == 0) f_service = val;
         }
         if (f_port && f_proto && f_profile && f_remote && f_program &&
             (fw_field_eq_any(f_proto) ||
              strcasecmp(f_proto, proto) == 0) &&
             fw_profile_covers(f_profile) &&
-            fw_field_eq_any(f_remote) && fw_field_eq_any(f_program) &&
+            fw_field_eq_any(f_remote) &&
+            /* dv: predefined system program/service rules
+             * (dns.exe, lsass, W3SVC) do cover required ports */
+            (fw_field_eq_any(f_program) ||
+             find_ci(f_program, "\\System32\\") ||
+             find_ci(f_program, "\\SysWOW64\\") ||
+             (f_service && *f_service &&
+              !fw_field_eq_any(f_service))) &&
             /* deep21 P2-7：限定接口类型（Wired/Wireless 等）
              * 的规则不算全覆盖；旧采集无 IFACE 字段时不拦
              * （兼容既有夹具/旧采集文本） */
@@ -2725,7 +2734,9 @@ static int scan_win_server_sysvol(struct findings *out)
         EngResult sr = run_ps_static(
             "Get-SmbShareAccess -Name SYSVOL,NETLOGON -ErrorAction SilentlyContinue|"
             "ForEach-Object{'SACL='+(ccsE $_.Name)+'|'+(ccsE $_.AccountName)+'|'+$_.AccessRight}");
-        if (sr.rc == 0 && sr.out && !sr.truncated && strstr(sr.out, "SACL=")) {
+        if (sr.rc == 0 && sr.out && !sr.truncated &&
+            strstr(sr.out, "SACL=SYSVOL|") &&
+            strstr(sr.out, "SACL=NETLOGON|")) {
             /* deep19 P2-14：过宽主体补 Authenticated Users/Domain
              * Users，Change 级也报（不只 Full）。 */
             static const char *const WIDE_SACL[] = {
@@ -3154,11 +3165,13 @@ int win_server_fw_missing_required_ports(char *missing_out, size_t sz)
         "ForEach-Object{$gm[$_.InstanceID]=$_.Program}}catch{'FW_ERR=1'};"
         "$im=@{};try{Get-NetFirewallInterfaceTypeFilter -All -ErrorAction Stop|"
         "ForEach-Object{$im[$_.InstanceID]=$_.InterfaceType}}catch{'FW_ERR=1'};"
+        "$sm=@{};try{Get-NetFirewallServiceFilter -All -ErrorAction Stop|"
+        "ForEach-Object{$sm[$_.InstanceID]=$_.Service}}catch{'FW_ERR=1'};"
         "try{Get-NetFirewallRule -Enabled True -Direction Inbound -Action Allow "
         "-ErrorAction Stop|ForEach-Object{if($pm.ContainsKey($_.InstanceID))"
         "{'PORT='+($pm[$_.InstanceID] -join ',')+'|PROTO='+$pr[$_.InstanceID]"
         "+'|PROFILE='+($_.Profile -join ',')+'|REMOTE='+($am[$_.InstanceID] -join ',')"
-        "+'|PROGRAM='+$gm[$_.InstanceID]+'|IFACE='+$im[$_.InstanceID]}}}catch{'FW_ERR=1'}");
+        "+'|PROGRAM='+$gm[$_.InstanceID]+'|IFACE='+$im[$_.InstanceID]+'|SERVICE='+$sm[$_.InstanceID]}}}catch{'FW_ERR=1'}");
     if (r.rc != 0 || !r.out || r.truncated || find_ci(r.out, "FW_ERR=1")) {
         eng_result_free(&r);
         return -1;
