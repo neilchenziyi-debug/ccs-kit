@@ -19530,6 +19530,10 @@ static int scan_rsyslog_enabled(struct findings *out)
                     recv = 1;
             }
             free_lines(lines, n);
+            /* deep53 P2-4: rsyslog.d drop-ins also load modules */
+            if (v2_dir_data_contains("/etc/rsyslog.d", ".conf", "imtcp") ||
+                v2_dir_data_contains("/etc/rsyslog.d", ".conf", "imudp"))
+                recv = 1;
             if (recv)
                 findings_add(out, F_FAIL, "rsyslog 配置了 imtcp/imudp 远程接收（CIS 要求不接收远程日志，fix 将注释）");
             else
@@ -19547,6 +19551,22 @@ static int fix_rsyslog_enabled(struct txn *t)
     /* deep14 F：注释远程接收行（只写配置不重启 rsyslog） */
     txn_queue_fs_comment(t, RP("/etc/rsyslog.conf"),
                          "imtcp|imudp");
+    {
+        char **names = NULL; size_t nn = 0;
+        char *rd = rp_alloc("/etc/rsyslog.d");
+        if (eng_listdir(rd, &names, &nn) == 0) {
+            for (size_t i = 0; i < nn; i++) {
+                if (!ends_with(names[i], ".conf")) continue;
+                char *orig = str_fmt("/etc/rsyslog.d/%s", names[i]);
+                if (v2_data_line_contains(orig, "imtcp") == 1 ||
+                    v2_data_line_contains(orig, "imudp") == 1)
+                    txn_queue_fs_comment(t, RP(orig), "imtcp|imudp");
+                free(orig);
+            }
+            eng_listdir_free(names, nn);
+        }
+        free(rd);
+    }
     v2_queue_svc_enable(t, "rsyslog");
     return 0;
 }
