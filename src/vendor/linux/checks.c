@@ -20623,7 +20623,12 @@ static int scan_scenario_baseline(struct findings *out)
             "exempt_volumes", "exempt_listeners", "allowed_debuggers",
             "allowed_appinit_dlls", "allowed_proxies",
             "allowed_dns_servers",
-            "allowed_app_pools", "allowed_iis_sites", NULL
+            "allowed_app_pools", "allowed_iis_sites",
+            "expected_account_operators", "expected_server_operators",
+            "expected_print_operators",
+            "expected_network_configuration_operators",
+            "expected_hyperv_administrators",
+            "expected_remote_management_users", NULL
         };
         for (int i = 0; win_only_keys[i]; i++) {
             int n = 0;
