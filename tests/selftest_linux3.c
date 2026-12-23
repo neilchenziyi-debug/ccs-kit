@@ -1501,6 +1501,7 @@ static void test_duplicate_ids(void)
     if (!it) return;
     vwfile("/etc/passwd", "root:x:0:0::/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n");
     vwfile("/etc/group", "root:x:0:\nalice:x:1000:\n");
+    vwfile("/etc/shadow", "root:!:19000:0:99999:7:::\nalice:!:19000:0:99999:7:::\n");
     CHECK(scan_status(it) == F_PASS);
     vwfile("/etc/passwd", "root:x:0:0::/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\nalice:x:1001:1000::/home/a2:/bin/bash\n");
     vwfile("/etc/group", "root:x:0:\nalice:x:1000:\nstaff:x:1000:\nroot:x:2000:\n");
