@@ -505,6 +505,36 @@ static void test_samba_shares(void)
         }
         txn_round_end(rd);
     }
+    /* cw：[global] guest 默认继承——共享节不写 guest 也 FAIL，
+     * fix 后复扫无 FAIL；last-wins：guest yes 后 no 不判 guest；
+     * restrict anonymous 2 后 0 scan FAIL 且 fix 收敛；
+     * 无 [global] 时 fix 补建。 */
+    vwfile("/etc/samba/smb.conf",
+        "[global]\n   map to guest = never\n   restrict anonymous = 2\n"
+        "   guest ok = yes\n"
+        "[team]\n   path = /srv/team\n   valid users = @team\n   read only = yes\n");
+    CHECK(scan_status(it) == F_FAIL);
+    CHECK(scan_has_status(it, F_FAIL, "[global] guest ok = yes"));
+    CHECK(scan_has_status(it, F_FAIL, "共享 [team]：允许 guest 访问"));
+    real_fix_ok(it);
+    CHECK(scan_count_status(it, F_FAIL) == 0);
+    vwfile("/etc/samba/smb.conf",
+        "[global]\n   map to guest = never\n   restrict anonymous = 2\n"
+        "[team]\n   path = /srv/team\n   guest ok = yes\n   guest ok = no\n"
+        "   valid users = @team\n   read only = yes\n");
+    CHECK(scan_status(it) == F_PASS);
+    vwfile("/etc/samba/smb.conf",
+        "[global]\n   map to guest = never\n   restrict anonymous = 2\n"
+        "   restrict anonymous = 0\n"
+        "[team]\n   path = /srv/team\n   valid users = @team\n   read only = yes\n");
+    CHECK(scan_status(it) == F_FAIL);
+    real_fix_ok(it);
+    CHECK(scan_count_status(it, F_FAIL) == 0);
+    vwfile("/etc/samba/smb.conf",
+        "[team]\n   path = /srv/team\n   valid users = @team\n   read only = yes\n");
+    CHECK(scan_status(it) == F_FAIL);
+    real_fix_ok(it);
+    CHECK(scan_count_status(it, F_FAIL) == 0);
     vremove("/etc/samba/smb.conf");
 }
 
@@ -593,6 +623,34 @@ static void test_nfs_exports(void)
         } else {
             CHECK(0);
         }
+    }
+
+    /* cw：17 个 client 规格超限——scan WARN 不 PASS（第 17 个
+     * no_root_squash 不得静默漏判），fix 原样保留该行不删规格。 */
+    {
+        char big[2048];
+        strcpy(big, "/data");
+        for (int i = 1; i <= 16; i++) {
+            char h[64];
+            snprintf(h, sizeof(h), " 10.0.0.%d(ro,root_squash)", i);
+            strcat(big, h);
+        }
+        strcat(big, " 10.0.0.99(rw,no_root_squash)\n");
+        vwfile("/etc/exports", big);
+        CHECK(scan_status(it) != F_PASS);
+        CHECK(scan_has_status(it, F_WARN, "规格过多/过长"));
+        {
+            struct txn_round *rd = NULL;
+            struct txn *t = mk_txn(it->id, 1, &rd);
+            CHECK(t != NULL);
+            if (t) { CHECK(it->fix(t) == 2); txn_free(t); }
+            txn_round_end(rd);
+        }
+        char *c = NULL;
+        char *pp = vpath("/etc/exports");
+        CHECK(eng_read(pp, &c, NULL) == 0);
+        free(pp);
+        if (c) { CHECK(strstr(c, "10.0.0.99") != NULL); free(c); }
     }
 
     /* Negative：单机 ro → PASS；干净时 fix 返回 2。 */

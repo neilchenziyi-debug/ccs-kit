@@ -3761,25 +3761,68 @@ struct smb_share {
     char path[PATH_MAX];
 };
 
-/* 解析一个共享节内的键。 */
-static void smb_parse_share(char **lines, int start, int end, struct smb_share *s)
+/* 解析一个共享节内的键。cw：last-wins（后值覆盖前值，与 Samba
+ * 一致）；defaults 为 [global] 的共享参数默认值（Samba 中 global
+ * 的 guest ok/writable/valid users 是所有共享的初值），节内键覆盖。
+ * defaults 可为 NULL。 */
+static void smb_parse_share(char **lines, int start, int end, struct smb_share *s,
+                            const struct smb_share *defaults)
 {
     memset(s, 0, sizeof(*s));
     s->path[0] = '\0';
+    if (defaults) {
+        s->guest = defaults->guest;
+        s->writable = defaults->writable;
+        s->has_valid_users = defaults->has_valid_users;
+    }
     char v[PATH_MAX];
     for (int i = start; i < end; i++) {
         if (!line_is_data(lines[i])) continue;
         if (smb_kv(lines[i], "guest ok", v, sizeof(v)) || smb_kv(lines[i], "public", v, sizeof(v))) {
-            if (smb_bool_yes(v)) s->guest = 1;
+            s->guest = smb_bool_yes(v);
         } else if (smb_kv(lines[i], "writable", v, sizeof(v)) || smb_kv(lines[i], "writeable", v, sizeof(v))) {
-            if (smb_bool_yes(v)) s->writable = 1;
+            s->writable = smb_bool_yes(v);
         } else if (smb_kv(lines[i], "read only", v, sizeof(v))) {
-            if (!smb_bool_yes(v)) s->writable = 1;
+            s->writable = !smb_bool_yes(v);
         } else if (smb_kv(lines[i], "valid users", v, sizeof(v))) {
-            if (*skip_sp(v)) s->has_valid_users = 1;
+            s->has_valid_users = *skip_sp(v) != '\0';
         } else if (smb_kv(lines[i], "path", v, sizeof(v))) {
             snprintf(s->path, sizeof(s->path), "%s", v);
         }
+    }
+}
+
+/* cw：[global] 共享参数默认值 + map/anon last-wins 判定，scan/fix
+ * 共用同一口径（旧 fix any-wins 与 scan 不一致、永不收敛）。 */
+static void smb_global_state(char **lines, int n, struct smb_share *defaults,
+                             int *map_bad, int *anon_bad, int *has_global)
+{
+    memset(defaults, 0, sizeof(*defaults));
+    *map_bad = 0;
+    *anon_bad = 1;
+    *has_global = 0;
+    int in_global = 0;
+    for (int i = 0; i < n; i++) {
+        char sec[128];
+        if (smb_section_header(lines[i], sec, sizeof(sec))) {
+            in_global = strcasecmp(sec, "global") == 0;
+            if (in_global) *has_global = 1;
+            continue;
+        }
+        if (!in_global || !line_is_data(lines[i])) continue;
+        char v[PATH_MAX];
+        if (smb_kv(lines[i], "map to guest", v, sizeof(v)))
+            *map_bad = strcasecmp(v, "never") != 0;
+        else if (smb_kv(lines[i], "restrict anonymous", v, sizeof(v)))
+            *anon_bad = m2_strtol_strict(v, -1) < 2;
+        else if (smb_kv(lines[i], "guest ok", v, sizeof(v)) || smb_kv(lines[i], "public", v, sizeof(v)))
+            defaults->guest = smb_bool_yes(v);
+        else if (smb_kv(lines[i], "writable", v, sizeof(v)) || smb_kv(lines[i], "writeable", v, sizeof(v)))
+            defaults->writable = smb_bool_yes(v);
+        else if (smb_kv(lines[i], "read only", v, sizeof(v)))
+            defaults->writable = !smb_bool_yes(v);
+        else if (smb_kv(lines[i], "valid users", v, sizeof(v)))
+            defaults->has_valid_users = *skip_sp(v) != '\0';
     }
 }
 
@@ -3846,23 +3889,13 @@ static int scan_samba_shares(struct findings *out)
     struct strvec seen_shares = {0};
     /* deep14 B：[global] guest 映射——map to guest 非 never 或
      * restrict anonymous <2 时匿名可映射 guest 访问共享。 */
+    struct smb_share smb_defaults;
     {
-        int in_global = 0, map_bad = 0, anon_bad = 1;
-        for (int i = 0; i < n; i++) {
-            char sec[128];
-            if (smb_section_header(lines[i], sec, sizeof(sec))) {
-                in_global = strcasecmp(sec, "global") == 0;
-                continue;
-            }
-            if (!in_global || !line_is_data(lines[i])) continue;
-            char v[PATH_MAX];
-            if (smb_kv(lines[i], "map to guest", v, sizeof(v)))
-                map_bad = strcasecmp(v, "never") != 0;
-            if (smb_kv(lines[i], "restrict anonymous", v, sizeof(v)))
-                anon_bad = m2_strtol_strict(v, -1) < 2;
-        }
+        int map_bad = 0, anon_bad = 1, has_global = 0;
+        smb_global_state(lines, n, &smb_defaults, &map_bad, &anon_bad, &has_global);
         if (map_bad) { findings_add(out, F_FAIL, "[global] map to guest 非 never（匿名映射 guest）"); bad++; }
         if (anon_bad) { findings_add(out, F_FAIL, "[global] restrict anonymous 未设为 2（匿名枚举/访问）"); bad++; }
+        if (smb_defaults.guest) { findings_add(out, F_FAIL, "[global] guest ok = yes（所有共享默认 guest 可访问）"); bad++; }
     }
     for (int i = 0; i < n; i++) {
         char sec[128];
@@ -3876,7 +3909,7 @@ static int scan_samba_shares(struct findings *out)
         }
         struct smb_share s;
         snprintf(s.name, sizeof(s.name), "%s", sec);
-        smb_parse_share(lines, i + 1, end, &s);
+        smb_parse_share(lines, i + 1, end, &s, &smb_defaults);
         nshares++;
         sv_push_dup(&seen_shares, sec);
         if (s.guest && s.writable) {
@@ -3926,7 +3959,10 @@ static int fix_samba_shares(struct txn *t)
     if (read_text("/etc/samba/smb.conf", &c) != 0) return 2;
     int n = 0;
     char **lines = split_lines(c, &n);
-    /* 第一遍：标出 guest 违规的节。 */
+    struct smb_share smb_defaults;
+    int map_bad = 0, anon_bad = 1, has_global = 0;
+    smb_global_state(lines, n, &smb_defaults, &map_bad, &anon_bad, &has_global);
+    /* 第一遍：标出 guest 违规的节（有效值含 [global] 默认）。 */
     struct strvec bad_secs = {0};
     for (int i = 0; i < n; i++) {
         char sec[128];
@@ -3940,27 +3976,10 @@ static int fix_samba_shares(struct txn *t)
         }
         struct smb_share s;
         snprintf(s.name, sizeof(s.name), "%s", sec);
-        smb_parse_share(lines, i + 1, end, &s);
+        smb_parse_share(lines, i + 1, end, &s, &smb_defaults);
         if (s.guest) sv_push_dup(&bad_secs, sec);
     }
-    int global_bad = 0;
-    {
-        int in_global = 0, anon_ok = 0;
-        for (int i = 0; i < n; i++) {
-            char sec[128];
-            if (smb_section_header(lines[i], sec, sizeof(sec))) {
-                in_global = strcasecmp(sec, "global") == 0;
-                continue;
-            }
-            if (!in_global || !line_is_data(lines[i])) continue;
-            char v[PATH_MAX];
-            if (smb_kv(lines[i], "map to guest", v, sizeof(v)) &&
-                strcasecmp(v, "never") != 0) global_bad = 1;
-            if (smb_kv(lines[i], "restrict anonymous", v, sizeof(v)) &&
-                m2_strtol_strict(v, -1) >= 2) anon_ok = 1;
-        }
-        if (!anon_ok) global_bad = 1;
-    }
+    int global_bad = map_bad || anon_bad || smb_defaults.guest;
     if (bad_secs.n == 0 && !global_bad) {
         sv_free(&bad_secs);
         free_lines(lines, n);
@@ -3971,6 +3990,8 @@ static int fix_samba_shares(struct txn *t)
      * 的违规节在节尾补一行；其余行原样保留。 */
     struct sbuf sb;
     sb_init(&sb);
+    if (global_bad && !has_global)
+        sb_addf(&sb, "[global]\nmap to guest = never\nrestrict anonymous = 2\nguest ok = no\n");
     char cur[128] = "";
     int cur_bad = 0, cur_has_guest = 0, cur_global = 0, global_done = 0;
     for (int i = 0; i <= n; i++) {
@@ -3979,7 +4000,7 @@ static int fix_samba_shares(struct txn *t)
         if (is_header || i == n) {
             if (cur_bad && !cur_has_guest) sb_addf(&sb, "guest ok = no\n");
             if (cur_global && global_bad && !global_done) {
-                sb_addf(&sb, "map to guest = never\nrestrict anonymous = 2\n");
+                sb_addf(&sb, "map to guest = never\nrestrict anonymous = 2\nguest ok = no\n");
                 global_done = 1;
             }
             if (i == n) break;
@@ -3993,7 +4014,9 @@ static int fix_samba_shares(struct txn *t)
         if (cur_global && global_bad) {
             char v[PATH_MAX];
             if (smb_kv(lines[i], "map to guest", v, sizeof(v)) ||
-                smb_kv(lines[i], "restrict anonymous", v, sizeof(v)))
+                smb_kv(lines[i], "restrict anonymous", v, sizeof(v)) ||
+                smb_kv(lines[i], "guest ok", v, sizeof(v)) ||
+                smb_kv(lines[i], "public", v, sizeof(v)))
                 continue; /* 旧值删掉，节尾统一写正确值 */
         }
         if (cur_bad) {
@@ -4033,7 +4056,10 @@ struct nfs_spec {
     char opts[512];
 };
 
-/* 解析一行导出：path + 若干 host(opts)/host。返回 client 规格数（-1=空/注释行）。
+/* 解析一行导出：path + 若干 host(opts)/host。返回 client 规格数
+ * （-1=空/注释行，-2=规格超限或 host/opts/path 超长截断——cw：
+ * 旧实现静默丢弃 17+ 规格，scan 漏判且 fix 整行重写删合法规格；
+ * 超限 fail-closed，scan 报 WARN、fix 原样保留该行）。
  * 空白分隔，但括号内空白不分隔：exports 允许 "(rw, no_root_squash)" 这类
  * 写法；旧实现 strtok 按空白切分会把括号内空格当分隔符，造出幽灵 host、
  * 并截断 opts 使 no_root_squash 漏判（审查 P2）。 */
@@ -4062,22 +4088,24 @@ static int nfs_parse_line(const char *line, char *path, size_t psz, struct nfs_s
         *cur = '\0';
         char *tok = start;
         if (first) {
+            if (strlen(tok) >= psz) { free(copy); return -2; }
             snprintf(path, psz, "%s", tok);
             first = 0;
         } else {
-            if (nspec >= maxspec) { if (save == '\0') break; cur++; continue; }
+            if (nspec >= maxspec) { free(copy); return -2; }
             char *lp = strchr(tok, '(');
             if (lp) {
                 size_t hl = (size_t)(lp - tok);
-                if (hl >= sizeof(specs[nspec].host)) hl = sizeof(specs[nspec].host) - 1;
+                if (hl >= sizeof(specs[nspec].host)) { free(copy); return -2; }
                 memcpy(specs[nspec].host, tok, hl);
                 specs[nspec].host[hl] = '\0';
                 const char *rp = strchr(lp, ')');
                 size_t ol = rp ? (size_t)(rp - lp - 1) : strlen(lp + 1);
-                if (ol >= sizeof(specs[nspec].opts)) ol = sizeof(specs[nspec].opts) - 1;
+                if (ol >= sizeof(specs[nspec].opts)) { free(copy); return -2; }
                 memcpy(specs[nspec].opts, lp + 1, ol);
                 specs[nspec].opts[ol] = '\0';
             } else {
+                if (strlen(tok) >= sizeof(specs[nspec].host)) { free(copy); return -2; }
                 snprintf(specs[nspec].host, sizeof(specs[nspec].host), "%s", tok);
                 specs[nspec].opts[0] = '\0';
             }
@@ -4098,6 +4126,8 @@ static int opts_has(const char *opts, const char *tok)
     char *save = NULL;
     for (char *p = strtok_r(c, ",", &save); p; p = strtok_r(NULL, ",", &save)) {
         while (*p == ' ' || *p == '\t') p++;
+        char *e = p + strlen(p);
+        while (e > p && (e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
         if (strcmp(p, tok) == 0) found = 1;
     }
     free(c);
@@ -4119,13 +4149,19 @@ static int scan_nfs_exports(struct findings *out)
         findings_add(out, F_PASS, "INFO：未配置 /etc/exports，不适用");
         return 0;
     }
-    int n = 0, nexports = 0, bad = 0;
+    int n = 0, nexports = 0, bad = 0, incomplete = 0;
     char **lines = split_lines(c, &n);
     struct strvec file_exports = {0};   /* "path|host" 集合，供 exportfs 比对 */
     for (int i = 0; i < n; i++) {
         char path[PATH_MAX];
         struct nfs_spec specs[16];
         int ns = nfs_parse_line(lines[i], path, sizeof(path), specs, 16);
+        if (ns == -2) {
+            findings_add(out, F_WARN, "NFS 导出行规格过多/过长，判定不完整，请人工核查：%.120s", lines[i]);
+            incomplete = 1;
+            nexports++;
+            continue;
+        }
         if (ns < 0) continue;
         nexports++;
         mode_t mode;
@@ -4173,6 +4209,7 @@ static int scan_nfs_exports(struct findings *out)
             char path[PATH_MAX];
             struct nfs_spec specs[16];
             int ns = nfs_parse_line(l2[i], path, sizeof(path), specs, 16);
+            if (ns == -2) { incomplete = 1; continue; }
             if (ns < 0) continue;
             for (int j = 0; j < ns; j++) {
                 char *key = str_fmt("%s|%s", path, specs[j].host);
@@ -4189,7 +4226,7 @@ static int scan_nfs_exports(struct findings *out)
     int exportfs_trunc = r.truncated;
     eng_result_free(&r);
     sv_free(&file_exports);
-    if (!bad && !exportfs_trunc)
+    if (!bad && !exportfs_trunc && !incomplete)
         findings_add(out, F_PASS, "NFS 导出 %d 条：无 *、no_root_squash、insecure，rw 范围合理", nexports);
     return 0;
 }
@@ -4206,7 +4243,7 @@ static int fix_nfs_exports(struct txn *t)
         char path[PATH_MAX];
         struct nfs_spec specs[16];
         int ns = nfs_parse_line(lines[i], path, sizeof(path), specs, 16);
-        if (ns < 0) { sb_addf(&sb, "%s\n", lines[i]); continue; }
+        if (ns < 0) { sb_addf(&sb, "%s\n", lines[i]); continue; } /* -2 超限行原样保留，绝不重写删规格 */
         int has_star = 0;
         for (int j = 0; j < ns; j++)
             if (strcmp(specs[j].host, "*") == 0) has_star = 1;
@@ -4225,6 +4262,8 @@ static int fix_nfs_exports(struct txn *t)
             char *save = NULL;
             for (char *p = strtok_r(o, ",", &save); p; p = strtok_r(NULL, ",", &save)) {
                 while (*p == ' ' || *p == '\t') p++;
+                char *e = p + strlen(p);
+                while (e > p && (e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
                 if (strcmp(p, "insecure") == 0) { changed = 1; continue; }
                 if (strcmp(p, "no_root_squash") == 0) { sv_push_dup(&toks, "root_squash"); changed = 1; continue; }
                 sv_push_dup(&toks, p);
