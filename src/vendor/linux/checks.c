@@ -13335,27 +13335,125 @@ static void apache_conf_files(struct strvec *out)
         eng_listdir_free(names, nn);
     }
 }
+/* ea: Apache Include-order expansion - directives after
+ * an Include in the main file win over included files. */
+static void apache_kv_walk(const char *orig, const char *key,
+                           char **result, char **src_out, int depth)
+{
+    if (depth > 5) return;
+    char *rp = rp_alloc(orig);
+    char *content = NULL;
+    if (eng_read(rp, &content, NULL) != 0 || !content) {
+        free(rp); free(content);
+        return;
+    }
+    free(rp);
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    struct sbuf seg;
+    sb_init(&seg);
+    for (int i = 0; i <= n; i++) {
+        const char *q = i < n ? lines[i] : NULL;
+        const char *inc = NULL;
+        if (q) {
+            while (*q == ' ' || *q == '\t') q++;
+            if (strncasecmp(q, "IncludeOptional", 15) == 0 &&
+                (q[15] == ' ' || q[15] == '\t'))
+                inc = q + 15;
+            else if (strncasecmp(q, "Include", 7) == 0 &&
+                     (q[7] == ' ' || q[7] == '\t'))
+                inc = q + 7;
+        }
+        if (i == n || inc) {
+            if (seg.buf) {
+                char *v = kv_find_ci_last(seg.buf, key);
+                if (v) {
+                    free(*result);
+                    *result = v;
+                    if (src_out) {
+                        free(*src_out);
+                        *src_out = xstrdup(orig);
+                    }
+                }
+            }
+            sb_free(&seg);
+            sb_init(&seg);
+            if (i == n) break;
+            while (*inc == ' ' || *inc == '\t') inc++;
+            char pat[PATH_MAX];
+            size_t pl = 0;
+            while (inc[pl] && inc[pl] != ' ' && inc[pl] != '\t' &&
+                   inc[pl] != '#' && pl < sizeof(pat) - 1) {
+                pat[pl] = inc[pl];
+                pl++;
+            }
+            pat[pl] = '\0';
+            if (!pat[0]) continue;
+            char full[PATH_MAX];
+            if (pat[0] == '/')
+                snprintf(full, sizeof(full), "%s", pat);
+            else
+                snprintf(full, sizeof(full), "/etc/apache2/%.4000s", pat);
+            char *slash = strrchr(full, '/');
+            if (!slash) continue;
+            *slash = '\0';
+            const char *base_pat = slash + 1;
+            char **names = NULL; size_t nn = 0;
+            char *rd = rp_alloc(full);
+            if (eng_listdir(rd, &names, &nn) == 0) {
+                for (size_t k = 0; k < nn; k++) {
+                    if (names[k][0] == '.' && base_pat[0] != '.')
+                        continue;
+                    if (fnmatch(base_pat, names[k], 0) != 0) continue;
+                    char *fp = str_fmt("%s/%s", full, names[k]);
+                    apache_kv_walk(fp, key, result, src_out, depth + 1);
+                    free(fp);
+                }
+                eng_listdir_free(names, nn);
+            }
+            free(rd);
+            continue;
+        }
+        sb_add(&seg, lines[i]);
+        sb_add(&seg, "\n");
+    }
+    sb_free(&seg);
+    free_lines(lines, n);
+    free(content);
+}
 /* 返回生效值（malloc，可 NULL）；src_out 填末次设定文件 orig 路径 */
 static char *apache_effective_kv(const char *key, char **src_out)
 {
     if (src_out) *src_out = NULL;
-    struct strvec files = {0};
-    apache_conf_files(&files);
     char *result = NULL;
-    for (size_t i = 0; i < files.n; i++) {
-        char *ac = NULL;
-        char *rp = rp_alloc(files.v[i]);
-        if (eng_read(rp, &ac, NULL) == 0 && ac) {
-            char *v = kv_find_ci_last(ac, key);
-            if (v) {
-                free(result);
-                result = v;
-                if (src_out) { free(*src_out); *src_out = xstrdup(files.v[i]); }
-            }
+    if (eng_exists(RP("/etc/apache2/apache2.conf"))) {
+        apache_kv_walk("/etc/apache2/apache2.conf", key,
+                       &result, src_out, 0);
+        /* no Include in main (fixture/minimal): fall back
+         * to conf-enabled/sites-enabled after main */
+        char *mc = NULL;
+        int has_include = 0;
+        if (eng_read(RP("/etc/apache2/apache2.conf"), &mc, NULL) == 0 && mc) {
+            has_include = strcasestr(mc, "Include") != NULL;
+            free(mc);
         }
-        free(ac); free(rp);
+        if (!has_include) {
+            struct strvec files = {0};
+            apache_conf_files(&files);
+            for (size_t i = 0; i < files.n; i++) {
+                if (strcmp(files.v[i], "/etc/apache2/apache2.conf") == 0)
+                    continue;
+                apache_kv_walk(files.v[i], key, &result, src_out, 0);
+            }
+            sv_free(&files);
+        }
+    } else {
+        struct strvec files = {0};
+        apache_conf_files(&files);
+        for (size_t i = 0; i < files.n; i++)
+            apache_kv_walk(files.v[i], key, &result, src_out, 0);
+        sv_free(&files);
     }
-    sv_free(&files);
     return result;
 }
 /* security 键默认落点：conf-enabled/security.conf 已存在（普通
