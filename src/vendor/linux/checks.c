@@ -1721,6 +1721,19 @@ static int queue_enforcing_fix(struct txn *t)
         txn_queue_fs_comment(t, RP("/etc/security/pwquality.conf"),
                              "^[[:space:]]*enforcing([[:space:]=]|$)");
     }
+    {
+        char **names = NULL; size_t nn = 0;
+        if (eng_listdir(RP("/etc/security/pwquality.conf.d"), &names, &nn) == 0) {
+            for (size_t k = 0; k < nn; k++) {
+                if (!ends_with(names[k], ".conf")) continue;
+                char *orig = str_fmt("/etc/security/pwquality.conf.d/%s", names[k]);
+                txn_queue_fs_comment(t, RP(orig),
+                                     "^[[:space:]]*enforcing([[:space:]=]|$)");
+                free(orig);
+            }
+            eng_listdir_free(names, nn);
+        }
+    }
     txn_queue_fs_set(t, RP("/etc/security/pwquality.conf"), "enforcing",
                      "enforcing = 1");
     char *cp = NULL;
@@ -18774,7 +18787,7 @@ static int scan_extra_autologin(struct findings *out, char **allow,
     }
     /* lxdm / slim / nodm / greetd */
     {
-        char *v = v2_kv("/etc/lxdm/lxdm.conf", "autologin");
+        char *v = v2_kv_last("/etc/lxdm/lxdm.conf", "autologin");
         if (v && *v) {
             *found_any = 1;
             if (allow && cfg_list_has(allow, nallow, v))
@@ -18789,8 +18802,8 @@ static int scan_extra_autologin(struct findings *out, char **allow,
         free(v);
         char *c = NULL;
         if (v2_read("/etc/slim.conf", &c) == 0 && c) {
-            char *al = v2_kv("/etc/slim.conf", "auto_login");
-            char *du = v2_kv("/etc/slim.conf", "default_user");
+            char *al = v2_kv_last("/etc/slim.conf", "auto_login");
+            char *du = v2_kv_last("/etc/slim.conf", "default_user");
             if (v2_truthy(al) && du && *du) {
                 *found_any = 1;
                 if (!(allow && cfg_list_has(allow, nallow, du))) {
@@ -18803,8 +18816,8 @@ static int scan_extra_autologin(struct findings *out, char **allow,
         }
         free(c); c = NULL;
         if (v2_read("/etc/default/nodm", &c) == 0 && c) {
-            char *en = v2_kv("/etc/default/nodm", "NODM_ENABLED");
-            char *nu = v2_kv("/etc/default/nodm", "NODM_USER");
+            char *en = v2_kv_last("/etc/default/nodm", "NODM_ENABLED");
+            char *nu = v2_kv_last("/etc/default/nodm", "NODM_USER");
             if (v2_truthy(en)) {
                 *found_any = 1;
                 if (!(nu && allow &&
@@ -19269,7 +19282,7 @@ static int fix_desktop_autologin(struct txn *t)
             eng_listdir_free(names, nn);
         }
         {
-            char *v = v2_kv("/etc/lxdm/lxdm.conf", "autologin");
+            char *v = v2_kv_last("/etc/lxdm/lxdm.conf", "autologin");
             if (v && *v &&
                 !(allow && cfg_list_has(allow, nallow, v))) {
                 txn_queue_fs_comment(
@@ -19278,8 +19291,8 @@ static int fix_desktop_autologin(struct txn *t)
                 queued = 1;
             }
             free(v);
-            char *al = v2_kv("/etc/slim.conf", "auto_login");
-            char *du = v2_kv("/etc/slim.conf", "default_user");
+            char *al = v2_kv_last("/etc/slim.conf", "auto_login");
+            char *du = v2_kv_last("/etc/slim.conf", "default_user");
             if (v2_truthy(al) &&
                 !(du && allow && cfg_list_has(allow, nallow, du))) {
                 txn_queue_fs_comment(
@@ -19288,8 +19301,8 @@ static int fix_desktop_autologin(struct txn *t)
                 queued = 1;
             }
             free(al); free(du);
-            char *en = v2_kv("/etc/default/nodm", "NODM_ENABLED");
-            char *nu = v2_kv("/etc/default/nodm", "NODM_USER");
+            char *en = v2_kv_last("/etc/default/nodm", "NODM_ENABLED");
+            char *nu = v2_kv_last("/etc/default/nodm", "NODM_USER");
             if (v2_truthy(en) &&
                 !(nu && allow && cfg_list_has(allow, nallow, nu))) {
                 txn_queue_fs_set(t, RP("/etc/default/nodm"),
@@ -19562,7 +19575,7 @@ static int scan_rsyslog_enabled(struct findings *out)
         return 0;
     }
     findings_add(out, F_PASS, "/etc/rsyslog.conf 已存在");
-    char *v = v2_kv("/etc/rsyslog.conf", "$FileCreateMode");
+    char *v = v2_kv_last("/etc/rsyslog.conf", "$FileCreateMode");
     if (!v) findings_add(out, F_WARN, "rsyslog $FileCreateMode 未设置（默认 0644，建议 0640）");
     else {
         char *mend = NULL;
@@ -19635,7 +19648,7 @@ static int fix_rsyslog_enabled(struct txn *t)
                     v2_data_line_contains(orig, "imudp") == 1)
                     txn_queue_fs_comment(t, RP(orig), "imtcp|imudp");
                 {
-                    char *fv = v2_kv(orig, "$FileCreateMode");
+                    char *fv = v2_kv_last(orig, "$FileCreateMode");
                     if (fv) {
                         char *mend = NULL; errno = 0;
                         long m = strtol(fv, &mend, 8);
