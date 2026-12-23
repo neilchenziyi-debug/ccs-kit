@@ -1441,7 +1441,11 @@ static int fix_debian_security_sources(struct txn *t)
         char cbuf[64], sbuf[96];
         const char *cod = expected_debian_codename(&di, cbuf, sizeof(cbuf));
         const char *sec_suite = expected_security_suite(&di, sbuf, sizeof(sbuf));
-        if (cod && *cod) {
+        int cod_known = cod && (strcmp(cod, "bullseye") == 0 ||
+                                strcmp(cod, "bookworm") == 0 ||
+                                strcmp(cod, "trixie") == 0);
+        if (cod && *cod && cod_known &&
+            strcasecmp(di.id, "debian") == 0) {
             if (!st.have_main) {
                 char *line = str_fmt("deb http://deb.debian.org/debian %s main", cod);
                 txn_queue_fs_append(t, RP("/etc/apt/sources.list"), line);
@@ -1547,6 +1551,17 @@ static void gdm3_collect(struct gdm3_state *st)
     }
 }
 
+static int gdm_timed_exempt(const char *user)
+{
+    if (!user || !*user) return 0;
+    if (ccs_scenario_key_present_trusted("allow_autologin_user")) {
+        const char *v = cfg_get("scenario", "allow_autologin_user");
+        return v && strcmp(v, user) == 0;
+    }
+    const char *ev = profile_expected_value("lightdm_slick_security",
+                                            "allow_autologin_user");
+    return ev && strcmp(ev, user) == 0;
+}
 static int scan_gdm3_security(struct findings *out)
 {
     struct debian_info di;
@@ -1561,7 +1576,9 @@ static int scan_gdm3_security(struct findings *out)
         findings_add(out, F_UNSUPPORTED, "未安装 GDM3（无 /etc/gdm3 与 gdm3 包），本项不适用");
         return 0;
     }
-    if (st.timed_enable == 1) {
+    if (st.timed_enable == 1 && gdm_timed_exempt(st.timed_user)) {
+        findings_add(out, F_PASS, "GDM3 定时自动登录用户 %s 为场景要求（allow_autologin_user 已声明），保留", st.timed_user);
+    } else if (st.timed_enable == 1) {
         if (st.timed_user[0])
             findings_add(out, F_FAIL, "GDM3 定时自动登录已启用：%s（TimedLoginEnable=true，绕过登录认证）", st.timed_user);
         else
@@ -1610,7 +1627,8 @@ static int fix_gdm3_security(struct txn *t)
      *（Debian 唯一生效文件；custom.conf 不修）。AutomaticLoginEnable
      * 由 desktop_autologin 修，WaylandEnable/DefaultSession 改动可能影响
      * NVIDIA 等 Xorg 依赖场景，只报告不修。 */
-    int timed_bad = st.timed_enable == 1 || st.timed_user[0];
+    int timed_bad = (st.timed_enable == 1 || st.timed_user[0]) &&
+                    !gdm_timed_exempt(st.timed_user);
     if (!timed_bad && !st.disallow_tcp_off && !st.allow_root) return 2;
     /* deep14 P0：关 timed autologin 前模拟管理员路径 */
     int close_ok = ccs_usable_admin_path(NULL, 1);

@@ -344,8 +344,22 @@ static char *postfix_relay_merged(const char *cur, int want_mynetworks)
         free(copy);
     }
     struct sbuf sb; sb_init(&sb);
-    if (cur && *cur) sb_add(&sb, cur);
-    int added = 0;
+    int stripped = 0;
+    if (cur && *cur) {
+        /* rebuild without permit_all (unconditional relay) */
+        char *copy = xstrdup(cur);
+        for (char *q = copy; *q; q++)
+            if (*q == ',' || *q == '\t') *q = ' ';
+        char *save = NULL;
+        for (char *tok = strtok_r(copy, " ", &save); tok;
+             tok = strtok_r(NULL, " ", &save)) {
+            if (strcmp(tok, "permit_all") == 0) { stripped = 1; continue; }
+            if (sb.len) sb_add(&sb, ", ");
+            sb_add(&sb, tok);
+        }
+        free(copy);
+    }
+    int added = stripped;
     struct { int need; const char *tok; } adds[3];
     adds[0].need = want_mynetworks && !has_my;
     adds[0].tok = "permit_mynetworks";
@@ -386,13 +400,10 @@ static int exim_local_interfaces(char *val, size_t vsz)
 
 static int scan_mta_local_only(struct findings *out)
 {
-    if (cfg_get_bool("linux.mta", "allow_network", 0)) {
-        findings_add(out, F_PASS, "配置声明本机为需对外收信的邮件服务器（[linux.mta] allow_network），不检查监听范围");
-        return 0;
-    }
+    int allow_net = cfg_get_bool("linux.mta", "allow_network", 0);
     /* deep18 B P1-7：scenario 声明对外邮件时不判 loopback
      * FAIL、报 MANUAL（fix 不收缩，人工确认非开放中继） */
-    int external = mta_external_declared();
+    int external = mta_external_declared() || allow_net;
     int seen = 0;
     char val[256];
     int pf = postfix_inet_interfaces(val, sizeof(val));
@@ -419,7 +430,8 @@ static int scan_mta_local_only(struct findings *out)
             int rf = postfix_maincf_get("smtpd_relay_restrictions",
                                         rv, sizeof(rv)) == 1;
             int rok = rf && (strstr(rv, "defer_unauth_destination") ||
-                             strstr(rv, "reject_unauth_destination"));
+                             strstr(rv, "reject_unauth_destination")) &&
+                      !strstr(rv, "permit_all");
             if (!rok)
                 findings_add(out, F_FAIL,
                              "postfix smtpd_relay_restrictions 缺 defer/reject_unauth_destination（开放中继风险，fix 只补缺失 token）");
@@ -477,7 +489,6 @@ static int mta_precheck_bad(const char *const *av)
 }
 static int fix_mta_local_only(struct txn *t)
 {
-    if (cfg_get_bool("linux.mta", "allow_network", 0)) return 2;
     int postfix_precheck_bad = 0, exim_precheck_bad = 0;
     {
         static const char *const pchk[] = {"/usr/sbin/postfix", "check", NULL};
@@ -485,7 +496,8 @@ static int fix_mta_local_only(struct txn *t)
         postfix_precheck_bad = mta_precheck_bad(pchk);
         exim_precheck_bad = mta_precheck_bad(echk);
     }
-    int external = mta_external_declared();
+    int external = mta_external_declared() ||
+                   cfg_get_bool("linux.mta", "allow_network", 0);
     int queued = 0;
     int postfix_queued = 0;
     /* deep14 B 画像不串台：cp 画像无 postfix_harden EV（cp-mint）
@@ -988,7 +1000,7 @@ static int scan_bluetooth_service(struct findings *out)
 {
     /* deep19 A P2-4：required 声明 bluetooth 时保活优先，
      * disable=true 也不停（scenario 声明是现场需求） */
-    if (ccs_required_service_has("bluetooth")) {
+    if ((ccs_required_service_has("bluetooth") || ccs_scenario_required_has("bluez"))) {
         findings_add(out, F_PASS,
                      "蓝牙服务为 scenario 必需服务（required_services "
                      "含 bluetooth），保活不禁用");
@@ -1016,7 +1028,7 @@ static int scan_bluetooth_service(struct findings *out)
 
 static int fix_bluetooth_service(struct txn *t)
 {
-    if (ccs_required_service_has("bluetooth")) return 2; /* P2-4 保活 */
+    if ((ccs_required_service_has("bluetooth") || ccs_scenario_required_has("bluez"))) return 2; /* P2-4 保活 */
     if (!cfg_get_bool("linux.bluetooth", "disable", 0)) return 2;   /* 前置不适用：未要求停用 */
     if (!bt_enabled() && !bt_active()) return 2;
     int q = 0;
@@ -1303,7 +1315,20 @@ static int fix_pam_unix_hardening(struct txn *t)
      * shadow 不可读（未知）与无 EV 的通用画像仍拦截，并明示原因
      * （旧实现返 2 无原因，main 只报“前置条件不适用”，真机无从
      * 判断 nullok 为何没去掉）。 */
-    int lock_empties = n_empty > 0 && nullok_ev_absent();
+    int nullok_work = ccs_pam_profile_nullok_present();
+    if (!nullok_work) {
+        char **pf = NULL; int npf = pam_d_files(&pf);
+        for (int i = 0; i < npf && !nullok_work; i++) {
+            char *pc = NULL;
+            if (eng_read(pf[i], &pc, NULL) == 0) {
+                if (pam_unix_nullok_count(pc, NULL) > 0) nullok_work = 1;
+                free(pc);
+            }
+        }
+        for (int i = 0; i < npf; i++) free(pf[i]);
+        free(pf);
+    }
+    int lock_empties = n_empty > 0 && nullok_ev_absent() && nullok_work;
     /* deep14 P0：空密码锁定豁免操作用户/唯一可用管理员；有
      * 账户因此锁不了时阻断去 nullok（去 nullok 后该账户无法
      * 登录=组合锁死），改 MANUAL 先设强口令。 */
@@ -1317,7 +1342,7 @@ static int fix_pam_unix_hardening(struct txn *t)
             guard_blocked = 1;
         if (guard_blocked) lock_empties = 0;
     }
-    int block_nullok = n_empty != 0 && !lock_empties;
+    int block_nullok = nullok_work && n_empty != 0 && !lock_empties;
     if (lock_empties) {
         for (size_t i = 0; i < empties.n; i++) {
             const char *av[] = {"usermod", "-L", "--", empties.v[i], NULL};

@@ -1303,11 +1303,11 @@ static void test_mta_local_only(void)
     CHECK(scan_has_status(it, F_FAIL, "exim4"));
     real_fix_ok(it);
     CHECK(scan_status(it) == F_PASS);
-    /* 显式声明需对外收信：不检查、fix 不动 */
+    /* eg: allow_network exempts listen only, relay still
+     * checked; inet all -> MANUAL not PASS */
     vwfile("/etc/postfix/main.cf", "inet_interfaces = all\n");
     set_cfg("[linux.mta]\nallow_network = true\n");
-    CHECK(scan_status(it) == F_PASS);
-    CHECK(fix_returns(it, 2));
+    CHECK(scan_status(it) == F_MANUAL);
     set_cfg("[linux.mta]\nallow_network = false\n");
     vrm("/etc/postfix");
     vrm("/etc/exim4");
