@@ -17790,6 +17790,78 @@ int ccs_pwquality_key_present(const char *line, const char *key)
     return nx == '\0' || nx == ' ' || nx == '\t' || nx == '=' ||
            nx == '\r' || nx == '\n';
 }
+
+/* df：pwquality 布尔键有效值（主文件+drop-in 字典序末胜；
+ * 裸键=1，=0 关，=非零开；未设 -1）。旧 enforce_for_root
+ * 只查主文件存在：drop-in 单独设置假 FAIL、=0 假 PASS。 */
+static int pwquality_bool_effective(const char *key)
+{
+    int out = -1;
+    struct strvec files = {0};
+    sv_push_dup(&files, "/etc/security/pwquality.conf");
+    char **names = NULL; size_t nn = 0;
+    if (eng_listdir(RP("/etc/security/pwquality.conf.d"), &names, &nn) == 0) {
+        for (size_t i = 0; i < nn; i++)
+            for (size_t j = i + 1; j < nn; j++)
+                if (strcmp(names[i], names[j]) > 0) {
+                    char *tmp = names[i]; names[i] = names[j]; names[j] = tmp;
+                }
+        for (size_t i = 0; i < nn; i++) {
+            if (!ends_with(names[i], ".conf")) continue;
+            char *path = str_fmt("/etc/security/pwquality.conf.d/%s", names[i]);
+            sv_push_dup(&files, path);
+            free(path);
+        }
+        eng_listdir_free(names, nn);
+    }
+    for (size_t f = 0; f < files.n; f++) {
+        char *content = NULL;
+        if (v2_read(files.v[f], &content) != 0) continue;
+        int n = 0;
+        char **lines = split_lines(content, &n);
+        for (int i = 0; i < n; i++) {
+            if (!line_is_data(lines[i]) ||
+                !ccs_pwquality_key_present(lines[i], key))
+                continue;
+            const char *q = lines[i];
+            while (*q == ' ' || *q == '\t') q++;
+            q += strlen(key);
+            while (*q == ' ' || *q == '\t' || *q == '=') q++;
+            if (!*q || *q == '#') { out = 1; continue; }
+            char tok[64];
+            long v;
+            if (line_token(q, 0, tok, sizeof(tok)) == 0 &&
+                parse_long_strict(tok, &v))
+                out = v != 0;
+        }
+        free_lines(lines, n);
+        free(content);
+    }
+    sv_free(&files);
+    return out;
+}
+/* df：PAM 行弱化 token（difok=0 等覆盖 conf 好值）。 */
+static int pwquality_pam_token_zero(const char *key)
+{
+    char *cp = NULL;
+    int zero = 0;
+    if (eng_read(RP("/etc/pam.d/common-password"), &cp, NULL) == 0) {
+        int n = 0;
+        char **lines = ccs_pam_logical_lines(cp, &n);
+        for (int i = 0; i < n; i++) {
+            struct pam_line pl;
+            if (!pam_parse_line(lines[i], &pl)) continue;
+            if (strcmp(pl.type, "password") != 0) continue;
+            if (!pam_module_is(&pl, "pam_pwquality.so")) continue;
+            long v;
+            if (pam_arg_long_last(&pl, key, &v) && v == 0) zero = 1;
+        }
+        ccs_pam_free_lines(lines, n);
+        free(cp);
+    }
+    return zero;
+}
+
 static int scan_pwquality_config(struct findings *out)
 {
     /* deep10 A-P1-2：minlen 与 passwd_policy 共用生效值（PAM 行
@@ -17850,9 +17922,14 @@ static int scan_pwquality_config(struct findings *out)
         findings_add(out, F_WARN, "pwquality.conf 含 enforcing=0（当前无 pam_pwquality 消费者，启用后策略将失效）");
     {
         static const char *const weaken[] = {"dictcheck", "usercheck", "gecoscheck", "difok", NULL};
-        for (int i = 0; weaken[i]; i++)
+        for (int i = 0; weaken[i]; i++) {
             if (pwquality_conf_long(weaken[i], 1) == 0)
                 findings_add(out, F_WARN, "pwquality %s=0：该项质量检查被关闭", weaken[i]);
+            if (pwquality_pam_token_zero(weaken[i]))
+                findings_add(out, F_WARN,
+                             "pam_pwquality 行 %s=0 覆盖 conf：该项质量检查被关闭（fix 剥 token）",
+                             weaken[i]);
+        }
     }
     struct { const char *key; long want; int is_min; } req[] = {
         {"dcredit", -1, 0}, {"ucredit", -1, 0},
@@ -17911,18 +17988,7 @@ static int scan_pwquality_config(struct findings *out)
      * （pwquality.conf enforce_for_root）。cp 画像同 credit
      * 口径降 WARN、fix 不写。 */
     {
-        char *c2 = NULL;
-        int has = 0;
-        if (v2_read("/etc/security/pwquality.conf", &c2) == 0 && c2) {
-            int n2 = 0;
-            char **lines = split_lines(c2, &n2);
-            for (int i = 0; i < n2; i++)
-                if (line_is_data(lines[i]) &&
-                    ccs_pwquality_key_present(lines[i], "enforce_for_root"))
-                    has = 1;
-            free_lines(lines, n2);
-            free(c2);
-        }
+        int has = pwquality_bool_effective("enforce_for_root") == 1;
         if (has)
             findings_add(out, F_PASS, "pwquality enforce_for_root 已设置（root 质量强制）");
         else if (!credit_warn)
@@ -18048,25 +18114,38 @@ static int fix_pwquality_config(struct txn *t)
             queued = 1;
         }
         free(content);
-        /* deep14 F：enforce_for_root 补齐（幂等：已有不重复追加） */
+        /* df：剥 PAM 弱化 token（conf 好值重新生效） */
         {
-            char *c2 = NULL;
-            int has = 0;
-            if (v2_read("/etc/security/pwquality.conf", &c2) == 0 && c2) {
-                int n2 = 0;
-                char **lines = split_lines(c2, &n2);
-                for (int i = 0; i < n2; i++)
-                    if (line_is_data(lines[i]) &&
-                        ccs_pwquality_key_present(lines[i], "enforce_for_root"))
-                        has = 1;
-                free_lines(lines, n2);
-                free(c2);
-            }
-            if (!has) {
-                txn_queue_fs_append(t, RP("/etc/security/pwquality.conf"),
-                                    "enforce_for_root");
+            static const char *const weaken[] = {"dictcheck", "usercheck", "gecoscheck", "difok", NULL};
+            for (int i = 0; weaken[i]; i++) {
+                if (!pwquality_pam_token_zero(weaken[i])) continue;
+                char *tok = str_fmt("%s=*", weaken[i]);
+                txn_queue_fs_strip_token(t, RP("/etc/pam.d/common-password"),
+                                         "^password[[:space:]].*pam_pwquality\\.so",
+                                         tok);
+                ccs_pam_profile_strip_token(t, "pam_pwquality.so", tok);
+                free(tok);
                 queued = 1;
             }
+        }
+        /* enforce_for_root 有效值补齐：注释 drop-in 坏值后写主文件 */
+        if (pwquality_bool_effective("enforce_for_root") != 1) {
+            char **names = NULL; size_t nn = 0;
+            if (eng_listdir(RP("/etc/security/pwquality.conf.d"), &names, &nn) == 0) {
+                for (size_t k = 0; k < nn; k++) {
+                    if (!ends_with(names[k], ".conf")) continue;
+                    char *orig = str_fmt("/etc/security/pwquality.conf.d/%s", names[k]);
+                    txn_queue_fs_comment(t, RP(orig),
+                        "^[[:space:]]*enforce_for_root([[:space:]=]|$)");
+                    free(orig);
+                }
+                eng_listdir_free(names, nn);
+            }
+            txn_queue_fs_comment(t, RP("/etc/security/pwquality.conf"),
+                "^[[:space:]]*enforce_for_root([[:space:]=]|$)");
+            txn_queue_fs_append(t, RP("/etc/security/pwquality.conf"),
+                                "enforce_for_root");
+            queued = 1;
         }
     }
     return queued ? 0 : 2;
