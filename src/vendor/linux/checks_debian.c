@@ -57,6 +57,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/utsname.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -734,6 +735,36 @@ static int debsrc_options_insecure(const char *opts)
     free(copy);
     return bad;
 }
+
+/* dz: arch=限定与本机架构比对 */
+static int debsrc_arch_ok(const char *opts)
+{
+    if (!opts) return 1;
+    const char *a = strstr(opts, "arch=");
+    if (!a) return 1;
+    a += 5;
+    struct utsname un;
+    const char *native = "amd64";
+    if (uname(&un) == 0) {
+        if (strcmp(un.machine, "aarch64") == 0) native = "arm64";
+        else if (strcmp(un.machine, "x86_64") == 0) native = "amd64";
+        else if (strncmp(un.machine, "arm", 3) == 0) native = "armhf";
+        else native = un.machine;
+    }
+    size_t nl = strlen(native);
+    const char *p = a;
+    while (*p && *p != ' ' && *p != '\t') {
+        const char *e = p;
+        while (*e && *e != ',' && *e != ' ' && *e != '\t') e++;
+        if ((size_t)(e - p) == nl && strncmp(p, native, nl) == 0)
+            return 1;
+        if ((size_t)(e - p) == 3 && strncmp(p, "all", 3) == 0)
+            return 1;
+        p = *e == ',' ? e + 1 : e;
+    }
+    return 0;
+}
+
 static int debsrc_components_have_main(const char *comps)
 {
     if (!comps) return 0;
@@ -790,7 +821,7 @@ static void debsrc_check_deb_line(struct debsrc_state *st, const char *line, con
     const char *comps = skip_sp(p);
     int exact_path = suite[0] && suite[strlen(suite) - 1] == '/';
     int insecure = debsrc_options_insecure(opts);
-    int eligible = !insecure &&
+    int eligible = !insecure && debsrc_arch_ok(opts) &&
                    (exact_path || debsrc_components_have_main(comps));
     if (insecure) {
         debsrc_note_file(&st->insecure_files, file);
@@ -927,7 +958,7 @@ static int debsrc_check_one_stanza(struct debsrc_state *st, const char *uris, co
         char suite_n[128];
         debsrc_suite_norm(suite, suite_n, sizeof(suite_n));
         int exact_path = suite[0] && suite[strlen(suite) - 1] == '/';
-        int eligible = !insecure &&
+        int eligible = !insecure && debsrc_arch_ok(opts) &&
                        (exact_path || debsrc_components_have_main(components));
         if (is_binary && eligible) {
             /* deep19 A P1-13：have_* 先记本地，段最终判 bad
@@ -1015,6 +1046,13 @@ static void debsrc_check_sources_file(struct debsrc_state *st, const char *conte
         } else if (kv_colon_line_value(lines[i], "Components", v, sizeof(v))) {
             snprintf(components, sizeof(components), "%s", v);
             last_key = 4;
+        } else if (kv_colon_line_value(lines[i], "Architectures", v, sizeof(v))) {
+            size_t ol = strlen(opts);
+            char archv[256];
+            snprintf(archv, sizeof(archv), "%.200s", v);
+            for (char *q = archv; *q; q++) if (*q == ' ' || *q == '\t') *q = ',';
+            snprintf(opts + ol, sizeof(opts) - ol, "%sarch=%.200s", ol ? " " : "", archv);
+            last_key = 0;
         } else if (kv_colon_line_value(lines[i], "Signed-By", v, sizeof(v))) {
             size_t ol = strlen(opts);
             snprintf(opts + ol, sizeof(opts) - ol, "%ssigned-by=%.200s", ol ? " " : "", v);

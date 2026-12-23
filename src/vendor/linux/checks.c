@@ -8851,6 +8851,15 @@ static int faillock_layout_ok(const struct faillock_layout *fl,
             *why = "preauth 之前存在 sufficient/done/jump/reset 行，可绕过锁定检查";
             return 0;
         }
+        /* dz: unknown terminating module between preauth
+         * and pam_unix bypasses lockout counting */
+        if (fl->mod_idx[0] >= 0 && e->mod_idx > fl->mod_idx[0] &&
+            e->mod_idx < fl->unix_mod && !known_neutral &&
+            strcmp(e->module, "pam_unix.so") != 0 && terminates &&
+            !(jump > 0 && e->mod_idx + 1 + jump == succ_mod)) {
+            *why = "preauth 与 pam_unix 之间存在 sufficient/done 未知模块，可绕过锁定计数";
+            return 0;
+        }
         if (e->mod_idx < succ_mod && pam_control_has_reset(e->control)) {
             *why = "authsucc 之前存在 reset 控制行，可清除失败记录绕过锁定";
             return 0;
@@ -9623,6 +9632,45 @@ static int fix_pam_lockout(struct txn *t)
             sv_push(&outv, emit);
         }
         if (!preauth_inserted && canon[0]) sv_push_dup(&outv, canon[0]);
+        /* dz: unknown terminating auth between preauth and
+         * unix -> [success=N default=ignore] landing on
+         * authsucc (sss success still resets faillock) */
+        {
+            int pre_i = -1, unix_i = -1, succ_i = -1, modn = 0;
+            int mod_of[512];
+            for (size_t i = 0; i < outv.n && i < 512; i++) {
+                mod_of[i] = -1;
+                struct pam_line pl;
+                if (!pam_parse_line(outv.v[i], &pl)) continue;
+                if (strcmp(pl.type, "auth") != 0) continue;
+                mod_of[i] = modn++;
+                int act = faillock_action_of(&pl);
+                if (act == 0) pre_i = (int)i;
+                if (act == 2) succ_i = mod_of[i];
+                if (pam_module_is(&pl, "pam_unix.so")) unix_i = (int)i;
+            }
+            if (pre_i >= 0 && unix_i > pre_i && succ_i >= 0) {
+                for (int i = pre_i + 1; i < unix_i; i++) {
+                    struct pam_line pl;
+                    if (!pam_parse_line(outv.v[i], &pl)) continue;
+                    if (strcmp(pl.type, "auth") != 0) continue;
+                    if (faillock_action_of(&pl) >= 0) continue;
+                    if (strcmp(pl.module, "pam_rootok.so") == 0) continue;
+                    long jump = 0;
+                    if (!pam_control_terminates_on_success(pl.control, &jump))
+                        continue;
+                    if (jump > 0 && mod_of[i] + 1 + jump == succ_i)
+                        continue;
+                    long want_jump = (long)(succ_i - mod_of[i] - 1);
+                    if (want_jump < 0) continue;
+                    char *nl = str_fmt("auth [success=%ld default=ignore] %s%s%s",
+                                       want_jump, pl.module,
+                                       pl.args[0] ? " " : "", pl.args);
+                    free(outv.v[i]);
+                    outv.v[i] = nl;
+                }
+            }
+        }
         struct sbuf joined;
         sb_init(&joined);
         for (size_t i = 0; i < outv.n; i++) {
@@ -15410,7 +15458,8 @@ static int scan_accounts_hygiene(struct findings *out)
         if (pw.v[i].passwd && pw.v[i].passwd[0] == '\0')
             findings_add(out, F_FAIL, "/etc/passwd 中 %s 密码字段为空", pw.v[i].name);
     /* NIS '+' 条目 */
-    const char *nis_files[] = {"/etc/passwd", "/etc/shadow", "/etc/group", NULL};
+    /* dz: /etc/group handled in merged rewrite below */
+    const char *nis_files[] = {"/etc/passwd", "/etc/shadow", NULL};
     for (int i = 0; nis_files[i]; i++)
         if (file_has_line_prefix(RP(nis_files[i]), "+") == 1)
             findings_add(out, F_FAIL, "%s 含 NIS '+' 兼容条目", nis_files[i]);
@@ -15620,6 +15669,7 @@ static int fix_accounts_hygiene(struct txn *t)
         sb_init(&sb);
         int changed = 0;
         for (int i = 0; i < n; i++) {
+            if (lines[i][0] == '+') { changed = 1; continue; }
             /* gid==0 行：第 4 字段成员只保留 root（冒号分隔解析，空成员段保留） */
             char *copy = xstrdup(lines[i]);
             char *f[4];
