@@ -455,6 +455,11 @@ def redact(t):
     t = re.sub(r'(?i)([?&](?:key|auth|sig|signature|access[_-]?token|api[_-]?key)=)[^&\s"\'<>]+', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]+', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\bAuthorization\s*:\s*Basic\s+)[A-Za-z0-9+/=]+', r'\1(已脱敏)', t)
+    # dh: bare Basic / Kerberos / LDAP hash shapes
+    t = re.sub(r'(?i)(\bBasic\s+)[A-Za-z0-9+/]{8,}={0,2}\b', r'\1(已脱敏)', t)
+    t = re.sub(r'\$krb5(?:tgs|pa|asrep)\$[^:\s]+', '(已脱敏哈希)', t)
+    t = re.sub(r'(?i)\{(?:SSHA|SHA|CRYPT|MD5|SMD5)\}[^\s]+', '(已脱敏哈希)', t)
+    t = re.sub(r'(?i)((?:key|token|secret|password|passwd|credential)[^\r\n]{0,24}?)(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])', r'\1(已脱敏64hex)', t)
     # deep43 A-P2-2: ProxyServer userinfo without scheme
     t = re.sub(r'(?i)(\bProxyServer\s*[:=]\s*(?:[A-Za-z]+\s*=\s*)?)[^@\s;]+(@)', r'\1(已脱敏)\2', t)
     t = re.sub(r'(?i)(://[^:/@\s]+:)[^@\s]+(@)', r'\1(已脱敏)\2', t)
@@ -576,6 +581,8 @@ def residual_bad(lines):
         if re.search(r'(?i)\s-pw(?:[:=]|\s+)(?!\x01)\S', chk): return True
         if re.search(r'(?i)\b(?:mysql|mariadb|mysqldump|sshpass|docker\s+login)\b[^\r\n]*?\s-p(?!\s)(?!\x01)\S', chk): return True
         if re.search(r'\$[156y]\$|\$2[aby]\$|\$argon2|\$7\$', chk): return True
+        if re.search(r'(?i)\bBasic\s+(?!\x01)[A-Za-z0-9+/]{8,}={0,2}\b', chk): return True
+        if re.search(r'\$krb5(?:tgs|pa|asrep)\$|(?i:\{(?:SSHA|SHA|CRYPT|MD5|SMD5)\})', chk): return True
         if re.search(r'://[^/@\s]+:(?!\x01)[^@\s]+@', chk): return True
         if re.search(r'://:(?!\x01)[^@\s]+@', chk): return True
         if re.search(r'(?i)\bBearer\s+(?!\x01)\S', chk): return True
@@ -651,6 +658,8 @@ out_lines = []
 pem = False
 yaml_indent = None
 pending = False
+pending_indent = 0
+quote_pending = False
 xml_tag = None
 toml_triple = False
 for line in lines:
@@ -674,9 +683,20 @@ for line in lines:
             out_lines.append(' ' * indent + '(已脱敏)')
             continue
         yaml_indent = None
+    if quote_pending:
+        # dh: unclosed quoted sensitive value continuation
+        if len(re.findall(r'(?<!\\)"', line)) % 2 == 1:
+            quote_pending = False
+        out_lines.append('(已脱敏)')
+        continue
     if pending:
         if not line.strip():
             out_lines.append(line)
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent > pending_indent:
+            # dh: nested mapping under sensitive key
+            out_lines.append(' ' * indent + '(已脱敏)')
             continue
         if re.match(r'\s*-\s+\S', line) or re.match(r'\s*"[^"]*"\s*,?\s*$', line):
             out_lines.append(re.sub(r'^(\s*(?:-\s+)?)\S.*$', r'\1(已脱敏)', line))
@@ -702,8 +722,15 @@ for line in lines:
         xml_tag = m_xml.group(1)
         out_lines.append(re.sub(r'(<[^>\s]+)(?:\s[^>]*)?(>)', r'\1\2', line))
         continue
-    if re.search(r'(?i)\b' + excl + np_ + r'\"?\s*[:=]\s*\[\s*$', line):
+    m_xml2 = re.search(r'<((?:[\w.-]+:)?[\w.-]*(?:password|passwd|secret|token|credential|apiKey|privateKey|auth)[\w.-]*)(?:\s[^>]*)?>(?!\s*</)', line, re.I)
+    if m_xml2 and not re.search(r'</' + re.escape(m_xml2.group(1)) + r'\s*>', line, re.I):
+        # dh: sensitive open tag with same-line text, unclosed
+        xml_tag = m_xml2.group(1)
+        out_lines.append(re.sub(r'(<[^>\s]+)(?:\s[^>]*)?>.*$', r'\1>(已脱敏)', line))
+        continue
+    if re.search(r'(?i)\b' + excl + np_ + r'\"?\s*[:=]\s*[\[{]\s*$', line):
         pending = True
+        pending_indent = len(line) - len(line.lstrip())
         out_lines.append(redact(line))
         continue
     if re.search(r'(?i)\b' + excl + np_ + r'\s*=\s*(?:\"\"\"|\'\'\')', line) and line.count('\"\"\"') < 2 and line.count("\'\'\'") < 2:
@@ -712,14 +739,21 @@ for line in lines:
         continue
     if re.search(r'(?i)\b(?:Proxy-)?Authorization\s*:\s*(?:Bearer|Basic)\s*$', line):
         pending = True
+        pending_indent = len(line) - len(line.lstrip())
         out_lines.append(redact(line))
         continue
     if re.search(r'(?i)\b' + excl + np_ + r'\"?\s*[:=]\s*$', line):
         pending = True
+        pending_indent = len(line) - len(line.lstrip())
+        out_lines.append(redact(line))
+        continue
+    if re.search(r'(?i)password|passwd|secret|token|credential', line) and re.search(r'[:=]\s*"', line) and len(re.findall(r'(?<!\\)"', line)) % 2 == 1:
+        quote_pending = True
         out_lines.append(redact(line))
         continue
     if line.rstrip().endswith('\\') and re.search(r'(?i)password|passwd|secret|token|credential|authorization', line):
         pending = True
+        pending_indent = len(line) - len(line.lstrip())
         out_lines.append(redact(line))
         continue
     m_yaml = re.match(r'^(\s*)"?' + excl + np_ + r'"?\s*:\s*[|>][+-]?\d*\s*(?:#.*)?$', line, re.I)

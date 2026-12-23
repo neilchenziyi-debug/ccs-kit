@@ -677,8 +677,23 @@ function Redact-CredentialText($line) {
         $script:RedactXmlTag = $Matches[1]
         return ($t -replace '(<[^>\s]+)(?:\s[^>]*)?(>)', '$1$2')
     }
+    if ($t -match '(?i)<((?:[\w.-]+:)?[\w.-]*(?:password|passwd|secret|token|credential|apiKey|privateKey|auth)[\w.-]*)(?:\s[^>]*)?>(?!\s*</)' -and
+        $t -notmatch ('</' + [regex]::Escape($Matches[1]) + '\s*>')) {
+        $script:RedactXmlTag = $Matches[1]
+        return ($t -replace '(<[^>\s]+)(?:\s[^>]*)?>.*$', '$1>(已脱敏)')
+    }
+    if ($script:RedactQuotePending) {
+        if (([regex]::Matches($t, '(?<!\\)"')).Count % 2 -eq 1) {
+            $script:RedactQuotePending = $false
+        }
+        return "(已脱敏)"
+    }
     if ($script:RedactPending) {
         if ($t -match '^\s*$') { return $t }
+        $pIndent = ($t -replace '^(\s*).*$', '$1').Length
+        if ($pIndent -gt $script:RedactPendingIndent) {
+            return ((" " * $pIndent) + "(已脱敏)")
+        }
         if ($t -match '^\s*-\s+\S' -or $t -match '^\s*"[^"]*"\s*,?\s*$') {
             return ($t -replace '^(\s*(?:-\s+)?)\S.*$', '$1(已脱敏)')
         }
@@ -687,11 +702,17 @@ function Redact-CredentialText($line) {
             return ($t -replace '^(\s*)\S.*$', '$1(已脱敏)')
         }
     }
-    if ($t -match "(?i)\b$excl$np`"?\s*[:=]\s*\[\s*$") {
+    if ($t -match "(?i)\b$excl$np`"?\s*[:=]\s*[\[{]\s*$") {
         $script:RedactPending = $true
+        $script:RedactPendingIndent = ($t -replace '^(\s*).*$', '$1').Length
     }
     if ($t -match "(?i)\b$excl$np`"?\s*[:=]\s*$") {
         $script:RedactPending = $true
+        $script:RedactPendingIndent = ($t -replace '^(\s*).*$', '$1').Length
+    }
+    if ($t -match "(?i)\b$excl$np`"?\s*[:=]\s*`"" -and
+        ([regex]::Matches($t, '(?<!\\)"')).Count % 2 -eq 1) {
+        $script:RedactQuotePending = $true
     }
     if ($t -match '(?i)^\s*<[\w.-]*(?:password|passwd|secret|token|credential)[\w.-]*\s*>\s*$' -or
         $t -match '(?i)\b(?:Proxy-)?Authorization\s*:\s*(?:Bearer|Basic)\s*$' -or
@@ -776,6 +797,10 @@ function Redact-CredentialText($line) {
     # deep36 A-P1: userinfo without colon, redact whole userinfo
     $t = $t -replace '(?i)(://)[^/@\s]+(@)', '$1(已脱敏)$2'
     $t = $t -replace '(?i)(\bAuthorization\s*:\s*Basic\s+)[A-Za-z0-9+/=]+', '$1(已脱敏)'
+    # dh: bare Basic / Kerberos / LDAP hash shapes
+    $t = Rx-Replace $t '(?i)(\bBasic\s+)[A-Za-z0-9+/]{8,}={0,2}\b' '$1(已脱敏)'
+    $t = Rx-Replace $t '\$krb5(?:tgs|pa|asrep)\$[^:\s]+' '(已脱敏哈希)'
+    $t = Rx-Replace $t '(?i)\{(?:SSHA|SHA|CRYPT|MD5|SMD5)\}[^\s]+' '(已脱敏哈希)'
     # deep38 P0-1：斜杠空格参数 /password <值>、/pwd <值>
     # （cmdkey /pass: 已有；此处补空格分隔形态，含敏感长名）
     # deep41 A-P1-4: slash sensitive name colon/equals
@@ -916,6 +941,8 @@ function Reset-RedactState {
     $script:RedactPem = $false
     $script:RedactYamlIndent = $null
     $script:RedactPending = $false
+    $script:RedactPendingIndent = 0
+    $script:RedactQuotePending = $false
     $script:RedactTomlTriple = $false
     $script:RedactXmlTag = $null
 }
@@ -1828,6 +1855,10 @@ function Capture($name, $block, $timeoutSec = 0) {
         $text = "COLLECT-ERROR: 本项收集超时 $timeoutSec 秒已中断，以下为已产生的部分输出（缓冲型命令可能为空）。`n" + $text
     }
     $text += "`n[收集耗时: $([math]::Round($sw.Elapsed.TotalSeconds,1)) 秒]`n"
+    # dh: capture residual check parity with sh redact_copy
+    if (Test-RedactResidual (([string]$text) -split "`n")) {
+        $text = "COLLECT-ERROR: 本项输出残留脱敏校验失败，原文未入包（防凭据泄漏）。`n"
+    }
     $writeOk = $true
     try {
         Set-Content -Path $path -Value $text -Encoding UTF8 -ErrorAction Stop
