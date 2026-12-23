@@ -272,8 +272,10 @@ static char *kv_find_last(const char *content, const char *key)
         const char *v = p + kl;
         if (*v != ' ' && *v != '\t' && *v != '=') continue;
         while (*v == ' ' || *v == '\t' || *v == '=') v++;
+        const char *ve = v;
+        while (*ve && *ve != ' ' && *ve != '\t' && *ve != '#') ve++;
         free(result);
-        result = xstrdup(trim((char *)v));
+        result = xstrndup(v, (size_t)(ve - v));
     }
     free_lines(lines, n);
     return result;
@@ -13229,8 +13231,10 @@ static char *kv_find_ci_last(const char *content, const char *key)
         const char *v = q + kl;
         if (*v != ' ' && *v != '\t' && *v != '=') continue;
         while (*v == ' ' || *v == '\t' || *v == '=') v++;
+        const char *ve = v;
+        while (*ve && *ve != ' ' && *ve != '\t' && *ve != '#') ve++;
         free(result);
-        result = xstrdup(trim((char *)v));
+        result = xstrndup(v, (size_t)(ve - v));
         /* 值后注释/多余 token 只取首 token */
         char *sp = result;
         while (*sp && *sp != ' ' && *sp != '\t') sp++;
@@ -17459,6 +17463,15 @@ static int scan_pwquality_config(struct findings *out)
         if (conf)
             findings_add(out, F_WARN, "pwquality.conf 中 %s 重复定义且取值不一致（以后行为准）", req[i].key);
         if (!v) {
+            long eff0 = pwquality_conf_long(req[i].key, 999999L);
+            if (eff0 != 999999L) {
+                int ok0 = (req[i].is_min == 2 ? (eff0 >= 1 && eff0 <= req[i].want)
+                          : req[i].is_min == 1 ? (eff0 >= req[i].want)
+                                               : (eff0 <= req[i].want));
+                if (ok0) findings_add(out, F_PASS, "pwquality %s=%ld 符合目标（drop-in）", req[i].key, eff0);
+                else findings_add(out, credit_sev, "pwquality %s=%ld 不符合目标 %ld（drop-in）", req[i].key, eff0, req[i].want);
+                continue;
+            }
             /* deep14 F 新键在 cp 画像（credit_warn）缺失不报：
              * AK 完整夹具不得因 CIS 额外项降 WARN；显式弱值仍报。 */
             if (credit_warn &&
@@ -17577,6 +17590,12 @@ static int fix_pwquality_config(struct txn *t)
         int file_exists = v2_exists("/etc/security/pwquality.conf");
         for (int i = 0; set[i].key; i++) {
             int need = 1;
+            {
+                long eff = pwquality_conf_long(set[i].key, 999999L);
+                if (eff != 999999L && (set[i].is_min == 2 ? (eff >= 1 && eff <= set[i].val)
+                    : set[i].is_min == 1 ? (eff >= set[i].val) : (eff <= set[i].val)))
+                    need = 0;
+            }
             if (have_content) {
                 char *v = pwquality_value(content, set[i].key, NULL, NULL);
                 if (v) {
@@ -17657,12 +17676,12 @@ static int scan_default_umask(struct findings *out)
     if (defs_ok) findings_add(out, F_PASS, "login.defs UMASK=%s", v);
     else findings_add(out, F_FAIL, "login.defs UMASK=%s（目标 %s）", v ? v : "未设置", want);
     free(v);
-    char needle[32];
-    snprintf(needle, sizeof(needle), "umask %s", want);
-    int prof = v2_data_line_contains("/etc/profile", needle);
-    if (prof != 1 && strcmp(want, "027") == 0) prof = v2_data_line_contains("/etc/profile", "umask 0027");
-    if (prof == 1) findings_add(out, F_PASS, "/etc/profile 已设置 umask %s", want);
-    else findings_add(out, F_FAIL, "/etc/profile 未设置 umask %s", want);
+    char *pv = v2_kv_last("/etc/profile", "umask");
+    int prof = pv && (strcmp(pv, want) == 0 ||
+                      (strcmp(want, "027") == 0 && strcmp(pv, "0027") == 0));
+    if (prof) findings_add(out, F_PASS, "/etc/profile 已设置 umask %s", want);
+    else findings_add(out, F_FAIL, "/etc/profile 未设置 umask %s（末值 %s）", want, pv ? pv : "未设置");
+    free(pv);
     return 0;
 }
 
@@ -17673,12 +17692,16 @@ static int fix_default_umask(struct txn *t)
     char *line = str_fmt("UMASK %s", want);
     txn_queue_fs_set(t, RP("/etc/login.defs"), "UMASK", line);
     free(line);
-    char needle[32];
-    snprintf(needle, sizeof(needle), "umask %s", want);
-    if (v2_data_line_contains("/etc/profile", needle) != 1) {
+    {
+        char *pv = v2_kv_last("/etc/profile", "umask");
+        int prof_ok = pv && (strcmp(pv, want) == 0 ||
+                      (strcmp(want, "027") == 0 && strcmp(pv, "0027") == 0));
+        free(pv);
+        if (!prof_ok) {
         char *aline = str_fmt("umask %s", want);
         txn_queue_fs_append(t, RP("/etc/profile"), aline);
         free(aline);
+        }
     }
     return 0;
 }
@@ -19447,10 +19470,6 @@ static int fix_ctrl_alt_del_disabled(struct txn *t)
  * 来源：CIS Ubuntu 22.04 Benchmark 4.2.1.x（journald Storage/Compress/ForwardToSyslog） */
 static int scan_journald_persistent(struct findings *out)
 {
-    if (!v2_exists("/etc/systemd/journald.conf")) {
-        findings_add(out, F_FAIL, "/etc/systemd/journald.conf 不存在，journald 使用默认（可能非持久化）");
-        return 0;
-    }
     struct { const char *key, *want; } req[] = {
         {"Storage", "persistent"}, {"Compress", "yes"},
         /* deep14 F：ForwardToSyslog 平台分叉——Debian CIS 6.1.1.3
@@ -19475,14 +19494,14 @@ static int fix_journald_persistent(struct txn *t)
                            is_mint_distro()
                                ? "[Journal]\nStorage=persistent\nCompress=yes\nForwardToSyslog=no\n"
                                : "[Journal]\nStorage=persistent\nCompress=yes\nForwardToSyslog=yes\n");
-        return 0;
-    }
+    } else {
     txn_queue_fs_set(t, RP("/etc/systemd/journald.conf"), "Storage", "Storage=persistent");
     txn_queue_fs_set(t, RP("/etc/systemd/journald.conf"), "Compress", "Compress=yes");
     /* deep14 F：与 scan 同口径平台分叉（Debian yes / Mint no）；
      * 只写配置不重启 journald（下次启动/服务重启生效）。 */
     txn_queue_fs_set(t, RP("/etc/systemd/journald.conf"), "ForwardToSyslog",
                      is_mint_distro() ? "ForwardToSyslog=no" : "ForwardToSyslog=yes");
+    }
     txn_queue_fs_write(t, RP("/etc/systemd/journald.conf.d/99-zzz-ccs-audit.conf"),
                        is_mint_distro()
                            ? "[Journal]\nStorage=persistent\nCompress=yes\nForwardToSyslog=no\n"
@@ -20624,7 +20643,7 @@ static int fix_apparmor_status(struct txn *t)
  * 来源：CIS Ubuntu 22.04 Benchmark 5.4.1.3 / login.defs（ENCRYPT_METHOD 应为 YESCRYPT/SHA512） */
 static int scan_password_hashing_algorithm(struct findings *out)
 {
-    char *v = v2_kv("/etc/login.defs", "ENCRYPT_METHOD");
+    char *v = v2_kv_last("/etc/login.defs", "ENCRYPT_METHOD");
     if (!v) {
         findings_add(out, F_WARN, "login.defs ENCRYPT_METHOD 未显式设置（发行版默认多为 YESCRYPT，需核对）");
         return 0;

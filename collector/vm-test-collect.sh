@@ -489,7 +489,7 @@ def redact(t):
     t = re.sub(r'(?i)(\b(?:Set-)?Cookie\s*:\s*)[^\r\n]+', r'\1(已脱敏)', t)
     # deep41 A-P1-4: Authorization whole value (Digest
     # response= must not survive), plink -pw, short names
-    t = re.sub(r'(?i)(\s-(?:EncodedCommand|enc|ec|e)\s+)[A-Za-z0-9+/=]{8,}', r'\1(已脱敏)', t)
+    t = re.sub(r'(?i)((?:^|\s)-(?:EncodedCommand|enc|ec|e)(?:\s+|:))[A-Za-z0-9+/=]{8,}', r'\1(已脱敏)', t)
     t = re.sub(r'(://)[^/@\s:]+@', r'\1(已脱敏)@', t)
     t = re.sub(r'(?i)\b(password|passwd|pwd)(\s+(?:for\s+\S+|\([^)]*\)|\[[^]]*\]))\s*(?:->|-|:)?\s*\S+', r'\1\2: (已脱敏)', t)
     t = re.sub(r'(?i)\b(password|passwd|pwd)\s*(?:->)\s*\S+', r'\1 -> (已脱敏)', t)
@@ -699,7 +699,7 @@ for line in lines:
     m_xml = re.match(r'\s*<((?:[\w.-]+:)?[\w.-]*(?:password|passwd|secret|token|credential|apiKey|privateKey|auth)[\w.-]*)(?:\s[^>]*)?>\s*$', line, re.I)
     if m_xml:
         xml_tag = m_xml.group(1)
-        out_lines.append(line)
+        out_lines.append(re.sub(r'(<[^>\s]+)(?:\s[^>]*)?(>)', r'\1\2', line))
         continue
     if re.search(r'(?i)\b' + excl + np_ + r'\"?\s*[:=]\s*\[\s*$', line):
         pending = True

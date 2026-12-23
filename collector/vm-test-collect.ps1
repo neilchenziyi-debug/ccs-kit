@@ -675,7 +675,7 @@ function Redact-CredentialText($line) {
     }
     if ($t -match '(?i)^\s*<((?:[\w.-]+:)?[\w.-]*(?:password|passwd|secret|token|credential|apiKey|privateKey|auth)[\w.-]*)(?:\s[^>]*)?>\s*$') {
         $script:RedactXmlTag = $Matches[1]
-        return $t
+        return ($t -replace '(<[^>\s]+)(?:\s[^>]*)?(>)', '$1$2')
     }
     if ($script:RedactPending) {
         if ($t -match '^\s*$') { return $t }
@@ -708,7 +708,7 @@ function Redact-CredentialText($line) {
     # deep52 A-P1-9/B-P2-4: positional password carriers
     # FIRST (generic rules would redact option/user and
     # leak the real password); same table as sh
-    $t = Rx-Replace $t '(?i)(\s-(?:EncodedCommand|enc|ec|e)\s+)[A-Za-z0-9+/=]{8,}' '$1(已脱敏)'
+    $t = Rx-Replace $t '(?i)((?:^|\s)-(?:EncodedCommand|enc|ec|e)(?:\s+|:))[A-Za-z0-9+/=]{8,}' '$1(已脱敏)'
     $t = Rx-Replace $t '(?i)(\bhtpasswd\b[^\r\n]*?\s-(?=[A-Za-z]*b)(?=[A-Za-z]*n)[A-Za-z]+\s+\S+\s+)(?:"[^"]*"|''[^'']*''|\S+)' '$1(已脱敏)'
     $t = Rx-Replace $t '(?i)(\bhtpasswd\b[^\r\n]*?\s-(?=[A-Za-z]*b)(?![A-Za-z]*n)[A-Za-z]+\s+\S+\s+\S+\s+)(?:"[^"]*"|''[^'']*''|\S+)' '$1(已脱敏)'
     $t = Rx-Replace $t '(?i)(\b(?:mongosh|mongo|sqlcmd)\b[^\r\n]*?\s-[pP]\s+)(?:"[^"]*"|''[^'']*''|\S+)' '$1(已脱敏)'
