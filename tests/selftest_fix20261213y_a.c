@@ -311,7 +311,7 @@ static void test_source_locks(void)
     source_lock("src/main.c", "if (!interrupted)", 2);
     source_lock("src/main.c", "dry-run 无动作（fix 未排队任何动作），FAIL", 2);
     source_lock("src/main.c", "WARN/MANUAL 剩余）", 4);
-    source_lock("src/main.c", "if (fix_rc == 0 && n_bad > 0) return 2;", 1);
+    source_lock("src/main.c", "if (sev == 2 || fix_rc == 2) return 2;", 1);
     source_lock("src/main.c", "log_failed = 1;", 4);
     source_lock("src/main.c", "if (log_failed) return 1;", 2);
     source_lock("src/main.c", "本轮被中断（Ctrl-C/SIGTERM）", 2);

@@ -1232,7 +1232,7 @@ static const char *const k_scenario_verify_ids[] = {
 
 static int triage_post_fix_verify(const struct options *opt)
 {
-    int n_ok = 0, n_bad = 0, n_skip = 0;
+    int n_ok = 0, n_bad = 0, n_skip = 0, sev = 0;
     printf("修复后场景验证（关键服务/必需账户/网络/共享/远程访问仍满足场景）：\n");
     for (int i = 0; k_scenario_verify_ids[i]; i++) {
         const struct check_item *it = registry_find(k_scenario_verify_ids[i]);
@@ -1245,7 +1245,11 @@ static int triage_post_fix_verify(const struct options *opt)
         st = findings_status(&f);
         fprintf_term_line(stdout, "  %-22s %s\n", it->id, st == F_PASS ? "PASS" : status_name(st));
         if (st == F_PASS) n_ok++;
-        else n_bad++;
+        else {
+            n_bad++;
+            if (st == F_FAIL || st == F_UNSUPPORTED) sev = 2;
+            else if (sev == 0) sev = 3;
+        }
         findings_free(&f);
     }
     printf("修复后场景验证：通过 %d 项，未通过 %d 项（未参评/已禁用 %d 项）\n",
@@ -1254,9 +1258,8 @@ static int triage_post_fix_verify(const struct options *opt)
         printf("注意：有 %d 项关键场景检查未通过，请先处理再离场（勿把场景必需服务/账户/共享留在损坏状态）。\n",
                n_bad);
     facts_cached_release(); eng_probe_refresh();
-    /* deep21 P2-2：验证未通过数进退出码（旧口径只打印、
-     * fix rc=0 时整进程仍 0，「勿离场」只有文字） */
-    return n_bad;
+    /* dp: return severity 2 FAIL/UNSUP, 3 WARN/MANUAL */
+    return sev;
 }
 
 /* 零参数安全分诊：扫描 + 简洁 checklist + forensics/README 风险提示 +
@@ -1289,8 +1292,11 @@ static int cmd_triage(const struct options *opt)
         int fix_rc = cmd_fix(opt);
         /* 修复后场景验证：仅当本轮确实提交了修复时做（用户取消/无可修项不做）。 */
         if (g_fix_committed > 0) {
-            int n_bad = triage_post_fix_verify(opt);
-            if (fix_rc == 0 && n_bad > 0) return 2;
+            int sev = triage_post_fix_verify(opt);
+            if (sev == 2 || fix_rc == 2) return 2;
+            if (sev == 3 || fix_rc == 3) return 3;
+            if (fix_rc != 0) return fix_rc;
+            return sev;
         }
         return fix_rc;
     }
@@ -2067,7 +2073,16 @@ static int cmd_fix(const struct options *opt)
         const char *rb_snap = txn_last_rollback_snap_dir(t);
         char *rb_snap_copy = rb_snap ? xstrdup(rb_snap) : NULL;
         txn_free(t);
-        if (opt->dry_run) { planned++; free(rb_snap_copy); free(partial_reason); continue; }
+        if (opt->dry_run) {
+            planned++;
+            /* dp: dry-run partial reason counts like real run */
+            if (partial_reason) {
+                partial++;
+                skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                                 partial_reason);
+            }
+            free(rb_snap_copy); free(partial_reason); continue;
+        }
         if (crc != 0 && crc != 5) {
             if (rb_bad > 0) {
                 /* 回滚未完全成功：不得宣称“已按文件级快照还原本项”。 */
@@ -2085,8 +2100,14 @@ static int cmd_fix(const struct options *opt)
             failed++;
             free(rb_snap_copy);
             free(partial_reason);
-            /* deep21 P1-4：crc 2/4=中断，break 主循环跳补轮 */
-            if (crc == 2 || crc == 4) { interrupted = 1; break; }
+            /* deep21 P1-4：crc 2/4=中断，break 主循环跳补轮；
+             * dp: rollback incomplete also aborts the round
+             * (unknown intermediate state) */
+            if (crc == 2 || crc == 4 || rb_bad > 0 || rb_unrev > 0) {
+                if (rb_bad > 0 || rb_unrev > 0)
+                    fprintf_term_line(stderr, "回滚未完全成功，中止本轮剩余修复（未知中间态，保活补轮亦跳过）\n");
+                interrupted = 1; break;
+            }
             continue;
         }
         free(rb_snap_copy);
@@ -2473,7 +2494,16 @@ static int cmd_auto(const struct options *opt)
         const char *rb_snap = txn_last_rollback_snap_dir(t);
         char *rb_snap_copy = rb_snap ? xstrdup(rb_snap) : NULL;
         txn_free(t);
-        if (opt->dry_run) { planned++; free(rb_snap_copy); free(partial_reason); continue; }
+        if (opt->dry_run) {
+            planned++;
+            /* dp: dry-run partial reason counts like real run */
+            if (partial_reason) {
+                partial++;
+                skipped_fail_add(&remain, &nremain, &capremain, it->id,
+                                 partial_reason);
+            }
+            free(rb_snap_copy); free(partial_reason); continue;
+        }
         if (crc != 0 && crc != 5) { /* deep20 P1-1 */
             if (rb_bad > 0) {
                 /* 回滚未完全成功：不得宣称“已按文件级快照还原本项”。 */
@@ -2490,7 +2520,7 @@ static int cmd_auto(const struct options *opt)
             failed++;
             free(rb_snap_copy);
             free(partial_reason);
-            if (crc == 2 || crc == 4) { interrupted = 1; break; }
+            if (crc == 2 || crc == 4 || rb_bad > 0 || rb_unrev > 0) { interrupted = 1; break; }
             continue;
         }
         free(rb_snap_copy);
