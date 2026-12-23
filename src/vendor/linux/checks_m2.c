@@ -1853,7 +1853,35 @@ static void fw_sshd_ports(struct strvec *out)
         /* ssh.socket ListenStream= (socket activation) */
         const char *dirs[] = {"/etc/systemd/system/ssh.socket.d",
                               "/run/systemd/system/ssh.socket.d",
-                              "/usr/lib/systemd/system/ssh.socket.d", NULL};
+                              "/usr/local/lib/systemd/system/ssh.socket.d",
+                              "/usr/lib/systemd/system/ssh.socket.d",
+                              "/etc/systemd/system/sshd.socket.d",
+                              "/run/systemd/system/sshd.socket.d",
+                              "/usr/lib/systemd/system/sshd.socket.d", NULL};
+        const char *units[] = {"/etc/systemd/system/ssh.socket",
+                               "/run/systemd/system/ssh.socket",
+                               "/usr/lib/systemd/system/ssh.socket",
+                               "/etc/systemd/system/sshd.socket",
+                               "/usr/lib/systemd/system/sshd.socket", NULL};
+        for (int u = 0; units[u]; u++) {
+            char *c = NULL;
+            if (read_text(units[u], &c) != 0 || !c) continue;
+            int n2 = 0;
+            char **ls = split_lines(c, &n2);
+            for (int j = 0; j < n2; j++) {
+                char key[64], val[256];
+                if (!fw_sshd_kv(ls[j], key, sizeof(key), val, sizeof(val))) continue;
+                if (strcasecmp(key, "ListenStream") != 0) continue;
+                const char *colon = strrchr(val, ':');
+                long v;
+                if (fw_parse_long(val, &v)) { fw_add_tcp_port(out, v); found = 1; }
+                else if (colon && fw_parse_long(colon + 1, &v)) {
+                    fw_add_tcp_port(out, v); found = 1;
+                }
+            }
+            free_lines(ls, n2);
+            free(c);
+        }
         for (int d = 0; dirs[d]; d++) {
             char **names = NULL; size_t nn = 0;
             if (eng_listdir(RP(dirs[d]), &names, &nn) != 0) continue;

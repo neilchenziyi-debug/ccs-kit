@@ -15986,7 +15986,7 @@ static int scan_auditd_config(struct findings *out)
         {NULL, NULL}
     };
     for (int i = 0; keys[i].key; i++) {
-        char *v = v2_kv("/etc/audit/auditd.conf", keys[i].key);
+        char *v = v2_kv_last("/etc/audit/auditd.conf", keys[i].key);
         if (!v || !*v) {
             findings_add(out, F_FAIL, "auditd %s 未设置", keys[i].key);
             free(v);
@@ -16014,7 +16014,7 @@ static int scan_auditd_config(struct findings *out)
             {"space_left", 1}, {"admin_space_left", 1}, {NULL, 0}
         };
         for (int i = 0; nums[i].key; i++) {
-            char *v = v2_kv("/etc/audit/auditd.conf", nums[i].key);
+            char *v = v2_kv_last("/etc/audit/auditd.conf", nums[i].key);
             long x = -1;
             if (v) { char *e = NULL; long y = strtol(v, &e, 10);
                      if (e != v && e && !*e) x = y; }
@@ -16028,8 +16028,8 @@ static int scan_auditd_config(struct findings *out)
         }
     }
     {
-        char *a = v2_kv("/etc/audit/auditd.conf", "space_left");
-        char *b = v2_kv("/etc/audit/auditd.conf", "admin_space_left");
+        char *a = v2_kv_last("/etc/audit/auditd.conf", "space_left");
+        char *b = v2_kv_last("/etc/audit/auditd.conf", "admin_space_left");
         long av = a ? strtol(a, NULL, 10) : -1;
         long bv = b ? strtol(b, NULL, 10) : -1;
         if (av > 0 && bv > 0 && av <= bv)
@@ -16079,7 +16079,7 @@ static int fix_auditd_config(struct txn *t)
             {NULL, NULL, NULL}
         };
         for (int i = 0; kv[i].key; i++) {
-            char *v = v2_kv("/etc/audit/auditd.conf", kv[i].key);
+            char *v = v2_kv_last("/etc/audit/auditd.conf", kv[i].key);
             int ok = 0;
             if (v && *v)
                 for (int j = 0; kv[i].ok[j]; j++)
@@ -16089,7 +16089,7 @@ static int fix_auditd_config(struct txn *t)
                 txn_queue_fs_set(t, RP("/etc/audit/auditd.conf"),
                                  kv[i].key, kv[i].line);
         }
-        char *v = v2_kv("/etc/audit/auditd.conf", "action_mail_acct");
+        char *v = v2_kv_last("/etc/audit/auditd.conf", "action_mail_acct");
         if (!v || !*v)
             txn_queue_fs_set(t, RP("/etc/audit/auditd.conf"),
                              "action_mail_acct", "action_mail_acct = root");
@@ -16102,7 +16102,7 @@ static int fix_auditd_config(struct txn *t)
             {"num_logs", 5, "num_logs = 5"}, {NULL, 0, NULL}
         };
         for (int i = 0; nums[i].key; i++) {
-            char *v = v2_kv("/etc/audit/auditd.conf", nums[i].key);
+            char *v = v2_kv_last("/etc/audit/auditd.conf", nums[i].key);
             long x = -1;
             if (v) { char *e = NULL; long y = strtol(v, &e, 10);
                      if (e != v && e && !*e) x = y; }
@@ -16116,8 +16116,8 @@ static int fix_auditd_config(struct txn *t)
          * 缺失/无效取默认 75/50；关系不成立时 space=admin+25
          *（且不低于默认 75）。 */
         long sp = -1, ad = -1;
-        char *vs = v2_kv("/etc/audit/auditd.conf", "space_left");
-        char *va = v2_kv("/etc/audit/auditd.conf", "admin_space_left");
+        char *vs = v2_kv_last("/etc/audit/auditd.conf", "space_left");
+        char *va = v2_kv_last("/etc/audit/auditd.conf", "admin_space_left");
         if (vs) { char *e = NULL; long y = strtol(vs, &e, 10);
                   if (e != vs && e && !*e) sp = y; }
         if (va) { char *e = NULL; long y = strtol(va, &e, 10);
@@ -19791,13 +19791,18 @@ static int fix_time_synchronization(struct txn *t)
         v2_data_line_contains("/etc/chrony/chrony.conf", "pool") == 1 ||
         v2_data_line_contains("/etc/chrony/chrony.conf", "server") == 1 ||
         v2_data_line_contains("/etc/chrony.conf", "pool") == 1 ||
-        v2_data_line_contains("/etc/chrony.conf", "server") == 1;
+        v2_data_line_contains("/etc/chrony.conf", "server") == 1 ||
+        v2_dir_data_contains("/etc/chrony/sources.d", ".sources", "pool") ||
+        v2_dir_data_contains("/etc/chrony/sources.d", ".sources", "server") ||
+        v2_dir_data_contains("/etc/chrony/conf.d", ".conf", "pool") ||
+        v2_dir_data_contains("/etc/chrony/conf.d", ".conf", "server");
     if (chrony_cfg) {
         v2_queue_svc_enable(t, "chrony");
         return 0;
     }
     {
-        char *v = v2_kv("/etc/systemd/timesyncd.conf", "NTP");
+        char *v = v2_effective_kv("/etc/systemd/timesyncd.conf",
+                                  "/etc/systemd/timesyncd.conf.d", "NTP");
         int ts_cfg = v && *v;
         free(v);
         if (ts_cfg) {
@@ -19903,7 +19908,7 @@ static int fix_aide_integrity(struct txn *t)
 static int scan_account_inactivity_lock(struct findings *out)
 {
     long want = cfg_get_int("linux.password", "inactive_days", 30);
-    char *v = v2_kv("/etc/default/useradd", "INACTIVE");
+    char *v = v2_kv_last("/etc/default/useradd", "INACTIVE");
     if (!v) {
         findings_add(out, F_FAIL, "/etc/default/useradd INACTIVE 未设置（新账户永不因不活动禁用）");
         return 0;
