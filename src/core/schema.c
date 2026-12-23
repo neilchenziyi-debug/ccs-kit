@@ -361,6 +361,7 @@ static const struct key_spec KEYS_LINUX_SSH[] = {
 static const struct key_spec KEYS_LINUX_FIREWALL[] = {
     KL("rules"), KE("backend", ENUM_FW_BACKEND),
     KE("default_incoming", ENUM_FW_POLICY), KE("default_outgoing", ENUM_FW_POLICY),
+    KE("default_routed", ENUM_FW_POLICY),
     KL("allow_ports"), KB("require_ufw"), /* deep11 A-P1-1 */
 };
 static const struct key_spec KEYS_LINUX_SYSCTL[] = { KL("params") };
@@ -409,8 +410,11 @@ static const struct key_spec KEYS_LINUX_APPS[] = {
     KB("apps_compare_homes"), KS("apps_baseline_user"),
     KS("default_browser_required"), KL("watch_runtimes"),
     KI("node_min_major", 0, 99), KI("python_min_minor", 0, 99),
+    KB("chrome_clear_login_data"),
 };
-static const struct key_spec KEYS_LINUX_DESKTOP[] = { KB("enable_fix_desktop_lock") };
+static const struct key_spec KEYS_LINUX_DESKTOP[] = {
+    KB("enable_fix_desktop_lock"), KL("screen_lock_desktops"),
+};
 static const struct key_spec KEYS_LINUX_MTA[] = { KB("allow_network") };
 static const struct key_spec KEYS_LINUX_BLUETOOTH[] = { KB("disable") };
 static const struct key_spec KEYS_LINUX_PARTITIONS[] = { KL("required") };
@@ -421,7 +425,8 @@ static const struct key_spec KEYS_LINUX_MINT[] = {
     KL("allowed_sandbox_apps"), KL("prohibited_sandbox_apps"),
 };
 static const struct key_spec KEYS_LINUX_PASSWORD_AGE[] = {
-    KI("max_days", 1, 9999), KI("min_days", 0, 999)
+    KI("max_days", 1, 9999), KI("min_days", 0, 999),
+    KI("warn_days", 0, 9999), KB("reset_last_change")
 };
 static const struct key_spec KEYS_WINDOWS_PASSWORD[] = {
     /* deep52 A-P2-4: net accounts /minpwlen cap is 14;
@@ -430,7 +435,7 @@ static const struct key_spec KEYS_WINDOWS_PASSWORD[] = {
     KI("pass_min_len", 4, 14), KI("pass_max_age_days", 1, 365),
     KI("password_history", 0, 24), KI("lockout_threshold", 1, 10),
     KI("lockout_duration_min", 0, 99999), KI("lockout_window_min", 0, 99999),
-    KB("require_password_complexity"),
+    KB("require_password_complexity"), KB("force_expire_aged"),
 };
 static const struct key_spec KEYS_WINDOWS_ACCOUNTS[] = {
     KL("expected_users"), KL("expected_admins"),
@@ -481,7 +486,9 @@ static const struct key_spec KEYS_WINDOWS_LSA[] = {
 };
 static const struct key_spec KEYS_WINDOWS_SMB[] = { KB("require_signing") };
 static const struct key_spec KEYS_WINDOWS_DEVICEGUARD[] = { KB("enable_credguard") };
-static const struct key_spec KEYS_WINDOWS_USERRIGHTS[] = { KB("revoke_rights") };
+static const struct key_spec KEYS_WINDOWS_USERRIGHTS[] = {
+    KB("revoke_rights"), KB("auto_revoke_nonadmin"),
+};
 static const struct key_spec KEYS_WINDOWS_WINRM[] = { KB("harden") };
 static const struct key_spec KEYS_WINDOWS_EXPLORER[] = {
     KI("no_drive_type_autorun", 0, 255),
@@ -529,6 +536,12 @@ static const struct key_spec KEYS_OVERRIDES[] = {
     KLI("dismissed"), KLI("excluded"), KLI("overridden"),
 };
 static const struct key_spec KEYS_FORENSICS[] = { KL("autorun") };
+static const struct key_spec KEYS_LINUX_CONFIRM[] = {
+    KB("confirm_accounts_fix"), KB("confirm_services_fix"),
+    KB("confirm_permissions_fix"), KB("confirm_files_fix"),
+    KB("confirm_network_fix"), KB("confirm_software_fix"),
+    KB("confirm_persistence_fix"), KB("confirm_quarantine_fix"),
+};
 
 static const struct section_spec FIXED_SECTIONS[] = {
     SEC("core", KEYS_CORE),
@@ -593,6 +606,7 @@ static const struct section_spec FIXED_SECTIONS[] = {
     SEC("bsd.accounts", KEYS_BSD_ACCOUNTS),
     SEC("overrides", KEYS_OVERRIDES),
     SEC("forensics", KEYS_FORENSICS),
+    SEC("linux.confirm", KEYS_LINUX_CONFIRM),
 };
 
 static const struct section_spec *find_fixed_section(const char *section)
@@ -1192,7 +1206,7 @@ static void validate_scenario_value(const char *key, const char *value)
 {
     static const char *const bool_keys[] = {
         "reset_last_change", "allow_network", "external_mail",
-        "mail_server", NULL
+        "mail_server", "allow_guest", NULL
     };
     if (key_in_list(bool_keys, key)) return;
     char **tok = NULL;
@@ -1283,6 +1297,13 @@ static void validate_scenario_value(const char *key, const char *value)
                            "operator_user \"%s\" 非法（须为非 root 真实操作用户），"
                            "整单拒绝", tok[0]);
         }
+    } else if (strcmp(key, "allow_autologin_user") == 0) {
+        if (n > 1)
+            schema_err("scenario", key,
+                       "allow_autologin_user 是单值键，写了 %d 项，整单拒绝", n);
+        if (!scenario_ident_valid(tok[0]))
+            schema_err("scenario", key,
+                       "allow_autologin_user \"%s\" 非法标识符，整单拒绝", tok[0]);
     } else if (strcmp(key, "root_authorized_keys") == 0) {
         /* deep22 P2-4：枚举校验（exempted/yes 旧口径静默不豁免） */
         static const char *const ok_vals[] = {
@@ -2446,7 +2467,7 @@ static int schema_validate_loaded_impl(const char *path, int merged,
                 if (known) {
                     static const char *const bool_keys[] = {
                         "reset_last_change", "allow_network",
-                        "external_mail", "mail_server", NULL
+                        "external_mail", "mail_server", "allow_guest", NULL
                     };
                     for (int bi = 0; bool_keys[bi]; bi++)
                         if (strcmp(key, bool_keys[bi]) == 0) {

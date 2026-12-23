@@ -306,7 +306,7 @@ static int win_roles_features(char *roles_out, size_t rsz, char *feats_out,
         eng_result_free(&r);
         return -1;
     }
-    int got = 0;
+    int got = 0; /* bit1 ROLES bit2 FEATURES */
     if (truncated_out) *truncated_out = r.truncated;
     char *copy = xstrdup(r.out);
     char *save = NULL;
@@ -321,17 +321,17 @@ static int win_roles_features(char *roles_out, size_t rsz, char *feats_out,
             if (strlen(p + 6) >= rsz && truncated_out)
                 *truncated_out = 1;
             snprintf(roles_out, rsz, "%s", p + 6);
-            got = 1;
+            got |= 1;
         } else if (strncmp(p, "FEATURES=", 9) == 0) {
             if (strlen(p + 9) >= fsz && truncated_out)
                 *truncated_out = 1;
             snprintf(feats_out, fsz, "%s", p + 9);
-            got = 1;
+            got |= 2;
         }
     }
     free(copy);
     eng_result_free(&r);
-    return got ? 0 : -1;
+    return got == 3 ? 0 : -1;
 }
 
 /* Windows 事实采集（只在 Windows 宿主上调用；任一通道失败只缺失
@@ -396,10 +396,12 @@ struct fact_set *facts_collect(void)
     /* os-release：文件不存在（如 Windows）时静默跳过，只留平台事实 */
     char *osrel_path = facts_rooted("/etc/os-release");
     char *osrel = NULL;
-    if (eng_read(osrel_path, &osrel, NULL) == 0) {
-        parse_os_release(fs, osrel);
-        free(osrel);
+    if (eng_read(osrel_path, &osrel, NULL) != 0) {
+        free(osrel_path);
+        osrel_path = facts_rooted("/usr/lib/os-release");
+        eng_read(osrel_path, &osrel, NULL);
     }
+    if (osrel) { parse_os_release(fs, osrel); free(osrel); }
     free(osrel_path);
 
     /* 平台事实一律取 eng_probe() */
