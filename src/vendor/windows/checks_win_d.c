@@ -186,6 +186,36 @@ static void win_d_unsupported(struct findings *out, const char *what)
                  "非 Windows 宿主（%s 只在 Windows 上采集），本项不适用", what);
 }
 
+/* eh: whole-key reg cache for CIS sweep (147 rows share
+ * Policies keys; was per-row reg.exe like Server du) */
+struct cisd_key_cache { char *key; char *out; char *err; int rc; int truncated; };
+static struct cisd_key_cache *g_cisd = NULL;
+static int g_cisd_n = 0, g_cisd_cap = 0, g_cisd_on = 0;
+static void cisd_cache_begin(void) { g_cisd_on = 1; }
+static void cisd_cache_end(void)
+{
+    for (int i = 0; i < g_cisd_n; i++) {
+        free(g_cisd[i].key); free(g_cisd[i].out); free(g_cisd[i].err);
+    }
+    free(g_cisd); g_cisd = NULL; g_cisd_n = g_cisd_cap = 0; g_cisd_on = 0;
+}
+static struct cisd_key_cache *cisd_lookup(const char *key)
+{
+    if (!g_cisd_on) return NULL;
+    for (int i = 0; i < g_cisd_n; i++)
+        if (strcasecmp(g_cisd[i].key, key) == 0) return &g_cisd[i];
+    const char *av[4] = {"reg.exe", "query", key, NULL};
+    EngResult r = run_av(av);
+    if (g_cisd_n == g_cisd_cap) {
+        g_cisd_cap = g_cisd_cap ? g_cisd_cap * 2 : 16;
+        g_cisd = xrealloc(g_cisd, (size_t)g_cisd_cap * sizeof(*g_cisd));
+    }
+    struct cisd_key_cache *e = &g_cisd[g_cisd_n++];
+    e->key = xstrdup(key); e->out = r.out; e->err = r.err;
+    e->rc = r.rc; e->truncated = r.truncated;
+    r.out = r.err = NULL; eng_result_free(&r);
+    return e;
+}
 /* reg query 单值：解析 "名 / 类型 / 数据"。成功返回 0 并填 type/data。 */
 static int reg_query_value(const char *key, const char *name,
                            char *type_out, size_t tsz,
@@ -198,20 +228,25 @@ static int reg_query_value(const char *key, const char *name,
     } else {
         av[3] = "/v"; av[4] = name; av[5] = NULL;
     }
-    EngResult r = run_av(av);
-    /* deep27 B-P2-2：区分值缺失(-1)与采集失败(-2) */
+    struct cisd_key_cache *ce = (name && *name) ? cisd_lookup(key) : NULL;
+    EngResult r;
+    memset(&r, 0, sizeof(r));
+    if (ce) {
+        r.rc = ce->rc; r.out = ce->out; r.err = ce->err;
+        r.truncated = ce->truncated;
+    } else r = run_av(av);
     if (r.rc != 0 || !r.out || r.truncated) {
         int cls = r.truncated ? -2
                               : win_reg_query_classify_key(r.rc, r.out, r.err, key);
         if (cls == -2)
             win_reg_error_note(key, name, r.truncated ? "输出截断" : "ACL/超时/采集失败");
-        eng_result_free(&r);
+        if (!ce) eng_result_free(&r);
         return cls == 0 ? -2 : cls;
     }
     int found = win_a_parse_reg_value(r.out, name, type_out, tsz,
                                       data_out, dsz);
     if (found == -2) win_reg_error_note(key, name, "值超长截断");
-    eng_result_free(&r);
+    if (!ce) eng_result_free(&r);
     return found;
 }
 
@@ -1812,6 +1847,7 @@ static int scan_win_cis_baseline(struct findings *out)
         return 0;
     }
     int pass = 0, fail = 0, manual = 0, collect_failed = 0;
+    cisd_cache_begin();
     for (int i = 0; WIN_CIS_TABLE[i].cis; i++) {
         const struct win_cis_reg *e = &WIN_CIS_TABLE[i];
         int verdict;
@@ -1901,6 +1937,7 @@ static int scan_win_cis_baseline(struct findings *out)
     findings_add(out, fail ? F_WARN : F_PASS,
                  "CIS 注册表策略基线：%d 达标 / %d 未达标(自动) / %d MANUAL / %d 采集失败",
                  pass, fail, manual, collect_failed);
+    cisd_cache_end();
     return 0;
 }
 
@@ -2033,6 +2070,7 @@ static int fix_win_cis_baseline(struct txn *t)
     const char **keys = NULL;
     size_t nkeys = 0, capk = 0;
     int manual_bad = 0;
+    cisd_cache_begin();
     for (int i = 0; WIN_CIS_TABLE[i].cis; i++) {
         const struct win_cis_reg *e = &WIN_CIS_TABLE[i];
         char type[64] = "", data[4096] = "";
@@ -2079,6 +2117,7 @@ static int fix_win_cis_baseline(struct txn *t)
             keys[nkeys] = NULL;
         }
     }
+    cisd_cache_end();
     if (manual_bad)
         ccs_fix_skip_reason_set(
             "partial: CIS audit-only/scenario-gated rows not written "
