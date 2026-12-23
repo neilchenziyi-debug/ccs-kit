@@ -16619,6 +16619,77 @@ static int fix_cron_at_permissions(struct txn *t)
 /* ================= v2-3. coredump_disabled 核心转储禁用 =================
  * 来源：CIS 1.5.2 / systemd coredump.conf 文档 / limits.conf 最佳实践 */
 static int v2_dir_data_contains(const char *, const char *, const char *);
+
+/* de：pam_limits core 有效值模型——limits.conf 后 limits.d
+ * *.conf 字典序、行序后胜；* 不覆盖 root，须分别判定；
+ * type hard 或 -；具体用户/组域 hard core 非 0 即该主体
+ * 可转储。旧子串 "hard core 0" 把 alice 行、01、后行覆盖
+ * 全误判。返回 bitmask：1=* 未 0，2=root 未 0，4=具体域坏。 */
+static int limits_core_bad_mask(void)
+{
+    int star = -2, root = -2, specific_bad = 0; /* -2 未设 */
+    struct strvec files = {0};
+    sv_push_dup(&files, "/etc/security/limits.conf");
+    char **names = NULL; size_t nn = 0;
+    if (eng_listdir(RP("/etc/security/limits.d"), &names, &nn) == 0) {
+        for (size_t i = 0; i < nn; i++)
+            for (size_t j = i + 1; j < nn; j++)
+                if (strcmp(names[i], names[j]) > 0) {
+                    char *tmp = names[i]; names[i] = names[j]; names[j] = tmp;
+                }
+        for (size_t i = 0; i < nn; i++) {
+            if (!ends_with(names[i], ".conf")) continue;
+            char *path = str_fmt("/etc/security/limits.d/%s", names[i]);
+            sv_push_dup(&files, path);
+            free(path);
+        }
+        eng_listdir_free(names, nn);
+    }
+    for (size_t f = 0; f < files.n; f++) {
+        char *content = NULL;
+        if (v2_read(files.v[f], &content) != 0) continue;
+        int n = 0;
+        char **lines = split_lines(content, &n);
+        for (int i = 0; i < n; i++) {
+            if (!line_is_data(lines[i])) continue;
+            char dom[128], typ[32], item[32], val[64];
+            if (line_token(lines[i], 0, dom, sizeof(dom)) != 0 ||
+                line_token(lines[i], 1, typ, sizeof(typ)) != 0 ||
+                line_token(lines[i], 2, item, sizeof(item)) != 0 ||
+                line_token(lines[i], 3, val, sizeof(val)) != 0)
+                continue;
+            if (strcmp(item, "core") != 0) continue;
+            if (strcmp(typ, "hard") != 0 && strcmp(typ, "-") != 0)
+                continue;
+            int v;
+            if (strcasecmp(val, "unlimited") == 0 ||
+                strcasecmp(val, "infinity") == 0 || strcmp(val, "-1") == 0)
+                v = -1;
+            else {
+                char *end = NULL;
+                long x = strtol(val, &end, 10);
+                if (!end || *end) continue;
+                v = x > 0 ? 1 : 0;
+            }
+            if (strcmp(dom, "*") == 0) star = v;
+            else if (strcmp(dom, "root") == 0) root = v;
+            else if (v != 0) specific_bad = 1;
+            else if (specific_bad) {
+                /* 具体域后行 0 不能证明前坏行被同域覆盖，
+                 * 保守保留（fix 注释全部坏行后收敛） */
+            }
+        }
+        free_lines(lines, n);
+        free(content);
+    }
+    sv_free(&files);
+    int mask = 0;
+    if (star != 0) mask |= 1;
+    if (root != 0) mask |= 2;
+    if (specific_bad) mask |= 4;
+    return mask;
+}
+
 static int scan_coredump_disabled(struct findings *out)
 {
     char *v = ccs_systemd_effective_kv("coredump.conf", "Coredump", "Storage");
@@ -16629,24 +16700,15 @@ static int scan_coredump_disabled(struct findings *out)
     if (v && strcmp(v, "0") == 0) findings_add(out, F_PASS, "coredump ProcessSizeMax=0");
     else findings_add(out, F_FAIL, "coredump ProcessSizeMax 未设为 0（当前 %s）", v ? v : "未设置");
     free(v);
-    int lim = v2_data_line_contains("/etc/security/limits.conf", "hard core 0");
-    /* deep53 P3-1: limits.d overrides limits.conf (dict order,
-     * last wins); unlimited there false-PASSed before. */
-    int lim_bad = v2_dir_data_contains("/etc/security/limits.d", ".conf",
-                                       "core unlimited") ||
-                  v2_dir_data_contains("/etc/security/limits.d", ".conf",
-                                       "core infinity") ||
-                  v2_dir_data_contains("/etc/security/limits.d", ".conf",
-                                       "core -1");
-    for (int d = 1; d <= 9 && !lim_bad; d++) {
-        char needle[32];
-        snprintf(needle, sizeof(needle), "core %d", d);
-        lim_bad = v2_dir_data_contains("/etc/security/limits.d", ".conf", needle);
-    }
-    if (lim_bad)
-        findings_add(out, F_FAIL, "limits.d 含 core unlimited/-1，覆盖 limits.conf 的 hard core 0");
-    else if (lim == 1) findings_add(out, F_PASS, "limits.conf 已设置 hard core 0");
-    else findings_add(out, F_FAIL, "limits.conf 未设置 '* hard core 0'");
+    int lim_mask = limits_core_bad_mask();
+    if (lim_mask == 0)
+        findings_add(out, F_PASS, "limits hard core 有效值：* 与 root 均为 0、无具体域放行");
+    else
+        findings_add(out, F_FAIL,
+                     "limits hard core 未全 0（%s%s%s）",
+                     lim_mask & 1 ? "* 未 0 " : "",
+                     lim_mask & 2 ? "root 未 0（* 不覆盖 root）" : "",
+                     lim_mask & 4 ? "具体用户/组域 core 非 0" : "");
     return 0;
 }
 
@@ -16659,8 +16721,32 @@ static int fix_coredump_disabled(struct txn *t)
         txn_queue_fs_write(t, RP("/etc/systemd/coredump.conf"),
                            "[Coredump]\nStorage=none\nProcessSizeMax=0\n");
     }
-    if (v2_data_line_contains("/etc/security/limits.conf", "hard core 0") != 1)
-        txn_queue_fs_append(t, RP("/etc/security/limits.conf"), "* hard core 0");
+    if (limits_core_bad_mask() != 0) {
+        /* de：注释全部坏 core 行（limits.conf+limits.d），
+         * 再写 99-zzz drop-in 钉 * 与 root 0 */
+        txn_queue_fs_comment(t, RP("/etc/security/limits.conf"),
+            "^[[:space:]]*[^#[:space:]][^[:space:]]*[[:space:]]+(hard|-)[[:space:]]+core[[:space:]]+(unlimited|infinity|-1|[1-9][0-9]*)");
+        char **names = NULL; size_t nn = 0;
+        if (eng_listdir(RP("/etc/security/limits.d"), &names, &nn) == 0) {
+            for (size_t i = 0; i < nn; i++) {
+                if (!ends_with(names[i], ".conf")) continue;
+                if (strcmp(names[i], "99-zzz-ccs-audit-core.conf") == 0)
+                    continue;
+                char *path = str_fmt("/etc/security/limits.d/%s", names[i]);
+                char *rp = rp_alloc(path);
+                txn_queue_fs_comment(t, rp,
+                    "^[[:space:]]*[^#[:space:]][^[:space:]]*[[:space:]]+(hard|-)[[:space:]]+core[[:space:]]+(unlimited|infinity|-1|[1-9][0-9]*)");
+                free(rp);
+                free(path);
+            }
+            eng_listdir_free(names, nn);
+        }
+        txn_queue_fs_write(t, RP("/etc/security/limits.d/99-zzz-ccs-audit-core.conf"),
+                           "* hard core 0\nroot hard core 0\n");
+        ccs_comment_later_dropins(t, "/etc/security/limits.d",
+            "99-zzz-ccs-audit-core.conf", ".conf",
+            "core[[:space:]]+(unlimited|infinity|-1|[1-9])");
+    }
     txn_queue_fs_write(t, RP("/etc/systemd/coredump.conf.d/99-zzz-ccs-audit.conf"),
                        "[Coredump]\nStorage=none\nProcessSizeMax=0\n");
     ccs_comment_later_dropins(t, "/etc/systemd/coredump.conf.d",
@@ -16669,23 +16755,6 @@ static int fix_coredump_disabled(struct txn *t)
     ccs_comment_later_dropins(t, "/run/systemd/coredump.conf.d",
         "99-zzz-ccs-audit.conf", ".conf",
         "^[[:space:]]*(Storage|ProcessSizeMax)[[:space:]]*=");
-    {
-        int lim_bad = v2_dir_data_contains("/etc/security/limits.d", ".conf", "core unlimited") ||
-            v2_dir_data_contains("/etc/security/limits.d", ".conf", "core infinity") ||
-            v2_dir_data_contains("/etc/security/limits.d", ".conf", "core -1");
-        for (int d = 1; d <= 9 && !lim_bad; d++) {
-            char needle[32];
-            snprintf(needle, sizeof(needle), "core %d", d);
-            lim_bad = v2_dir_data_contains("/etc/security/limits.d", ".conf", needle);
-        }
-        if (lim_bad) {
-        txn_queue_fs_write(t, RP("/etc/security/limits.d/99-zzz-ccs-audit-core.conf"),
-                           "* hard core 0\nroot hard core 0\n");
-        ccs_comment_later_dropins(t, "/etc/security/limits.d",
-            "99-zzz-ccs-audit-core.conf", ".conf",
-            "core[[:space:]]+(unlimited|infinity|-1|[1-9])");
-        }
-    }
     return 0;
 }
 
