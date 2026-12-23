@@ -17465,6 +17465,10 @@ static int scan_pwquality_config(struct findings *out)
         }
         long x = 0;
         int valid = parse_long_strict(v, &x);
+        {
+            long eff = pwquality_conf_long(req[i].key, 999999L);
+            if (eff != 999999L) { x = eff; valid = 1; }
+        }
         int ok = valid && (req[i].is_min == 2 ? (x >= 1 && x <= req[i].want)
                  : req[i].is_min == 1 ? (x >= req[i].want)
                                       : (x <= req[i].want));
@@ -17573,6 +17577,13 @@ static int fix_pwquality_config(struct txn *t)
                              (set[i].is_min == 2 ? (x >= 1 && x <= set[i].val)
                              : set[i].is_min == 1 ? (x >= set[i].val)
                                                   : (x <= set[i].val));
+                    {
+                        long eff = pwquality_conf_long(set[i].key, 999999L);
+                        if (eff != 999999L)
+                            ok = (set[i].is_min == 2 ? (eff >= 1 && eff <= set[i].val)
+                                 : set[i].is_min == 1 ? (eff >= set[i].val)
+                                                      : (eff <= set[i].val));
+                    }
                     if (ok) need = 0;
                     free(v);
                 }
@@ -17582,6 +17593,19 @@ static int fix_pwquality_config(struct txn *t)
                 char *pat = str_fmt("^[[:space:]]*%s([[:space:]=]|$)", set[i].key);
                 txn_queue_fs_comment(t, RP("/etc/security/pwquality.conf"), pat);
                 free(pat);
+            }
+            {
+                char **names = NULL; size_t nn = 0;
+                if (eng_listdir(RP("/etc/security/pwquality.conf.d"), &names, &nn) == 0) {
+                    for (size_t k = 0; k < nn; k++) {
+                        if (!ends_with(names[k], ".conf")) continue;
+                        char *orig = str_fmt("/etc/security/pwquality.conf.d/%s", names[k]);
+                        char *pat = str_fmt("^[[:space:]]*%s([[:space:]=]|$)", set[i].key);
+                        txn_queue_fs_comment(t, RP(orig), pat);
+                        free(pat); free(orig);
+                    }
+                    eng_listdir_free(names, nn);
+                }
             }
             char *line = str_fmt("%s = %ld", set[i].key, set[i].val);
             txn_queue_fs_set(t, RP("/etc/security/pwquality.conf"), set[i].key, line);
@@ -17619,7 +17643,7 @@ static int scan_default_umask(struct findings *out)
 {
     const char *want = cfg_get("linux.system", "umask");
     if (!want || !*want) want = "027";
-    char *v = v2_kv("/etc/login.defs", "UMASK");
+    char *v = v2_kv_last("/etc/login.defs", "UMASK");
     int defs_ok = v && (strcmp(v, want) == 0 || strcmp(v, "0027") == 0 ||
                         (strcmp(want, "027") == 0 && strcmp(v, "027") == 0));
     if (defs_ok) findings_add(out, F_PASS, "login.defs UMASK=%s", v);
