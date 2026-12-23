@@ -16339,10 +16339,18 @@ static int fix_coredump_disabled(struct txn *t)
         txn_queue_fs_append(t, RP("/etc/security/limits.conf"), "* hard core 0");
     txn_queue_fs_write(t, RP("/etc/systemd/coredump.conf.d/99-zzz-ccs-audit.conf"),
                        "[Coredump]\nStorage=none\nProcessSizeMax=0\n");
+    ccs_comment_later_dropins(t, "/etc/systemd/coredump.conf.d",
+        "99-zzz-ccs-audit.conf", ".conf",
+        "^[[:space:]]*(Storage|ProcessSizeMax)[[:space:]]*=");
     if (v2_dir_data_contains("/etc/security/limits.d", ".conf", "core unlimited") ||
         v2_dir_data_contains("/etc/security/limits.d", ".conf", "core -1"))
+    {
         txn_queue_fs_write(t, RP("/etc/security/limits.d/99-zzz-ccs-audit-core.conf"),
-                           "* hard core 0\n");
+                           "* hard core 0\nroot hard core 0\n");
+        ccs_comment_later_dropins(t, "/etc/security/limits.d",
+            "99-zzz-ccs-audit-core.conf", ".conf",
+            "core[[:space:]]+(unlimited|-1|[1-9])");
+    }
     return 0;
 }
 
@@ -19479,6 +19487,9 @@ static int fix_journald_persistent(struct txn *t)
                        is_mint_distro()
                            ? "[Journal]\nStorage=persistent\nCompress=yes\nForwardToSyslog=no\n"
                            : "[Journal]\nStorage=persistent\nCompress=yes\nForwardToSyslog=yes\n");
+    ccs_comment_later_dropins(t, "/etc/systemd/journald.conf.d",
+        "99-zzz-ccs-audit.conf", ".conf",
+        "^[[:space:]]*(Storage|Compress|ForwardToSyslog)[[:space:]]*=");
     return 0;
 }
 
