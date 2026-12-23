@@ -1080,6 +1080,7 @@ static void fill_diag(EngResult *diag, EngResult *r)
     diag->rc = r->rc;
     diag->out = r->out;
     diag->err = r->err;
+    diag->truncated = r->truncated;
     r->out = r->err = NULL;
 }
 
@@ -1488,6 +1489,11 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
         const char *iav[] = {"systemctl", "is-active", "--quiet", "--", unit, NULL};
         EngResult ia = eng_shell_argv_long(iav, NULL, 15);
         int active = ia.rc == 0;
+        /* do: query failure (timeout/exec) is not "not running" */
+        if (!active && ia.rc != 3 && ia.rc != 4) {
+            fill_diag(diag, &ia);
+            return -1;
+        }
         eng_result_free(&ia);
         if (!active) {
             if (diag) {
@@ -1536,6 +1542,7 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
                     op == ENGSVC_KILL) ? 180 : 60;
     EngResult r = eng_shell_argv_long(argv, NULL, svc_to);
     if (r.rc < 0) { fill_diag(diag, &r); return -1; }
+    if (query && r.truncated) { fill_diag(diag, &r); return -1; }
     if (query) {
         if (op == ENGSVC_IS_ENABLED && r.out && *trim(r.out)) {
             int cls = systemd_enabled_classify(r.out);

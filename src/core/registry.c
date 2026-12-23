@@ -50,6 +50,11 @@ int ccs_scan_item(const struct check_item *it, struct findings *out)
         findings_add(out, F_UNSUPPORTED,
                      "注册表采集失败（ACL 拒绝/超时/输出截断/类型不符），"
                      "相关判定不完整，请人工核对：%s", rbuf);
+    /* do: empty findings must not read as PASS anywhere
+     * (auto/rescan/supplement/triage all share this) */
+    if (out->n == 0)
+        findings_add(out, F_UNSUPPORTED,
+                     "检查项未产生任何判定（scan 早退/漏报），请人工核对");
     return rc;
 }
 void findings_add(struct findings *f, int status, const char *fmt, ...)

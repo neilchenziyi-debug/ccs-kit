@@ -1586,10 +1586,20 @@ int eng_service(EngSvcOp op, const char *unit, EngResult *diag)
         return 0;
     }
     case ENGSVC_RELOAD: {
-        /* Windows 无 reload 概念：降级为 sc stop + sc start，并在 diag 注明。
-         * stop 的 1062（尚未启动）可容忍，随后直接 start。 */
+        /* Windows 无 reload 概念：降级为 sc stop + sc start。
+         * do: already-stopped service stays stopped (1062 =
+         * not started -> no-op success, never start it). */
         EngResult r = svc_sc("stop", unit);
-        if (r.rc != 0 && !sc_output_has_code(&r, 1062)) {
+        if (r.rc != 0 && sc_output_has_code(&r, 1062)) {
+            eng_result_free(&r);
+            if (diag) {
+                diag->rc = 0;
+                diag->out = NULL;
+                diag->err = xstrdup("ENGSVC_RELOAD: 服务未运行，未 reload/未拉起（配置已落盘）");
+            }
+            return 0;
+        }
+        if (r.rc != 0) {
             fill_diag(diag, &r);
             return -1;
         }

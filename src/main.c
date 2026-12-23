@@ -1134,7 +1134,7 @@ static int cmd_scan(const struct options *opt)
     report_free(rep);
     free(na_items); /* A6：合成条目数组（report_add 只存指针） */
     free(sel);
-    facts_cached_release(); /* M6-B B4：生产扫描结束释放 facts 缓存 */
+    facts_cached_release(); eng_probe_refresh(); /* M6-B B4：生产扫描结束释放 facts 缓存 */
     if (any_fail) return 2;
     if (report_failed) return 1;
     return any_warn ? 3 : 0;
@@ -1253,7 +1253,7 @@ static int triage_post_fix_verify(const struct options *opt)
     if (n_bad > 0)
         printf("注意：有 %d 项关键场景检查未通过，请先处理再离场（勿把场景必需服务/账户/共享留在损坏状态）。\n",
                n_bad);
-    facts_cached_release();
+    facts_cached_release(); eng_probe_refresh();
     /* deep21 P2-2：验证未通过数进退出码（旧口径只打印、
      * fix rc=0 时整进程仍 0，「勿离场」只有文字） */
     return n_bad;
@@ -1570,7 +1570,7 @@ static void second_round_repair(const struct options *opt,
             continue;
         }
         int crc = txn_commit(t);
-        facts_cached_release();
+        facts_cached_release(); eng_probe_refresh();
         int rb_bad = txn_last_rollback_bad(t);
         int rb_unrev = txn_last_rollback_unreversed(t);
         txn_free(t);
@@ -1698,7 +1698,7 @@ static int cmd_fix(const struct options *opt)
     if (ncand == 0) {
         if (!opt->quiet) printf("没有需要修复的项。\n");
         free(cands); free(sel); free(init_status); free(attempted);
-        facts_cached_release(); /* 初扫已跑，释放在此补上 */
+        facts_cached_release(); eng_probe_refresh(); /* 初扫已跑，释放在此补上 */
         return (na_scope || contra_bad) ? 2 : 0;
     }
     /* 依赖序排序 */
@@ -1771,7 +1771,7 @@ static int cmd_fix(const struct options *opt)
             for (int i = 0; i < ncand; i++) findings_free(&cands[i].f);
             free(cands); free(chosen);
             free(sel); free(init_status); free(attempted);
-            facts_cached_release();
+            facts_cached_release(); eng_probe_refresh();
             /* deep27 A-P1-7：有可修候选时取消不得返回 0 冒充成功 */
             return (na_scope || contra_bad) ? 2 : 3;
         }
@@ -1781,7 +1781,7 @@ static int cmd_fix(const struct options *opt)
             for (int i = 0; i < ncand; i++) findings_free(&cands[i].f);
             free(cands); free(chosen);
             free(sel); free(init_status); free(attempted);
-            facts_cached_release(); /* 初扫已跑，释放在此补上 */
+            facts_cached_release(); eng_probe_refresh(); /* 初扫已跑，释放在此补上 */
             return (na_scope || contra_bad) ? 2 : 3; /* deep27 A-P1-7 取消≠成功 */
         }
         for (int i = 0; i < got; i++) chosen[nchosen++] = idx[i];
@@ -2060,7 +2060,7 @@ static int cmd_fix(const struct options *opt)
             continue;
         }
         int crc = txn_commit(t);
-        facts_cached_release(); /* deep14 C/P1-5：fix 后 facts 缓存失效，复扫不读 stale roles */
+        facts_cached_release(); eng_probe_refresh(); /* deep14 C/P1-5：fix 后 facts 缓存失效，复扫不读 stale roles */
         /* A10：回滚结果须在 txn_free 前取回（快照路径指针归 txn 所有）。 */
         int rb_bad = txn_last_rollback_bad(t);
         int rb_unrev = txn_last_rollback_unreversed(t);
@@ -2186,7 +2186,7 @@ static int cmd_fix(const struct options *opt)
     free(chosen);
     free(logpath);
     free(backup_dir);
-    facts_cached_release(); /* M6-B B4：生产修复结束释放 facts 缓存 */
+    facts_cached_release(); eng_probe_refresh(); /* M6-B B4：生产修复结束释放 facts 缓存 */
     /* B-P1-3：有 FAIL/UNSUPPORTED 被跳过 = 未完成，退出 2。
      * deep17 P1-3 + deep21 P2-1：WARN/partial/MANUAL 剩余退出 3
      * （dry-run 同口径）；P2-11 日志写失败至少 1。 */
@@ -2466,7 +2466,7 @@ static int cmd_auto(const struct options *opt)
             continue;
         }
         int crc = txn_commit(t);
-        facts_cached_release(); /* deep14 C/P1-5：fix 后 facts 缓存失效，复扫不读 stale roles */
+        facts_cached_release(); eng_probe_refresh(); /* deep14 C/P1-5：fix 后 facts 缓存失效，复扫不读 stale roles */
         /* A10：回滚结果须在 txn_free 前取回（快照路径指针归 txn 所有）。 */
         int rb_bad = txn_last_rollback_bad(t);
         int rb_unrev = txn_last_rollback_unreversed(t);
@@ -2603,7 +2603,7 @@ static int cmd_auto(const struct options *opt)
     free(sel);
     free(logpath);
     free(backup_dir);
-    facts_cached_release(); /* M6-B B4：生产 auto 结束释放 facts 缓存 */
+    facts_cached_release(); eng_probe_refresh(); /* M6-B B4：生产 auto 结束释放 facts 缓存 */
     /* B-P1-3：跳过 FAIL/失败/终扫仍 FAIL 均未完成，退出 2。
      * deep17 P1-3：终扫 WARN/MANUAL 剩余退出 3。
      * deep20 P2-1：终扫 UNSUPPORTED 与 scan/fix 同口径退出 2
