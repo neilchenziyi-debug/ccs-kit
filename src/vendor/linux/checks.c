@@ -16260,6 +16260,7 @@ static int fix_cron_at_permissions(struct txn *t)
 
 /* ================= v2-3. coredump_disabled 核心转储禁用 =================
  * 来源：CIS 1.5.2 / systemd coredump.conf 文档 / limits.conf 最佳实践 */
+static int v2_dir_data_contains(const char *, const char *, const char *);
 static int scan_coredump_disabled(struct findings *out)
 {
     char *v = v2_kv("/etc/systemd/coredump.conf", "Storage");
@@ -16271,7 +16272,15 @@ static int scan_coredump_disabled(struct findings *out)
     else findings_add(out, F_FAIL, "coredump ProcessSizeMax 未设为 0（当前 %s）", v ? v : "未设置");
     free(v);
     int lim = v2_data_line_contains("/etc/security/limits.conf", "hard core 0");
-    if (lim == 1) findings_add(out, F_PASS, "limits.conf 已设置 hard core 0");
+    /* deep53 P3-1: limits.d overrides limits.conf (dict order,
+     * last wins); unlimited there false-PASSed before. */
+    int lim_bad = v2_dir_data_contains("/etc/security/limits.d", ".conf",
+                                       "core unlimited") ||
+                  v2_dir_data_contains("/etc/security/limits.d", ".conf",
+                                       "core -1");
+    if (lim_bad)
+        findings_add(out, F_FAIL, "limits.d 含 core unlimited/-1，覆盖 limits.conf 的 hard core 0");
+    else if (lim == 1) findings_add(out, F_PASS, "limits.conf 已设置 hard core 0");
     else findings_add(out, F_FAIL, "limits.conf 未设置 '* hard core 0'");
     return 0;
 }
@@ -16287,6 +16296,10 @@ static int fix_coredump_disabled(struct txn *t)
     }
     if (v2_data_line_contains("/etc/security/limits.conf", "hard core 0") != 1)
         txn_queue_fs_append(t, RP("/etc/security/limits.conf"), "* hard core 0");
+    if (v2_dir_data_contains("/etc/security/limits.d", ".conf", "core unlimited") ||
+        v2_dir_data_contains("/etc/security/limits.d", ".conf", "core -1"))
+        txn_queue_fs_write(t, RP("/etc/security/limits.d/99-zzz-ccs-audit-core.conf"),
+                           "* hard core 0\n");
     return 0;
 }
 
