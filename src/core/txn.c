@@ -8298,15 +8298,13 @@ static int d50_high_risk_target(const char *path)
 }
 static int d50_auth_target(const char *path)
 {
-    char low[1024];
-    tok_lower_into(path, low, sizeof(low));
     static const char *const names[] = {
         "etc/passwd", "etc/shadow", "etc/group",
         "etc/gshadow", "etc/sudoers", "authorized_keys",
         NULL
     };
     for (int i = 0; names[i]; i++)
-        if (strstr(low, names[i])) return 1;
+        if (path_has_component_seq(path, names[i])) return 1;
     return 0;
 }
 /* deep51 A-P1-2/A-P2-1/A-P2-6/B-P1-2/B-P1-3: file-write
@@ -8485,7 +8483,8 @@ static int d50_file_step(const char *nb, char **a, int na)
             }
             continue;
         }
-        if (nops < 24) ops[nops++] = t;
+        if (nops >= 24) return 1; /* fail-closed: too many operands */
+        ops[nops++] = t;
     }
     /* effective destination for cp/mv/install/ln */
     char dstbuf[1024];
