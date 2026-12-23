@@ -1849,6 +1849,41 @@ static void fw_sshd_ports(struct strvec *out)
     }
     sv_free(&lines);
     sv_free(&seen);
+    {
+        /* ssh.socket ListenStream= (socket activation) */
+        const char *dirs[] = {"/etc/systemd/system/ssh.socket.d",
+                              "/run/systemd/system/ssh.socket.d",
+                              "/usr/lib/systemd/system/ssh.socket.d", NULL};
+        for (int d = 0; dirs[d]; d++) {
+            char **names = NULL; size_t nn = 0;
+            if (eng_listdir(RP(dirs[d]), &names, &nn) != 0) continue;
+            for (size_t i = 0; i < nn; i++) {
+                size_t ln = strlen(names[i]);
+                if (ln < 5 || strcmp(names[i] + ln - 5, ".conf") != 0) continue;
+                char *orig = str_fmt("%s/%s", dirs[d], names[i]);
+                char *c = NULL;
+                if (read_text(orig, &c) == 0 && c) {
+                    int n2 = 0;
+                    char **ls = split_lines(c, &n2);
+                    for (int j = 0; j < n2; j++) {
+                        char key[64], val[256];
+                        if (!fw_sshd_kv(ls[j], key, sizeof(key), val, sizeof(val))) continue;
+                        if (strcasecmp(key, "ListenStream") != 0) continue;
+                        const char *colon = strrchr(val, ':');
+                        long v;
+                        if (fw_parse_long(val, &v)) { fw_add_tcp_port(out, v); found = 1; }
+                        else if (colon && fw_parse_long(colon + 1, &v)) {
+                            fw_add_tcp_port(out, v); found = 1;
+                        }
+                    }
+                    free_lines(ls, n2);
+                    free(c);
+                }
+                free(orig);
+            }
+            eng_listdir_free(names, nn);
+        }
+    }
     /* deep14 B 防误伤：无 sshd_config 且 ssh 未声明必需时不放行 22
      * （Mint 无 sshd 仍开 22 的旧口径）；sshd 存在未写 Port 才默认 22。 */
     if (g_fw_sshd_incomplete) fw_add_tcp_port(out, 22); /* 展开不完整保守放行 22 */
