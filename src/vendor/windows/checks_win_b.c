@@ -1649,6 +1649,12 @@ static int scan_win_service_baseline(struct findings *out)
                              name);
                 continue;
             }
+            if (strcasecmp(svcs[i].state, "Running") != 0 &&
+                strcasecmp(svcs[i].start_mode, "Disabled") == 0) {
+                findings_add(out, F_PASS,
+                             "场景禁止服务已停用并禁用：%s（已处置）", name);
+                continue;
+            }
             findings_add(out, F_FAIL, "场景禁止服务：%s（%s，%s）",
                          name, svcs[i].display, svcs[i].state);
             nbad++;
@@ -1754,7 +1760,8 @@ static int fix_win_service_baseline(struct txn *t)
         if (strcasecmp(svcs[i].state, "Running") == 0 &&
             txn_queue_svc_independent(t, ENGSVC_STOP, svcs[i].name) == 0)
             queued = 1;
-        if (txn_queue_svc_independent(t, ENGSVC_DISABLE, svcs[i].name) == 0)
+        if (strcasecmp(svcs[i].start_mode, "Disabled") != 0 &&
+            txn_queue_svc_independent(t, ENGSVC_DISABLE, svcs[i].name) == 0)
             queued = 1;
     }
     free(prohibited);
@@ -2472,6 +2479,7 @@ static enum fw_verdict fw_rule_verdict(const struct win_b_fw_rule *ru,
     int is_prohibited = prohibited && fw_rule_matches(prohibited, ru);
     if (is_allowed && is_prohibited) return FWV_CONFLICT;
     if (is_allowed) return FWV_ALLOWED;
+    if (is_prohibited) return FWV_FAIL_PROHIBITED;
     if (strcasecmp(ru->dir, "Outbound") == 0) {
         if (fw_rule_builtin(ru)) return FWV_BUILTIN;
         if (fw_rule_suspicious(ru)) return FWV_FAIL_OUT_SUSPICIOUS;

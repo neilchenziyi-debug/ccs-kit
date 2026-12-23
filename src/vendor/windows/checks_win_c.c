@@ -1363,7 +1363,10 @@ static int fix_win_proxy_hosts_policy(struct txn *t)
                                    &link, NULL);
         if (v == F_FAIL) {
             q_reg_del(t, WIN_C_REG_IE_USER, "AutoConfigURL");
-            if (st.hkcu_enabled == 1)
+            /* keep declared manual proxy: only clear enable
+             * when no manual server remains */
+            if (st.hkcu_enabled == 1 &&
+                !(st.hkcu_server && *st.hkcu_server))
                 q_reg_dword(t, WIN_C_REG_IE_USER, "ProxyEnable", 0);
             queued = 1;
         }
@@ -1391,7 +1394,8 @@ static int fix_win_proxy_hosts_policy(struct txn *t)
                                    &link, NULL);
         if (v == F_FAIL) {
             q_reg_del(t, WIN_C_REG_IE_MACHINE, "AutoConfigURL");
-            if (st.hklm_enabled == 1)
+            if (st.hklm_enabled == 1 &&
+                !(st.hklm_server && *st.hklm_server))
                 q_reg_dword(t, WIN_C_REG_IE_MACHINE, "ProxyEnable", 0);
             queued = 1;
         }

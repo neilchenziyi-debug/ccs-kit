@@ -417,14 +417,14 @@ static void test_eval_legal_notice(void)
     /* 不要求声明 → PASS（无论内容）。 */
     CHECK(win_d_legal_notice_eval("", "", 0, NULL, NULL) == 0);
     CHECK(win_d_legal_notice_eval("", "", 0, "X", "Y") == 0);
-    /* 要求时 caption/text 任一为空 → FAIL。 */
+    /* ed: half-config no exp text -> WARN(2), no permanent FAIL */
     CHECK(win_d_legal_notice_eval("Cap", "Text", 1, NULL, NULL) == 0);
-    CHECK(win_d_legal_notice_eval("", "Text", 1, NULL, NULL) == 1);
-    CHECK(win_d_legal_notice_eval("Cap", "", 1, NULL, NULL) == 1);
+    CHECK(win_d_legal_notice_eval("", "Text", 1, NULL, NULL) == 2);
+    CHECK(win_d_legal_notice_eval("Cap", "", 1, NULL, NULL) == 2);
     /* deep10 D-30：要求声明但无期望文本且未配置 → WARN 不永久 FAIL */
     CHECK(win_d_legal_notice_eval("", "", 1, NULL, NULL) == 2);
-    CHECK(win_d_legal_notice_eval(NULL, "Text", 1, NULL, NULL) == 1);
-    CHECK(win_d_legal_notice_eval("Cap", NULL, 1, NULL, NULL) == 1);
+    CHECK(win_d_legal_notice_eval(NULL, "Text", 1, NULL, NULL) == 2);
+    CHECK(win_d_legal_notice_eval("Cap", NULL, 1, NULL, NULL) == 2);
     /* EV 精确文本：相符 PASS，不符 FAIL；EV 空串=只要求非空。 */
     CHECK(win_d_legal_notice_eval("Cap", "Text", 1, "Cap", "Text") == 0);
     CHECK(win_d_legal_notice_eval("Cap", "Text", 1, "Other", "Text") == 1);

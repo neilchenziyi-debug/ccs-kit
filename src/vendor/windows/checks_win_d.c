@@ -530,6 +530,8 @@ int win_d_legal_notice_eval(const char *caption, const char *text,
     int have_exp = (exp_caption && *exp_caption) || (exp_text && *exp_text);
     if (!have_exp && (!caption || !*caption) && (!text || !*text))
         return 2;
+    if (!have_exp && ((!caption || !*caption) != (!text || !*text)))
+        return 2; /* half-config, no exp text: WARN not permanent FAIL */
     if (!caption || !*caption || !text || !*text) return 1;
     if (exp_caption && *exp_caption && strcmp(caption, exp_caption) != 0) return 1;
     if (exp_text && *exp_text && strcmp(text, exp_text) != 0) return 1;
@@ -1520,6 +1522,20 @@ static int fix_interactive_logon(struct txn *t)
         v != exp_cad) {
         q_reg_dword(t, WIN_D_REG_LOGON, "DisableCAD", exp_cad);
         queued = 1;
+    }
+    /* autologin gate: legal notice blocks AutoAdminLogon */
+    {
+        char aa[16];
+        if (reg_query_sz("HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+                         "AutoAdminLogon", aa, sizeof(aa)) == 0 &&
+            strcmp(aa, "1") == 0 &&
+            (exp_caption[0] || exp_text[0])) {
+            ccs_fix_skip_reason_set(
+                "interactive_logon MANUAL：AutoAdminLogon 已启用，"
+                "未写法律声明（会卡死自动登录），请人工确认");
+            free(exp_caption); free(exp_text);
+            return queued ? 0 : 2;
+        }
     }
     /* 法律声明文本：只在 EV 给出非空期望文本时才写，绝不凭空编造。 */
     if (exp_caption[0] != '\0') {

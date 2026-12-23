@@ -1759,6 +1759,7 @@ static int win_a_sid_never_remove(const char *sid)
     return 0;
 }
 
+static int win_a_is_operator(const char *name);
 static int fix_win_group_membership(struct txn *t)
 {
     if (!win_a_is_windows()) return 2;
@@ -1787,6 +1788,8 @@ static int fix_win_group_membership(struct txn *t)
         const char *sid = win_a_group_sid(group);
         const char *key = win_a_group_baseline_key(group);
         char *expected = win_a_scenario_list("win_group_membership", key);
+        if (!expected && win_a_group_strict_empty(group))
+            expected = xstrdup(""); /* strict-empty: remove all unprotected */
         if (!expected) continue;
         char **members = NULL;
         int n = 0;
@@ -1804,7 +1807,7 @@ static int fix_win_group_membership(struct txn *t)
         /* deep33 A6：期望成员无一在组内时不摘现有成员
          * （名单写错防清空）；嵌套组/未知类永不摘；当前
          * 操作者（SID 比对令牌）永不摘。 */
-        int expected_present = 0;
+        int expected_present = (expected[0] == '\0'); /* explicit zero baseline */
         for (int i = 0; i < n; i++) {
             char mname[256];
             int mcls = win_admin_member_class(members[i], mname,
@@ -1850,7 +1853,19 @@ static int fix_win_group_membership(struct txn *t)
                     "well-known/服务 SID，未自动摘组（勿摘标记）");
                 continue;
             }
-            if (msidbuf[0] && cur_sid[0] &&
+            if (!cur_sid[0]) {
+                ccs_fix_skip_reason_set(
+                    "win_group_membership MANUAL：当前操作者 SID 采集失败，"
+                    "未自动摘组（fail-closed 防锁死）");
+                continue;
+            }
+            if (win_a_is_operator(mname)) {
+                ccs_fix_skip_reason_set(
+                    "win_group_membership MANUAL：operator_user 为"
+                    "基线外组成员，未自动摘组（防 autologin 误伤）");
+                continue;
+            }
+            if (msidbuf[0] &&
                 strcasecmp(msidbuf, cur_sid) == 0) {
                 ccs_fix_skip_reason_set(
                     "win_group_membership MANUAL：当前操作者为"
@@ -2925,6 +2940,13 @@ static int fix_win_optional_features(struct txn *t)
         q_argv(t, av2, 1, ONFAIL_ABORT);
         free(fname);
         queued = 1;
+    }
+    if (required && *required) {
+        for (int i = 0; i < n; i++)
+            if (csv_has(required, feats[i].name) && feats[i].state == 0)
+                ccs_fix_skip_reason_set(
+                    "win_optional_features MANUAL：场景必需功能未启用，"
+                    "fix 不自动 Enable-Feature，请人工 DISM /Enable-Feature /NoRestart 后复扫");
     }
     free(prohibited);
     free(required);
