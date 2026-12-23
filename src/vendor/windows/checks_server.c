@@ -5051,6 +5051,15 @@ static void cis_security_special_scan(struct findings *out)
             findings_add(out, F_PASS, "CIS %s %s：%s=%ld 达标",
                          srows[i].cis, srows[i].label,
                          srows[i].key, v);
+        else if (dc != 0)
+            findings_add(out, F_MANUAL,
+                         "CIS %s %s：%s %s，要求 %ld（MANUAL：DC/身份未知，"
+                         "本地 secedit 写回会被域 GPO 覆盖，fix 不本地写；"
+                         "经 Default Domain Controllers Policy/GPO 设置后 "
+                         "gpupdate 复扫）",
+                         srows[i].cis, srows[i].label, srows[i].key,
+                         got ? "已设置但不达标" : "未显式设置",
+                         srows[i].target);
         else if (manual_row)
             findings_add(out, F_MANUAL,
                          "CIS %s %s：%s %s（MANUAL：管理员锁定风险，"
@@ -5544,7 +5553,7 @@ static int scan_win_server_cis_rights(struct findings *out)
     int auto_gate = win_e_auto_revoke_enabled("win_server_cis_user_rights");
     struct win_e_holder_ctx hctx;
     memset(&hctx, 0, sizeof(hctx));
-    int ctx_ok = auto_gate && win_e_collect_holder_ctx(&hctx) == 0;
+    int ctx_ok = dc == 0 && auto_gate && win_e_collect_holder_ctx(&hctx) == 0;
     for (int i = 0; CIS_RIGHT_ROWS[i].cis; i++) {
         const struct cis_right_row *row = &CIS_RIGHT_ROWS[i];
         int ap = cis_scope_applies(row->scope, dc);
@@ -5582,9 +5591,12 @@ static int scan_win_server_cis_rights(struct findings *out)
             /* deep16: Deny rows missing line = Guests not granted,
              * auto-appendable; others MANUAL verify. */
             if (row->mode == 1)
-                findings_add(out, F_FAIL,
-                             "CIS %s %s 未在导出中（Deny 必需 SID [%s] 未授予；"
-                             "fix 备份后追加，不移除任何持有者）",
+                findings_add(out, dc != 0 ? F_MANUAL : F_FAIL,
+                             dc != 0
+                             ? "CIS %s %s 未在导出中（Deny 必需 SID [%s] 未授予；"
+                               "MANUAL：DC/身份未知 fix 不本地写，经 GPO 追加后 gpupdate 复扫）"
+                             : "CIS %s %s 未在导出中（Deny 必需 SID [%s] 未授予；"
+                               "fix 备份后追加，不移除任何持有者）",
                              row->cis, row->privilege, row->allowed);
             else
                 findings_add(out, F_MANUAL,
@@ -5614,9 +5626,12 @@ static int scan_win_server_cis_rights(struct findings *out)
                          row->cis, row->privilege, hbuf);
         }
         else if (row->mode == 1 && nmiss > 0) {
-            findings_add(out, F_FAIL,
-                         "CIS %s %s 持有者 [%s] 缺 Deny 必需 SID [%s]"
-                         "（fix 备份后逐个追加，不移除任何持有者）",
+            findings_add(out, dc != 0 ? F_MANUAL : F_FAIL,
+                         dc != 0
+                         ? "CIS %s %s 持有者 [%s] 缺 Deny 必需 SID [%s]"
+                           "（MANUAL：DC/身份未知 fix 不本地写，经 GPO 追加后 gpupdate 复扫）"
+                         : "CIS %s %s 持有者 [%s] 缺 Deny 必需 SID [%s]"
+                           "（fix 备份后逐个追加，不移除任何持有者）",
                          row->cis, row->privilege,
                          holders ? holders : "", miss);
         }

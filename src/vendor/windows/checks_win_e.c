@@ -2329,10 +2329,16 @@ static int scan_user_rights(struct findings *out)
         return 0;
     }
     int auto_gate = win_e_auto_revoke_enabled("user_rights");
+    int dc = win_server_host_is_dc();
     struct win_e_holder_ctx hctx;
     memset(&hctx, 0, sizeof(hctx));
-    int ctx_ok = auto_gate && win_e_collect_holder_ctx(&hctx) == 0;
-    if (!auto_gate)
+    /* DC/身份未知 fix 不本地写（fix_user_rights 同门）：scan 不承诺
+     * 自动收回、不白采 holder ctx，违规面降 MANUAL 经 GPO。 */
+    int ctx_ok = dc == 0 && auto_gate && win_e_collect_holder_ctx(&hctx) == 0;
+    if (dc != 0)
+        findings_add(out, F_WARN,
+                     "DC/身份未知：用户权限 fix 不本地写，违规面 MANUAL 经 GPO");
+    else if (!auto_gate)
         findings_add(out, F_WARN,
                      "auto_revoke_nonadmin 未开：基线外持有者不自动收回");
     else if (!ctx_ok)
@@ -2412,9 +2418,12 @@ static int scan_user_rights(struct findings *out)
     for (int i = 0; WIN_E_DENY_PRIVS[i]; i++) {
         if (win_e_deny_missing_guests(privs, n, WIN_E_DENY_PRIVS[i])) {
             deny_bad++;
-            findings_add(out, F_FAIL,
-                         "Deny 权限未授予 Guests：%s"
-                         "（fix 备份后追加 *S-1-5-32-546，不移除）",
+            findings_add(out, dc != 0 ? F_MANUAL : F_FAIL,
+                         dc != 0
+                         ? "Deny 权限未授予 Guests：%s"
+                           "（MANUAL：DC/身份未知 fix 不本地写，经 GPO 追加后 gpupdate 复扫）"
+                         : "Deny 权限未授予 Guests：%s"
+                           "（fix 备份后追加 *S-1-5-32-546，不移除）",
                          WIN_E_DENY_PRIVS[i]);
         } else
             findings_add(out, F_PASS, "Deny 权限已含 Guests：%s",
