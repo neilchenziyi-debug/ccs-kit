@@ -255,6 +255,32 @@ static int unit_file_exists(const char *svc)
         free(p);
         if (ok) return 1;
     }
+    /* dl: template instance openvpn@server -> openvpn@.service */
+    {
+        char *at = strchr(unit, '@');
+        if (at) {
+            char tmpl[128];
+            snprintf(tmpl, sizeof(tmpl), "%.*s@.service",
+                     (int)(at - unit), unit);
+            for (int i = 0; dirs[i]; i++) {
+                char *p = str_fmt("%s/%s", dirs[i], tmpl);
+                int ok = unit_path_exists(p);
+                free(p);
+                if (ok) return 1;
+            }
+            /* wants link for the instance */
+            static const char *const wants[] = {
+                "/etc/systemd/system/multi-user.target.wants",
+                "/run/systemd/system/multi-user.target.wants", NULL };
+            for (int i = 0; wants[i]; i++) {
+                char *p = str_fmt("%s/%s", wants[i], unit);
+                struct stat st;
+                int ok = lstat(RP(p), &st) == 0;
+                free(p);
+                if (ok) return 1;
+            }
+        }
+    }
     char *init = str_fmt("/etc/init.d/%s", svc);
     int ok = eng_is_executable_file(RP(init));
     free(init);
@@ -689,6 +715,11 @@ const char *ccs_svc_pkg_for(const char *svc)
 {
     char canon[256];
     ccs_svc_canonical(svc, canon, sizeof(canon));
+    /* dl: instance name maps by template prefix */
+    {
+        char *at = strchr(canon, '@');
+        if (at) *at = '\0';
+    }
     static const struct { const char *svc, *pkg; } M[] = {
         {"ssh", "openssh-server"}, {"smbd", "samba"}, {"nmbd", "samba"},
         {"samba-ad-dc", "samba"}, {"winbind", "winbind"},
@@ -709,6 +740,11 @@ const char *ccs_svc_pkg_for(const char *svc)
     };
     for (int i = 0; M[i].svc; i++)
         if (strcasecmp(canon, M[i].svc) == 0) return M[i].pkg;
+    if (strchr(svc, '@')) {
+        static char pkgbuf[256];
+        snprintf(pkgbuf, sizeof(pkgbuf), "%s", canon);
+        return pkgbuf;
+    }
     return svc;
 }
 /* ================= deep19 A apt 执行期守卫与守卫装包 =================
@@ -2364,13 +2400,46 @@ static void fw_actual_config_ports(struct strvec *out)
         fw_config_kv_ports("/etc/redis/redis.conf", "port",
                            "tcp", out);
     if (ccs_required_service_has("openvpn")) {
-        /* port + proto from server.conf */
+        /* dl: server.conf plus server/client conf dirs;
+         * default proto is UDP when unset */
+        struct strvec ovpn_files = {0};
+        sv_push_dup(&ovpn_files, "/etc/openvpn/server.conf");
+        {
+            static const char *const odirs[] = {
+                "/etc/openvpn/server", "/etc/openvpn/client", NULL };
+            for (int d = 0; odirs[d]; d++) {
+                char **names = NULL; size_t nn = 0;
+                if (eng_listdir(RP(odirs[d]), &names, &nn) == 0) {
+                    for (size_t i = 0; i < nn; i++) {
+                        if (!ends_with(names[i], ".conf")) continue;
+                        char *path = str_fmt("%s/%s", odirs[d], names[i]);
+                        sv_push_dup(&ovpn_files, path);
+                        free(path);
+                    }
+                    eng_listdir_free(names, nn);
+                }
+            }
+        }
+        for (size_t ofi = 0; ofi < ovpn_files.n; ofi++) {
         char *c = NULL;
-        if (eng_read(RP("/etc/openvpn/server.conf"), &c,
-                     NULL) == 0) {
-            const char *proto = strstr(c, "\nproto udp") ||
-                                strncmp(c, "proto udp", 9) == 0
-                                    ? "udp" : "tcp";
+        if (eng_read(RP(ovpn_files.v[ofi]), &c, NULL) == 0) {
+            const char *proto = "udp";
+            {
+                int pn = 0;
+                char **pl = split_lines(c, &pn);
+                for (int i = 0; i < pn; i++) {
+                    const char *p = pl[i];
+                    while (*p == ' ' || *p == '\t') p++;
+                    if (strncmp(p, "proto", 5) == 0 &&
+                        (p[5] == ' ' || p[5] == '\t')) {
+                        const char *q = p + 5;
+                        while (*q == ' ' || *q == '\t') q++;
+                        if (strncmp(q, "tcp", 3) == 0) proto = "tcp";
+                        else if (strncmp(q, "udp", 3) == 0) proto = "udp";
+                    }
+                }
+                free_lines(pl, pn);
+            }
             int n = 0;
             char **lines = split_lines(c, &n);
             for (int i = 0; i < n; i++) {
@@ -2399,6 +2468,8 @@ static void fw_actual_config_ports(struct strvec *out)
             free_lines(lines, n);
             free(c);
         }
+        }
+        sv_free(&ovpn_files);
     }
 }
 /* deep50 A-P1-4: required services with no known port

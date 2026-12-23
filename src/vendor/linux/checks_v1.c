@@ -4974,6 +4974,26 @@ static int autostart_exec_level(const char *path)
         tl++;
     }
     tok[tl] = '\0';
+    /* dl: interpreter indirection - scan whole Exec for
+     * writable-path arguments (sh -c /tmp/x, python3
+     * /home/u/x.py, env /tmp/x) */
+    {
+        static const char *const bad_prefix[] = {
+            "/tmp/", "/var/tmp/", "/dev/shm/", "/home/", NULL };
+        const char *base_tok = strrchr(tok, '/');
+        base_tok = base_tok ? base_tok + 1 : tok;
+        int interp = strncmp(base_tok, "sh", 3) == 0 ||
+                     strncmp(base_tok, "bash", 5) == 0 ||
+                     strncmp(base_tok, "python", 6) == 0 ||
+                     strncmp(base_tok, "perl", 4) == 0 ||
+                     strncmp(base_tok, "env", 4) == 0 ||
+                     strncmp(base_tok, "ruby", 4) == 0 ||
+                     strncmp(base_tok, "node", 4) == 0;
+        if (interp) {
+            for (int k = 0; bad_prefix[k]; k++)
+                if (strstr(v, bad_prefix[k])) { free(v); return 2; }
+        }
+    }
     free(v);
     if (strncmp(tok, "/tmp/", 5) == 0 ||
         strncmp(tok, "/var/tmp/", 9) == 0 ||
@@ -8134,6 +8154,19 @@ static int scan_sshd(struct findings *out)
                 in_match = strcasecmp(val, "all") != 0;
                 free(val);
                 continue;
+            }
+            /* dl: Match-block baseline relaxation */
+            if (in_match) {
+                for (int k = 0; SSHD_PARAMS[k].name; k++) {
+                    if (strcasecmp(key, SSHD_PARAMS[k].name) != 0)
+                        continue;
+                    char *w = sshd_want(&SSHD_PARAMS[k]);
+                    if (*w && strcasecmp(val, w) != 0)
+                        findings_add(out, scoped ? F_WARN : F_FAIL,
+                                     "%s Match 条件块放宽 %s=%s（基线 %s）",
+                                     ents[i].src, key, val, w);
+                    free(w);
+                }
             }
             if (strcasecmp(key, "AuthorizedKeysCommand") == 0 &&
                 strcasecmp(val, "none") != 0)
