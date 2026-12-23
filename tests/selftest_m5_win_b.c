@@ -540,7 +540,7 @@ static void test_parser_apps(void)
 static void test_parser_services(void)
 {
     const char *text =
-        "SVC=Spooler|DISP=Print Spooler|PATH=C:\\Windows\\System32\\spoolsv.exe|START=Auto|STATE=Running|STARTNAME=LocalSystem|SIG=SYS|MS=True\n"
+        "SVC=Spooler|DISP=Print Spooler|PATH=C:\\Windows\\System32\\spoolsv.exe|START=Auto|STATE=Running|STARTNAME=LocalSystem|SIG=Valid|MS=True\n"
         "SVC=EvilSvc|DISP=Evil|PATH=C:\\Users\\alice\\AppData\\Roaming\\evil.exe|START=Auto|STATE=Running|STARTNAME=alice|SIG=NotSigned|MS=False\n"
         "SVC=HelperSvc|DISP=Helper|PATH=C:\\Program Files\\Helper\\helper.exe|START=Manual|STATE=Stopped|STARTNAME=LocalService|SIG=NotSigned|MS=False\n"
         "SVC=svchost|DISP=Fake Host|PATH=C:\\Temp\\svchost.exe|START=Auto|STATE=Running|STARTNAME=LocalSystem|SIG=NotSigned|MS=False\n"
@@ -553,7 +553,7 @@ static void test_parser_services(void)
         CHECK(strcmp(svcs[0].path, "C:\\Windows\\System32\\spoolsv.exe") == 0);
         CHECK(strcmp(svcs[0].start_mode, "Auto") == 0);
         CHECK(strcmp(svcs[0].state, "Running") == 0);
-        CHECK(strcmp(svcs[0].sig, "SYS") == 0 && svcs[0].ms_signed == 1);
+        CHECK(strcmp(svcs[0].sig, "Valid") == 0 && svcs[0].ms_signed == 1);
         CHECK(contains(svcs[1].path, "AppData"));
         CHECK(svcs[1].ms_signed == 0 && strcmp(svcs[1].sig, "NotSigned") == 0);
         CHECK(strcmp(svcs[2].start_mode, "Manual") == 0);
@@ -572,10 +572,10 @@ static void test_parser_services(void)
 static void test_parser_listeners(void)
 {
     const char *text =
-        "LISTEN=0.0.0.0:445|PROTO=TCP|PID=1234|PROC=svchost|PATH=C:\\Windows\\System32\\svchost.exe|PPID=0|PPROC=|SIG=SYS|MS=True\n"
+        "LISTEN=0.0.0.0:445|PROTO=TCP|PID=1234|PROC=svchost|PATH=C:\\Windows\\System32\\svchost.exe|PPID=0|PPROC=|SIG=Valid|MS=True\n"
         "LISTEN=[::1]:8080|PROTO=TCP|PID=2345|PROC=evil|PATH=C:\\Users\\alice\\AppData\\evil.exe|PPID=2344|PPROC=explorer|SIG=NotSigned|MS=False\n"
-        "LISTEN=[::]:443|PROTO=TCP|PID=3456|PROC=svchost|PATH=C:\\Windows\\System32\\svchost.exe|PPID=0|PPROC=|SIG=SYS|MS=True\n"
-        "LISTEN=127.0.0.1:3389|PROTO=TCP|PID=4567|PROC=TermService|PATH=C:\\Windows\\System32\\svchost.exe|PPID=0|PPROC=|SIG=SYS|MS=True\n"
+        "LISTEN=[::]:443|PROTO=TCP|PID=3456|PROC=svchost|PATH=C:\\Windows\\System32\\svchost.exe|PPID=0|PPROC=|SIG=Valid|MS=True\n"
+        "LISTEN=127.0.0.1:3389|PROTO=TCP|PID=4567|PROC=TermService|PATH=C:\\Windows\\System32\\svchost.exe|PPID=0|PPROC=|SIG=Valid|MS=True\n"
         "LISTEN=192.168.1.10:9000|PROTO=UDP|PID=5678|PROC=orphan|PATH=|PPID=-1|PPROC=|SIG=|MS=False\n"
         "LISTEN=10.0.0.5|PROTO=TCP|PID=6789|PROC=noport|PATH=C:\\Temp\\x.exe|PPID=1|PPROC=init|SIG=NotSigned|MS=False\n";
     struct win_b_listener *ls = NULL;
@@ -976,8 +976,7 @@ static char m5b_svc_verdict(const struct win_b_service *s)
 {
     if (win_b_service_is_masquerade(s->name, s->path, s->ms_signed)) return 'F';
     if (m5b_svc_hot(s->path)) return 'F';
-    if (s->path[0] && !s->ms_signed &&
-        strcasecmp(s->sig, "Valid") != 0 && strcasecmp(s->sig, "SYS") != 0) {
+    if (s->path[0] && strcasecmp(s->sig, "Valid") != 0) {
         if (strcasecmp(s->start_mode, "Auto") == 0) return 'F';
         return 'W';
     }
@@ -1036,11 +1035,11 @@ static void test_behavior_decisions(void)
     /* 服务分层：系统服务通过、热点目录 FAIL、未签名自动 FAIL/手动 WARN、
      * 伪装名 FAIL、字段缺失行通过（不误判）。 */
     const char *stext =
-        "SVC=Spooler|DISP=Print Spooler|PATH=C:\\Windows\\System32\\spoolsv.exe|START=Auto|STATE=Running|STARTNAME=LocalSystem|SIG=SYS|MS=True\n"
+        "SVC=Spooler|DISP=Print Spooler|PATH=C:\\Windows\\System32\\spoolsv.exe|START=Auto|STATE=Running|STARTNAME=LocalSystem|SIG=Valid|MS=True\n"
         "SVC=EvilSvc|DISP=Evil|PATH=C:\\Users\\alice\\AppData\\Roaming\\evil.exe|START=Auto|STATE=Running|STARTNAME=alice|SIG=NotSigned|MS=False\n"
         "SVC=HelperSvc|DISP=Helper|PATH=C:\\Program Files\\Helper\\helper.exe|START=Manual|STATE=Stopped|STARTNAME=LocalService|SIG=NotSigned|MS=False\n"
         "SVC=svchost|DISP=Fake Host|PATH=C:\\Temp\\svchost.exe|START=Auto|STATE=Running|STARTNAME=LocalSystem|SIG=NotSigned|MS=False\n"
-        "SVC=svchost|DISP=Host Process|PATH=C:\\Windows\\System32\\svchost.exe|START=Auto|STATE=Running|STARTNAME=LocalSystem|SIG=SYS|MS=True\n"
+        "SVC=svchost|DISP=Host Process|PATH=C:\\Windows\\System32\\svchost.exe|START=Auto|STATE=Running|STARTNAME=LocalSystem|SIG=Valid|MS=True\n"
         "SVC=BareSvc\n";
     struct win_b_service *svcs = NULL;
     int ns = 0;
@@ -1060,10 +1059,10 @@ static void test_behavior_decisions(void)
     /* 监听关联：回环跳过、系统监听只计数、已退出 WARN、伪装/用户可写
      * FAIL、孤儿 WARN。 */
     const char *ltext =
-        "LISTEN=0.0.0.0:445|PROTO=TCP|PID=1234|PROC=svchost|PATH=C:\\Windows\\System32\\svchost.exe|PPID=0|PPROC=|SIG=SYS|MS=True\n"
+        "LISTEN=0.0.0.0:445|PROTO=TCP|PID=1234|PROC=svchost|PATH=C:\\Windows\\System32\\svchost.exe|PPID=0|PPROC=|SIG=Valid|MS=True\n"
         "LISTEN=[::1]:8080|PROTO=TCP|PID=2345|PROC=evil|PATH=C:\\Users\\alice\\AppData\\evil.exe|PPID=2344|PPROC=explorer|SIG=NotSigned|MS=False\n"
-        "LISTEN=[::]:443|PROTO=TCP|PID=3456|PROC=svchost|PATH=C:\\Windows\\System32\\svchost.exe|PPID=0|PPROC=|SIG=SYS|MS=True\n"
-        "LISTEN=127.0.0.1:3389|PROTO=TCP|PID=4567|PROC=TermService|PATH=C:\\Windows\\System32\\svchost.exe|PPID=0|PPROC=|SIG=SYS|MS=True\n"
+        "LISTEN=[::]:443|PROTO=TCP|PID=3456|PROC=svchost|PATH=C:\\Windows\\System32\\svchost.exe|PPID=0|PPROC=|SIG=Valid|MS=True\n"
+        "LISTEN=127.0.0.1:3389|PROTO=TCP|PID=4567|PROC=TermService|PATH=C:\\Windows\\System32\\svchost.exe|PPID=0|PPROC=|SIG=Valid|MS=True\n"
         "LISTEN=192.168.1.10:9000|PROTO=UDP|PID=5678|PROC=orphan|PATH=|PPID=-1|PPROC=|SIG=|MS=False\n"
         "LISTEN=0.0.0.0:9001|PROTO=TCP|PID=6789|PROC=evil|PATH=C:\\Users\\alice\\AppData\\evil.exe|PPID=100|PPROC=explorer|SIG=NotSigned|MS=False\n"
         "LISTEN=0.0.0.0:9002|PROTO=TCP|PID=7890|PROC=svchost|PATH=C:\\Temp\\svchost.exe|PPID=100|PPROC=explorer|SIG=NotSigned|MS=False\n"
@@ -1613,7 +1612,7 @@ static void test_source_locks(void)
     CHECK(!src_body_has("static int fix_win_installed_apps", "txn_queue_run_static"));
     CHECK(!src_body_has("static int fix_win_installed_apps", "run_static"));
     /* firewall：只禁用 FAIL 规则（WARN 级跳过）。 */
-    CHECK(src_body_has("static int fix_win_firewall_rules", "if (!fail) continue;"));
+    CHECK(src_body_has("static int fix_win_firewall_rules", "fw_verdict_is_fail"));
     CHECK(src_body_has("static int fix_win_firewall_rules", "Disable-NetFirewallRule"));
     /* listeners：fix 恒返回 2，体内无任何排队调用。 */
     CHECK(src_body_has("static int fix_win_process_listeners", "return 2;"));

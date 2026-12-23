@@ -1962,6 +1962,13 @@ static int scan_win_account_password_state(struct findings *out)
                      "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\LimitBlankPasswordUse 未设置 现值 缺失 目标 1（AK #17 要求显式设为 1，"
                      "缺失虽默认仅限控制台登录但未显式配置）");
     }
+    if (win_server_host_is_dc() != 0) {
+        findings_add(out, win_server_host_is_dc() == 1 ? F_PASS : F_UNSUPPORTED,
+                     win_server_host_is_dc() == 1
+                         ? "INFO：DC 无本地账户，账户密码面跳过（域账户面 audit-only）"
+                         : "DC 身份未知，账户密码面无法判定（保守跳过，MANUAL 复核）");
+        return 0;
+    }
     struct win_a_user *users = NULL;
     int n = 0;
     if (collect_local_users(&users, &n) != 0) {
@@ -2067,11 +2074,16 @@ static int fix_win_account_password_state(struct txn *t)
                     "LimitBlankPasswordUse", 1);
         queued = 1;
     }
-    if (win_server_host_is_dc() == 1) {
-        /* DC 无本地账户，账户面跳过；LimitBlank 已排队。 */
+    if (win_server_host_is_dc() != 0) {
+        /* da：DC 或身份未知都跳过账户面（未知时实际可能是 DC，
+         * net user/Set-LocalUser 会改域账户面）；LimitBlank 已排队。 */
         if (!queued)
             ccs_fix_skip_reason_set(
-                "DC 无本地账户，账户密码面跳过（LimitBlankPasswordUse 已达标）");
+                "DC/身份未知，账户密码面跳过（LimitBlankPasswordUse 已达标）");
+        else
+            ccs_fix_skip_reason_set(
+                "partial: LimitBlankPasswordUse=1 已排队；DC/身份未知，"
+                "账户密码面跳过（MANUAL 复核）");
         return queued ? 0 : 2;
     }
     struct win_a_user *users = NULL;
@@ -2782,6 +2794,17 @@ static int scan_win_optional_features(struct findings *out)
          * fix 不反向排 DISM，须重启后复扫/处理）；DisablePending
          * 的禁用/禁止功能 WARN（重启后生效，不无提示计入全 PASS）；
          * required 对称。 */
+        /* da：required 与默认禁用/prohibited 冲突先裁决——
+         * FAIL 明示 MANUAL，fix 不得禁用 required 功能 */
+        if (required && csv_has(required, name) &&
+            (win_a_feature_denied(name) ||
+             (prohibited && csv_has(prohibited, name)))) {
+            findings_add(out, F_FAIL,
+                         "功能声明冲突：%s 同时在 required_features 与"
+                         "默认禁用/prohibited_features 中，MANUAL 裁决"
+                         "（fix 不自动禁用）", name);
+            continue;
+        }
         if (win_a_feature_denied(name)) {
             ndenied++;
             int pv = win_a_feature_pending_verdict(st, 1);
@@ -2876,7 +2899,8 @@ static int fix_win_optional_features(struct txn *t)
     int n = 0;
     if (collect_optional_features(&feats, &n) != 0) return 1;
     char *prohibited = win_a_scenario_list("win_optional_features", "prohibited_features");
-    int queued = 0;
+    char *required = win_a_scenario_list("win_optional_features", "required_features");
+    int queued = 0, conflict = 0;
     for (int i = 0; i < n; i++) {
         /* E-P2-7：Pending 态（EnablePending/DisablePending）不反向
          * 排 DISM——DISM 可能拒绝或保持 Pending，复扫仍 FAIL 且
@@ -2886,6 +2910,10 @@ static int fix_win_optional_features(struct txn *t)
         int deny = win_a_feature_denied(feats[i].name);
         int proh = prohibited && csv_has(prohibited, feats[i].name);
         if (!deny && !proh) continue;
+        if (required && csv_has(required, feats[i].name)) {
+            conflict = 1; /* da：required 功能绝不自动禁用 */
+            continue;
+        }
         /* DISM 禁用功能：/NoRestart，不默认重启 */
         char *fname = str_fmt("/FeatureName:%s", feats[i].name);
         const char *av2[7];
@@ -2896,7 +2924,11 @@ static int fix_win_optional_features(struct txn *t)
         queued = 1;
     }
     free(prohibited);
+    free(required);
     win_a_free_features(feats, n);
+    if (conflict)
+        ccs_fix_skip_reason_set(
+            "partial: required_features 与禁用表冲突的功能未禁用（MANUAL 裁决）");
     return queued ? 0 : 2;
 }
 

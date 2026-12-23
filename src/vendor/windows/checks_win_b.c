@@ -1560,10 +1560,11 @@ static const char *const WIN_B_SERVICES_PS =
     "if($exe -and ($exe -like '*.exe' -or $exe -like '*.sys')){"
     "if($sigcache.ContainsKey($exe)){$sig=$sigcache[$exe].Sig;$ms=$sigcache[$exe].Ms}"
     "else{"
-    "if($exe -like \"$([Environment]::SystemDirectory)\\*\"){$sig='SYS';$ms='True'}"
-    "else{try{$sg=Get-AuthenticodeSignature -FilePath $exe -ErrorAction Stop;"
-    "$sig=$sg.Status;if($sg.SignerCertificate -and $sg.SignerCertificate.Subject -like '*Microsoft*'){$ms='True'}}"
-    "catch{$sig='ERR'}};"
+    /* dc：System32 不免验签；MS 须 Status=Valid 且签名者含
+     * Microsoft（HashMismatch/过期/伪造 Subject 不算） */
+    "try{$sg=Get-AuthenticodeSignature -FilePath $exe -ErrorAction Stop;"
+    "$sig=$sg.Status;if($sg.Status -eq 'Valid' -and $sg.SignerCertificate -and $sg.SignerCertificate.Subject -like '*Microsoft*'){$ms='True'}}"
+    "catch{$sig='ERR'};"
     "$sigcache[$exe]=@{Sig=$sig;Ms=$ms}}};"
     "'SVC='+(ccsE $s.Name)+'|DISP='+(ccsE $s.DisplayName)+'|PATH='+(ccsE $exe)+'|START='+(ccsE $s.StartMode)+"
     "'|STATE='+(ccsE $s.State)+'|STARTNAME='+(ccsE $s.StartName)+'|SIG='+(ccsE $sig)+'|MS='+$ms}";
@@ -1682,9 +1683,8 @@ static int scan_win_service_baseline(struct findings *out)
             nbad++;
             continue;
         }
-        if (svcs[i].path[0] && !svcs[i].ms_signed &&
-            strcasecmp(svcs[i].sig, "Valid") != 0 &&
-            strcasecmp(svcs[i].sig, "SYS") != 0) {
+        if (svcs[i].path[0] &&
+            strcasecmp(svcs[i].sig, "Valid") != 0) {
             if (strcasecmp(svcs[i].start_mode, "Auto") == 0) {
                 findings_add(out, F_FAIL,
                              "未签名服务自动启动：%s → %s（签名 %s）",
@@ -1791,7 +1791,7 @@ static const char *const WIN_B_LISTENERS_PS =
     "if($path -and -not $skip){"
     "if($sigcache.ContainsKey($path)){$sig=$sigcache[$path].Sig;$ms=$sigcache[$path].Ms}"
     "else{try{$sg=Get-AuthenticodeSignature -FilePath $path -ErrorAction Stop;"
-    "$sig=$sg.Status;if($sg.SignerCertificate -and $sg.SignerCertificate.Subject -like '*Microsoft*'){$ms='True'}}"
+    "$sig=$sg.Status;if($sg.Status -eq 'Valid' -and $sg.SignerCertificate -and $sg.SignerCertificate.Subject -like '*Microsoft*'){$ms='True'}}"
     "catch{$sig='ERR'};$sigcache[$path]=@{Sig=$sig;Ms=$ms}}};"
     "'LISTEN='+$c.LocalAddress+':'+$c.LocalPort+'|PROTO='+$proto+'|PID='+$c.OwningProcess+"
     "'|PROC='+(ccsE $proc)+'|PATH='+(ccsE $path)+'|PPID='+$ppid+'|PPROC='+(ccsE $pp)+'|SIG='+(ccsE $sig)+'|MS='+$ms};"
@@ -2351,11 +2351,11 @@ static const char *const WIN_B_FW_PS =
     /* deep10 D-45：三类 filter 一次批量取回按 InstanceID 建表，
      * 不再逐规则 3 次 Get-NetFirewall*Filter。 */
     "$appmap=@{};try{Get-NetFirewallApplicationFilter -All -ErrorAction Stop|"
-    "ForEach-Object{$appmap[$_.InstanceID]=$_.Program}}catch{};"
+    "ForEach-Object{$appmap[$_.InstanceID]=$_.Program}}catch{'FW_FILTER_ERR=1'};"
     "$portmap=@{};try{Get-NetFirewallPortFilter -All -ErrorAction Stop|"
-    "ForEach-Object{$portmap[$_.InstanceID]=@($_.LocalPort,$_.Protocol)}}catch{};"
+    "ForEach-Object{$portmap[$_.InstanceID]=@($_.LocalPort,$_.Protocol)}}catch{'FW_FILTER_ERR=1'};"
     "$addrmap=@{};try{Get-NetFirewallAddressFilter -All -ErrorAction Stop|"
-    "ForEach-Object{$addrmap[$_.InstanceID]=$_.RemoteAddress}}catch{};"
+    "ForEach-Object{$addrmap[$_.InstanceID]=$_.RemoteAddress}}catch{'FW_FILTER_ERR=1'};"
     "foreach($r in $rules){"
     "if($r.Enabled -ne 'True'){continue};"
     "if($r.Action -ne 'Allow'){continue};"
@@ -2428,6 +2428,55 @@ static int fw_rule_matches(const char *csv, const struct win_b_fw_rule *ru)
     return found;
 }
 
+/* db：scan/fix 共用规则分类（旧 fix 自行判定：冲突规则直接
+ * 禁用、出站 prohibited WARN 也禁用、builtin prohibited 也
+ * 禁用，与 scan 口径不一致）。返回分类码，scan 据此出消息，
+ * fix 只禁用 FWV_FAIL。 */
+enum fw_verdict {
+    FWV_CONFLICT, FWV_ALLOWED, FWV_BUILTIN,
+    FWV_FAIL_OUT_SUSPICIOUS, FWV_WARN_OUT,
+    FWV_WARN_BUILTIN_HIGHRISK, FWV_FAIL_PROHIBITED,
+    FWV_FAIL_MISSING, FWV_FAIL_SUSPICIOUS, FWV_WARN
+};
+static int fw_rule_suspicious(const struct win_b_fw_rule *ru)
+{
+    return ru->program[0] &&
+           (win_b_path_in_user_writable(ru->program) ||
+            (win_b_is_system_binary_name(ru->program) &&
+             !win_b_path_is_system(ru->program)));
+}
+static enum fw_verdict fw_rule_verdict(const struct win_b_fw_rule *ru,
+                                       const char *allowed,
+                                       const char *prohibited)
+{
+    int is_allowed = allowed && fw_rule_matches(allowed, ru);
+    int is_prohibited = prohibited && fw_rule_matches(prohibited, ru);
+    if (is_allowed && is_prohibited) return FWV_CONFLICT;
+    if (is_allowed) return FWV_ALLOWED;
+    if (strcasecmp(ru->dir, "Outbound") == 0) {
+        if (fw_rule_builtin(ru)) return FWV_BUILTIN;
+        if (fw_rule_suspicious(ru)) return FWV_FAIL_OUT_SUSPICIOUS;
+        return FWV_WARN_OUT;
+    }
+    if (fw_rule_builtin(ru) &&
+        (find_ci(ru->display, "Remote Desktop") ||
+         find_ci(ru->group, "Remote Desktop") ||
+         find_ci(ru->display, "File and Printer Sharing") ||
+         find_ci(ru->group, "File and Printer Sharing")) &&
+        (strcasecmp(ru->remoteaddr, "Any") == 0 || !ru->remoteaddr[0]))
+        return FWV_WARN_BUILTIN_HIGHRISK;
+    if (is_prohibited) return FWV_FAIL_PROHIBITED;
+    if (fw_rule_builtin(ru)) return FWV_BUILTIN;
+    if (ru->program[0] && !ru->prog_exists) return FWV_FAIL_MISSING;
+    if (fw_rule_suspicious(ru)) return FWV_FAIL_SUSPICIOUS;
+    return FWV_WARN;
+}
+static int fw_verdict_is_fail(enum fw_verdict v)
+{
+    return v == FWV_FAIL_OUT_SUSPICIOUS || v == FWV_FAIL_PROHIBITED ||
+           v == FWV_FAIL_MISSING || v == FWV_FAIL_SUSPICIOUS;
+}
+
 static int scan_win_firewall_rules(struct findings *out)
 {
     if (!win_b_is_windows()) {
@@ -2466,57 +2515,40 @@ static int scan_win_firewall_rules(struct findings *out)
                      "仅按默认规则判定（内置规则通过，可疑程序 FAIL，其余 WARN）");
     int ndef = 0, nbad = 0, nwarn = 0, nout = 0;
     for (int i = 0; i < n; i++) {
-        /* deep44 A-14: allowed+prohibited conflict is
-         * explicit FAIL, allowed does not silently win */
-        if (allowed && prohibited &&
-            fw_rule_matches(allowed, &rules[i]) &&
-            fw_rule_matches(prohibited, &rules[i])) {
+        if (strcasecmp(rules[i].dir, "Outbound") == 0) nout++;
+        switch (fw_rule_verdict(&rules[i], allowed, prohibited)) {
+        case FWV_CONFLICT:
             findings_add(out, F_FAIL,
                          "防火墙规则同时命中 allowed 与 prohibited"
-                         " 清单（冲突须人工裁决）：%s（%s）",
+                         " 清单（冲突须人工裁决，fix 不自动禁用）：%s（%s）",
                          rules[i].display, rules[i].name);
             nbad++;
-            continue;
-        }
-        if (allowed && fw_rule_matches(allowed, &rules[i])) continue;
-        int outbound = strcasecmp(rules[i].dir, "Outbound") == 0;
-        if (outbound) {
-            nout++;
-            /* 出站非默认 allow 至少 WARN 列出（内置组除外）；
-             * 可疑程序出站仍 FAIL。fix 不自动禁用出站 WARN。 */
-            if (fw_rule_builtin(&rules[i])) { ndef++; continue; }
-            if (rules[i].program[0] &&
-                (win_b_path_in_user_writable(rules[i].program) ||
-                 (win_b_is_system_binary_name(rules[i].program) &&
-                  !win_b_path_is_system(rules[i].program)))) {
-                findings_add(out, F_FAIL,
-                             "出站 allow 规则指向可疑程序：%s（%s %s，程序 %s，"
-                             "远端 %s）——后门外连面",
-                             rules[i].display, rules[i].proto,
-                             rules[i].localport, rules[i].program,
-                             rules[i].remoteaddr);
-                nbad++;
-            } else {
-                findings_add(out, F_WARN,
-                             "非默认出站 allow 规则：%s（%s %s，程序 %s，远端 %s）"
-                             "——请人工确认是否为场景必需（MANUAL）",
-                             rules[i].display, rules[i].proto,
-                             rules[i].localport,
-                             rules[i].program[0] ? rules[i].program : "(端口型)",
-                             rules[i].remoteaddr);
-                nwarn++;
-            }
-            continue;
-        }
-        /* 内置高危组（远程桌面/文件和打印机共享）查 RemoteAddress：
-         * 对 Any 开放降 WARN，不再一律 PASS。 */
-        if (fw_rule_builtin(&rules[i]) &&
-            (find_ci(rules[i].display, "Remote Desktop") ||
-             find_ci(rules[i].group, "Remote Desktop") ||
-             find_ci(rules[i].display, "File and Printer Sharing") ||
-             find_ci(rules[i].group, "File and Printer Sharing")) &&
-            (strcasecmp(rules[i].remoteaddr, "Any") == 0 ||
-             !rules[i].remoteaddr[0])) {
+            break;
+        case FWV_ALLOWED:
+            break;
+        case FWV_BUILTIN:
+            ndef++;
+            break;
+        case FWV_FAIL_OUT_SUSPICIOUS:
+            findings_add(out, F_FAIL,
+                         "出站 allow 规则指向可疑程序：%s（%s %s，程序 %s，"
+                         "远端 %s）——后门外连面",
+                         rules[i].display, rules[i].proto,
+                         rules[i].localport, rules[i].program,
+                         rules[i].remoteaddr);
+            nbad++;
+            break;
+        case FWV_WARN_OUT:
+            findings_add(out, F_WARN,
+                         "非默认出站 allow 规则：%s（%s %s，程序 %s，远端 %s）"
+                         "——请人工确认是否为场景必需（MANUAL）",
+                         rules[i].display, rules[i].proto,
+                         rules[i].localport,
+                         rules[i].program[0] ? rules[i].program : "(端口型)",
+                         rules[i].remoteaddr);
+            nwarn++;
+            break;
+        case FWV_WARN_BUILTIN_HIGHRISK:
             findings_add(out, F_WARN,
                          "内置高危入站规则对任意远端开放：%s（%s %s，远端 %s）"
                          "——MANUAL：Set-NetFirewallRule -Name '%s' "
@@ -2526,51 +2558,44 @@ static int scan_win_firewall_rules(struct findings *out)
                          rules[i].remoteaddr[0] ? rules[i].remoteaddr : "Any(默认)",
                          rules[i].name);
             nwarn++;
-            continue;
-        }
-        if (prohibited && fw_rule_matches(prohibited, &rules[i])) {
+            break;
+        case FWV_FAIL_PROHIBITED:
             findings_add(out, F_FAIL, "场景禁止防火墙规则：%s（%s，%s %s，程序 %s）",
                          rules[i].display, rules[i].name, rules[i].proto,
                          rules[i].localport, rules[i].program);
             nbad++;
-            continue;
-        }
-        if (fw_rule_builtin(&rules[i])) { ndef++; continue; }
-        /* 程序缺失：规则指向不存在的程序文件。 */
-        if (rules[i].program[0] && !rules[i].prog_exists) {
+            break;
+        case FWV_FAIL_MISSING:
             findings_add(out, F_FAIL,
                          "allow 规则指向不存在的程序：%s（%s，%s %s，程序 %s）",
                          rules[i].display, rules[i].name, rules[i].proto,
                          rules[i].localport, rules[i].program);
             nbad++;
-            continue;
-        }
-        /* 可疑程序：用户可写目录下的程序，或伪装系统名程序。 */
-        if (rules[i].program[0] &&
-            (win_b_path_in_user_writable(rules[i].program) ||
-             (win_b_is_system_binary_name(rules[i].program) &&
-              !win_b_path_is_system(rules[i].program)))) {
+            break;
+        case FWV_FAIL_SUSPICIOUS:
             findings_add(out, F_FAIL,
                          "allow 规则指向可疑程序：%s（%s，%s %s，程序 %s）——"
                          "§3.2.1 deep 关联语义（rule path/签名/监听进程绑定）",
                          rules[i].display, rules[i].name, rules[i].proto,
                          rules[i].localport, rules[i].program);
             nbad++;
-            continue;
+            break;
+        case FWV_WARN:
+            nwarn++;
+            if (rules[i].program[0])
+                findings_add(out, F_WARN,
+                             "未列入场景例外的非默认 allow 规则：%s（%s %s，程序 %s）——"
+                             "请人工确认是否为场景必需",
+                             rules[i].display, rules[i].proto, rules[i].localport,
+                             rules[i].program);
+            else
+                findings_add(out, F_WARN,
+                             "未列入场景例外的非默认 allow 规则（端口型）：%s（%s %s，"
+                             "远端 %s）——请人工确认是否为场景必需",
+                             rules[i].display, rules[i].proto, rules[i].localport,
+                             rules[i].remoteaddr);
+            break;
         }
-        nwarn++;
-        if (rules[i].program[0])
-            findings_add(out, F_WARN,
-                         "未列入场景例外的非默认 allow 规则：%s（%s %s，程序 %s）——"
-                         "请人工确认是否为场景必需",
-                         rules[i].display, rules[i].proto, rules[i].localport,
-                         rules[i].program);
-        else
-            findings_add(out, F_WARN,
-                         "未列入场景例外的非默认 allow 规则（端口型）：%s（%s %s，"
-                         "远端 %s）——请人工确认是否为场景必需",
-                         rules[i].display, rules[i].proto, rules[i].localport,
-                         rules[i].remoteaddr);
     }
     findings_add(out, F_PASS,
                  "防火墙 allow 规则：共 %d 条（出站 %d 条），内置规则 %d 条，"
@@ -2597,19 +2622,13 @@ static int fix_win_firewall_rules(struct txn *t)
     /* deep12 B-P1-4：allowed_rules 与 scan 同口径——已豁免规则
      * 即使程序在用户可写目录/缺失也不禁用。 */
     char *allowed = win_a_scenario_list("win_firewall_rules", "allowed_rules");
-    int queued = 0;
+    int queued = 0, conflict = 0;
     for (int i = 0; i < n; i++) {
-        int fail = 0;
-        if (prohibited && fw_rule_matches(prohibited, &rules[i])) fail = 1;
-        else if (allowed && fw_rule_matches(allowed, &rules[i])) continue;
-        else if (fw_rule_builtin(&rules[i])) fail = 0;
-        else if (rules[i].program[0] && !rules[i].prog_exists) fail = 1;
-        else if (rules[i].program[0] &&
-                 (win_b_path_in_user_writable(rules[i].program) ||
-                  (win_b_is_system_binary_name(rules[i].program) &&
-                   !win_b_path_is_system(rules[i].program))))
-            fail = 1;
-        if (!fail) continue;
+        /* db：与 scan 共用分类，只禁用 FAIL；冲突/WARN/builtin
+         * 绝不自动禁用 */
+        enum fw_verdict v = fw_rule_verdict(&rules[i], allowed, prohibited);
+        if (v == FWV_CONFLICT) conflict = 1;
+        if (!fw_verdict_is_fail(v)) continue;
         /* 按唯一名禁用（-Name 精确，不按显示名模糊匹配）。 */
         char *esc = ps_sq_escape(rules[i].name);
         char *script = str_fmt("Disable-NetFirewallRule -Name '%s'", esc);
@@ -2621,6 +2640,9 @@ static int fix_win_firewall_rules(struct txn *t)
     free(prohibited);
     free(allowed);
     win_b_free_fw_rules(rules, n);
+    if (conflict)
+        ccs_fix_skip_reason_set(
+            "partial: allowed/prohibited 冲突规则未禁用（MANUAL 裁决）");
     return queued ? 0 : 2;
 }
 

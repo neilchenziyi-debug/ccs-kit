@@ -3034,7 +3034,19 @@ int win_server_fw_missing_required_ports(char *missing_out, size_t sz)
     struct { int port; const char *what; const char *proto; } req[32];
     int nreq = 0;
     int dc = win_server_host_is_dc();
+    /* da：DC 身份未知无法清点必需面（实际可能是 DC），
+     * fail-closed 返回 -1，调用方 MANUAL。 */
+    if (dc < 0) return -1;
     char *roles = installed_roles_csv();
+    if (!roles) {
+        /* 角色采集失败：Server 上无法确认无必需角色面；
+         * 客户端 SKU 无 Get-WindowsFeature 属正常，不拦。 */
+        const struct fact_set *fs = facts_collect_cached();
+        const char *raw = fs ? fact_get(fs, "windows.product_type_raw") : NULL;
+        if (raw && (strcasecmp(raw, "ServerNT") == 0 ||
+                    strcasecmp(raw, "LanmanNT") == 0))
+            return -1;
+    }
     #define FW_REQ(port_, what_, proto_) do { \
         int dup_ = 0; \
         for (int i_ = 0; i_ < nreq; i_++) \
@@ -3188,10 +3200,11 @@ static int fix_win_server_fw_default(struct txn *t)
                 free(text);
                 return 2;
             }
-            if (nm < 0 && win_server_host_is_dc() == 1) {
+            if (nm < 0) {
                 ccs_fix_skip_reason_set(
-                    "firewall enable/Block MANUAL on DC: cannot inventory "
-                    "inbound allow rules, refusing to risk AD/DNS/RDP");
+                    "firewall enable/Block MANUAL: cannot inventory "
+                    "required inbound allow rules (identity/roles/filter "
+                    "unknown), refusing to risk breaking services");
                 free(text);
                 return 2;
             }

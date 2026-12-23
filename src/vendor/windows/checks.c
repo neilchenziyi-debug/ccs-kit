@@ -1915,9 +1915,10 @@ static int fix_win_firewall_profiles(struct txn *t)
             free(reason);
             return 2;
         }
-        if (nm < 0 && win_server_host_is_dc() == 1) {
+        if (nm < 0) {
             ccs_fix_skip_reason_set(
-                "firewall enable/Block MANUAL on DC: cannot inventory allow rules");
+                "firewall enable/Block MANUAL: cannot inventory required "
+                "allow rules (identity/roles/filter unknown)");
             return 2;
         }
     }

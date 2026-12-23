@@ -591,77 +591,136 @@ void win_c_free_proxy_entries(struct win_c_proxy_entry *v, int n)
 
 /* ---------- 纯判定辅助（数据表驱动，无系统接触） ---------- */
 
-/* 代理值候选串：观测值全文、任一 "proto=host:port" 段、任一 host、
- * 任一 host:port。白名单 token 与任一候选串大小写不敏感相等即放行。 */
-int win_c_proxy_allowed(const char *server, const char *allowed_csv)
+/* dc：逐段判定——每个 proto=host:port 段都须命中白名单
+ * （host / host:port / proto=host / proto=host:port 任一形态，
+ * 或全文相等），一段命中不得豁免整串（http=good;https=evil）。 */
+static int proxy_entry_allowed(const struct win_c_proxy_entry *e,
+                               struct strvec *tv)
 {
-    if (!server || !*server || !allowed_csv || !*allowed_csv) return 0;
-    struct win_c_proxy_entry *ents = NULL;
-    int n = 0;
-    win_c_parse_proxy_entries(server, &ents, &n);
-    struct strvec tv = {0};
-    csv_tokens(allowed_csv, &tv);
-    int ok = 0;
-    for (size_t i = 0; i < tv.n && !ok; i++) {
-        const char *tok = tv.v[i];
-        if (strcasecmp(tok, server) == 0) { ok = 1; break; }
-        for (int j = 0; j < n && !ok; j++) {
-            if (strcasecmp(tok, ents[j].host) == 0) { ok = 1; break; }
-            if (ents[j].port > 0) {
-                char *hp = str_fmt("%s:%ld", ents[j].host, ents[j].port);
-                if (strcasecmp(tok, hp) == 0) ok = 1;
-                free(hp);
-                if (ok) break;
-            }
-            if (ents[j].proto[0]) {
-                char *pp = str_fmt("%s=%s", ents[j].proto, ents[j].host);
-                if (strcasecmp(tok, pp) == 0) ok = 1;
-                free(pp);
-                if (ok) break;
-                if (ents[j].port > 0) {
-                    char *ppp = str_fmt("%s=%s:%ld", ents[j].proto,
-                                        ents[j].host, ents[j].port);
-                    if (strcasecmp(tok, ppp) == 0) ok = 1;
-                    free(ppp);
-                    if (ok) break;
-                }
+    for (size_t i = 0; i < tv->n; i++) {
+        const char *tok = tv->v[i];
+        if (strcasecmp(tok, e->host) == 0) return 1;
+        if (e->port > 0) {
+            char *hp = str_fmt("%s:%ld", e->host, e->port);
+            int eq = strcasecmp(tok, hp) == 0;
+            free(hp);
+            if (eq) return 1;
+        }
+        if (e->proto[0]) {
+            char *pp = str_fmt("%s=%s", e->proto, e->host);
+            int eq = strcasecmp(tok, pp) == 0;
+            free(pp);
+            if (eq) return 1;
+            if (e->port > 0) {
+                char *ppp = str_fmt("%s=%s:%ld", e->proto, e->host, e->port);
+                eq = strcasecmp(tok, ppp) == 0;
+                free(ppp);
+                if (eq) return 1;
             }
         }
     }
+    return 0;
+}
+int win_c_proxy_allowed(const char *server, const char *allowed_csv)
+{
+    if (!server || !*server || !allowed_csv || !*allowed_csv) return 0;
+    struct strvec tv = {0};
+    csv_tokens(allowed_csv, &tv);
+    for (size_t i = 0; i < tv.n; i++)
+        if (strcasecmp(tv.v[i], server) == 0) {
+            sv_free(&tv);
+            return 1;
+        }
+    struct win_c_proxy_entry *ents = NULL;
+    int n = 0;
+    win_c_parse_proxy_entries(server, &ents, &n);
+    int ok = n > 0;
+    for (int j = 0; j < n; j++)
+        if (!proxy_entry_allowed(&ents[j], &tv)) ok = 0;
     sv_free(&tv);
     win_c_free_proxy_entries(ents, n);
     return ok;
 }
 
-/* 从 URL/代理 token 中取 host（复用代理段解析，取首条目 host）。 */
-static char *host_of_value(const char *v)
+/* dc：PAC 按 scheme/host/port/path 分量判定。token 形态：
+ * 全文 URL 相等；scheme://host[:port][/path] 各分量须全等
+ * （token 无 path 或 path=/ 时不限 path）；host:port 须
+ * host 与显式端口全等；裸 host 仅当 URL 为 http/https 且
+ * 无显式非默认端口时放行。 */
+struct pac_parts { char scheme[16]; char host[256]; long port; char path[512]; };
+static int pac_parse(const char *url, struct pac_parts *out)
 {
-    if (!v || !*v) return NULL;
-    struct win_c_proxy_entry *ents = NULL;
-    int n = 0;
-    win_c_parse_proxy_entries(v, &ents, &n);
-    char *h = NULL;
-    if (n > 0 && ents[0].host[0]) h = xstrdup(ents[0].host);
-    win_c_free_proxy_entries(ents, n);
-    return h;
+    memset(out, 0, sizeof(*out));
+    out->port = -1;
+    const char *p = url;
+    const char *sep = strstr(p, "://");
+    if (sep) {
+        size_t sl = (size_t)(sep - p);
+        if (sl == 0 || sl >= sizeof(out->scheme)) return 0;
+        memcpy(out->scheme, p, sl);
+        out->scheme[sl] = '\0';
+        p = sep + 3;
+    }
+    const char *slash = strchr(p, '/');
+    const char *hend = slash ? slash : p + strlen(p);
+    if (slash) snprintf(out->path, sizeof(out->path), "%s", slash);
+    /* host[:port]，IPv6 [..]:port */
+    const char *colon = NULL;
+    if (*p == '[') {
+        const char *rb = strchr(p, ']');
+        if (!rb || rb > hend) return 0;
+        if (rb + 1 < hend && rb[1] == ':') colon = rb + 1;
+        size_t hl = (size_t)(rb - p + 1);
+        if (hl >= sizeof(out->host)) return 0;
+        memcpy(out->host, p, hl);
+        out->host[hl] = '\0';
+    } else {
+        for (const char *q = p; q < hend; q++)
+            if (*q == ':') colon = q;
+        const char *he = colon ? colon : hend;
+        size_t hl = (size_t)(he - p);
+        if (hl == 0 || hl >= sizeof(out->host)) return 0;
+        memcpy(out->host, p, hl);
+        out->host[hl] = '\0';
+    }
+    if (colon) {
+        char *end = NULL;
+        long port = strtol(colon + 1, &end, 10);
+        if (end == colon + 1 || port <= 0 || port > 65535) return 0;
+        out->port = port;
+    }
+    return out->host[0] != '\0';
 }
-
 int win_c_pac_allowed(const char *url, const char *allowed_csv)
 {
     if (!url || !*url || !allowed_csv || !*allowed_csv) return 0;
+    struct pac_parts up;
+    if (!pac_parse(url, &up)) return 0;
     struct strvec tv = {0};
     csv_tokens(allowed_csv, &tv);
     int ok = 0;
-    char *uhost = host_of_value(url);
     for (size_t i = 0; i < tv.n && !ok; i++) {
         const char *tok = tv.v[i];
         if (strcasecmp(tok, url) == 0) { ok = 1; break; }
-        if (uhost && strcasecmp(tok, uhost) == 0) { ok = 1; break; }
-        char *thost = host_of_value(tok);
-        if (uhost && thost && strcasecmp(uhost, thost) == 0) ok = 1;
-        free(thost);
+        struct pac_parts tp;
+        if (!pac_parse(tok, &tp)) continue;
+        if (strcasecmp(tp.host, up.host) != 0) continue;
+        if (tp.scheme[0]) {
+            if (strcasecmp(tp.scheme, up.scheme) != 0) continue;
+            if (tp.port != up.port) continue;
+            if (tp.path[0] && strcmp(tp.path, "/") != 0 &&
+                strcmp(tp.path, up.path) != 0) continue;
+            ok = 1;
+        } else if (tp.port > 0) {
+            if (tp.port == up.port) ok = 1;
+        } else {
+            /* 裸 host：仅 http/https 且无显式非默认端口 */
+            int defport = strcasecmp(up.scheme, "http") == 0 ? 80
+                        : strcasecmp(up.scheme, "https") == 0 ? 443 : -1;
+            if (defport > 0 && (up.port < 0 || up.port == defport))
+                ok = 1;
+        }
     }
-    free(uhost);
     sv_free(&tv);
     return ok;
 }

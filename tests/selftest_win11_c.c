@@ -329,9 +329,13 @@ static void test_proxy_allowed(void)
     CHECK(win_c_proxy_allowed("proxy.corp.local:8080", "proxy.corp.local") == 1);
     /* host:port 相等。 */
     CHECK(win_c_proxy_allowed("proxy.corp.local:8080", "proxy.corp.local:8080") == 1);
-    /* proto=host:port 段相等。 */
+    /* proto=host:port 段相等；dc：每段都须命中，一段命中不豁免整串。 */
     CHECK(win_c_proxy_allowed("http=proxy.corp.local:8080;https=proxy.corp.local:8080",
-                              "http=proxy.corp.local:8080") == 1);
+                              "http=proxy.corp.local:8080") == 0);
+    CHECK(win_c_proxy_allowed("http=proxy.corp.local:8080;https=proxy.corp.local:8080",
+                              "http=proxy.corp.local:8080, https=proxy.corp.local:8080") == 1);
+    CHECK(win_c_proxy_allowed("http=proxy.corp.local:8080;https=evil.local:8080",
+                              "proxy.corp.local") == 0);
     /* 大小写不敏感。 */
     CHECK(win_c_proxy_allowed("Proxy.Corp.Local:8080", "proxy.corp.local") == 1);
     /* 多 token 清单。 */
@@ -353,8 +357,13 @@ static void test_pac_allowed(void)
                             "pac.corp.local") == 1);
     CHECK(win_c_pac_allowed("http://pac.corp.local/proxy.pac",
                             "http://pac.corp.local/proxy.pac") == 1);
+    /* dc：host:port token 端口须全等，URL 无显式端口不放行 */
     CHECK(win_c_pac_allowed("http://pac.corp.local/proxy.pac",
+                            "pac.corp.local:8080") == 0);
+    CHECK(win_c_pac_allowed("http://pac.corp.local:8080/proxy.pac",
                             "pac.corp.local:8080") == 1);
+    CHECK(win_c_pac_allowed("https://pac.corp.local/proxy.pac",
+                            "http://pac.corp.local/proxy.pac") == 0);
     CHECK(win_c_pac_allowed("http://PAC.CORP.LOCAL/proxy.pac",
                             "pac.corp.local") == 1);
     CHECK(win_c_pac_allowed("http://pac.evil.local/proxy.pac",
