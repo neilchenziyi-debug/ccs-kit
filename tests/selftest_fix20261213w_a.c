@@ -463,7 +463,7 @@ static void test_fail2ban_port(void)
     vwfile("/etc/ssh/sshd_config", "Port 2222\nPort 22\n");
     vwfile("/etc/fail2ban/jail.conf", "[DEFAULT]\n");
     real_fix(it);
-    char *c = vread("/etc/fail2ban/jail.d/mint-audit.local");
+    char *c = vread("/etc/fail2ban/jail.d/zzz-ccs-audit.local");
     CHECK(c && strstr(c, "port = 2222,22") != NULL);
     free(c);
 }

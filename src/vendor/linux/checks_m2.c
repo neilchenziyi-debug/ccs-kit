@@ -3720,7 +3720,11 @@ static int fix_user_password_age(struct txn *t)
          * 时同步 chage -m 会挡非 root 自助改密（弱密码
          * MANUAL 的 sudo passwd 虽不受限，自助路径不该被
          * 工具堵死）；超龄用户 last 久远，min 同步无害保留。 */
-        if (!reset_consent && last > today - (want_min > 0 ? want_min : 0)) need_min = 0;
+        if (!reset_consent && need_min &&
+            last > today - (want_min > 0 ? want_min : 0)) {
+            ccs_fix_skip_reason_set("user_password_age partial: 部分用户 last-change 在 min 窗口内（含未来日期），min 同步已跳过防挡自助改密（MANUAL/等待窗口或声明 reset_last_change 后重跑）");
+            need_min = 0;
+        }
         /* deep14 P0/P2：绝不 chage -M 批量老化而不重置
          * last-change；过旧/为 0/为空/未来时先重置为今天
          * （不回拨宽限掩盖年龄），再同步 min/max。操作用户/

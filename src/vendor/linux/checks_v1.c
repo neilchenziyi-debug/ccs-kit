@@ -2163,6 +2163,18 @@ static int fix_kernel_modules(struct txn *t)
         char *esc = ere_escape_dup_v1(danger[i]);
         sb_add(&pat, esc);
         free(esc);
+        /* dm: -/_ variant (scan mod_name_eq treats equal) */
+        if (strchr(danger[i], '-') || strchr(danger[i], '_')) {
+            char *alt = xstrdup(danger[i]);
+            for (char *q = alt; *q; q++)
+                if (*q == '-') *q = '_';
+                else if (*q == '_') *q = '-';
+            sb_add(&pat, "|");
+            char *esc2 = ere_escape_dup_v1(alt);
+            sb_add(&pat, esc2);
+            free(esc2);
+            free(alt);
+        }
     }
     sb_add(&pat, ")([[:space:]]|$)");
     if (file_exists("/etc/modules"))
@@ -2170,6 +2182,46 @@ static int fix_kernel_modules(struct txn *t)
     sb_free(&pat);
     /* deep26 A-P1-1 fix：modules-load.d 危险行注释；udev/modprobe
      * 劫持与 extra .ko 隔离（quarantine 门）。不改 grub。 */
+    {
+        /* dm: comment install-hijack lines for danger mods
+         * in modprobe.d (except our blacklist file) */
+        struct sbuf ipat;
+        sb_init(&ipat);
+        sb_add(&ipat, "^[[:space:]]*install[[:space:]]+(");
+        for (int i = 0; i < nd; i++) {
+            if (i) sb_add(&ipat, "|");
+            char *esc = ere_escape_dup_v1(danger[i]);
+            sb_add(&ipat, esc);
+            free(esc);
+            if (strchr(danger[i], '-') || strchr(danger[i], '_')) {
+                char *alt = xstrdup(danger[i]);
+                for (char *q = alt; *q; q++)
+                    if (*q == '-') *q = '_';
+                    else if (*q == '_') *q = '-';
+                sb_add(&ipat, "|");
+                char *esc2 = ere_escape_dup_v1(alt);
+                sb_add(&ipat, esc2);
+                free(esc2);
+                free(alt);
+            }
+        }
+        sb_add(&ipat, ")[[:space:]]+(?!/bin/true([[:space:]]|$)|/usr/bin/true([[:space:]]|$)|true([[:space:]]|$)|/bin/false([[:space:]]|$))");
+        static const char *const mpdirs[] = {
+            "/etc/modprobe.d", "/run/modprobe.d",
+            "/usr/lib/modprobe.d", "/lib/modprobe.d", NULL };
+        for (int d = 0; mpdirs[d]; d++) {
+            struct strvec mf = {0};
+            collect_dir_files(mpdirs[d], ".conf", &mf, 64);
+            for (size_t k = 0; k < mf.n; k++) {
+                if (strstr(mf.v[k], "mint-audit-blacklist")) continue;
+                char *rp = rp_alloc(mf.v[k]);
+                txn_queue_fs_comment(t, rp, ipat.buf ? ipat.buf : "");
+                free(rp);
+            }
+            sv_free(&mf);
+        }
+        sb_free(&ipat);
+    }
     {
         struct sbuf pat2;
         sb_init(&pat2);
@@ -2339,7 +2391,7 @@ static int scan_umask(struct findings *out)
     if (!want || !*want) want = "027";
     char *content = NULL;
     if (read_file("/etc/login.defs", &content) == 0) {
-        char *v = kv_find2(content, "UMASK", 0);
+        char *v = kv_find2(content, "UMASK", 1);
         if (!v || strcmp(v, want) != 0)
             findings_add(out, F_FAIL, "login.defs UMASK=%s（应为 %s）", v ? v : "未设置", want);
         else
@@ -2366,27 +2418,37 @@ static int scan_umask(struct findings *out)
     long tm_want = tm_raw ? strtol(tm_raw, NULL, 10) : 900;
     int tm_skip = (tm_raw && !*tm_raw);
     if (!tm_skip) {
-        static const char *const tmfiles[] = {"/etc/profile", "/etc/bash.bashrc", NULL};
+        /* dm: effective TMOUT by sourcing order - profile
+         * then profile.d lex order, later wins (fix writes
+         * zz- file; first-value scan never converged) */
         long found = -1;
-        for (int i = 0; tmfiles[i] && found < 0; i++) {
+        {
             char *c = NULL;
-            if (read_file(tmfiles[i], &c) != 0) continue;
-            char *v = kv_find2(c, "TMOUT", 0);
-            if (v) { found = strtol(v, NULL, 10); free(v); }
-            free(c);
-        }
-        if (found < 0) {
-            struct strvec d = {0};
-            int tm_trunc = collect_dir_files("/etc/profile.d", ".sh", &d, 64);
-            (void)tm_trunc; /* 截断时 found<0 仍 FAIL，方向安全 */
-            for (size_t i = 0; i < d.n && found < 0; i++) {
-                char *c = NULL;
-                if (read_file(d.v[i], &c) != 0) continue;
-                char *v = kv_find2(c, "TMOUT", 0);
+            if (read_file("/etc/profile", &c) == 0) {
+                char *v = kv_find2(c, "TMOUT", 1);
                 if (v) { found = strtol(v, NULL, 10); free(v); }
                 free(c);
             }
+            struct strvec d = {0};
+            collect_dir_files("/etc/profile.d", ".sh", &d, 64);
+            for (size_t i = 0; i < d.n; i++)
+                for (size_t j = i + 1; j < d.n; j++)
+                    if (strcmp(d.v[i], d.v[j]) > 0) {
+                        char *tmp = d.v[i]; d.v[i] = d.v[j]; d.v[j] = tmp;
+                    }
+            for (size_t i = 0; i < d.n; i++) {
+                char *c2 = NULL;
+                if (read_file(d.v[i], &c2) != 0) continue;
+                char *v = kv_find2(c2, "TMOUT", 1);
+                if (v) { found = strtol(v, NULL, 10); free(v); }
+                free(c2);
+            }
             sv_free(&d);
+            if (found < 0 && read_file("/etc/bash.bashrc", &c) == 0) {
+                char *v = kv_find2(c, "TMOUT", 1);
+                if (v) { found = strtol(v, NULL, 10); free(v); }
+                free(c);
+            }
         }
         if (found < 0)
             findings_add(out, F_FAIL, "未设置 TMOUT（shell 空闲不自动注销）");
@@ -2411,7 +2473,8 @@ static int fix_umask(struct txn *t)
     for (size_t i = 0; i < files.n; i++) {
         int bu = 0, bp = 0;
         umask_check_file(files.v[i], &bu, &bp);
-        (void)bp; /* bash fix 不处理 PATH 行（仅报告），保持一致 */
+        if (bp)
+            ccs_fix_skip_reason_set("umask partial: PATH 含空段/./临时目录未自动改写（MANUAL 修 PATH 行）");
         if (bu) {
             char *rp = rp_alloc(files.v[i]);
             /* 文件列表含用户家目录 ~/.bashrc：不用跟随符号链接的变体 */
@@ -3650,7 +3713,9 @@ static int fix_system_hardening(struct txn *t)
     }
     {
         char *storage = ccs_systemd_effective_kv("coredump.conf", "Coredump", "Storage");
-        if (!storage || strcmp(storage, "none") != 0) {
+        char *pmax = ccs_systemd_effective_kv("coredump.conf", "Coredump", "ProcessSizeMax");
+        if (!storage || strcmp(storage, "none") != 0 ||
+            (pmax && strcmp(pmax, "0") != 0)) {
             txn_queue_fs_write(t, RP("/etc/systemd/coredump.conf.d/99-zzz-ccs-audit.conf"),
                                "[Coredump]\nStorage=none\nProcessSizeMax=0\n");
             ccs_comment_later_dropins(t, "/etc/systemd/coredump.conf.d",
@@ -3662,6 +3727,7 @@ static int fix_system_hardening(struct txn *t)
             queued = 1;
         }
         free(storage);
+        free(pmax);
     }
     static const char *const apf[] = {
         "/etc/apache2/mods-enabled/status.conf", "/etc/apache2/mods-enabled/info.conf", NULL
@@ -8797,13 +8863,24 @@ static int scan_fail2ban(struct findings *out)
     }
     free(sout);
     /* jail 后端与 bantime */
+    /* dm: real priority jail.conf, jail.d conf files,
+     * jail.local, jail.d local files; lex order in dirs */
     struct strvec jf = {0};
-    if (file_exists("/etc/fail2ban/jail.local")) sv_push_dup(&jf, "/etc/fail2ban/jail.local");
+    if (file_exists("/etc/fail2ban/jail.conf")) sv_push_dup(&jf, "/etc/fail2ban/jail.conf");
     struct strvec jd = {0};
     if (collect_dir_files("/etc/fail2ban/jail.d", NULL, &jd, 64))
         findings_add(out, F_WARN, "fail2ban jail.d 枚举已截断，jail 配置判定可能不完整");
-    for (size_t i = 0; i < jd.n; i++) sv_push(&jf, jd.v[i]);
-    free(jd.v);
+    for (size_t i = 0; i < jd.n; i++)
+        for (size_t j = i + 1; j < jd.n; j++)
+            if (strcmp(jd.v[i], jd.v[j]) > 0) {
+                char *tmp = jd.v[i]; jd.v[i] = jd.v[j]; jd.v[j] = tmp;
+            }
+    for (size_t i = 0; i < jd.n; i++)
+        if (ends_with(jd.v[i], ".conf")) sv_push_dup(&jf, jd.v[i]);
+    if (file_exists("/etc/fail2ban/jail.local")) sv_push_dup(&jf, "/etc/fail2ban/jail.local");
+    for (size_t i = 0; i < jd.n; i++)
+        if (ends_with(jd.v[i], ".local")) sv_push_dup(&jf, jd.v[i]);
+    sv_free(&jd);
     int has_systemd_backend = 0;
     char *bantime = NULL;
     for (size_t i = 0; i < jf.n; i++) {
@@ -8857,14 +8934,13 @@ static int fix_fail2ban(struct txn *t)
      * 服务名（fail2ban 按 /etc/services 解析） */
     {
         struct strvec ports = {0};
-        char *sc = NULL;
-        if (read_file("/etc/ssh/sshd_config", &sc) == 0 && sc) {
-            int n = 0;
-            char **lines = split_lines(sc, &n);
+        {
+            struct sshd_entry *ents = NULL;
+            int n = sshd_entries_load(&ents);
             for (int i = 0; i < n; i++) {
-                if (!line_is_data(lines[i])) continue;
+                if (!line_is_data(ents[i].line)) continue;
                 char key[64], val[64];
-                if (sscanf(lines[i], "%63s %63s", key, val) == 2 &&
+                if (sscanf(ents[i].line, "%63s %63s", key, val) == 2 &&
                     strcasecmp(key, "Port") == 0) {
                     long pv = strtol(val, NULL, 10);
                     if (pv > 0 && pv < 65536) {
@@ -8877,9 +8953,8 @@ static int fix_fail2ban(struct txn *t)
                     }
                 }
             }
-            free_lines(lines, n);
+            sshd_entries_free(ents, n);
         }
-        free(sc);
         sb_add(&sb, "port = ");
         if (ports.n) {
             for (size_t i = 0; i < ports.n; i++) {
@@ -8893,7 +8968,7 @@ static int fix_fail2ban(struct txn *t)
         sv_free(&ports);
     }
     q_mkdir_p(t, RP("/etc/fail2ban/jail.d"));
-    txn_queue_fs_write(t, RP("/etc/fail2ban/jail.d/mint-audit.local"),
+    txn_queue_fs_write(t, RP("/etc/fail2ban/jail.d/zzz-ccs-audit.local"),
                        sb.buf ? sb.buf : "");
     sb_free(&sb);
     cfg_free_list(ig, nig);
