@@ -68,6 +68,11 @@ int ccs_ini_get(const char *content, const char *section, const char *key,
 int ccs_comment_later_dropins(struct txn *t, const char *dir_orig,
                               const char *our_name, const char *suffix,
                               const char *bad_ere);
+/* cy：systemd 配置有效值（分节、全层 drop-in、同名掩盖、
+ * 空值重置）。conf_name 如 "journald.conf"，section 如
+ * "Journal"。返回 malloc'd 或 NULL（未设/已重置）。 */
+char *ccs_systemd_effective_kv(const char *conf_name, const char *section,
+                               const char *key);
 int ccs_apt_purge_cascade_bad(const char *ppkg);
 /* deep19 A P1-12：purge 模拟输出判定（allowed=目标+同批 deny/
  * 不安全客户端，但受保护包永不放行）。执行期守卫与排队期

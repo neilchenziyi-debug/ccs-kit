@@ -4417,6 +4417,28 @@ static int av_required(void)
     return cfg_get_bool("linux.av", "required", 0);
 }
 
+
+/* cy：签名新鲜度以 daily 为准。旧实现五文件取最新 mtime：
+ * daily 过期数月、main 被 touch 即 PASS 且 fix 不跑 freshclam；
+ * 未来 mtime 钳为 age 0 永久最新；空文件也计数。返回 daily
+ * 最新 mtime（0=缺失/空），*future=1 表示 mtime 在未来。 */
+static time_t clamav_daily_mtime(int *future)
+{
+    static const char *const daily[] = {
+        "/var/lib/clamav/daily.cvd", "/var/lib/clamav/daily.cld", NULL
+    };
+    time_t newest = 0;
+    *future = 0;
+    for (int i = 0; daily[i]; i++) {
+        struct stat st;
+        if (stat(RP(daily[i]), &st) == 0 && st.st_size > 0 &&
+            st.st_mtime > newest)
+            newest = st.st_mtime;
+    }
+    if (newest > time(NULL) + 86400) *future = 1;
+    return newest;
+}
+
 static int scan_linux_av_status(struct findings *out)
 {
     if (!av_required()) {
@@ -4444,18 +4466,13 @@ static int scan_linux_av_status(struct findings *out)
     } else {
         findings_add(out, F_PASS, "未安装 clamav-daemon（仅 clamscan 按需扫描可用）");
     }
-    static const char *const sigs[] = {
-        "/var/lib/clamav/daily.cvd", "/var/lib/clamav/daily.cld",
-        "/var/lib/clamav/main.cvd", "/var/lib/clamav/main.cld",
-        "/var/lib/clamav/bytecode.cvd", NULL };
-    time_t newest_mtime = 0;
-    for (int i = 0; sigs[i]; i++) {
-        struct stat st;
-        if (stat(RP(sigs[i]), &st) == 0 && st.st_mtime > newest_mtime)
-            newest_mtime = st.st_mtime;
-    }
+    int sig_future = 0;
+    time_t newest_mtime = clamav_daily_mtime(&sig_future);
     if (newest_mtime == 0) {
-        findings_add(out, F_FAIL, "未找到 ClamAV 病毒库（/var/lib/clamav 下无 .cvd/.cld），请运行 freshclam");
+        findings_add(out, F_FAIL, "未找到 ClamAV daily 病毒库（/var/lib/clamav/daily.cvd/.cld 缺失或为空），请运行 freshclam");
+        bad++;
+    } else if (sig_future) {
+        findings_add(out, F_FAIL, "ClamAV daily 病毒库 mtime 在未来（时钟或文件异常），请运行 freshclam 并核查系统时间");
         bad++;
     } else {
         long max_age = expected_long("linux_av_status", "max_sig_age_days",
@@ -4464,10 +4481,10 @@ static int scan_linux_av_status(struct findings *out)
         long age = (long)((time(NULL) - newest_mtime) / 86400);
         if (age < 0) age = 0;
         if (age > max_age) {
-            findings_add(out, F_FAIL, "ClamAV 病毒库已 %ld 天未更新（上限 %ld 天），请运行 freshclam", age, max_age);
+            findings_add(out, F_FAIL, "ClamAV daily 病毒库已 %ld 天未更新（上限 %ld 天），请运行 freshclam", age, max_age);
             bad++;
         } else {
-            findings_add(out, F_PASS, "ClamAV 病毒库最新（%ld 天前更新，上限 %ld 天）", age, max_age);
+            findings_add(out, F_PASS, "ClamAV daily 病毒库最新（%ld 天前更新，上限 %ld 天）", age, max_age);
         }
     }
     if (!bad)
@@ -4501,20 +4518,12 @@ static int fix_linux_av_status(struct txn *t)
         }
     }
     /* 签名过期/缺失：尝试 freshclam（需联网，失败可容忍）。 */
-    static const char *const sigs[] = {
-        "/var/lib/clamav/daily.cvd", "/var/lib/clamav/daily.cld",
-        "/var/lib/clamav/main.cvd", "/var/lib/clamav/main.cld",
-        "/var/lib/clamav/bytecode.cvd", NULL };
-    time_t newest_mtime = 0;
-    for (int i = 0; sigs[i]; i++) {
-        struct stat st;
-        if (stat(RP(sigs[i]), &st) == 0 && st.st_mtime > newest_mtime)
-            newest_mtime = st.st_mtime;
-    }
+    int sig_future = 0;
+    time_t newest_mtime = clamav_daily_mtime(&sig_future);
     long max_age = expected_long("linux_av_status", "max_sig_age_days",
                                  cfg_get_int("linux.av", "max_sig_age_days", 7));
     if (max_age <= 0) max_age = 7;
-    long age = newest_mtime == 0 ? (long)max_age + 1
+    long age = (newest_mtime == 0 || sig_future) ? (long)max_age + 1
                                  : (long)((time(NULL) - newest_mtime) / 86400);
     if (age > max_age) {
         static const char *fc[] = {"freshclam", NULL};

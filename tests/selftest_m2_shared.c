@@ -740,7 +740,7 @@ static void test_linux_av_status(void)
     vwfile("/var/lib/clamav/daily.cvd", "ClamAV-VDB:31 Dec 2025 00-00 +0000\n");
     vset_mtime("/var/lib/clamav/daily.cvd", -30L * 86400L);
     CHECK(scan_status(it) == F_FAIL);
-    CHECK(scan_has_status(it, F_FAIL, "ClamAV 病毒库已 30 天未更新"));
+    CHECK(scan_has_status(it, F_FAIL, "ClamAV daily 病毒库已 30 天未更新"));
 
     /* cfg 签名上限覆盖：上限 40 天时 30 天→PASS；改回 7 天→FAIL。 */
     set_cfg("[linux.av]\nmax_sig_age_days = 40\n");
@@ -751,7 +751,18 @@ static void test_linux_av_status(void)
     /* Negative：签名最新 → PASS。 */
     vset_mtime("/var/lib/clamav/daily.cvd", 0);
     CHECK(scan_status(it) == F_PASS);
-    CHECK(scan_has_status(it, F_PASS, "ClamAV 病毒库最新"));
+    CHECK(scan_has_status(it, F_PASS, "ClamAV daily 病毒库最新"));
+
+    /* cy：daily 过期但 main 最新不得假 PASS；daily 未来 mtime FAIL。 */
+    vset_mtime("/var/lib/clamav/daily.cvd", -30L * 86400L);
+    vwfile("/var/lib/clamav/main.cvd", "ClamAV-VDB\n");
+    vset_mtime("/var/lib/clamav/main.cvd", 0);
+    CHECK(scan_status(it) == F_FAIL);
+    vset_mtime("/var/lib/clamav/daily.cvd", 10L * 86400L);
+    CHECK(scan_status(it) == F_FAIL);
+    CHECK(scan_has_status(it, F_FAIL, "mtime 在未来"));
+    vset_mtime("/var/lib/clamav/daily.cvd", 0);
+    CHECK(scan_status(it) == F_PASS);
 
     /* 安装类动作不感知沙箱根：沙箱内 fix 返回 2。 */
     CHECK(it->fix(NULL) == 2);

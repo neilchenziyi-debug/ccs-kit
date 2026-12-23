@@ -15690,12 +15690,117 @@ static char *v2_dropin_kv(const char *dir, const char *key)
     eng_listdir_free(names, nn);
     return result;
 }
-static char *v2_effective_kv(const char *main_abs, const char *dir,
-                             const char *key)
+
+/* cy：systemd 配置有效值——分节 + 全层。旧 v2_effective_kv
+ * 只看 /etc 且不分节：键写在错误节假 PASS，/run、/usr/lib
+ * 的坏 drop-in 看不见。systemd 语义：主文件 /etc > /run >
+ * /usr/lib > /lib 首个存在者；drop-in 四层同名高优先级掩盖、
+ * 字典序合并后值胜；空值重置为默认（不回落主文件）。 */
+static char *systemd_kv_in_section(const char *content, const char *section,
+                                   const char *key, int *found)
 {
-    char *v = v2_dropin_kv(dir, key);
-    if (v) return v;
-    return v2_kv_last(main_abs, key);
+    int n = 0;
+    char **lines = split_lines(content, &n);
+    char *result = NULL;
+    *found = 0;
+    int in_section = 0;
+    size_t kl = strlen(key);
+    for (int i = 0; i < n; i++) {
+        const char *q = lines[i];
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q == '[') {
+            const char *e = strchr(q, ']');
+            if (e) {
+                size_t sl = (size_t)(e - q - 1);
+                in_section = strlen(section) == sl &&
+                             strncasecmp(q + 1, section, sl) == 0;
+                continue;
+            }
+        }
+        if (!in_section) continue;
+        if (*q == '#' || *q == ';' || *q == '\0') continue;
+        if (strncasecmp(q, key, kl) != 0) continue;
+        const char *v = q + kl;
+        while (*v == ' ' || *v == '\t') v++;
+        if (*v != '=') continue;
+        v++;
+        while (*v == ' ' || *v == '\t') v++;
+        const char *ve = v + strlen(v);
+        while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '\r')) ve--;
+        free(result);
+        result = xstrndup(v, (size_t)(ve - v));
+        *found = 1;
+    }
+    free_lines(lines, n);
+    return result;
+}
+
+char *ccs_systemd_effective_kv(const char *conf_name,
+                                     const char *section, const char *key)
+{
+    static const char *const roots[] = {
+        "/etc/systemd", "/run/systemd", "/usr/lib/systemd",
+        "/lib/systemd", NULL
+    };
+    char *result = NULL;
+    int have = 0;
+    /* 主文件：首个存在层 */
+    for (int r = 0; roots[r]; r++) {
+        char *path = str_fmt("%s/%s", roots[r], conf_name);
+        char *content = NULL;
+        int ok = v2_read(path, &content) == 0;
+        free(path);
+        if (!ok) continue;
+        int found = 0;
+        char *v = systemd_kv_in_section(content, section, key, &found);
+        free(content);
+        if (found) { result = v; have = 1; }
+        break;
+    }
+    /* drop-in：同名掩盖（高优先级先登记），字典序应用 */
+    struct strvec names = {0}, paths = {0};
+    for (int r = 0; roots[r]; r++) {
+        char *dir = str_fmt("%s/%s.d", roots[r], conf_name);
+        char **list = NULL;
+        size_t nn = 0;
+        char *rd = rp_alloc(dir);
+        int rc = eng_listdir(rd, &list, &nn);
+        free(rd);
+        if (rc == 0) {
+            for (size_t i = 0; i < nn; i++) {
+                if (!ends_with(list[i], ".conf")) continue;
+                int masked = 0;
+                for (size_t k = 0; k < names.n; k++)
+                    if (strcmp(names.v[k], list[i]) == 0) masked = 1;
+                if (masked) continue;
+                sv_push_dup(&names, list[i]);
+                sv_push(&paths, str_fmt("%s/%s", dir, list[i]));
+            }
+            eng_listdir_free(list, nn);
+        }
+        free(dir);
+    }
+    for (size_t a = 0; a < names.n; a++)
+        for (size_t b = a + 1; b < names.n; b++)
+            if (strcmp(names.v[a], names.v[b]) > 0) {
+                char *tmp = names.v[a]; names.v[a] = names.v[b]; names.v[b] = tmp;
+                tmp = paths.v[a]; paths.v[a] = paths.v[b]; paths.v[b] = tmp;
+            }
+    for (size_t i = 0; i < paths.n; i++) {
+        char *content = NULL;
+        if (v2_read(paths.v[i], &content) != 0) continue;
+        int found = 0;
+        char *v = systemd_kv_in_section(content, section, key, &found);
+        free(content);
+        if (found) {
+            free(result);
+            if (v && *v) { result = v; have = 1; }
+            else { free(v); result = NULL; have = 0; } /* 空值重置 */
+        }
+    }
+    sv_free(&names);
+    sv_free(&paths);
+    return have ? result : NULL;
 }
 
 int ccs_ini_get(const char *content, const char *section, const char *key,
@@ -16401,11 +16506,11 @@ static int fix_cron_at_permissions(struct txn *t)
 static int v2_dir_data_contains(const char *, const char *, const char *);
 static int scan_coredump_disabled(struct findings *out)
 {
-    char *v = v2_effective_kv("/etc/systemd/coredump.conf", "/etc/systemd/coredump.conf.d", "Storage");
+    char *v = ccs_systemd_effective_kv("coredump.conf", "Coredump", "Storage");
     if (v && strcasecmp(v, "none") == 0) findings_add(out, F_PASS, "coredump Storage=none");
     else findings_add(out, F_FAIL, "coredump Storage 未设为 none（当前 %s）", v ? v : "未设置");
     free(v);
-    v = v2_effective_kv("/etc/systemd/coredump.conf", "/etc/systemd/coredump.conf.d", "ProcessSizeMax");
+    v = ccs_systemd_effective_kv("coredump.conf", "Coredump", "ProcessSizeMax");
     if (v && strcmp(v, "0") == 0) findings_add(out, F_PASS, "coredump ProcessSizeMax=0");
     else findings_add(out, F_FAIL, "coredump ProcessSizeMax 未设为 0（当前 %s）", v ? v : "未设置");
     free(v);
@@ -16444,6 +16549,9 @@ static int fix_coredump_disabled(struct txn *t)
     txn_queue_fs_write(t, RP("/etc/systemd/coredump.conf.d/99-zzz-ccs-audit.conf"),
                        "[Coredump]\nStorage=none\nProcessSizeMax=0\n");
     ccs_comment_later_dropins(t, "/etc/systemd/coredump.conf.d",
+        "99-zzz-ccs-audit.conf", ".conf",
+        "^[[:space:]]*(Storage|ProcessSizeMax)[[:space:]]*=");
+    ccs_comment_later_dropins(t, "/run/systemd/coredump.conf.d",
         "99-zzz-ccs-audit.conf", ".conf",
         "^[[:space:]]*(Storage|ProcessSizeMax)[[:space:]]*=");
     {
@@ -19693,7 +19801,7 @@ static int scan_journald_persistent(struct findings *out)
         {"ForwardToSyslog", is_mint_distro() ? "no" : "yes"}, {NULL, NULL}
     };
     for (int i = 0; req[i].key; i++) {
-        char *v = v2_effective_kv("/etc/systemd/journald.conf", "/etc/systemd/journald.conf.d", req[i].key);
+        char *v = ccs_systemd_effective_kv("journald.conf", "Journal", req[i].key);
         if (v && strcasecmp(v, req[i].want) == 0)
             findings_add(out, F_PASS, "journald %s=%s", req[i].key, v);
         else
@@ -19723,6 +19831,9 @@ static int fix_journald_persistent(struct txn *t)
                            ? "[Journal]\nStorage=persistent\nCompress=yes\nForwardToSyslog=no\n"
                            : "[Journal]\nStorage=persistent\nCompress=yes\nForwardToSyslog=yes\n");
     ccs_comment_later_dropins(t, "/etc/systemd/journald.conf.d",
+        "99-zzz-ccs-audit.conf", ".conf",
+        "^[[:space:]]*(Storage|Compress|ForwardToSyslog)[[:space:]]*=");
+    ccs_comment_later_dropins(t, "/run/systemd/journald.conf.d",
         "99-zzz-ccs-audit.conf", ".conf",
         "^[[:space:]]*(Storage|Compress|ForwardToSyslog)[[:space:]]*=");
     return 0;
@@ -20060,8 +20171,7 @@ static int v2_timesync_configured(void)
         v2_dir_data_contains("/etc/chrony/sources.d", ".sources", "server") ||
         v2_dir_data_contains("/etc/chrony/conf.d", ".conf", "pool") ||
         v2_dir_data_contains("/etc/chrony/conf.d", ".conf", "server")) return 1;
-    char *v = v2_effective_kv("/etc/systemd/timesyncd.conf",
-                              "/etc/systemd/timesyncd.conf.d", "NTP");
+    char *v = ccs_systemd_effective_kv("timesyncd.conf", "Time", "NTP");
     int ok = v && *v;
     free(v);
     return ok;
@@ -20117,8 +20227,7 @@ static int fix_time_synchronization(struct txn *t)
         return 0;
     }
     {
-        char *v = v2_effective_kv("/etc/systemd/timesyncd.conf",
-                                  "/etc/systemd/timesyncd.conf.d", "NTP");
+        char *v = ccs_systemd_effective_kv("timesyncd.conf", "Time", "NTP");
         int ts_cfg = v && *v;
         free(v);
         if (ts_cfg) {
@@ -20151,11 +20260,18 @@ static int scan_aide_integrity(struct findings *out)
         findings_add(out, F_PASS, "AIDE 配置文件已存在");
     else
         findings_add(out, F_FAIL, "AIDE 配置文件缺失（/etc/aide/aide.conf）");
-    if (v2_exists("/var/lib/aide/aide.db") || v2_exists("/var/lib/aide/aide.db.new") ||
-        v2_exists("/var/lib/aide/aide.db.gz"))
-        findings_add(out, F_PASS, "AIDE 基线数据库已初始化");
-    else
-        findings_add(out, F_WARN, "AIDE 基线数据库未初始化（需 aideinit）");
+    /* cy：只有 aide.db 本体算基线；.new 未 mv、.gz 压缩件
+     * aide --check 都读不到，旧判定假 PASS。 */
+    {
+        struct stat dst;
+        int db_ok = stat(RP("/var/lib/aide/aide.db"), &dst) == 0 && dst.st_size > 0;
+        if (db_ok)
+            findings_add(out, F_PASS, "AIDE 基线数据库已初始化");
+        else if (v2_exists("/var/lib/aide/aide.db.new"))
+            findings_add(out, F_WARN, "AIDE 基线只有 aide.db.new 未启用（需 mv 为 aide.db）");
+        else
+            findings_add(out, F_WARN, "AIDE 基线数据库未初始化（需 aideinit）");
+    }
     /* deep14 F CIS 6.3.2：文件系统完整性须定期检查（cron 或
      * systemd timer）。只审计 WARN：自动排 aide --check 的
      * 周期/告警通道属站点策略，CP 轮次内长扫描亦不合时宜。
@@ -20176,12 +20292,20 @@ static int fix_aide_integrity(struct txn *t)
     if (p->pkg != PKG_APT) return 2;
     int queued = 0;
     if (v2_exec_exists("/usr/bin/aide") || v2_exec_exists("/usr/sbin/aide")) {
-        if (!v2_exists("/var/lib/aide/aide.db") &&
-            !v2_exists("/var/lib/aide/aide.db.new")) {
-            const char *av[] = {"aideinit", "-y", "-f", NULL};
-            struct txn_step st; memset(&st, 0, sizeof(st));
-            st.argv = av; st.onfail = ONFAIL_CONTINUE;
-            txn_queue_run_steps(t, &st, 1, 0);
+        if (!v2_exists("/var/lib/aide/aide.db")) {
+            if (v2_exists("/var/lib/aide/aide.db.new")) {
+                /* cy：.new 已生成只差启用，mv 而非重跑 aideinit */
+                static const char *mv_av[] = {"mv", "/var/lib/aide/aide.db.new",
+                                              "/var/lib/aide/aide.db", NULL};
+                struct txn_step st; memset(&st, 0, sizeof(st));
+                st.argv = mv_av; st.onfail = ONFAIL_CONTINUE;
+                txn_queue_run_steps(t, &st, 1, 0);
+            } else {
+                const char *av[] = {"aideinit", "-y", "-f", NULL};
+                struct txn_step st; memset(&st, 0, sizeof(st));
+                st.argv = av; st.onfail = ONFAIL_CONTINUE;
+                txn_queue_run_steps(t, &st, 1, 0);
+            }
             queued = 1;
         }
     } else {

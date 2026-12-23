@@ -208,6 +208,22 @@ static void test_systemd_files(void)
     full_cycle("coredump_disabled");
     vwfile("/etc/systemd/journald.conf", "[Journal]\nStorage=volatile\n");
     full_cycle("journald_persistent");
+    /* cy：错误节的键不算、/run drop-in 坏值看得见 */
+    {
+        const struct check_item *it = find_item("journald_persistent");
+        CHECK(it != NULL);
+        vwfile("/etc/systemd/journald.conf.d/zzz-bad.conf",
+               "[Foo]\nStorage=volatile\n");
+        CHECK(scan_status(it) == F_PASS);
+        char *bp = vpath("/etc/systemd/journald.conf.d/zzz-bad.conf");
+        unlink(bp); free(bp);
+        char *rd = vpath("/run/systemd/journald.conf.d");
+        mkdir_p(rd, 0755); free(rd);
+        vwfile("/run/systemd/journald.conf.d/zzz-bad.conf",
+               "[Journal]\nStorage=volatile\n");
+        CHECK(scan_status(it) == F_FAIL);
+        full_cycle("journald_persistent");
+    }
 }
 
 static void test_cron_perms(void)
@@ -473,6 +489,9 @@ static void test_scanner_aide_apparmor(void)
         vwfile("/usr/bin/aide", "");
         vchmod("/usr/bin/aide", 0755);
         vwfile("/etc/aide/aide.conf", "# aide conf\n");
+        /* cy：只有 .new 不算基线 */
+        vwfile("/var/lib/aide/aide.db.new", "db\n");
+        CHECK(scan_status(ait) != F_PASS);
         vwfile("/var/lib/aide/aide.db", "db\n");
         vwfile("/etc/cron.daily/aide", "#!/bin/sh\n");
         CHECK(scan_status(ait) == F_PASS);

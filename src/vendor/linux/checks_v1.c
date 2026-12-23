@@ -3348,41 +3348,17 @@ static void hardening_free(struct hardening_state *st)
 
 static int scan_system_hardening(struct findings *out)
 {
-    /* systemd 全局环境注入 */
     char *c = NULL;
-    if (read_file("/etc/systemd/system.conf", &c) == 0) {
-        int n = 0;
-        char **lines = split_lines(c, &n);
-        for (int i = 0; i < n; i++)
-            if (line_is_data(lines[i]) && strstr(lines[i], "DefaultEnvironment="))
-                findings_add(out, F_FAIL, "systemd system.conf 含 DefaultEnvironment（全局环境注入面）");
-        free_lines(lines, n);
-        free(c);
-    }
+    /* systemd 全局环境注入（cy：有效值判定，全层 drop-in；
+     * 旧只看 /etc 主文件+drop-in 子串，/run、/usr/lib 漏判，
+     * 且空值重置后仍误报） */
     {
-        /* deep53 P2-1: system.conf.d drop-ins override main */
-        char **names = NULL; size_t nn = 0;
-        char *rd = rp_alloc("/etc/systemd/system.conf.d");
-        if (eng_listdir(rd, &names, &nn) == 0) {
-            for (size_t i = 0; i < nn; i++) {
-                size_t ln = strlen(names[i]);
-                if (ln < 5 || strcmp(names[i] + ln - 5, ".conf") != 0) continue;
-                char *orig = str_fmt("/etc/systemd/system.conf.d/%s", names[i]);
-                char *dc = NULL;
-                if (read_file(orig, &dc) == 0 && dc) {
-                    int dn = 0;
-                    char **dl = split_lines(dc, &dn);
-                    for (int j = 0; j < dn; j++)
-                        if (line_is_data(dl[j]) && strstr(dl[j], "DefaultEnvironment="))
-                            findings_add(out, F_FAIL, "systemd system.conf.d/%s 含 DefaultEnvironment（全局环境注入面）", names[i]);
-                    free_lines(dl, dn);
-                    free(dc);
-                }
-                free(orig);
-            }
-            eng_listdir_free(names, nn);
+        char *de = ccs_systemd_effective_kv("system.conf", "Manager",
+                                            "DefaultEnvironment");
+        if (de) {
+            findings_add(out, F_FAIL, "systemd DefaultEnvironment=%s（全局环境注入面）", de);
+            free(de);
         }
-        free(rd);
     }
     struct hardening_state st;
     hardening_collect(&st);
@@ -3460,19 +3436,17 @@ static int scan_system_hardening(struct findings *out)
         free_lines(lines, n);
         free(c);
     }
-    /* coredump */
-    if (file_exists("/etc/systemd/coredump.conf")) {
-        char *cc = NULL;
-        if (read_file("/etc/systemd/coredump.conf", &cc) == 0) {
-            char *storage = kv_find2(cc, "Storage", 1);
-            char *pmax = kv_find2(cc, "ProcessSizeMax", 1);
+    /* coredump（cy：有效值，全层 drop-in 分节判定） */
+    {
+        char *storage = ccs_systemd_effective_kv("coredump.conf", "Coredump", "Storage");
+        char *pmax = ccs_systemd_effective_kv("coredump.conf", "Coredump", "ProcessSizeMax");
+        if (storage || pmax) {
             if (!storage || strcmp(storage, "none") != 0 ||
                 (pmax && strcmp(pmax, "0") != 0))
                 findings_add(out, F_FAIL, "coredump.conf 未禁用转储落盘（Storage=%s）",
                              storage ? storage : "默认");
-            free(storage); free(pmax);
-            free(cc);
         }
+        free(storage); free(pmax);
     }
     /* apache status/info */
     static const char *const apf[] = {
@@ -3496,27 +3470,54 @@ static int scan_system_hardening(struct findings *out)
 static int fix_system_hardening(struct txn *t)
 {
     int queued = 0;
-    if (file_exists("/etc/systemd/system.conf")) {
-        txn_queue_fs_comment(t, RP("/etc/systemd/system.conf"),
-                             "^[[:space:]]*DefaultEnvironment=");
-        queued = 1;
-    }
+    /* cy：注释 /etc 与 /run 的 DefaultEnvironment，并写重置
+     * drop-in 覆盖 /usr/lib 等低层（空值重置为默认）。 */
     {
-        char **names = NULL; size_t nn = 0;
-        char *rd = rp_alloc("/etc/systemd/system.conf.d");
-        if (eng_listdir(rd, &names, &nn) == 0) {
-            for (size_t i = 0; i < nn; i++) {
-                size_t ln = strlen(names[i]);
-                if (ln < 5 || strcmp(names[i] + ln - 5, ".conf") != 0) continue;
-                char *orig = str_fmt("/etc/systemd/system.conf.d/%s", names[i]);
-                txn_queue_fs_comment(t, RP(orig),
+        static const char *const mains[] = {
+            "/etc/systemd/system.conf", "/run/systemd/system.conf", NULL
+        };
+        for (int i = 0; mains[i]; i++) {
+            if (file_exists(mains[i])) {
+                txn_queue_fs_comment(t, RP(mains[i]),
                                      "^[[:space:]]*DefaultEnvironment=");
-                free(orig);
                 queued = 1;
             }
-            eng_listdir_free(names, nn);
         }
-        free(rd);
+        static const char *const ddirs[] = {
+            "/etc/systemd/system.conf.d", "/run/systemd/system.conf.d", NULL
+        };
+        for (int d = 0; ddirs[d]; d++) {
+            char **names = NULL; size_t nn = 0;
+            char *rd = rp_alloc(ddirs[d]);
+            if (eng_listdir(rd, &names, &nn) == 0) {
+                for (size_t i = 0; i < nn; i++) {
+                    size_t ln = strlen(names[i]);
+                    if (ln < 5 || strcmp(names[i] + ln - 5, ".conf") != 0) continue;
+                    if (strcmp(names[i], "zzz-ccs-audit.conf") == 0) continue;
+                    char *orig = str_fmt("%s/%s", ddirs[d], names[i]);
+                    txn_queue_fs_comment(t, RP(orig),
+                                         "^[[:space:]]*DefaultEnvironment=");
+                    free(orig);
+                    queued = 1;
+                }
+                eng_listdir_free(names, nn);
+            }
+            free(rd);
+        }
+        char *de = ccs_systemd_effective_kv("system.conf", "Manager",
+                                            "DefaultEnvironment");
+        if (de) {
+            txn_queue_fs_write(t, RP("/etc/systemd/system.conf.d/zzz-ccs-audit.conf"),
+                               "[Manager]\nDefaultEnvironment=\n");
+            ccs_comment_later_dropins(t, "/etc/systemd/system.conf.d",
+                "zzz-ccs-audit.conf", ".conf",
+                "^[[:space:]]*DefaultEnvironment=");
+            ccs_comment_later_dropins(t, "/run/systemd/system.conf.d",
+                "zzz-ccs-audit.conf", ".conf",
+                "^[[:space:]]*DefaultEnvironment=");
+            queued = 1;
+            free(de);
+        }
     }
     struct hardening_state st;
     hardening_collect(&st);
@@ -3630,6 +3631,21 @@ static int fix_system_hardening(struct txn *t)
         txn_queue_fs_set(t, RP("/etc/systemd/coredump.conf"), "ProcessSizeMax", "ProcessSizeMax=0");
         queued = 1;
     }
+    {
+        char *storage = ccs_systemd_effective_kv("coredump.conf", "Coredump", "Storage");
+        if (!storage || strcmp(storage, "none") != 0) {
+            txn_queue_fs_write(t, RP("/etc/systemd/coredump.conf.d/99-zzz-ccs-audit.conf"),
+                               "[Coredump]\nStorage=none\nProcessSizeMax=0\n");
+            ccs_comment_later_dropins(t, "/etc/systemd/coredump.conf.d",
+                "99-zzz-ccs-audit.conf", ".conf",
+                "^[[:space:]]*(Storage|ProcessSizeMax)[[:space:]]*=");
+            ccs_comment_later_dropins(t, "/run/systemd/coredump.conf.d",
+                "99-zzz-ccs-audit.conf", ".conf",
+                "^[[:space:]]*(Storage|ProcessSizeMax)[[:space:]]*=");
+            queued = 1;
+        }
+        free(storage);
+    }
     static const char *const apf[] = {
         "/etc/apache2/mods-enabled/status.conf", "/etc/apache2/mods-enabled/info.conf", NULL
     };
@@ -3709,14 +3725,13 @@ static int scan_log_health(struct findings *out)
     sv_free(&huge);
     if (walk_truncated)
         findings_add(out, F_WARN, "超大文件扫描已截断（单根 20000 条目上限），结果可能不完整");
-    /* journald */
+    /* journald（cy：有效值，全层 drop-in 分节判定） */
     char *c = NULL;
-    if (read_file("/etc/systemd/journald.conf", &c) == 0) {
-        char *v = kv_find2(c, "Storage", 1);
+    {
+        char *v = ccs_systemd_effective_kv("journald.conf", "Journal", "Storage");
         if (v && (strcmp(v, "volatile") == 0 || strcmp(v, "none") == 0))
             findings_add(out, F_FAIL, "journald Storage=%s（日志不落盘，重启即失）", v);
         free(v);
-        free(c);
     }
     /* rsyslog 转发与 FileCreateMode */
     struct strvec files = {0};
@@ -3761,6 +3776,23 @@ static int fix_log_health(struct txn *t)
     if (file_exists("/etc/systemd/journald.conf")) {
         txn_queue_fs_set(t, RP("/etc/systemd/journald.conf"), "Storage", "Storage=persistent");
         queued = 1;
+    }
+    {
+        char *v = ccs_systemd_effective_kv("journald.conf", "Journal", "Storage");
+        if (v && (strcmp(v, "volatile") == 0 || strcmp(v, "none") == 0)) {
+            /* 名字与 v2 journald_persistent 的 99-zzz-ccs-audit.conf
+             * 区分且排序在其后，避免同轮互覆盖丢 Compress 等键 */
+            txn_queue_fs_write(t, RP("/etc/systemd/journald.conf.d/99-zzza-ccs-audit.conf"),
+                               "[Journal]\nStorage=persistent\n");
+            ccs_comment_later_dropins(t, "/etc/systemd/journald.conf.d",
+                "99-zzza-ccs-audit.conf", ".conf",
+                "^[[:space:]]*Storage[[:space:]]*=");
+            ccs_comment_later_dropins(t, "/run/systemd/journald.conf.d",
+                "99-zzza-ccs-audit.conf", ".conf",
+                "^[[:space:]]*Storage[[:space:]]*=");
+            queued = 1;
+        }
+        free(v);
     }
     struct strvec files = {0};
     int trunc = 0;
