@@ -676,6 +676,18 @@ function Redact-CredentialText($line) {
     if ($t -match "(?i)\b$excl$np`"?\s*[:=]\s*$") {
         $script:RedactPending = $true
     }
+    if ($t -match '(?i)^\s*<[\w.-]*(?:password|passwd|secret|token|credential)[\w.-]*\s*>\s*$' -or
+        $t -match '(?i)\b(?:Proxy-)?Authorization\s*:\s*(?:Bearer|Basic)\s*$' -or
+        ($t.TrimEnd().EndsWith('\') -and $t -match '(?i)password|passwd|secret|token|credential|authorization')) {
+        $script:RedactPending = $true
+    }
+    if ($script:RedactTomlTriple) {
+        if ($t -match '"""' -or $t -match "'''") { $script:RedactTomlTriple = $false }
+        return "(已脱敏)"
+    }
+    if ($t -match "(?i)\b$excl$np\s*=\s*(?:`"`"`"|''')\s*$") {
+        $script:RedactTomlTriple = $true
+    }
     # deep52 A-P1-9/B-P2-4: positional password carriers
     # FIRST (generic rules would redact option/user and
     # leak the real password); same table as sh
@@ -872,6 +884,10 @@ function Redact-CredentialText($line) {
     }
     $t = Rx-Replace $t '\$argon2(?:id|i|d)\$[^:\s]+' '(已脱敏哈希)'
     $t = Rx-Replace $t '\$7\$[^:\s]+' '(已脱敏哈希)'
+    $t = Rx-Replace $t '\$(?:apr1|sha1)\$[^:\s]+' '(已脱敏哈希)'
+    $t = Rx-Replace $t '(?m)^([A-Za-z_][A-Za-z0-9_-]*:)[./0-9A-Za-z]{13}(?=:)' '$1(已脱敏哈希)'
+    $t = Rx-Replace $t '(?i)(\bopenssl\s+enc\b[^\r\n]*?\s-k\s+)(?:"[^"]*"|''[^'']*''|\S+)' '$1(已脱敏)'
+    $t = Rx-Replace $t '(?i)(\bvault\s+login\s+)(?!-)(?:"[^"]*"|''[^'']*''|\S+)' '$1(已脱敏)'
     $t = Rx-Replace $t "(?i)(\b$excl$np[ \t]+)(?!(?:policy|settings|guard|providers?|must|never|expires|age|length|history|complexity|required|validation|authentication|is|for|the|and|of|to|in|on|not|no|yes|true|false|enabled|disabled|value|values|path|valid|invalid|signed|unsigned|name|names|type|status|size|count|exists|missing|found)\b)(?:`"[^`"]*`"|'[^']*'|[^\s;,]+)" '$1(已脱敏)'
     $t = [regex]::Replace($t, 'PORTPLACEHOLDER(\d+)END', '$1')
     $t = $t.Replace('RegistryREGKEYLABEL', 'Registry key')
@@ -882,6 +898,7 @@ function Reset-RedactState {
     $script:RedactPem = $false
     $script:RedactYamlIndent = $null
     $script:RedactPending = $false
+    $script:RedactTomlTriple = $false
 }
 function Safe-ErrMsg($msg) {
     # deep40 A-P1-1: caller-side re-redaction of any

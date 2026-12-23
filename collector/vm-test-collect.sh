@@ -500,6 +500,10 @@ def redact(t):
     # deep45 B-P2-10: argon2/scrypt/NT hash/token shapes
     t = re.sub(r'\$argon2(?:id|i|d)\$[^:\s]+', '(已脱敏哈希)', t)
     t = re.sub(r'\$7\$[^:\s]+', '(已脱敏哈希)', t)
+    t = re.sub(r'\$(?:apr1|sha1)\$[^:\s]+', '(已脱敏哈希)', t)
+    t = re.sub(r'(?m)^([A-Za-z_][A-Za-z0-9_-]*:)[./0-9A-Za-z]{13}(?=:)', r'\1(已脱敏哈希)', t)
+    t = re.sub(r'(?i)(\bopenssl\s+enc\b[^\r\n]*?\s-k\s+)(?:\"[^\"]*\"|\'[^\']*\'|\S+)', r'\1(已脱敏)', t)
+    t = re.sub(r'(?i)(\bvault\s+login\s+)(?!-)(?:\"[^\"]*\"|\'[^\']*\'|\S+)', r'\1(已脱敏)', t)
     # deep46 A-P1-6: Chinese copula + Oracle carriers
     t = re.sub(r'(?i)((?:密码|口令|密钥|令牌|password|passwd|pwd)\s*(?:为|是)\s*)(?:"[^"]*"|\'[^\']*\'|[^\s;,，。]+)', r'\1(已脱敏)', t)
     t = re.sub(r'(?i)(\b(?:sqlplus|impdp|expdp|sqlldr)\b[^\r\n]*?\s\S+?/)(?:"[^"]*"|[^\s@]+)(@)', r'\1(已脱敏)\2', t)
@@ -634,6 +638,9 @@ out_lines = []
 # YAML block scalar under sensitive key), same as ps1
 pem = False
 yaml_indent = None
+pending = False
+xml_tag = None
+toml_triple = False
 for line in lines:
     if pem:
         if re.search(r'-----END [^-]*(?:PRIVATE KEY(?: BLOCK)?|STATIC KEY)-----', line) or re.match(r'\s*Private-MAC:', line):
@@ -655,6 +662,44 @@ for line in lines:
             out_lines.append(' ' * indent + '(已脱敏)')
             continue
         yaml_indent = None
+    if pending:
+        pending = False
+        if line.strip() and not re.match(r'\s*"?[\w .-]+"?\s*[:=]', line):
+            out_lines.append(re.sub(r'^(\s*)\S.*$', r'\1(已脱敏)', line))
+            continue
+    if xml_tag:
+        if re.search(r'</' + re.escape(xml_tag) + r'\s*>', line, re.I):
+            xml_tag = None
+            out_lines.append('(已脱敏)')
+        else:
+            out_lines.append('(已脱敏)')
+        continue
+    if toml_triple:
+        if '"""' in line or "'''" in line:
+            toml_triple = False
+        out_lines.append('(已脱敏)')
+        continue
+    m_xml = re.match(r'\s*<([\w.-]*(?:password|passwd|secret|token|credential)[\w.-]*)\s*>\s*$', line, re.I)
+    if m_xml:
+        xml_tag = m_xml.group(1)
+        out_lines.append(line)
+        continue
+    if re.search(r'(?i)\b' + excl + np_ + r'\s*=\s*(?:\"\"\"|\'\'\')\s*$', line):
+        toml_triple = True
+        out_lines.append(redact(line))
+        continue
+    if re.search(r'(?i)\b(?:Proxy-)?Authorization\s*:\s*(?:Bearer|Basic)\s*$', line):
+        pending = True
+        out_lines.append(redact(line))
+        continue
+    if re.search(r'(?i)\b' + excl + np_ + r'\"?\s*[:=]\s*$', line):
+        pending = True
+        out_lines.append(redact(line))
+        continue
+    if line.rstrip().endswith('\\') and re.search(r'(?i)password|passwd|secret|token|credential|authorization', line):
+        pending = True
+        out_lines.append(redact(line))
+        continue
     m_yaml = re.match(r'^(\s*)' + excl + np_ + r'\s*:\s*[|>][+-]?\d*\s*(?:#.*)?$', line, re.I)
     if m_yaml:
         yaml_indent = len(m_yaml.group(1))
