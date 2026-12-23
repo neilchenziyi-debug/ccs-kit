@@ -12879,6 +12879,8 @@ static void sshd_expand_lines(struct strvec *lines, struct strvec *srcs,
                     char **names = NULL; size_t nn = 0;
                     if (eng_listdir(dir, &names, &nn) == 0) {
                         for (size_t k = 0; k < nn; k++) {
+                            /* dx: glob leading-dot rule */
+                            if (names[k][0] == '.' && base[0] != '.') continue;
                             if (fnmatch(base, names[k], 0) != 0) continue;
                             char *fp = str_fmt("%s/%s", dir, names[k]);
                             sshd_expand_lines(lines, srcs, fp, depth + 1, seen);
@@ -13240,7 +13242,7 @@ static char *kv_find_ci_last(const char *content, const char *key)
         if (vhost_depth > 0 && strcasecmp(key, "ServerTokens") == 0)
             continue;
         if (*q == '#' || *q == '\0' || *q == '<') continue;
-        if (strncasecmp(q, key, kl) != 0) continue;
+        if (strncmp(q, key, kl) != 0) continue;
         const char *v = q + kl;
         if (*v != ' ' && *v != '\t' && *v != '=') continue;
         while (*v == ' ' || *v == '\t' || *v == '=') v++;
@@ -13911,6 +13913,7 @@ static int collect_modes(struct mode_ent **out)
                 if (n == cap) { cap = cap ? cap * 2 : 8; arr = xrealloc(arr, (size_t)cap * sizeof(*arr)); }
                 arr[n].path = path;
                 arr[n].mode = mode;
+                arr[n].optional = 0;
                 n++;
             } else free(path);
         }
@@ -13936,6 +13939,7 @@ static int collect_modes(struct mode_ent **out)
                 if (n == cap) { cap = cap ? cap * 2 : 8; arr = xrealloc(arr, (size_t)cap * sizeof(*arr)); }
                 arr[n].path = xstrdup("/etc/shadow");
                 arr[n].mode = m;
+                arr[n].optional = 0;
                 n++;
             }
         }
@@ -14230,7 +14234,7 @@ static const char *const SUID_WALK_DIRS[] = {
 };
 
 struct suid_hit { char *orig; unsigned mode; unsigned long long key;
-                  int caps; /* deep26 A-P1-4 危险文件能力 */ };
+                  int caps; unsigned uid; };
 /* security.capability xattr 解析（vfs_cap_data）：permitted 集含
  * 危险能力（setuid/setgid/dac_override/sys_admin/sys_module/
  * sys_ptrace/setfcap 等）返回 1。cap_net_raw/ipc_lock 等发行版
@@ -14302,6 +14306,7 @@ static void suid_walk(const char *real_base, const char *orig_base, int depth, s
                     hits->v[hits->n].key = key;
                     hits->v[hits->n].caps =
                         (st.st_mode & 0111) && file_caps_dangerous(real);
+                    hits->v[hits->n].uid = (unsigned)st.st_uid;
                     hits->n++;
                     orig = NULL;
                 }
@@ -14383,7 +14388,17 @@ static int scan_setuid(struct findings *out)
     char **extra = cfg_get_list("linux.setuid", "allowed_suid", &nextra);
     int bad = 0;
     for (int i = 0; i < hits.n; i++) {
-        if (!suid_allowed(hits.v[i].orig, extra, nextra)) {
+        /* dx: baseline path still needs root owner, no
+         * group/world write, no dangerous caps */
+        if (suid_allowed(hits.v[i].orig, extra, nextra) &&
+            (hits.v[i].uid != 0 || (hits.v[i].mode & 0022) ||
+             hits.v[i].caps)) {
+            findings_add(out, F_FAIL,
+                         "基线 SUID 文件完整性异常：%s（uid=%u mode=%04o%s）",
+                         hits.v[i].orig, hits.v[i].uid, hits.v[i].mode,
+                         hits.v[i].caps ? " 危险capability" : "");
+            bad++;
+        } else if (!suid_allowed(hits.v[i].orig, extra, nextra)) {
             if (hits.v[i].caps && !(hits.v[i].mode & 06000))
                 findings_add(out, F_FAIL, "危险文件能力（cap_setuid 类，无 SUID 位的提权面）：%s（fix setcap -r）", hits.v[i].orig);
             else
@@ -14423,7 +14438,53 @@ static int fix_setuid(struct txn *t)
     struct txn_step *steps = NULL;
     int nsteps = 0, capsteps = 0;
     for (int i = 0; i < hits.n && nsteps < 64; i++) {
-        if (suid_allowed(hits.v[i].orig, extra, nextra)) continue;
+        if (suid_allowed(hits.v[i].orig, extra, nextra) &&
+            hits.v[i].uid == 0 && !(hits.v[i].mode & 0022) &&
+            !hits.v[i].caps)
+            continue;
+        if (suid_allowed(hits.v[i].orig, extra, nextra)) {
+            /* baseline integrity repair, keep suid bit */
+            if (hits.v[i].caps) {
+                const char **av = xmalloc(4 * sizeof(char *));
+                av[0] = "setcap"; av[1] = "-r";
+                av[2] = rp_alloc(hits.v[i].orig); av[3] = NULL;
+                if (nsteps == capsteps) {
+                    capsteps = capsteps ? capsteps * 2 : 8;
+                    steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step));
+                }
+                memset(&steps[nsteps], 0, sizeof(struct txn_step));
+                steps[nsteps].argv = (const char **)av;
+                steps[nsteps].onfail = ONFAIL_ABORT;
+                nsteps++;
+            }
+            if (hits.v[i].mode & 0022) {
+                const char **av = xmalloc(4 * sizeof(char *));
+                av[0] = "chmod"; av[1] = "go-w";
+                av[2] = rp_alloc(hits.v[i].orig); av[3] = NULL;
+                if (nsteps == capsteps) {
+                    capsteps = capsteps ? capsteps * 2 : 8;
+                    steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step));
+                }
+                memset(&steps[nsteps], 0, sizeof(struct txn_step));
+                steps[nsteps].argv = (const char **)av;
+                steps[nsteps].onfail = ONFAIL_ABORT;
+                nsteps++;
+            }
+            if (hits.v[i].uid != 0) {
+                const char **av = xmalloc(4 * sizeof(char *));
+                av[0] = "chown"; av[1] = "root";
+                av[2] = rp_alloc(hits.v[i].orig); av[3] = NULL;
+                if (nsteps == capsteps) {
+                    capsteps = capsteps ? capsteps * 2 : 8;
+                    steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step));
+                }
+                memset(&steps[nsteps], 0, sizeof(struct txn_step));
+                steps[nsteps].argv = (const char **)av;
+                steps[nsteps].onfail = ONFAIL_ABORT;
+                nsteps++;
+            }
+            continue;
+        }
         if (nsteps == capsteps) {
             capsteps = capsteps ? capsteps * 2 : 8;
             steps = xrealloc(steps, (size_t)capsteps * sizeof(struct txn_step));
@@ -15713,7 +15774,7 @@ static char *systemd_kv_in_section(const char *content, const char *section,
             if (e) {
                 size_t sl = (size_t)(e - q - 1);
                 in_section = strlen(section) == sl &&
-                             strncasecmp(q + 1, section, sl) == 0;
+                             strncmp(q + 1, section, sl) == 0;
                 continue;
             }
         }
@@ -16008,8 +16069,15 @@ static int modprobe_line_state(const char *line, const char *mod)
         strcmp(cmd, "/bin/true") != 0 && strcmp(cmd, "/bin/false") != 0 &&
         strcmp(cmd, "/usr/bin/true") != 0 && strcmp(cmd, "/usr/bin/false") != 0)
         return 0;
-    /* 有额外参数（如 /bin/true cramfs）仍是禁用语义，kmod 执行
-     * 该命令代替加载；但注释后的内容不算参数。 */
+    /* dx: shell compound after true is not disabled
+     * (kmod runs install via shell) */
+    {
+        const char *rest = ce;
+        while (*rest && *rest != '#') {
+            if (strchr(";|&$`><\n", *rest)) return 0;
+            rest++;
+        }
+    }
     return 1;
 }
 
@@ -16034,6 +16102,7 @@ static int v2_module_disabled(const char *mod)
     modprobe_file_state("/etc/modprobe.conf", mod, &state);
     static const char *const dirs[] = {
         "/etc/modprobe.d", "/run/modprobe.d",
+        "/usr/local/lib/modprobe.d",
         "/usr/lib/modprobe.d", "/lib/modprobe.d", NULL
     };
     /* 收集未被掩盖的 *.conf：同名只取最高优先级目录的一份。 */
@@ -16073,6 +16142,37 @@ static int v2_module_disabled(const char *mod)
 
 static void v2_fix_modules(struct txn *t, const char *const *mods)
 {
+    /* dx: comment install lines in files sorting after
+     * 99-zzz-ccs-audit.conf (they would override ours) */
+    {
+        static const char *const dirs[] = {
+            "/etc/modprobe.d", "/run/modprobe.d",
+            "/usr/local/lib/modprobe.d",
+            "/usr/lib/modprobe.d", "/lib/modprobe.d", NULL };
+        for (int d = 0; dirs[d]; d++) {
+            char **names = NULL; size_t nn = 0;
+            char *rd = rp_alloc(dirs[d]);
+            if (eng_listdir(rd, &names, &nn) == 0) {
+                for (size_t i = 0; i < nn; i++) {
+                    if (!ends_with(names[i], ".conf")) continue;
+                    if (strcmp(names[i], "99-zzz-ccs-audit.conf") <= 0)
+                        continue;
+                    char *path = str_fmt("%s/%s", dirs[d], names[i]);
+                    for (int m = 0; mods[m]; m++) {
+                        if (v2_module_disabled(mods[m])) continue;
+                        char *pat = str_fmt(
+                            "^[[:space:]]*install[[:space:]]+%s([[:space:]]|$)",
+                            mods[m]);
+                        txn_queue_fs_comment(t, RP(path), pat);
+                        free(pat);
+                    }
+                    free(path);
+                }
+                eng_listdir_free(names, nn);
+            }
+            free(rd);
+        }
+    }
     for (int i = 0; mods[i]; i++) {
         if (v2_module_disabled(mods[i])) continue;
         char *line = str_fmt("install %s /bin/true", mods[i]);
@@ -20384,7 +20484,9 @@ static int scan_log_file_permissions(struct findings *out)
         }
     }
     if (bad > 64) findings_add(out, F_WARN, "日志权限过宽共 %d 个，fix 单次上限 64，修复后请复扫", bad);
-    if (bad == 0) findings_add(out, F_PASS, "/var/log 共 %d 个文件权限全部 ≤0640", checked);
+    if (hits.truncated)
+        findings_add(out, F_WARN, "/var/log 遍历已截断，日志权限判定不完整");
+    else if (bad == 0) findings_add(out, F_PASS, "/var/log 共 %d 个文件权限全部 ≤0640", checked);
     v2_hits_free(&hits);
     return 0;
 }
