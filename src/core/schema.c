@@ -2419,7 +2419,14 @@ static int schema_validate_loaded_impl(const char *path, int merged,
                 int nearest_d = 100;
                 for (int pi = 0; SCENARIO_KEYS[pi]; pi++) {
                     if (strcmp(key, SCENARIO_KEYS[pi]) == 0) known = 1;
-                    int d = schema_edit_distance(key, SCENARIO_KEYS[pi]);
+                    /* dg：大小写变体（AUTHORIZED_USERS）距离
+                     * 按小写算，否则只警告、声明静默失效 */
+                    char lk[128], lkk[128];
+                    snprintf(lk, sizeof(lk), "%s", key);
+                    snprintf(lkk, sizeof(lkk), "%s", SCENARIO_KEYS[pi]);
+                    for (char *q = lk; *q; q++) *q = (char)tolower((unsigned char)*q);
+                    for (char *q = lkk; *q; q++) *q = (char)tolower((unsigned char)*q);
+                    int d = schema_edit_distance(lk, lkk);
                     if (d < nearest_d) { nearest_d = d; nearest = SCENARIO_KEYS[pi]; }
                 }
                 if (!known && nearest_d <= 2)

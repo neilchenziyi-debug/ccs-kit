@@ -15604,6 +15604,12 @@ static int ps_param_kind(const char *arg, const char **val)
 static int file_content_forbidden(const char *path)
 {
     if (!path || !*path) return 1;
+    /* dg：FIFO/设备 fopen 阻塞挂死守卫——只接受普通文件 */
+    {
+        struct stat fst;
+        if (lstat(path, &fst) != 0 || !S_ISREG(fst.st_mode))
+            return 1;
+    }
     FILE *fp = fopen(path, "rb");
     if (!fp) return 1;
     char buf[65536];
@@ -15626,7 +15632,7 @@ static int file_content_forbidden(const char *path)
         free(denul);
         if (hit) break;
         if (got < sizeof(buf) - 1) break;
-        if (fseek(fp, -256, SEEK_CUR) != 0) break;
+        if (fseek(fp, -8192, SEEK_CUR) != 0) break;
     }
     fclose(fp);
     return hit;
@@ -17660,12 +17666,65 @@ static int step_forbidden_reboot_dm(char **argv)
             if (strstr(a[j], "display-manager.service") ||
                 strstr(a[j], "default-display-manager"))
                 return 1;
-        /* cp 覆盖引导配置同样拒绝；cp 读源备份放行。 */
-        if (base_is(base, "cp")) {
-            const char *dst = NULL;
-            for (int j = 1; a[j]; j++)
-                if (a[j][0] != '-') dst = a[j];
+        /* cp/mv/ln 覆盖引导配置同样拒绝；目标为目录时
+         * 有效落点=dst/basename(src)（dg：cp /tmp/grub
+         * /etc/default/ 旧只判 dst 本身漏过）；-t 同理。 */
+        if (base_is(base, "cp") || base_is(base, "mv") ||
+            base_is(base, "ln")) {
+            const char *dst = NULL, *tdir = NULL;
+            int nsrc = 0;
+            const char *srcs[32];
+            for (int j = 1; a[j]; j++) {
+                if (strcmp(a[j], "-t") == 0 && a[j + 1]) {
+                    tdir = a[++j];
+                    continue;
+                }
+                if (strncmp(a[j], "--target-directory=", 19) == 0) {
+                    tdir = a[j] + 19;
+                    continue;
+                }
+                if (a[j][0] == '-' && a[j][1]) continue;
+                if (nsrc < 32) srcs[nsrc++] = a[j];
+            }
+            if (tdir) dst = tdir;
+            else if (nsrc > 0) { dst = srcs[nsrc - 1]; nsrc--; }
             if (dst && protected_path_forbidden(dst)) return 1;
+            if (dst) {
+                size_t dl = strlen(dst);
+                int dst_is_dir = dl > 0 && dst[dl - 1] == '/';
+                struct stat dst_st;
+                if (!dst_is_dir && stat(dst, &dst_st) == 0 &&
+                    S_ISDIR(dst_st.st_mode))
+                    dst_is_dir = 1;
+                if (dst_is_dir || tdir)
+                    for (int j = 0; j < nsrc; j++) {
+                        char joined[4096];
+                        snprintf(joined, sizeof(joined), "%s/%s",
+                                 dst, argv_base(srcs[j]));
+                        if (protected_path_forbidden(joined))
+                            return 1;
+                    }
+            }
+        }
+        /* dg：rm 递归删受保护祖先目录（/etc/default、
+         * /boot）整目录搬走 grub 同拒 */
+        if (base_is(base, "rm")) {
+            static const char *const ancestors[] = {
+                "/etc/default", "/boot", "/boot/grub",
+                "/boot/grub2", "/etc/X11",
+                "/etc/systemd/system", NULL
+            };
+            for (int j = 1; a[j]; j++) {
+                if (a[j][0] == '-') continue;
+                char norm[4096];
+                snprintf(norm, sizeof(norm), "%s", a[j]);
+                size_t nl = strlen(norm);
+                while (nl > 1 && norm[nl - 1] == '/')
+                    norm[--nl] = '\0';
+                for (int k = 0; ancestors[k]; k++)
+                    if (strcmp(norm, ancestors[k]) == 0)
+                        return 1;
+            }
         }
     }
     return 0;
@@ -17796,6 +17855,36 @@ static int step_stdin_forbidden(char **argv, const char *stdin_data)
     for (int k = 0; stdin_hosts[k]; k++)
         if (base_is(b0, stdin_hosts[k]) ||
             base_is(b00, stdin_hosts[k])) host = 1;
+    /* dg：版本化解释器与 csh 系/远程/容器 exec stdin
+     * 载荷同查（旧窄表 python3.11/csh/ssh/docker exec
+     * stdin 完全不查） */
+    {
+        static const char *const versioned[] = {
+            "python", "perl", "php", "lua", "ruby", "node",
+            "csh", "tcsh", "tclsh", "deno", "bun", "ssh",
+            "nsenter", "machinectl", NULL
+        };
+        const char *cand[2] = {b0, b00};
+        for (int c = 0; c < 2 && !host; c++) {
+            char nb[256];
+            base_norm(cand[c], nb, sizeof(nb));
+            for (int k = 0; versioned[k] && !host; k++) {
+                size_t vl = strlen(versioned[k]);
+                if (strncmp(nb, versioned[k], vl) == 0 &&
+                    (nb[vl] == '\0' ||
+                     (nb[vl] >= '0' && nb[vl] <= '9') ||
+                     nb[vl] == '.'))
+                    host = 1;
+            }
+            if ((strcmp(nb, "docker") == 0 ||
+                 strcmp(nb, "podman") == 0 ||
+                 strcmp(nb, "kubectl") == 0))
+                for (int j = 1; argv[j]; j++)
+                    if (strcmp(argv[j], "exec") == 0 ||
+                        strcmp(argv[j], "run") == 0)
+                        host = 1;
+        }
+    }
     if (!host)
         for (int k = 0; argv[k]; k++)
             if (strcmp(argv[k], "-") == 0) host = 1;
